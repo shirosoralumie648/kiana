@@ -139,6 +139,7 @@ test('console browser shell, overview, preferences and expiry', {
   await page.goto(base + '/overview');
   await page.getByText('3 / 100',{exact:true}).waitFor();
   await page.getByRole('link',{name:'Approvals · 1'}).waitFor();
+  assert.equal(await page.locator('#overview-expiry').isVisible(),false);
   const failureCard = page.locator('.console-card').filter({hasText:'Recent failed requests'});
   const failedLink = new URL(await failureCard.locator('a').getAttribute('href'),base);
   const dateStart = failedLink.searchParams.get('from');
@@ -180,6 +181,21 @@ test('console browser shell, overview, preferences and expiry', {
   await page.setViewportSize({width:1440,height:900});
   await audit(page);
   await screenshot(page,'overview-desktop-dark.png',engine);
+  const originalDevices = data.get('/api/devices');
+  data.set('/api/devices',{devices:[{online:true,status:'active',expiresSoon:true,
+    ceiling:{projects:['gallery'],capabilities:['filesystem']}}]});
+  await page.locator('#overview-refresh').click();
+  await page.locator('#overview-expiry').waitFor();
+  const expiryText = await page.locator('#overview-expiry').textContent();
+  assert.match(expiryText, /1 台设备将在 14 天内到期/u);
+  assert.match(expiryText, /kiana login/u);
+  assert.match(expiryText, /重新登录/u);
+  assert.equal(await page.locator('#overview-expiry a').getAttribute('href'),'/devices');
+  await page.setViewportSize({width:360,height:780});
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),360);
+  await audit(page);
+  data.set('/api/devices',originalDevices);
+  await page.setViewportSize({width:1440,height:900});
   const log = {id:'a'.repeat(43),model:'local model+v2',deviceId:'test-device',startedAt:Date.now(),
     api:'openai-responses',finish:'timeout',status:504,source:'device'};
   data.set('/api/requests',{rows:[log],latency:[],nextCursor:null});

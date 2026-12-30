@@ -196,6 +196,16 @@ impl Assignment {
         };
         let is_pm =
             session.prompt_mode() == kiana_resources::system_prompt::PromptMode::WorkMasterPm;
+        if is_pm
+            && request
+                .acceptance_criteria
+                .iter()
+                .all(|c| c.trim().is_empty())
+        {
+            return Err(tool_error(
+                "acceptance_criteria is required: state deterministic checks (e.g. `tests_passed:cargo test`, `file:src/lib.rs exists`) so the result can be verified",
+            ));
+        }
         let focused = session.active_work();
         if let Some(package) = &request.sub_pm {
             if !is_pm || agent != "sub-pm" || request.run_in_background || request.resumable {
@@ -245,6 +255,7 @@ impl Assignment {
             acceptance_criteria: request.acceptance_criteria.clone(),
             pm_assignment: is_pm,
             pm_verify_on_completion: is_pm && request.run_in_background && request.final_submission,
+            follow_up: work_options.follow_up.clone(),
             ..Default::default()
         };
         work_options.approval = if session.worker_approval_available() && store.is_some() {
@@ -253,8 +264,13 @@ impl Assignment {
             crate::subagent::WorkApproval::Headless
         };
         work_options.work_id = target;
-        // 产品委派默认严格：Worker 成功只是提交，Unverified/Failed 都拒绝。
-        work_options.acceptance_policy = crate::subagent::WorkAcceptancePolicy::RequirePassed;
+        // Project PM 委派默认严格：Worker 成功只是提交，Unverified/Failed 都拒绝。
+        // 普通 Agent 的委派不要求验收条件，没有自动检查时记 Unverified 而不是失败。
+        work_options.acceptance_policy = if is_pm {
+            crate::subagent::WorkAcceptancePolicy::RequirePassed
+        } else {
+            crate::subagent::WorkAcceptancePolicy::AllowUnverified
+        };
         work_options.store = store.map(|store| store as Arc<dyn crate::subagent::WorkStore>);
 
         Ok(Self {
@@ -379,6 +395,7 @@ impl Assignment {
         let is_pm = runtime_options.pm_assignment;
         let persisted = work_options.store.is_some();
         let parent_turn_id = session.current_turn_id();
+        let auto_apply_cancel = cancel.clone();
         let (outcome, lead) = launch_foreground(
             session,
             (&agent, tools, turn_cap),
@@ -397,7 +414,7 @@ impl Assignment {
         let retained_isolation = outcome.result.isolation.clone();
         let denied = matches!(
             &outcome.result.terminal,
-            WorkTerminal::Failed { stop_reason: Some(reason), .. } if reason == "permission_denied"
+            WorkTerminal::Failed { stop_reason: Some(reason), .. } if matches!(reason.as_str(), "permission_denied" | "approval_expired")
         );
         let (mut report, reply) = foreground_task_outcome(
             session,
@@ -412,6 +429,7 @@ impl Assignment {
             session,
             &mut report,
             retained_isolation,
+            auto_apply_cancel,
         )
         .await;
         if is_pm {

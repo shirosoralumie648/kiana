@@ -2,6 +2,19 @@
 //! 会话前端和命令处理用这些方法查看和更新会话状态。
 
 use super::*;
+use crate::requirements::{RequirementList, RequirementSource};
+
+/// Work's legacy parent walk can follow an empty ID, unlike get_branch. Preserve
+/// its exact behavior for imported histories containing such a key.
+fn focus_markers(manager: &SessionManager) -> impl Iterator<Item = &SessionEntry> {
+    let legacy = manager.get_entry("").is_some();
+    let cached = (!legacy).then(|| manager.current_branch_custom_entries().rev());
+    let original = legacy.then(|| crate::work_context::work_branch_rev(manager));
+    cached
+        .into_iter()
+        .flatten()
+        .chain(original.into_iter().flatten())
+}
 
 /// Registered by an interactive host only. Headless and batch requests
 /// never wait for a decision that no client can deliver.
@@ -40,6 +53,36 @@ impl AgentSession {
         }
     }
     // -- 会话管理 -----------------------------------------------------------
+
+    /// 当前分支上的要求清单（含历史与系统记录）。
+    pub fn requirement_list(&self) -> RequirementList {
+        self.core.requirement_list()
+    }
+
+    /// 当前生效的用户要求（未被更正的 `source == User` 条目）。
+    pub fn active_user_requirements(&self) -> Vec<crate::requirements::RequirementEntry> {
+        self.requirement_list().active_user_requirements()
+    }
+
+    /// 追加一条更正某条当前生效用户要求的新要求；旧条目保留并标记为已更正。
+    pub fn correct_requirement(&self, id: &str, text: &str) -> Result<String, String> {
+        if self.is_streaming() || self.is_compacting() {
+            return Err("Requirements cannot be corrected while the session is busy".to_string());
+        }
+        if self.prompt_mode() != kiana_resources::system_prompt::PromptMode::AgentPrecision {
+            return Err("Requirements can only be corrected in Agent sessions".to_string());
+        }
+        let new_id = self
+            .core
+            .append_requirement(text, RequirementSource::User, Some(id))?;
+        if let Some(entry) = self
+            .core
+            .with_session(|manager| manager.get_entry(&new_id).cloned())
+        {
+            self.core.emit(AgentSessionEvent::EntryAppended { entry });
+        }
+        Ok(new_id)
+    }
 
     /// 显式选择（或清除）active Work（W-02）。
     ///
@@ -350,44 +393,61 @@ impl AgentSession {
     pub fn set_session_name(&self, name: &str) {
         // TS 的同步方法写文件失败会抛异常（事件不会发出）；这个公开签名返回 ()，
         // 因此记录错误，由下一次 run 的结束点暴露（见交付报告 deviations）。
-        if let Err(error) = self
-            .core
-            .with_session_mut(|manager| manager.append_session_info(name))
-        {
+        if let Err(error) = self.core.apply_session_name(name, false) {
             self.core.record_persistence_error(error);
-            return;
-        }
-        let event = AgentSessionEvent::SessionInfoChanged {
-            name: self.core.session_name(),
-        };
-        self.core.emit(event.clone());
-        if let Some(runner) = self.core.runner()
-            && let AgentSessionEvent::SessionInfoChanged { name } = &event
-        {
-            spawn_local_event(
-                runner,
-                ExtensionEvent::Session(SessionEvent::InfoChanged(SessionInfoChangedEvent {
-                    event_type: SessionInfoChangedEventType::SessionInfoChanged,
-                    name: name.clone(),
-                })),
-            );
         }
     }
 }
 
 impl Core {
+    /// 设置会话名；`only_if_unnamed` 为真时只在还没有名字时写入（自动起标题用）。
+    pub(super) fn apply_session_name(
+        &self,
+        name: &str,
+        only_if_unnamed: bool,
+    ) -> Result<bool, SessionManagerError> {
+        let applied = self.with_session_mut(|manager| {
+            if only_if_unnamed && manager.get_session_name().is_some() {
+                return Ok::<bool, SessionManagerError>(false);
+            }
+            manager.append_session_info(name)?;
+            Ok(true)
+        })?;
+        if applied {
+            self.emit_session_info_changed();
+        }
+        Ok(applied)
+    }
+
+    /// 发出 `SessionInfoChanged` 事件（本地事件 + 扩展 runner）。
+    pub(super) fn emit_session_info_changed(&self) {
+        let event = AgentSessionEvent::SessionInfoChanged {
+            name: self.session_name(),
+        };
+        self.emit(event.clone());
+        if let AgentSessionEvent::SessionInfoChanged { name } = event
+            && let Some(runner) = self.runner()
+        {
+            spawn_local_event(
+                runner,
+                ExtensionEvent::Session(SessionEvent::InfoChanged(SessionInfoChangedEvent {
+                    event_type: SessionInfoChangedEventType::SessionInfoChanged,
+                    name,
+                })),
+            );
+        }
+    }
+
     pub(super) fn on_pm_home(&self) -> bool {
         self.with_session(|manager| {
-            crate::work_context::personal_home(crate::work_context::work_branch_rev(manager))
-                && !crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager))
-                    .2
+            crate::work_context::personal_home(focus_markers(manager))
+                && !crate::work_context::scope_focus(focus_markers(manager)).2
         })
     }
 
     pub(super) fn work_focus_state(&self) -> (bool, bool) {
         self.with_session(|manager| {
-            let (work_id, uid, legacy) =
-                crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager));
+            let (work_id, uid, legacy) = crate::work_context::scope_focus(focus_markers(manager));
             (work_id.is_some() || uid.is_some(), legacy)
         })
     }
@@ -410,6 +470,77 @@ impl Core {
         } else {
             PromptMode::AgentPrecision
         }
+    }
+}
+
+impl Core {
+    pub(super) fn requirement_list(&self) -> RequirementList {
+        let branch = self.with_session(|manager| manager.get_branch(None));
+        RequirementList::fold(&branch)
+    }
+
+    /// 追加一条要求条目。调用方负责在锁外先确认会话处于 Agent 模式。
+    pub(super) fn append_requirement(
+        &self,
+        text: &str,
+        source: RequirementSource,
+        corrects: Option<&str>,
+    ) -> Result<String, String> {
+        if self.prompt_mode() != kiana_resources::system_prompt::PromptMode::AgentPrecision {
+            return Err("Requirements are only recorded in Agent sessions".to_string());
+        }
+        if text.trim().is_empty() {
+            return Err("Requirement text cannot be empty".to_string());
+        }
+        let data = crate::requirements::encode_requirement_data(text, source, corrects)?;
+        self.with_session_mut(|manager| {
+            if let Some(target_id) = corrects {
+                let branch = manager.get_branch(None);
+                let list = RequirementList::fold(&branch);
+                match list.get(target_id) {
+                    Some(target)
+                        if target.source == RequirementSource::User
+                            && target.superseded_by.is_none() => {}
+                    Some(target) if target.source != RequirementSource::User => {
+                        return Err(format!("Requirement {target_id} is not a user requirement"));
+                    }
+                    Some(_) => {
+                        return Err(format!("Requirement {target_id} was already corrected"));
+                    }
+                    None => return Err(format!("Requirement {target_id} not found")),
+                }
+            }
+            manager
+                .append_custom_entry(crate::requirements::REQUIREMENT_ENTRY, Some(data))
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// 自动记录要求；失败只记日志，不阻塞本轮请求。
+    pub(super) fn record_requirement_best_effort(&self, text: &str, source: RequirementSource) {
+        if self.prompt_mode() != kiana_resources::system_prompt::PromptMode::AgentPrecision
+            || text.trim().is_empty()
+        {
+            return;
+        }
+        if let Err(error) = self.append_requirement(text, source, None) {
+            kiana_core::tracing::warn!(
+                target: "kiana::requirements",
+                "failed to record requirement: {error}"
+            );
+        }
+    }
+
+    /// 在请求消息副本上附加压缩快照与更正 overlay；仅 Agent 模式生效。
+    pub(super) fn attach_requirement_overlays(&self, context: &mut AgentContext) {
+        if self.prompt_mode() != kiana_resources::system_prompt::PromptMode::AgentPrecision {
+            return;
+        }
+        self.with_session(|manager| {
+            let branch = manager.current_branch_shared();
+            let projection = manager.build_session_projection_shared();
+            crate::requirements::insert_overlays(&mut context.messages, &branch, &projection);
+        });
     }
 }
 
@@ -437,7 +568,7 @@ impl Core {
                 .map_err(|error| error.to_string())?;
             Ok(manager.get_entry(&id).cloned())
         })?;
-        if entry_type != "kiana.work.compile" {
+        if entry_type != super::request_compile::WORK_COMPILE_ENTRY {
             self.invalidate_work_scope();
         }
         if entry_type == crate::work_context::ACTIVE_WORK_CUSTOM_TYPE {
@@ -451,5 +582,50 @@ impl Core {
             self.rewake_ready.notify_one();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::work_context::{
+        ACTIVE_WORK_CUSTOM_TYPE, LEGACY_SCOPE_CUSTOM_TYPE, personal_home, scope_focus,
+    };
+    use kiana_session_core::session_manager::{CustomEntry, CustomEntryType};
+
+    #[test]
+    fn focus_markers_keep_home_and_legacy_across_branch_changes_and_empty_ids() {
+        for id in ["home", ""] {
+            let home = FileEntry::Entry(SessionEntry::Custom(CustomEntry {
+                kind: CustomEntryType::Marker,
+                id: id.into(),
+                parent_id: None,
+                timestamp: "0".into(),
+                custom_type: ACTIVE_WORK_CUSTOM_TYPE.into(),
+                data: Some(serde_json::json!({"engineFocus": true, "pmHome": true})),
+            }));
+            let child = FileEntry::Entry(SessionEntry::Custom(CustomEntry {
+                kind: CustomEntryType::Marker,
+                id: "child".into(),
+                parent_id: Some(id.into()),
+                timestamp: "1".into(),
+                custom_type: "unrelated".into(),
+                data: None,
+            }));
+            let mut manager =
+                SessionManager::in_memory("/tmp", None, Some(vec![home, child])).unwrap();
+            assert!(personal_home(focus_markers(&manager)));
+            assert!(!scope_focus(focus_markers(&manager)).2);
+            manager
+                .append_custom_entry(
+                    LEGACY_SCOPE_CUSTOM_TYPE,
+                    Some(crate::work_context::legacy_marker_data(true)),
+                )
+                .unwrap();
+            assert!(scope_focus(focus_markers(&manager)).2);
+            manager.branch("child").unwrap();
+            assert!(personal_home(focus_markers(&manager)));
+            assert!(!scope_focus(focus_markers(&manager)).2);
+        }
     }
 }

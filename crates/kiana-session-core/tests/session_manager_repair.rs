@@ -7,11 +7,11 @@
 //!   无 header、损坏 header、部分行损坏四种形态，修复前先备份，不可修复时报错并保留备份，
 //!   且修复是幂等的。
 //!
-//! 所有用例都在 `tempfile` 临时目录中进行。
+//! 所有用例都在 `TempProject` 的临时目录中进行。
 
 use crate::common;
 
-use common::temp_dir;
+use common::TempProject;
 use kiana_session_core::session_manager::{
     SessionFileHealth, SessionManager, SessionManagerError, SessionRepairStrategy,
     diagnose_session_dir, diagnose_session_file, repair_session_file,
@@ -64,9 +64,10 @@ fn only_backup_path(dir: &Path, session_name: &str) -> std::path::PathBuf {
 fn repair_preserves_restrictive_permissions_and_serializes_with_an_active_manager() {
     use std::os::unix::fs::PermissionsExt;
 
-    let temp = temp_dir("kiana-session-repair-lock-");
-    let path = temp.path().join("session.jsonl");
-    write_file(&path, &format!("{HEADER_V3}\n{MESSAGE_1}\nnot-json\n"));
+    let temp = TempProject::with_prefix("kiana-session-repair-lock-");
+    let path = temp.scratch_dir().join("session.jsonl");
+    let header_v4 = HEADER_V3.replace("\"version\":3", "\"version\":4");
+    write_file(&path, &format!("{header_v4}\n{MESSAGE_1}\nnot-json\n"));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut manager = SessionManager::open(path.to_str().unwrap(), None, None).unwrap();
     manager.acquire_existing_writer_lease().unwrap();
@@ -115,8 +116,8 @@ fn repair_preserves_restrictive_permissions_and_serializes_with_an_active_manage
 /// 迁移前创建备份：备份内容逐字节等于原文件，迁移后原文件被重写。
 #[test]
 fn migration_creates_a_backup_of_the_original_file() {
-    let temp = temp_dir("kiana-session-backup-");
-    let dir = temp.path();
+    let temp = TempProject::with_prefix("kiana-session-backup-");
+    let dir = temp.scratch_dir();
     let session_file = dir.join("v2.jsonl");
     write_file(&session_file, V2_SESSION);
 
@@ -124,7 +125,7 @@ fn migration_creates_a_backup_of_the_original_file() {
     assert_eq!(manager.get_session_id(), "v2-session");
 
     let rewritten = std::fs::read_to_string(&session_file).unwrap();
-    assert!(rewritten.contains(r#""version":3"#), "{rewritten}");
+    assert!(rewritten.contains(r#""version":4"#), "{rewritten}");
     assert!(rewritten.contains(r#""role":"custom""#), "{rewritten}");
 
     let backup = only_backup_path(dir, "v2.jsonl");
@@ -144,8 +145,8 @@ fn migration_creates_a_backup_of_the_original_file() {
 /// 每次迁移都会新建一个备份（同名时由序号后缀区分），不会覆盖旧备份。
 #[test]
 fn each_migration_run_creates_its_own_backup() {
-    let temp = temp_dir("kiana-session-backup-seq-");
-    let dir = temp.path();
+    let temp = TempProject::with_prefix("kiana-session-backup-seq-");
+    let dir = temp.scratch_dir();
     let session_file = dir.join("v2.jsonl");
     write_file(&session_file, V2_SESSION);
 
@@ -165,8 +166,8 @@ fn each_migration_run_creates_its_own_backup() {
 /// 备份轮转：新建备份后只保留最近 5 个 `.bak-*`，不碰其它文件/目录。
 #[test]
 fn backup_rotation_keeps_only_the_five_most_recent_backups() {
-    let temp = temp_dir("kiana-session-backup-rotate-");
-    let dir = temp.path();
+    let temp = TempProject::with_prefix("kiana-session-backup-rotate-");
+    let dir = temp.scratch_dir();
     let session_file = dir.join("v2.jsonl");
     write_file(&session_file, V2_SESSION);
 
@@ -202,13 +203,35 @@ fn backup_rotation_keeps_only_the_five_most_recent_backups() {
     assert!(dir.join("v2.jsonl.bak-dir").is_dir());
 }
 
-/// 备份失败（文件名超长 → ENAMETOOLONG）必须中止迁移：返回错误且原文件逐字节不变。
+/// 备份失败必须中止迁移：返回错误且原文件逐字节不变。
+#[cfg(any(unix, windows))]
 #[test]
 fn backup_failure_aborts_migration_and_preserves_the_original() {
-    let temp = temp_dir("kiana-session-backup-fail-");
-    let dir = temp.path();
-    // 246 字节的文件名 + `.bak-<24 字节时间戳>` 超过 NAME_MAX(255)，备份必然失败。
-    let session_file = dir.join(format!("{}.jsonl", "a".repeat(240)));
+    let temp = TempProject::with_prefix("kiana-session-backup-fail-");
+    let dir = temp.scratch_dir();
+    // 原子备份拒绝符号链接父目录，而 writer lease 使用规范化后的真实路径。
+    // 因此可先取得锁，再确定地在备份阶段失败，不依赖权限或文件名长度。
+    let linked_dir = temp.root().join("linked-scratch");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir, &linked_dir).unwrap();
+    #[cfg(windows)]
+    {
+        // Junction 不需要创建符号链接的特权；失败时明确报错，不跳过用例。
+        let command = format!(
+            "mklink /J \"{}\" \"{}\"",
+            linked_dir.display(),
+            dir.display()
+        );
+        let status = std::process::Command::new("cmd")
+            .args(["/C", &command])
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "failed to create directory junction: {status}"
+        );
+    }
+    let session_file = linked_dir.join("v2.jsonl");
     write_file(&session_file, V2_SESSION);
 
     let error = SessionManager::open(session_file.to_str().unwrap(), None, None).unwrap_err();
@@ -244,8 +267,8 @@ fn backup_failure_aborts_migration_and_preserves_the_original() {
 /// 体检报告：逐文件报告 可加载 / 畸形行数 / InvalidSessionFile / 空文件。
 #[test]
 fn doctor_reports_per_file_health() {
-    let temp = temp_dir("kiana-session-doctor-");
-    let dir = temp.path();
+    let temp = TempProject::with_prefix("kiana-session-doctor-");
+    let dir = temp.scratch_dir();
     write_file(&dir.join("empty.jsonl"), "");
     write_file(
         &dir.join("good.jsonl"),
@@ -322,8 +345,8 @@ fn doctor_reports_per_file_health() {
 /// 空文件（或只有空白行）：写一个新 header，不需要备份。
 #[test]
 fn repair_writes_a_header_for_an_empty_file() {
-    let temp = temp_dir("kiana-session-repair-empty-");
-    let dir = temp.path();
+    let temp = TempProject::with_prefix("kiana-session-repair-empty-");
+    let dir = temp.scratch_dir();
     let session_file = dir.join("empty.jsonl");
     write_file(&session_file, "");
 
@@ -358,8 +381,8 @@ fn repair_writes_a_header_for_an_empty_file() {
 /// 没有 header：先备份，再在现有记录前补写合法 header，消息一条不少。
 #[test]
 fn repair_prepends_a_header_and_preserves_messages() {
-    let temp = temp_dir("kiana-session-repair-prepend-");
-    let dir = temp.path();
+    let temp = TempProject::with_prefix("kiana-session-repair-prepend-");
+    let dir = temp.scratch_dir();
     let session_file = dir.join("no-header.jsonl");
     let original = format!("{MESSAGE_1}\n{MESSAGE_2}\n");
     write_file(&session_file, &original);
@@ -402,8 +425,8 @@ fn repair_prepends_a_header_and_preserves_messages() {
 /// 损坏 header：保留其后的合法记录，把损坏 header 截掉并换上可加载的 header。
 #[test]
 fn repair_truncates_a_corrupted_header_prefix() {
-    let temp = temp_dir("kiana-session-repair-truncate-");
-    let dir = temp.path();
+    let temp = TempProject::with_prefix("kiana-session-repair-truncate-");
+    let dir = temp.scratch_dir();
     let session_file = dir.join("corrupt.jsonl");
     let original =
         format!("garbage line\n{{\"type\":\"event\",\"data\":1}}\n{HEADER_V3}\n{MESSAGE_1}\n");
@@ -428,8 +451,8 @@ fn repair_truncates_a_corrupted_header_prefix() {
 /// header 是 `type:"session"` 但缺 `id`（非法）：补写新 header，保留其后的消息。
 #[test]
 fn repair_replaces_an_invalid_session_header() {
-    let temp = temp_dir("kiana-session-repair-bad-header-");
-    let dir = temp.path();
+    let temp = TempProject::with_prefix("kiana-session-repair-bad-header-");
+    let dir = temp.scratch_dir();
     let session_file = dir.join("bad-header.jsonl");
     let original =
         format!("{{\"type\":\"session\",\"cwd\":\"/tmp/old\"}}\n{MESSAGE_1}\n{MESSAGE_2}\n");
@@ -462,8 +485,8 @@ fn repair_replaces_an_invalid_session_header() {
 /// 可加载但有畸形行：体检报告行数；修复先备份，再丢弃畸形行。
 #[test]
 fn repair_drops_malformed_lines_from_a_loadable_file() {
-    let temp = temp_dir("kiana-session-repair-malformed-");
-    let dir = temp.path();
+    let temp = TempProject::with_prefix("kiana-session-repair-malformed-");
+    let dir = temp.scratch_dir();
     let session_file = dir.join("partial.jsonl");
     let original = format!("{HEADER_V3}\nnot json\n{MESSAGE_1}\n");
     write_file(&session_file, &original);
@@ -496,8 +519,8 @@ fn repair_drops_malformed_lines_from_a_loadable_file() {
 /// 无法修复：报明确错误、保留备份、原文件不变。
 #[test]
 fn repair_reports_unrepairable_files_and_keeps_the_backup() {
-    let temp = temp_dir("kiana-session-repair-unrepairable-");
-    let dir = temp.path();
+    let temp = TempProject::with_prefix("kiana-session-repair-unrepairable-");
+    let dir = temp.scratch_dir();
     let session_file = dir.join("garbage.jsonl");
     let original = "garbage\nmore garbage\n";
     write_file(&session_file, original);

@@ -128,7 +128,7 @@ kiana --no-config --config-json '{"quietStartup":true}' -p "Review src/"
 | --- | --- | --- |
 | `--continue`, `-c` | 无 | 继续当前目录最近的会话 |
 | `--recover <action>` | `continue` / `discard` | 非交互恢复上次中断任务（需同时指定 `--continue`/`-c`，隐含无头运行且不读 stdin；`restart` 仅限交互界面） |
-| `--resume`, `-r` | 无 | 打开会话选择器；未选择时打印 `No session selected` 并以 `0` 退出 |
+| `--resume`, `-r` | 无 | 打开会话选择器；未选择时打印 `No session selected` 并以 `0` 退出。stdout 不是终端时不开选择器，改为输出当前项目的会话文字清单，并用 `kiana --session <id>` 提示如何打开 |
 | `--session <path\|id>` | 会话文件路径或部分 UUID | 打开指定会话 |
 | `--session-id <id>` | 精确的项目会话 ID | 已存在则打开；不存在时打印 `Warning` 并以该 ID 新建；只允许字母数字与 `-` `_` `.`，且首尾必须是字母数字 |
 | `--fork <path\|id>` | 会话文件路径或部分 UUID | 复制源会话为新会话 |
@@ -178,6 +178,7 @@ kiana --export session.jsonl output.html
 | `--provider <name>` | provider id | 与 `--model` 配合，缩小模型搜索范围；单独使用会报 `--provider requires --model` |
 | `--model <pattern>` | 模型 pattern 或 ID | 支持 `provider/id` 与可选 `:<thinking>`，例如 `sonnet:high`、`openai/gpt-4o` |
 | `--fallback-model <provider/model>` | 完整模型引用 | 可重复，按声明顺序完整覆盖 settings 的 `fallbackModels` |
+| `--account <alias>` | 字符串 | 为 Agent 文本请求选择已经保存的 OpenRouter 账号。见[账号绑定](accounts.md#在-agent-文本命令中固定-openrouter-账号) |
 | `--api-key <key>` | 字符串 | 本次运行的 API key；默认从 provider 环境变量读取，不写入磁盘 |
 | `--api-key-stdin` | 无 | 从 stdin 读本次 API key。用参数提供提示内容，不能与 `--api-key`、RPC、ACP、`--input-format stream-json` 或 `--settings -` 一起使用 |
 | `--thinking <level>` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 设置思考级别；非法值只打印 `Warning`，不中止启动 |
@@ -236,8 +237,8 @@ kiana --list-models sonnet
   `--permission-mode read-only`。
 - `--tools` 的普通名单与 `+name` / `-name` 修饰符不能混用；`+name` / `-name` 只接受精确工具名，
   不接受 `*` 模式。
-- `codemode` 与 `tool_search` 是内建扩展工具，默认不激活；用 `--tools +codemode` 或
-  `--tools tool_search` 显式启用。
+- `codemode` 与 `tool_search` 是内建扩展工具；未列入模型默认名单的模型默认不激活 `codemode`
+  （当前默认名单为空），用 `--tools +codemode` 或 `--tools tool_search` 显式启用。
 - `web_fetch` 默认激活；`web_search` 只有在注册时检测到 `BRAVE_API_KEY`、`BING_API_KEY` 或
   `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX` 才默认激活。两者都可用 `--tools` / `--exclude-tools`
   覆盖。
@@ -438,8 +439,9 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
 
 ### text
 
+- 离线运行 `--print "/work list"`、`--print "/work"` 和 `--print "/work bogus"`，分别显示账本状态、活动工作状态和用法，退出码为 0、0 和 1。三条命令均不请求模型。重新打开同一项目的 Work 后，`/work list` 仍会列出已有工单。Windows 上关闭写入会话后，`work list --json` 可以读取已有账本。会话仍在写入时会拒绝读取。
 - `kiana --print "/context"` 在 stdout 输出上下文摘要，`kiana --print "/context all"` 还显示请求分段和指令诊断。会话需有可用模型用于估算，报告本身无需请求模型。
-- `kiana --print "/init"` 展开提示模板，让模型分析仓库并创建 `AGENTS.md`，工具执行受当前权限限制。
+- `kiana --print "/init"` 在无界面模式展开提示模板，让模型分析仓库并创建 `AGENTS.md`，工具执行受当前权限限制；`/compact`、`/model`、`/plan` 等仍按无头命令规则拒绝。
 - 普通提示的 stdout 只写最后一条 assistant 消息的 text 块，每块后追加换行。
 - 诊断、警告、错误写 stderr。
 - 最后一条 assistant 的 `stopReason` 为 `error` / `aborted` 时退出 `1`；`length` 或本地预算 cap
@@ -465,7 +467,7 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
 
 ### acp
 
-`kiana --mode acp` 与 `kiana --acp` 使用 stdin/stdout 和外部编辑器的 Agent Client Protocol 客户端通信。由客户端建立会话、提供提示、处理权限请求。普通位置提示、`@file`、`--print`、打印输入输出选项和单独权限回调均不适用于 ACP。集成方式见[无头模式](headless.md#agent-client-protocolacp)。
+`kiana --mode acp` 与 `kiana --acp` 使用 stdin/stdout 和外部编辑器的 Agent Client Protocol 客户端通信。由客户端建立会话、提供提示、处理权限请求。普通位置提示、`@file`、`--print`、打印输入输出选项和单独权限回调均不适用于 ACP。集成方式见[无头模式](headless.md#agent-client-protocolacp)。JetBrains IDE 可用 `kiana ide install jetbrains` 写入 `~/.jetbrains/acp.json` 的 `agent_servers.Kiana`，见 [JetBrains IDE 接入（ACP）](jetbrains.md)。
 
 ### export
 
@@ -543,7 +545,7 @@ kiana doctor --bundle <path>
 kiana doctor --bundle-preview [--bundle <path>]
 ```
 
-- 默认运行只读环境体检：检查版本/平台、终端能力、`settings.json` / `models.json` / `models.d` / `auth.json`、会话目录、磁盘余量、沙箱后端、最近崩溃记录、滚动日志与配置审计日志。全部为 OK 或 WARN 时退出 `0`，出现 FAIL 时退出 `1`；加上 `--strict` 时任何 WARN 或 FAIL 均退出 `1`。
+- 默认运行只读环境体检：检查版本/平台、终端能力、`settings.json` / `models.json` / `models.d` / `auth.json`、会话目录、磁盘余量、沙箱后端、最近崩溃记录、滚动日志与配置审计日志。`models.json` 语法或字段错误会报告坏文件与行列。全部为 OK 或 WARN 时退出 `0`，出现 FAIL 时退出 `1`；加上 `--strict` 时任何 WARN 或 FAIL 均退出 `1`。
 - `kiana doctor --env` 在 stdout 输出按变量名排序的 `NAME CLASS ORIGIN VALUE` 表，凭据值脱敏为 `***`，未设置且无常量默认值的项显示为 `-`，退出 `0`。
 - `kiana doctor --cloud-capabilities` 输出当前配置的云服务能力 JSON。离线、未配置或旧版服务没有能力清单时，输出不可用提示，退出 `0`。
 - `kiana doctor --offline` 跳过网络检查。
@@ -600,15 +602,36 @@ kiana doctor --bundle-preview [--bundle <path>]
 
 `kiana devices list [--json]` 查看设备，`usage [--json]` 查看额度，`revoke <ID>` 吊销设备，`logout [--local]` 退出本机设备登录。`--local` 只移除本机凭据。见[账号服务](cloud.md)。
 
+未配置账号服务时，`kiana login` 会提示三条路径：用别人提供的服务地址（设置 `KIANA_API_BASE_URL` 后 `kiana login --device-code`）、自己部署（`kiana cloud deploy`，需要 Node.js 24.2 或更高版本，先 `npx wrangler login`）、或只在本机使用（无需账号服务；如需登录模型供应商，运行 `kiana auth login --provider <名称>`）。
+
+### `kiana cloud deploy`
+
+`kiana cloud deploy [--name <Worker>] [--yes] [--push] [--force]` 下载与本机 kiana 同版本的账号服务发行包并部署到 Cloudflare，成功后保存服务地址并进入 `kiana login --device-code`。需要 Node.js 24.2 或更高版本，先运行 `npx wrangler login`。会把服务地址保存到本机，不能与 `--ephemeral` 或 `--no-config` 一起使用。见[账号服务](cloud.md)。
+
 ### `kiana terminal`
 
-`kiana terminal [--name <名称>] [--work] [--offline] [--attach]` 在 Linux 或 macOS 启动或接回[常驻终端](daemon.md#常驻终端与-ssh-续接)。默认名称 `main`，`--work` 只影响首次启动，`--attach` 只接入既有终端。`Ctrl+]` 分离，`Ctrl+D` 退出。
+`kiana terminal [--name <名称>] [--work] [--offline] [--attach]` 在 Linux 或 macOS 启动或接回[常驻终端](daemon.md#常驻终端与-ssh-续接)。默认名称 `main`，`--work` 只影响首次启动，`--attach` 只接入既有终端。`Ctrl+]` 分离，`Ctrl+D` 退出（还有未完成的任务、工具审批卡或项目审批卡时会先问「在后台继续」「停止」「取消」）。`--list` 列出后台终端，`--stop --name <名称>` 停止它。普通 `kiana` 在 Linux 和 macOS 上默认自动进入常驻终端（按项目目录生成会话名，重开时提示按 Enter 接上）；设 `KIANA_KEEP_ALIVE=0` 可关掉常驻，恢复关窗就停。Windows 不支持常驻。
 
 ### `kiana worktree`
 
 `kiana worktree create [name] [--carry-dirty] [--json]`、`list [--json]`、`remove <name> [--force] [--delete-branch] [--json]`、`sweep [--dry-run] [--force] [--json]` 管理项目工作树。主命令的 `--worktree[=<name>]` 会在启动前选择工作树。
 
 `--carry-dirty` 把源仓库的已暂存、未暂存补丁和非忽略未跟踪文件带进新工作树，并保留干净的子模块索引指针变更（新工作树只写入 gitlink，不初始化子模块工作区，子模块内文件不会检出），但**不复制子模块内部的未提交改动**。复制前若发现任何已初始化子模块有未提交或未跟踪文件，创建会直接报错中止（错误信息列出子模块相对路径，并提示先在子模块内提交或 `git stash`，或不带 `--carry-dirty` 重试），同时回滚已创建的临时 worktree、分支和记录，源目录文件保持不变。仅变更已提交的 gitlink 指针、干净子模块、未初始化子模块和纯父仓库改动都可以正常创建；子模块预检流式读取索引清单，仓库里普通已跟踪文件很多、`git ls-files --stage -z` 超过 8 MiB 时也不会因单次输出上限被误判失败。`--json` 下成功返回 `"created": true` 与 `"carriedDirty": true|false`；创建失败返回非零退出码，stdout 输出 `{"carriedDirty":false,"created":false,"error":"..."}`，stderr 输出 `Error: ...`，不会把未完整携带误报成成功。
+
+### `kiana flow`
+
+```text
+kiana flow list
+kiana flow preview <name>
+kiana flow run <name> [key=value ...]
+kiana flow run --yes <name> [key=value ...]
+kiana flow status [run]
+kiana flow resume <run>
+kiana flow approve <run>
+kiana flow stop <run>
+```
+
+运行项目 `.kiana/workflows/<name>.yaml` 里的流程。`list` 列名字和最近状态，`preview <name>` 先看每一步和粗略花费量级，`run` 默认只打印步骤和花费、不开始，确认后加 `--yes` 才运行。输入写成 `key=value`，值里有空格或要当字符串时用引号（如 `notes="fix bug"`，引号内用 `\"` 和 `\\` 转义）。遇到人工确认会打印 run id 并退出，不会自动批准；用 `kiana flow approve <run>` 继续。失败后 `kiana flow resume <run>` 从失败那步接着跑，已完成的步骤不重跑。`status` 随时看进度。`stop` 停止后不能再 resume。项目未信任时 `run`/`resume`/`approve` 会被拒绝，先 `/trust`。退出码：命令本身成功 `0`（流程节点失败时文本写明失败节点，退出码仍是 `0`），被拒绝或命令出错 `1`，用法错误 `2`。见[使用 Agent 和 Work](agent-and-work.md)。
 
 ### `kiana telemetry`
 
@@ -621,6 +644,8 @@ kiana doctor --bundle-preview [--bundle <path>]
 ### `kiana packages`
 
 `kiana packages` 打开终端资源配置，默认编辑用户设置。用 `-l` 或 `--local` 从项目作用域开始，也可在面板按 `Tab` 切换。项目必须受信，启动时可用 `--approve` 或 `--no-approve` 明确决定。无子命令的 `kiana config` 仍是弃用别名。
+
+stdout 不是终端时（例如管道、重定向或脚本里）不打开选择界面，改为向 stdout 输出一份文字清单：按 `Global resources:` / `Project resources:` 分组（项目作用域只列出项目自己的资源），列出 Extensions、Skills、Prompts、Themes 的条目、启用状态（`[x]` 已启用、`[ ]` 已停用）和路径；没有资源时输出 `No resources found.`。`kiana config`（无子命令）在同样情况下也输出这份清单，弃用提示仍写 stderr。
 
 ### `kiana sessions`
 
@@ -736,6 +761,7 @@ kiana update [source|self|kiana] [--self|--extensions|--models|--all]
 | `--models` | 只刷新模型目录 |
 | `--all` | 更新 kiana 和已安装包（不包含模型目录） |
 | `--extension <source>` | 只更新一个包 |
+| `--check` | 只检查 Kiana 是否有新版本并说明怎么更新，不安装 |
 | `--force` | 即使当前已是最新版本也重新安装 kiana |
 | `--approve`, `-a` | 本次命令信任项目本地文件 |
 | `--no-approve`, `-na` | 本次命令忽略项目本地文件 |
@@ -743,8 +769,11 @@ kiana update [source|self|kiana] [--self|--extensions|--models|--all]
 目标之间互斥；例如 `--all` 与具体 source、`--models` 与 source、`--extension` 与 `--self`
 混用会报错并退出 `1`。
 
+`kiana update --check` 不需要 `--self`，所有安装方式都能直接运行：查询最新版本后向 stdout 输出当前版本、最新版本和对应的更新方式（独立安装给出 `kiana update --self`，npm/bun/pnpm/vp/brew 给出对应包管理器升级命令，识别不出安装方式时给出发布页链接）。已是最新版本时只说明当前版本和最新版本。检查失败（例如离线或无法确定最新版本）写 stderr 并退出 `1`。`--check` 不能和 `--force`、`--yes`、`--dry-run` 或其他更新目标一起用。
+
 ```bash
 kiana update                    # 只更新 kiana
+kiana update --check            # 检查 Kiana 是否有新版本并给出更新命令
 kiana update --all              # 更新 kiana 和所有已安装包
 kiana update --models           # 只刷新模型目录
 kiana update npm:@foo/bar       # 更新指定包
@@ -862,6 +891,10 @@ kiana sync <status|plan|check-isolation> [--json] [--offline] [--ephemeral]
 - `plan`：显示出站同步资格及当前调用被阻断的原因；
 - `check-isolation`：验证配置隔离状态并报告全部四层记忆策略。
 
+### `kiana ide`
+
+`kiana ide install jetbrains [--config <path>] [--command <path>] [--dry-run] [--yes]` 把 `Kiana` 条目写进 `~/.jetbrains/acp.json` 的 `agent_servers`，`kiana ide uninstall jetbrains [--config <path>] [--dry-run] [--yes]` 只删这个条目。见 [JetBrains IDE 接入（ACP）](jetbrains.md)。
+
 ### `kiana auth`
 
 `kiana auth device-code` 命令用于[临时配对设备](#kiana-login--kiana-devices)，其余命令用于管理和检查模型渠道认证。
@@ -880,6 +913,7 @@ kiana auth logout [--provider <provider> | <provider>]
 | --- | --- |
 | `status` | 默认显示渠道、当前认证类型、凭据存储、登录方式，有账号和到期时间时一并显示。`--json` 输出单行 JSON。已就绪退出 `0`，未就绪或检查失败退出 `1`。`--offline` 跳过续期。 |
 | `login` | 按渠道选择授权方式。`--api-key-stdin` 从 stdin 读取密钥并去除首尾空白。成功退出 `0`，无交互终端、空密钥或存储失败退出 `1`，未知渠道及已移除的 `--console`、`--claudeai` 选项退出 `2`。 |
+| `switch-account` | 用 `--session-id` 和 `--account` 切换已绑定的 OpenRouter Agent 会话，下一次请求生效。 |
 | `logout` | 删除所选 provider 的存储凭据。已登出时输出 `Not logged in`，退出 `0`。损坏或不可读的 `auth.json`、无法使用显式配置的 keyring 均退出 `1`。未知 provider 退出 `2` |
 
 JSON 状态始终包含 `loggedIn`、`authMethod`、`apiProvider`、`loginMethod` 和 `credentialStore`。`authMethod`
@@ -1059,6 +1093,52 @@ kiana mcp remove myserver
 先读取全局 `<agentDir>/mcp.json`（默认 `~/.kiana/agent/mcp.json`），再读取受信项目的
 `<cwd>/.kiana/mcp.json`，最后读取 `<agentDir>/mcp.local.json` 中当前项目的条目。
 
+### `kiana import`
+
+从 Claude Code、Claude Desktop、Codex、Cursor 和 Gemini CLI 发现指令、技能、自定义命令、
+MCP 连接、Claude 权限规则、hooks 和少量通用设置，先预览再按需应用或撤销。
+
+```text
+kiana import [--from <tool>] [--scope <scope>] [--project <dir>]
+             [--select <id>] [--skip <id>] [--dry-run] [--apply] [--json]
+             [--undo] [--undo-all] [--help]
+```
+
+默认只预览，不写任何文件；`--apply` 才写入。`--json` 输出机器可读的 manifest 或应用结果。
+
+| 选项 | 说明 |
+| --- | --- |
+| `--from <tool>` | 要扫描的工具：`claude`、`claude-desktop`、`codex`、`cursor`、`gemini`、`all`（可重复，默认 `all`） |
+| `--scope <scope>` | `all`（默认）、`global`、`project` |
+| `--project <dir>` | 项目根目录（默认当前目录） |
+| `--select <id>` | 额外勾选某个 manifest item（可重复） |
+| `--skip <id>` | 跳过某个 manifest item（可重复） |
+| `--dry-run` | 只预览（不传 `--apply` 时本来就是预览） |
+| `--apply` | 应用当前勾选的 item |
+| `--json` | 输出 JSON |
+| `--undo` | 撤销最近一次导入批次 |
+| `--undo-all` | 按相反顺序撤销所有导入批次 |
+| `--help, -h` | 显示帮助 |
+
+manifest 每个 item 含 `id`、`tool`、`kind`、`scope`、`source`、`target`、`status`、`reason`、
+`selected`、`selectedByDefault`、`importable`、`alreadySupported`、`alreadyImported`、
+`requiresReview`、`needsLogin`、`secretKeys`；`summary` 汇总 `usable`、`needsChanges`、
+`cannotImport` 和 `selected`。默认只勾选 `usable` 项；`needsChanges` 项要 `--select` 明确选中
+或按 `reason` 处理后重新预览；`cannotImport` 项不能选中。
+
+项目范围的项要求 Kiana 已信任该项目（`trust.json`）才可导入。导入在
+`<agentDir>/import/state.json` 记录批次与每项摘要：重复预览会标为 `alreadyImported` 且不再
+重复写入，`--undo` 只撤销最近一批、`--undo-all` 逆序撤销全部；目标被外部修改的项会跳过并
+以退出码 `1` 结束。
+
+疑似密钥不会写入 manifest、状态文件、stdout/stderr 或目标配置：MCP 的 `env`/header 里的密钥
+字段会被丢弃并列在 `secretKeys`，需要登录的服务器在结果的 `reauth` 里提示
+`kiana mcp login <server>`。hooks 不会自动启用，只暂存到
+`<agentDir>/import/pending-hooks.json` 等待审核。
+
+`--no-config` 时不能 `--apply`、`--undo` 或 `--undo-all`（退出 `1`）；`--ephemeral` 下不可用
+（退出 `1`）。参数错误（未知选项、非法 `--from`/`--scope`、`--select` 未知 id 等）退出 `2`。
+
 ## 退出码
 
 | 退出码 | 典型场景 |
@@ -1067,17 +1147,17 @@ kiana mcp remove myserver
 | `1` | 用法错误；缺少安装 source；非交互模式没有可用模型；`auth check` 为 `not_ready`；`auth print-*` 取不到凭据；文本模式的请求错误/中止/截断/预算耗尽；JSON 输出的最终结果报错；会话错误；包安装或更新失败；`mcp list` 有服务器失败；`--export` 失败 |
 | `2` | `auth check` 为 `invalid`，新认证命令的用法错误，或 `--fallback-model` 缺值 |
 | `129` | Print/JSON 模式收到 SIGHUP（Unix） |
+| `130` | Print/JSON 模式收到 SIGINT（Unix，例如终端里按 Ctrl+C），先停止命令和子进程再退出 |
 | `143` | Print/JSON 模式收到 SIGTERM（Unix） |
 | `101` | 未预期的 Rust panic；不属于稳定契约 |
 
 说明：
 
-- Print/JSON 模式的信号处理只覆盖 SIGHUP/SIGTERM，退出码固定为 `129`/`143`，信号路径不等待
-  输出队列冲刷。
+- Print/JSON 模式的信号处理覆盖 SIGINT/SIGHUP/SIGTERM，退出码固定为 `130`/`129`/`143`；正常完成与信号 shutdown 竞争时仍以信号退出码为准。信号路径先有界中断会话并落盘、停止命令及其子进程，再退出，不等待输出队列冲刷。中断后用 `-c` 打开会显示上次在这里中断。收到多个信号时使用首个记录的信号退出码。Closes #857
 - `--mode json` / `--output-format stream-json` 在最后一条 `result.is_error` 为 `true` 时退出 `1`（或对应的标准化 CI 退出码），为 `false` 时退出 `0`。启动、输入行解析和输出文件写入错误也会退出 `1`。见 [无头退出码](headless.md#退出码)。
 - `kiana mcp list` 在任一服务器连接失败时退出 `1`（即使部分服务器正常）。
 - 包管理路径的 `kiana update`、`kiana install`、`kiana remove`、`kiana config` 成功为 `0`，失败为 `1`。
-- 原生 `kiana update --self --check` 发现可用更新时退出 `10`。检查无更新或安装成功退出 `0`，失败退出 `1`。
+- `kiana update --check` 发现可用更新时退出 `10`（独立安装的原生 `kiana update --self --check` 同样如此）。已是最新版本退出 `0`；无法查询或检查失败退出 `1`。原生独立安装更新成功退出 `0`，失败退出 `1`。
 - `kiana stats --json` 的日期范围非法时退出 `2`。
 
 ## 标准输入/输出约定

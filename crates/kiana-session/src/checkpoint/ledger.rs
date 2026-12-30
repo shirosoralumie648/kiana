@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::subagent::result::sha256_hex;
 
+mod symlink;
+
 /// 默认保留期：30 天。
 pub const DEFAULT_LEDGER_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// 默认最多保留的条目数。
@@ -192,37 +194,6 @@ impl AgentWriteLedger {
             },
         );
         Ok(relative)
-    }
-
-    /// 读取文件内容、计算 sha256 并记录（文件不存在/不可读返回 `Ok(None)`）。
-    pub fn record_agent_write_file(
-        &mut self,
-        path: impl AsRef<Path>,
-    ) -> Result<Option<String>, LedgerError> {
-        let path = path.as_ref();
-        let relative = normalize_relative(&self.workdir, path)?;
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.workdir.join(path)
-        };
-        let bytes = match fs::read(&absolute) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(LedgerError::Io(error)),
-        };
-        let sha256 = sha256_hex(&bytes);
-        self.entries.insert(
-            relative.clone(),
-            AgentWriteEntry {
-                sha256,
-                recorded_at_ms: now_millis(),
-                bytes: bytes.len() as u64,
-                deleted: false,
-                moved_with: None,
-            },
-        );
-        Ok(Some(relative))
     }
 
     /// Record an explicit deletion, preserving a paired rename only when the
@@ -402,8 +373,15 @@ impl AgentWriteLedger {
         before - self.entries.len()
     }
 
-    /// 持久化（原子写：临时文件 + rename）。
+    /// 持久化（原子写：临时文件落盘 + rename）。
     pub fn save(&mut self) -> Result<(), LedgerError> {
+        self.save_with_sync(|file| file.sync_all())
+    }
+
+    fn save_with_sync(
+        &mut self,
+        sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
+    ) -> Result<(), LedgerError> {
         self.prune(now_millis());
         let file = LedgerFile {
             version: 1,
@@ -419,9 +397,14 @@ impl AgentWriteLedger {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let temp = temp_path(&self.path);
-        fs::write(&temp, &bytes)?;
-        fs::rename(&temp, &self.path)?;
+        kiana_core::atomic_file::write_atomic_with(
+            &self.path,
+            bytes.as_bytes(),
+            kiana_core::atomic_file::WritePolicy::Mode(
+                kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+            ),
+            sync_file,
+        )?;
         Ok(())
     }
 
@@ -470,23 +453,30 @@ impl AgentWriteLedger {
                 .old_path
                 .as_deref()
                 .and_then(|old| normalize_relative(&self.workdir, Path::new(old)).ok());
+            let before_key = old_relative.as_deref().unwrap_or(&relative);
+            let before_canonical = self.ledger_key_for(before_key);
             let before_sha256 = self
                 .entries
-                .get(old_relative.as_deref().unwrap_or(&relative))
+                .get(before_key)
+                .or_else(|| self.entries.get(&before_canonical))
                 .map(|entry| entry.sha256.clone());
             let after_sha256 = if target.kind.is_mutation() {
                 if target.kind == crate::provenance::FileChangeKind::Delete {
                     self.record_agent_deletion(Path::new(&relative), None)?;
                     None
                 } else {
-                    self.record_agent_write_file(&relative)?;
+                    let written = self.record_agent_write_file(&relative)?;
                     if let Some(old) = &old_relative
                         && old != &relative
                     {
                         self.record_agent_deletion(Path::new(old), Some(Path::new(&relative)))?;
                     }
+                    let written_key = written
+                        .clone()
+                        .unwrap_or_else(|| self.ledger_key_for(&relative));
                     self.entries
-                        .get(&relative)
+                        .get(&written_key)
+                        .or_else(|| self.entries.get(&relative))
                         .map(|entry| entry.sha256.clone())
                 }
             } else {
@@ -570,15 +560,36 @@ fn normalize_hash(value: &str) -> Option<String> {
     Some(value)
 }
 
-fn temp_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".tmp.{}", std::process::id()));
-    path.with_file_name(name)
-}
-
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_keeps_existing_ledger_when_fsync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        fs::write(&path, b"old ledger").unwrap();
+        let mut ledger = AgentWriteLedger::new(dir.path(), path.clone(), LedgerOptions::default());
+        let error = ledger
+            .save_with_sync(|_| Err(std::io::Error::other("injected fsync failure")))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("injected fsync failure"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old ledger");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
 }

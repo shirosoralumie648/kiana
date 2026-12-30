@@ -49,6 +49,8 @@ fn is_plan_session_tool(request: &PermissionRequest) -> bool {
                 | "EnterPlanMode"
                 | "ExitPlanMode"
                 | "AskUserQuestion"
+                | "wait"
+                | "send_message_to_user"
                 | "edit_workbench"
                 | "peek_artifact"
         )

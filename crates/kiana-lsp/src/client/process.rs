@@ -87,6 +87,10 @@ impl LspClient {
 }
 
 impl Connection {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kiana-lsp 不依赖 kiana-core，LSP 进程需保留环境清理与 stdio 管道语义；enqueue/send_exit 在同步回调与状态锁内调用无法 await，有界 try_send 满时丢帧会破坏 JSON-RPC 顺序与 waiter；write_frames 单任务按序写入子进程 stdin，队列由请求 deadline 约束，剩余风险是语言服务器停止读取 stdin 时帧会在内存排队，已列入遗留项"
+    )]
     fn spawn(
         config: &LspServerConfig,
         root: &Path,
@@ -98,6 +102,22 @@ impl Connection {
         environment::configure(&mut command, &config.env, removed_env);
         #[cfg(unix)]
         command.process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let parent_pid = std::process::id() as libc::pid_t;
+            // SAFETY: prctl/getppid are async-signal-safe in the forked child.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = command
             .args(&config.args)
             .current_dir(root)

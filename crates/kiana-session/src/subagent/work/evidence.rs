@@ -3,7 +3,7 @@
 use kiana_ai::types::JsonValue;
 use serde::{Deserialize, Serialize};
 
-use crate::subagent::result::{ArtifactRef, ToolReceipt};
+use crate::subagent::result::{ArtifactRef, FailureStage, ToolReceipt};
 
 /// 一条可审计的工具执行证据。
 ///
@@ -38,6 +38,9 @@ pub struct WorkEvidence {
     pub output_artifact: Option<ArtifactRef>,
     /// 执行状态。
     pub status: String,
+    /// 运行器确认的失败阶段（仅诊断提示，不在签名绑定里；旧账本缺省为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<FailureStage>,
     /// 宿主签发的执行来源：`Some(true)` 为宿主内建工具，`Some(false)` 为扩展/非内建工具，
     /// `None` 为旧账本缺省记录（离线校验 `tests_passed:` 时不得推定为内建 shell）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +63,7 @@ impl From<&ToolReceipt> for WorkEvidence {
             args_artifact: receipt.args_artifact.clone(),
             output_artifact: receipt.output_artifact.clone(),
             status: receipt.status.as_str().to_string(),
+            failure_stage: receipt.failure_stage,
             host_builtin: receipt.host_builtin,
             signed_receipt: receipt.signed_receipt.clone(),
         }

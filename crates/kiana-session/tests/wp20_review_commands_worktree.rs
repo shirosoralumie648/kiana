@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use common::{Harness, HarnessOptions, create_harness, run, settings_from_json};
 use kiana_config::settings::integrations::{GitWorktreeSettings, ReviewEffort};
 use kiana_core::slash_commands::builtin_slash_commands;
+use kiana_resources::system_prompt::SAFETY_AND_BOUNDARIES;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session::integrations::commands::{
     IntegrationCommandOptions, IntegrationCommandOutcome, execute_integration_command,
@@ -73,11 +74,8 @@ impl GitRunner for FixtureGit {
         if cancel.is_cancelled() {
             return Err(GitError::Cancelled);
         }
-        let args = if args.starts_with(&["-c", "core.fsmonitor=false"]) {
-            &args[2..]
-        } else {
-            args
-        };
+        let protected = args.strip_prefix(&["-c", "core.fsmonitor=false"]);
+        let args = protected.unwrap_or(args);
         self.calls
             .lock()
             .unwrap()
@@ -97,7 +95,33 @@ impl GitRunner for FixtureGit {
                 (0, status.to_owned())
             }
             ["status", ..] => (0, self.status.to_owned()),
-            ["diff" | "show", ..] => (0, self.diff.clone()),
+            [
+                "--literal-pathspecs",
+                "diff",
+                "--patch",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                paths @ ..,
+            ] if protected.is_some() && paths.len() <= 1 => (0, self.diff.clone()),
+            [
+                "diff" | "show",
+                "--patch",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--end-of-options",
+                _,
+                "--",
+            ] if protected.is_some() => (0, self.diff.clone()),
             ["symbolic-ref", "--quiet", "HEAD"] => {
                 self.branch.map_or((1, String::new()), |branch| {
                     (0, format!("refs/heads/{branch}\n"))
@@ -329,13 +353,15 @@ async fn review_scope_effort_and_invalid_options() {
                 .iter()
                 .any(|args| args[0] == "show" && args.iter().any(|arg| arg == "abcd"))
         );
-        assert!(calls.iter().any(
-            |args| args[0] == "diff" && args.ends_with(&["--".to_owned(), "src/**".to_owned()])
-        ));
-        assert!(
-            calls.iter().any(|args| args[0] == "diff"
-                && args.last().is_some_and(|path| path == "src/my file.rs"))
-        );
+        let filters: Vec<_> = calls
+            .iter()
+            .filter(|args| args[0] == "--literal-pathspecs")
+            .map(|args| args.rsplitn(2, |arg| arg == "--").next().unwrap())
+            .collect();
+        assert_eq!(filters.len(), 3);
+        assert!(filters[0].is_empty());
+        assert_eq!(filters[1], ["src/**"]);
+        assert_eq!(filters[2], ["src/my file.rs"]);
         assert_eq!(review_paths(Path::new(&h.session.session_cwd())).len(), 5);
     })
     .await;
@@ -634,6 +660,7 @@ async fn commit_prompt_safety_attribution_and_diff_bound() {
         ] {
             assert!(output.contains(phrase), "{phrase}");
         }
+        assert!(output.contains(SAFETY_AND_BOUNDARIES));
         let clean = FixtureGit { status: "", ..FixtureGit::default() };
         assert_eq!(text(execute_integration_command(&h.session, "/commit", &clean, &cancel).await, 0), "Nothing to commit");
         fs::remove_dir_all(Path::new(&h.session.session_cwd()).join(".git")).unwrap();
@@ -702,6 +729,7 @@ async fn pr_checks_gh_login_branch_and_existing_number() {
         ] {
             assert!(output.contains(fragment), "{fragment}");
         }
+        assert!(output.contains(SAFETY_AND_BOUNDARIES));
         let git = FixtureGit::default();
         opts.gh = mock_gh(
             temp.path(),
@@ -714,6 +742,7 @@ async fn pr_checks_gh_login_branch_and_existing_number() {
         );
         assert!(edit.contains("gh pr edit 27"));
         assert!(!edit.contains("gh pr create"));
+        assert!(edit.contains(SAFETY_AND_BOUNDARIES));
         let detached = FixtureGit {
             branch: None,
             ..FixtureGit::default()

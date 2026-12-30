@@ -206,18 +206,9 @@ fn extract_write_paths_from_fragment(command: &str, paths: &mut Vec<String>, com
             }
             // 删除目标由表达式决定。输出型谓词的文件参数可以直接采集。
             "find" => {
-                if words.iter().any(|word| word == "-delete") {
-                    *complete = false;
-                    paths.extend(
-                        words
-                            .iter()
-                            .skip(1)
-                            .take_while(|word| {
-                                !word.starts_with('-') && !word.starts_with(['(', '!'])
-                            })
-                            .filter(|word| is_path_like_operand(word))
-                            .cloned(),
-                    );
+                let (roots, deletes) = find_delete_targets(&words);
+                if deletes {
+                    paths.extend(roots);
                 }
                 for pair in words.windows(2) {
                     if matches!(
@@ -279,6 +270,106 @@ fn extract_git_write_paths(words: &[String], paths: &mut Vec<String>, complete: 
             );
         }
     }
+}
+
+/// `find` 的根操作数与表达式里有没有 `-delete`。
+///
+/// 先跳全局选项（`-H`/`-L`/`-P`、`-D`、`-O`、`--`），再取根操作数；表达式里
+/// 只有谓词位置上的 `-delete` 才算动作，谓词（`-name`、`-type`…）的值不算。
+pub(crate) fn find_delete_targets(words: &[String]) -> (Vec<String>, bool) {
+    let mut index = 1;
+    while index < words.len() {
+        match words[index].as_str() {
+            "--" => {
+                index += 1;
+                break;
+            }
+            "-H" | "-L" | "-P" => index += 1,
+            "-D" => index += 2,
+            word if word.starts_with("-D") || word.starts_with("-O") => index += 1,
+            _ => break,
+        }
+    }
+    let mut roots = Vec::new();
+    while index < words.len()
+        && !words[index].starts_with('-')
+        && !words[index].starts_with(['(', '!', ')', ','])
+    {
+        roots.push(words[index].clone());
+        index += 1;
+    }
+    (roots, find_expression_deletes(&words[index..]))
+}
+
+fn find_expression_deletes(expression: &[String]) -> bool {
+    let mut index = 0;
+    while index < expression.len() {
+        match expression[index].as_str() {
+            "-delete" => return true,
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                index += 1;
+                while index < expression.len()
+                    && expression[index] != ";"
+                    && expression[index] != "+"
+                {
+                    index += 1;
+                }
+            }
+            word if find_predicate_takes_argument(word) => {
+                index += 2;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
+fn find_predicate_takes_argument(word: &str) -> bool {
+    matches!(
+        word,
+        "-amin"
+            | "-anewer"
+            | "-atime"
+            | "-cmin"
+            | "-cnewer"
+            | "-ctime"
+            | "-fprint"
+            | "-fprint0"
+            | "-fprintf"
+            | "-fls"
+            | "-fstype"
+            | "-gid"
+            | "-group"
+            | "-ilname"
+            | "-iname"
+            | "-inum"
+            | "-ipath"
+            | "-iregex"
+            | "-iwholename"
+            | "-links"
+            | "-lname"
+            | "-maxdepth"
+            | "-mindepth"
+            | "-mmin"
+            | "-mtime"
+            | "-name"
+            | "-newer"
+            | "-path"
+            | "-perm"
+            | "-printf"
+            | "-regex"
+            | "-regextype"
+            | "-samefile"
+            | "-size"
+            | "-type"
+            | "-uid"
+            | "-used"
+            | "-user"
+            | "-wholename"
+            | "-xtype"
+    ) || word.starts_with("-newer")
 }
 
 /// 看起来像路径的参数（绝对路径、`~`、显式相对路径或含目录分隔符）。

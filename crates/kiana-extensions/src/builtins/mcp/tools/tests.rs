@@ -177,7 +177,9 @@ async fn unchecked_output_is_marked_without_changing_unstructured_text() {
         no_schema.details["outputSchemaCheck"]["status"],
         "not_checked"
     );
-    assert_eq!(output_text(&no_schema), "server response");
+    assert!(output_text(&no_schema).contains("server response"));
+    assert!(output_text(&no_schema).contains("calendar/list_events"));
+    assert!(output_text(&no_schema).contains("untrusted"));
 }
 
 #[test]
@@ -206,6 +208,44 @@ fn read_only_declaration_guides_the_agent_without_claiming_no_alternative_exists
         ..Default::default()
     });
     assert!(definition_for(unmarked_tool).prompt_guidelines.is_none());
+}
+
+#[test]
+fn only_tools_declaring_read_only_hint_are_shared() {
+    use kiana_agent_core::ConcurrencySafety::Shared;
+    use kiana_mcp::protocol::types::ToolAnnotations;
+
+    let schema = json!({"type": "object"})
+        .as_object()
+        .expect("schema object")
+        .clone();
+    let mut read_tool = McpTool::new("list_events", schema.clone());
+    read_tool.annotations = Some(ToolAnnotations {
+        read_only_hint: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(
+        definition_for(read_tool)
+            .execute
+            .concurrency_safety(&json!({})),
+        Some(Shared)
+    );
+
+    for annotations in [
+        Some(ToolAnnotations {
+            read_only_hint: Some(false),
+            ..Default::default()
+        }),
+        Some(ToolAnnotations::default()),
+        None,
+    ] {
+        let mut tool = McpTool::new("update_event", schema.clone());
+        tool.annotations = annotations;
+        assert_eq!(
+            definition_for(tool).execute.concurrency_safety(&json!({})),
+            None
+        );
+    }
 }
 
 /// 评审回归：JS 对象自身的键序（整数样式键升序在前），`relocateSchema`/`toParameters` 都按它。
@@ -287,10 +327,12 @@ async fn treats_truthy_non_boolean_is_error_as_an_error() {
         .await
         .expect("convert");
     assert_eq!(converted.is_error, Some(true));
+    assert_eq!(converted.content.len(), 2);
     assert_eq!(
-        converted.content,
-        vec![text_block("MCP tool s/t returned an error")]
+        converted.content[1],
+        text_block("MCP tool s/t returned an error")
     );
+    assert!(output_text(&converted).contains("untrusted"));
     let structured = converted.structured_content.expect("structured content");
     assert_eq!(structured["isError"], json!(1));
     assert_eq!(object_keys(&structured), vec!["content", "isError"]);

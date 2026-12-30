@@ -5,7 +5,12 @@ use kiana_resources::system_prompt::OutputLanguage;
 
 use super::*;
 
+mod background;
+mod bundled_tools;
+mod environment_prompt;
+mod environment_scope;
 mod prompt;
+pub(super) mod prompt_snapshot;
 
 impl Core {
     pub(super) fn tool_output_budget_options(&self) -> Option<OutputBudgetOptions> {
@@ -48,6 +53,7 @@ impl Core {
         } else {
             sections.shift_remove("memory");
         }
+        self.update_environment_section(sections);
         if self
             .settings_manager
             .get_git_settings()
@@ -108,16 +114,19 @@ impl Core {
         definitions
             .into_iter()
             .filter(|(name, _)| !self.is_host_only_tool(name) && self.visible_in_tool_catalog(name))
-            .map(|(name, entry)| ToolInfo {
-                exposure: self.tool_exposure(&name),
-                name: entry.definition.name.clone(),
-                description: entry.definition.description.clone(),
-                parameters: entry.definition.parameters.clone(),
-                prompt_guidelines: entry.definition.prompt_guidelines.clone(),
-                reaches_tools: entry.definition.reaches_tools.clone(),
-                namespace: entry.definition.namespace.clone(),
-                annotations: entry.definition.annotations.clone(),
-                source_info: entry.source_info.clone(),
+            .map(|(name, mut entry)| {
+                self.apply_dynamic_tool_definition(&mut entry.definition);
+                ToolInfo {
+                    exposure: self.tool_exposure(&name),
+                    name: entry.definition.name.clone(),
+                    description: entry.definition.description.clone(),
+                    parameters: entry.definition.parameters.clone(),
+                    prompt_guidelines: entry.definition.prompt_guidelines.clone(),
+                    reaches_tools: entry.definition.reaches_tools.clone(),
+                    namespace: entry.definition.namespace.clone(),
+                    annotations: entry.definition.annotations.clone(),
+                    source_info: entry.source_info.clone(),
+                }
             })
             .collect()
     }
@@ -217,26 +226,24 @@ impl Core {
                 let visible_name = definition.name.clone();
                 definition_registry.insert(
                     visible_name.clone(),
-                    ToolDefinitionEntry {
-                        definition: definition.clone(),
-                        source_info: create_synthetic_source_info(
+                    ToolDefinitionEntry::new(
+                        definition.clone(),
+                        create_synthetic_source_info(
                             &format!("{BUILTIN_PATH_PREFIX}{visible_name}"),
                             kiana_core::source_info::SyntheticSourceInfoOptions {
                                 source: "builtin".to_string(),
                                 ..Default::default()
                             },
                         ),
-                    },
+                        self.builtin_plan_tool_identity_for(&visible_name),
+                    ),
                 );
             }
         }
         for tool in &all_custom_tools {
             definition_registry.insert(
                 tool.definition.name.clone(),
-                ToolDefinitionEntry {
-                    definition: tool.definition.clone(),
-                    source_info: tool.source_info.clone(),
-                },
+                ToolDefinitionEntry::new(tool.definition.clone(), tool.source_info.clone(), None),
             );
         }
         let structured_output = self.structured_output_schema.as_ref().map(|schema| {
@@ -246,16 +253,17 @@ impl Core {
             );
             definition_registry.insert(
                 definition.name.clone(),
-                ToolDefinitionEntry {
-                    definition: definition.clone(),
-                    source_info: create_synthetic_source_info(
+                ToolDefinitionEntry::new(
+                    definition.clone(),
+                    create_synthetic_source_info(
                         &format!("{BUILTIN_PATH_PREFIX}{STRUCTURED_OUTPUT_TOOL_NAME}"),
                         kiana_core::source_info::SyntheticSourceInfoOptions {
                             source: "builtin".to_string(),
                             ..Default::default()
                         },
                     ),
-                },
+                    None,
+                ),
             );
             definition
         });
@@ -292,10 +300,6 @@ impl Core {
         // 必须在 `wrap_registered_tools` 之后套：扩展包装负责工具上下文与注册，
         // 输出预算层是执行后的纯文本适配器，重复套会重复落盘。
         all_custom_tools.retain(|tool| self.is_allowed_tool(&tool.definition.name));
-        // 只有确认来自内置扩展工厂（`builtin:<name>`）且最终生效的工具才保留内置来源。
-        // SDK/扩展/override 可以注册同名工具；同名后注册者覆盖前一个，因此按最终生效的
-        // 定义判断，不能只看名字。
-        let bundled_extension_tools = self.verified_bundled_extension_tools(&all_custom_tools);
         let wrapped_extension_tools: Vec<AgentTool> =
             wrap_registered_tools(&all_custom_tools, &runner)
                 .into_iter()
@@ -329,33 +333,7 @@ impl Core {
                     apply_output_budget(tool, builtin)
                 })
                 .collect();
-        // `bash background=true`：工具层不依赖会话，由这里注入后台任务能力。continuity
-        // 关闭时仍包装，让 `background=true` 得到明确错误而不是静默前台执行。
-        let background_manager = self
-            .continuity
-            .as_ref()
-            .and_then(|continuity| continuity.background_manager())
-            .cloned();
-        let parent_session_id = self.session_id();
-        let scope_core = Arc::clone(&self.self_ref);
-        let scope_provider: crate::background::tool::BackgroundScopeProvider =
-            Arc::new(move || {
-                lock(&scope_core)
-                    .upgrade()
-                    .map(|core| core.active_notification_scope())
-                    .unwrap_or((None, None))
-            });
-        for tool in &mut wrapped_builtin_tools {
-            if tool.name == "bash" {
-                let wrapped = crate::background::wrap_bash_background_scoped(
-                    tool.clone(),
-                    background_manager.clone(),
-                    parent_session_id.clone(),
-                    Some(Arc::clone(&scope_provider)),
-                );
-                *tool = wrapped;
-            }
-        }
+        self.wrap_background_bash(&mut wrapped_builtin_tools);
         let mut custom_names: HashSet<String> = wrapped_extension_tools
             .iter()
             .map(|tool| tool.name.clone())
@@ -366,7 +344,6 @@ impl Core {
             custom_names.extend(overrides.keys().cloned());
         }
         *lock(&self.custom_tool_names) = custom_names;
-        *lock(&self.bundled_extension_tools) = bundled_extension_tools;
         let mut registry: IndexMap<String, AgentTool> = wrapped_builtin_tools
             .into_iter()
             .map(|tool| (tool.name.clone(), tool))
@@ -381,6 +358,8 @@ impl Core {
             let tool = kiana_tools::definition::wrap_tool_definition(definition, None);
             registry.insert(tool.name.clone(), tool);
         }
+        *lock(&self.bundled_extension_tools) =
+            self.bundled_tool_instances(&all_custom_tools, &registry);
         *lock(&self.tool_registry) = registry;
 
         let had_active_tool_names = active_tool_names.is_some();
@@ -421,46 +400,6 @@ impl Core {
         let mut seen = HashSet::new();
         next_active_tool_names.retain(|name| seen.insert(name.clone()));
         self.set_active_tools(&next_active_tool_names);
-    }
-
-    /// 按最终生效的扩展工具定义筛选确认来自内置扩展工厂的工具名，并排除被宿主
-    /// `base_tools_override` 覆盖的同名工具。
-    fn verified_bundled_extension_tools(
-        &self,
-        all_custom_tools: &[RegisteredTool],
-    ) -> HashSet<String> {
-        let mut bundled_by_name: IndexMap<String, bool> = IndexMap::new();
-        for tool in all_custom_tools {
-            let expected_path = match tool.definition.name.as_str() {
-                "internal_docs" => Some("builtin:internal-docs"),
-                "git_diff" | "git_status" => Some("builtin:git-tools"),
-                _ => None,
-            };
-            let verified = expected_path.is_some_and(|expected| {
-                tool.source_info.source == "builtin" && tool.source_info.path == expected
-            });
-            bundled_by_name.insert(tool.definition.name.clone(), verified);
-        }
-        let mut bundled_extension_tools: HashSet<String> = bundled_by_name
-            .into_iter()
-            .filter_map(|(name, verified)| verified.then_some(name))
-            .collect();
-        if let Some(overrides) = &self.base_tools_override {
-            for name in overrides.keys() {
-                bundled_extension_tools.remove(name);
-            }
-        }
-        bundled_extension_tools
-    }
-
-    /// 返回子代理继承的工具分类快照：扩展/SDK 工具名与确认来自内置扩展的工具名。
-    pub(super) fn subagent_tool_names(&self) -> (Vec<String>, Vec<String>) {
-        let custom_tools: Vec<String> = lock(&self.custom_tool_names).iter().cloned().collect();
-        let bundled_extension_tools: Vec<String> = lock(&self.bundled_extension_tools)
-            .iter()
-            .cloned()
-            .collect();
-        (custom_tools, bundled_extension_tools)
     }
 
     pub(super) fn should_register_tool(&self, name: &str) -> bool {

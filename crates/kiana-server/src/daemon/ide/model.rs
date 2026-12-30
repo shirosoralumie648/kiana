@@ -120,7 +120,7 @@ impl LocalControl {
             .collect();
         vision.shrink_to_fit();
         json!({
-            "model": model_json(self.session.model().as_ref(), true),
+            "model": model_json(self.session.selected_model().as_ref(), true),
             "visionModels": vision,
         })
     }
@@ -152,7 +152,7 @@ impl LocalControl {
                     json!({"reason": "该模型不是可用的对话模型。"}),
                 )
             })?;
-        let previous = model_json(self.session.model().as_ref(), true);
+        let previous = model_json(self.session.selected_model().as_ref(), true);
         self.session
             .set_model(
                 target,
@@ -169,7 +169,7 @@ impl LocalControl {
                 ProtocolError::with_data(ErrorCode::Conflict, json!({"reason": reason}))
             })?;
         Ok(json!({
-            "model": model_json(self.session.model().as_ref(), true),
+            "model": model_json(self.session.selected_model().as_ref(), true),
             "previous": previous,
         }))
     }

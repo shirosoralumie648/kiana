@@ -8,6 +8,7 @@ const DISABLED: &str = "已禁用 · disableBypassPermissionsMode";
 const MODES: [Mode; 5] = Mode::DISPLAY_ORDER;
 
 use crate::terminal_ui::shortcuts::next_permission as next;
+use crate::terminal_ui::style::permission_badge;
 
 pub(in crate::agent_tui) fn label(mode: Mode) -> &'static str {
     mode.ui_label()
@@ -71,12 +72,26 @@ impl Ui {
                 } else {
                     summary(mode)
                 };
+                let (symbol, _) = permission_badge(Some(mode));
+                let label = self.locale.permission(Some(mode));
                 Choice::new(
                     mode.as_str(),
-                    label(mode),
+                    &format!("{symbol} {label}"),
                     &format!("{active}{description}"),
                 )
             })
+            .chain(std::iter::once({
+                let active = if self.session.continue_after_reject() {
+                    "✓ 当前  "
+                } else {
+                    ""
+                };
+                Choice::new(
+                    "continue-after-reject",
+                    "拒绝后继续",
+                    &format!("{active}拒绝后不停本轮，把拒绝和理由交回模型继续（仅本会话）"),
+                )
+            }))
             .chain(
                 self.session
                     .session_permission_rules()
@@ -126,11 +141,23 @@ impl Ui {
         }
         self.context_percent.take();
         let scope = if saved { "，已设为默认" } else { "" };
-        self.notice = format!("已切到{}{scope} · {}", label(mode), summary(mode));
+        let label = self.locale.permission(Some(mode));
+        self.notice = format!("已切到{label}{scope} · {}", summary(mode));
         Ok(())
     }
 
     pub(super) async fn choose_permission(&mut self, id: &str) -> Result<(), String> {
+        if id == "continue-after-reject" {
+            let enabled = !self.session.continue_after_reject();
+            self.session.set_continue_after_reject(enabled);
+            self.pick(Picker::Permissions);
+            self.notice = if enabled {
+                "已开启「拒绝后继续」：拒绝后不停本轮，把拒绝和理由交回模型（仅本会话）".into()
+            } else {
+                "已关闭「拒绝后继续」：拒绝且没写理由时停本轮（仅本会话）".into()
+            };
+            return Ok(());
+        }
         if let Some(host) = id.strip_prefix("revoke-domain:") {
             self.session.revoke_project_domain(host)?;
             self.pick(Picker::Permissions);

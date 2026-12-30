@@ -8,6 +8,7 @@ use kiana_ai::types::{JsonValue, ToolCall};
 use crate::compaction::estimate_tool_result_tokens;
 
 use super::active_history::{ActiveHistory, replacement_tokens};
+use super::archive_blocks::archive_text;
 use super::messages::{
     blank_result, collect_tool_calls, plain_text_tokens, tool_result_message, tool_result_text,
 };
@@ -22,7 +23,7 @@ use super::{
 
 /// 判断结果是否可以在保护窗口内直接清除。
 ///
-/// - `grep` 的零结果：内容只有 “No matches found” 之类；
+/// - `grep` 的零结果：内容只有 “No matches found” 或 “No matches found in <目录>” 之类；
 /// - `wait` / `sleep` 的成功结果：短文本；
 /// - `details.useless == true`：工具自己声明。
 pub fn classify_useless(
@@ -43,6 +44,7 @@ pub fn classify_useless(
         let zero = lower.is_empty()
             || lower == "no matches found"
             || lower == "no matches found."
+            || lower.starts_with("no matches found in ")
             || lower == "no matches"
             || lower == "no matches."
             || lower == "found 0 matches"
@@ -124,7 +126,7 @@ pub fn prune_tool_outputs(entries: &[SessionEntry], config: &PruneConfig) -> Pru
             let notice = match &config.archive {
                 Some(archive) => {
                     let source = format!("{}:{}", result.tool_name, result.tool_call_id);
-                    let Some(reference) = archive.notice(&source, &text) else {
+                    let Some(reference) = archive.notice(&source, &archive_text(result)) else {
                         continue;
                     };
                     if plain_text_tokens(&reference) >= tokens {

@@ -64,26 +64,22 @@ struct Report {
 }
 
 fn reportable(state: State) -> bool {
-    matches!(state, State::Accepted | State::NeedsReview | State::Failed)
+    matches!(
+        state,
+        State::Accepted | State::AcceptedManual | State::NeedsReview | State::Failed
+    )
 }
 
 pub(super) fn valid(state: &Portfolio) -> bool {
-    (state.version == VERSION || state.activity.is_empty())
+    (state.version >= VERSION || state.activity.is_empty())
         && state.activity.iter().all(|(id, a)| {
-            let Some(ticket) = state.tickets.iter().find(|t| &t.id == id) else {
-                return false;
-            };
-            a.parent.as_ref().is_none_or(|p| valid_offer(p) && p != id)
+            state.tickets.iter().any(|t| &t.id == id)
+                && a.parent.as_ref().is_none_or(|p| valid_offer(p) && p != id)
                 && a.reports.len() <= 3
                 && a.reports.iter().enumerate().all(|(i, r)| {
-                    let valid = match r.state {
-                        State::Accepted | State::Failed => ticket.state == r.state,
-                        State::NeedsReview => {
-                            !matches!(ticket.state, State::Queued | State::Cancelled)
-                        }
-                        _ => false,
-                    };
-                    valid && !a.reports[..i].iter().any(|old| old.state == r.state)
+                    // A follow-up can reset a finished ticket to queued, so an
+                    // older terminal report may no longer match the ticket state.
+                    reportable(r.state) && !a.reports[..i].iter().any(|old| old.state == r.state)
                 })
         })
 }
@@ -130,7 +126,7 @@ pub(super) fn sync(state: &mut Portfolio, previous: Option<&BTreeMap<String, Sta
         }
     }
     if !state.activity.is_empty() {
-        state.version = VERSION;
+        state.version = state.version.max(VERSION);
     }
 }
 
@@ -142,6 +138,8 @@ pub(crate) fn acknowledge(root: &Path, id: &str, status: &str) -> Result<()> {
             .and_then(|a| {
                 a.reports.iter_mut().find(|r| match r.state {
                     State::Accepted => status == "accepted",
+                    State::AcceptedManual => status == "accepted_manual",
+                    State::Reworked => status == "reworked",
                     State::NeedsReview => status == "needs_review",
                     State::Failed => status == "failed",
                     _ => false,
@@ -171,8 +169,17 @@ impl Ticket {
             State::NeedsReview => "待核对，尚未确认验收",
             State::Failed => "派工失败，未交付",
             State::Accepted => "该次版本已通过验收",
+            State::AcceptedManual => "该次版本已人工验收通过",
+            State::Reworked => "已退回返工，未交付",
             State::Cancelled => "已取消，未交付",
         };
+        if matches!(self.state, State::Failed | State::NeedsReview)
+            && receipt.is_some_and(Receipt::approval_expired)
+            && let Some(label) =
+                kiana_pm_core::reasons::label(kiana_pm_core::reasons::APPROVAL_EXPIRED)
+        {
+            return format!("{verdict} · {label}");
+        }
         let reason = receipt
             .and_then(|r| r.progress.as_ref())
             .and_then(|p| p.stop_reason);
@@ -186,7 +193,7 @@ impl Ticket {
                     Stop::TimeCapped => "达到时间上限",
                     Stop::LoopCapped => "重复调用工具",
                     Stop::ModelLengthCapped => "模型输出被截断",
-                    Stop::PermissionDenied => "权限不足",
+                    Stop::PermissionDenied | Stop::ApprovalExpired => "权限不足",
                     Stop::Error => "工具或模型出错",
                 };
                 format!("{verdict} · 执行停止原因为{why}")

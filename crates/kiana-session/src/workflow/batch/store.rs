@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::BatchError;
 use super::manifest::{BatchRow, BatchSpec, resolve_manifest};
+pub(super) use super::store_confirmation::{confirm_received, now_ms};
 
 /// Current status of one batch item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +70,73 @@ impl BatchReceipt {
     }
 }
 
+/// Trusted observation captured while the attempt was still unsettled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchPartialAccounting {
+    pub attempt: u32,
+    pub agent_id: String,
+    pub cost_usd: f64,
+    pub tokens: u64,
+    pub observation: String,
+}
+
+/// User-declared final accounting, separate from worker receipts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchManualSettlement {
+    pub attempt: u32,
+    pub agent_id: String,
+    pub cost_usd: f64,
+    pub tokens: u64,
+    pub source: String,
+    pub stopped_confirmed: bool,
+    pub observed: BatchPartialAccounting,
+    pub settled_at_ms: i64,
+}
+
+/// Host boundary at which a dispatch was rejected before launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BatchNoDispatchSource {
+    InitialCancellation,
+    UnsupportedPlatform,
+    RequestPreparation,
+    FleetAdmission,
+}
+
+/// Host proof that an attempt incurred no worker usage because it did not launch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchNoDispatchProof {
+    pub attempt: u32,
+    pub source: BatchNoDispatchSource,
+    pub reason: String,
+    pub cost_usd: f64,
+    pub tokens: u64,
+}
+
+/// Evidence retained when a reviewed attempt is retried.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchAttemptEvidence {
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub result_is_null: bool,
+    #[serde(default)]
+    pub result_input_version: Option<String>,
+    #[serde(default)]
+    pub claimed_result_input_version: Option<String>,
+    #[serde(default)]
+    pub result_source_path: Option<String>,
+    #[serde(default)]
+    pub result_source_version: Option<String>,
+    pub receipt: Option<BatchReceipt>,
+    #[serde(default)]
+    pub manual_settlement: Option<BatchManualSettlement>,
+    #[serde(default)]
+    pub no_dispatch: Option<BatchNoDispatchProof>,
+    pub citations: Vec<BatchCitation>,
+    pub cost_usd: f64,
+    pub tokens: u64,
+}
+
 /// Persisted state of one batch item, stored independently by index.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchItemRecord {
@@ -85,6 +153,15 @@ pub struct BatchItemRecord {
     pub attempts: u32,
     #[serde(default)]
     pub result: Option<Value>,
+    /// Distinguishes an explicit null result from an absent result on disk.
+    #[serde(default)]
+    pub result_is_null: bool,
+    #[serde(default)]
+    pub prior_review_reason: Option<String>,
+    #[serde(default)]
+    pub prior_needs_review: bool,
+    #[serde(default)]
+    pub prior_attempts: Vec<BatchAttemptEvidence>,
     #[serde(default)]
     pub citations: Vec<BatchCitation>,
     #[serde(default)]
@@ -98,6 +175,12 @@ pub struct BatchItemRecord {
     #[serde(default)]
     pub attempt_tokens: u64,
     #[serde(default)]
+    pub partial_accounting: Option<BatchPartialAccounting>,
+    #[serde(default)]
+    pub manual_settlement: Option<BatchManualSettlement>,
+    #[serde(default)]
+    pub no_dispatch: Option<BatchNoDispatchProof>,
+    #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
     pub needs_review: bool,
@@ -105,6 +188,19 @@ pub struct BatchItemRecord {
     pub review_reason: Option<String>,
     #[serde(default)]
     pub result_input_version: Option<String>,
+    /// Original assertion from records that predate verified reads.
+    #[serde(default)]
+    pub claimed_result_input_version: Option<String>,
+    #[serde(default)]
+    pub result_source_path: Option<String>,
+    #[serde(default)]
+    pub result_source_version: Option<String>,
+    #[serde(default)]
+    pub source_review_pending: bool,
+    #[serde(default)]
+    pub source_prior_needs_review: bool,
+    #[serde(default)]
+    pub source_prior_review_reason: Option<String>,
     #[serde(default)]
     pub removed: bool,
     #[serde(default)]
@@ -196,10 +292,15 @@ impl BatchStore {
 
     /// Saves one item record atomically and independently of the other items.
     pub fn save_item(&self, batch_id: &str, record: &BatchItemRecord) -> Result<(), BatchError> {
-        let value =
-            serde_json::to_value(record).map_err(|error| BatchError::State(error.to_string()))?;
+        let mut persisted = record.clone();
+        persisted.format_version = 3;
+        persisted.result_is_null = matches!(record.result, Some(Value::Null));
+        let value = serde_json::to_value(&persisted)
+            .map_err(|error| BatchError::State(error.to_string()))?;
         let text = kiana_json::stringify_native_pretty(&value, 2);
-        write_atomic(&self.item_path(batch_id, record.index), &text)
+        let path = self.item_path(batch_id, record.index);
+        super::store_migration::backup_legacy(&path)?;
+        write_atomic(&path, &text)
     }
 
     fn load_item(
@@ -214,14 +315,10 @@ impl BatchStore {
         let text = std::fs::read_to_string(&path)?;
         let value = kiana_json::parse_native(&text)
             .map_err(|error| BatchError::State(error.to_string()))?;
-        let record: BatchItemRecord =
+        super::store_migration::validate_wire(&value)?;
+        let mut record: BatchItemRecord =
             serde_json::from_value(value).map_err(|error| BatchError::State(error.to_string()))?;
-        if record.format_version != 1 {
-            return Err(BatchError::State(format!(
-                "unsupported item format version {}",
-                record.format_version
-            )));
-        }
+        super::store_migration::normalize(&mut record)?;
         Ok(Some(record))
     }
 
@@ -355,7 +452,11 @@ impl BatchStore {
                 record.updated_at_ms = now_ms();
                 self.save_item(&spec.batch_id, record)?;
             }
-            *unchanged += 1;
+            if record.needs_review {
+                review.push(row.id.clone());
+            } else {
+                *unchanged += 1;
+            }
             return Ok(());
         }
         let mut reasons = Vec::new();
@@ -381,7 +482,6 @@ impl BatchStore {
             missing: entry.missing,
             removed: false,
         };
-        let old_input_version = record.input_version.clone();
         let has_result = record.result.is_some();
         record.source = row.source.clone();
         record.source_path = row.source_path.clone();
@@ -394,14 +494,20 @@ impl BatchStore {
             record.error = None;
         }
         if has_result {
-            if record.result_input_version.is_none() {
-                record.result_input_version = Some(old_input_version);
+            if !record.source_review_pending {
+                record.source_prior_needs_review = record.needs_review;
+                record.source_prior_review_reason = record.review_reason.take();
             }
+            record.source_review_pending = true;
             record.needs_review = true;
-            record.review_reason = Some(format!(
+            let reason = format!(
                 "材料或任务要求已改版（{}），旧结果需要复核",
                 reasons.join("、")
-            ));
+            );
+            record.review_reason = Some(match record.review_reason.take() {
+                Some(previous) => format!("{previous}；{reason}"),
+                None => reason,
+            });
             review.push(row.id.clone());
         }
         record.updated_at_ms = now_ms();
@@ -429,85 +535,6 @@ impl BatchStore {
         }
         Ok(removed)
     }
-
-    /// Exports all rows in input order, never in completion order.
-    pub fn export_csv(&self, batch_id: &str) -> Result<String, BatchError> {
-        let spec = self.load_spec(batch_id)?;
-        let records = self.load_items(&spec)?;
-        let header = [
-            "index",
-            "id",
-            "source",
-            "input_version",
-            "source_version",
-            "task_version",
-            "task",
-            "status",
-            "attempts",
-            "needs_review",
-            "result_input_version",
-            "result",
-            "citations",
-            "receipt_id",
-            "cost_usd",
-            "tokens",
-            "error",
-            "review_reason",
-            "removed",
-        ];
-        let mut lines = vec![header.join(",")];
-        for (row, record) in spec.rows.iter().zip(records.iter()) {
-            if record.id != row.id || record.index != row.index {
-                return Err(BatchError::State(format!(
-                    "record {} does not match manifest row {}",
-                    record.id, row.id
-                )));
-            }
-            let result_text = match &record.result {
-                None => String::new(),
-                Some(Value::String(text)) => text.clone(),
-                Some(value) => kiana_json::stringify_native(value),
-            };
-            let citations = record
-                .citations
-                .iter()
-                .map(|citation| format!("{}:{}", citation.source, citation.location))
-                .collect::<Vec<_>>()
-                .join("; ");
-            let fields = [
-                row.index.to_string(),
-                row.id.clone(),
-                row.source.clone(),
-                row.input_version.clone(),
-                row.source_version.clone(),
-                row.task_version.clone(),
-                row.task.clone(),
-                record.status.as_str().to_string(),
-                record.attempts.to_string(),
-                record.needs_review.to_string(),
-                record.result_input_version.clone().unwrap_or_default(),
-                result_text,
-                citations,
-                record
-                    .receipt
-                    .as_ref()
-                    .map_or_else(String::new, |receipt| receipt.id.clone()),
-                format!("{:.6}", record.cost_usd),
-                record.tokens.to_string(),
-                record.error.clone().unwrap_or_default(),
-                record.review_reason.clone().unwrap_or_default(),
-                (row.removed || record.removed).to_string(),
-            ];
-            lines.push(
-                fields
-                    .iter()
-                    .map(|field| csv_escape(field))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-        }
-        Ok(lines.join("\n") + "\n")
-    }
 }
 
 fn pending_record(row: &BatchRow) -> BatchItemRecord {
@@ -524,69 +551,42 @@ fn pending_record(row: &BatchRow) -> BatchItemRecord {
         status: BatchItemStatus::Pending,
         attempts: 0,
         result: None,
+        result_is_null: false,
+        prior_review_reason: None,
+        prior_needs_review: false,
+        prior_attempts: Vec::new(),
         citations: Vec::new(),
         receipt: None,
         cost_usd: 0.0,
         tokens: 0,
         attempt_cost_usd: 0.0,
         attempt_tokens: 0,
+        partial_accounting: None,
+        manual_settlement: None,
+        no_dispatch: None,
         error: None,
         needs_review: false,
         review_reason: None,
         result_input_version: None,
+        claimed_result_input_version: None,
+        result_source_path: None,
+        result_source_version: None,
+        source_review_pending: false,
+        source_prior_needs_review: false,
+        source_prior_review_reason: None,
         removed: row.removed,
         updated_at_ms: now_ms(),
     }
-}
-
-/// Verifies a received result against its receipt and recorded attempt spend.
-pub(super) fn confirm_received(record: &mut BatchItemRecord) -> Result<(), String> {
-    if record.status != BatchItemStatus::Received {
-        return Err("item is not awaiting confirmation".into());
-    }
-    if record.result.is_none() {
-        return Err("received item has no result".into());
-    }
-    let receipt = record
-        .receipt
-        .as_ref()
-        .ok_or_else(|| "received item has no receipt".to_string())?;
-    receipt.validate()?;
-    if (record.attempt_cost_usd - receipt.cost_usd).abs() > 1e-9 {
-        return Err(format!(
-            "receipt cost {} does not match recorded attempt cost {}",
-            receipt.cost_usd, record.attempt_cost_usd
-        ));
-    }
-    if record.attempt_tokens != receipt.tokens {
-        return Err(format!(
-            "receipt tokens {} does not match recorded attempt tokens {}",
-            receipt.tokens, record.attempt_tokens
-        ));
-    }
-    record.status = BatchItemStatus::Saved;
-    record.updated_at_ms = now_ms();
-    Ok(())
-}
-
-pub(super) fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), BatchError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, path)?;
+    kiana_core::atomic_file::write_atomic(
+        path,
+        text.as_bytes(),
+        kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+    )?;
     Ok(())
-}
-
-fn csv_escape(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
-    }
 }

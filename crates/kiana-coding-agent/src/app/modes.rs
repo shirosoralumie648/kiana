@@ -6,8 +6,10 @@
 mod application;
 mod initial;
 mod recover;
+mod startup;
 use application::dispatch_mode;
 use initial::prepare_initial_message;
+use startup::StartupValidation;
 
 use super::background::{
     collect_startup_doctor_checks, connect_startup_ide, refresh_rpc_catalog, run_daemon_mode,
@@ -31,7 +33,9 @@ use kiana_core::output_guard;
 use kiana_core::timings::{TimingLabel, print_timings, time};
 use kiana_ext_api::types::ExtensionFlag;
 use kiana_server::last_message::LastMessageWriter;
-use kiana_server::print_mode::NO_MODELS_HELP;
+use kiana_server::print_mode::{
+    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error_for_runtime,
+};
 use kiana_server::stdio_control::StdioControl;
 use kiana_server::{
     HeadlessStreamOptions, PrintModeOptions, PrintOutputMode, global_raw_stdout,
@@ -117,18 +121,18 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         (&session, &output),
     )
     .await?;
-    let startup_benchmark = validate_mode_startup(
-        &mut migrations,
+    let (missing_required_model, config_error) =
+        startup_model_check(app_mode, &parsed, &session, &model_runtime);
+    let startup_benchmark = validate_mode_startup(StartupValidation {
+        migrations: &mut migrations,
         app_mode,
-        &settings_manager,
-        &session_cwd,
-        &diagnostics,
-        app_mode != AppMode::Interactive
-            && !parsed.serve
-            && !parsed.pm_web
-            && session.model().is_none(),
-        &output,
-    )
+        settings_manager: &settings_manager,
+        session_cwd: &session_cwd,
+        diagnostics: &diagnostics,
+        missing_required_model,
+        models_config_error: config_error.as_deref(),
+        output: &output,
+    })
     .await?;
     let extension_host = super::extension_host::require_host().map_err(|error| {
         output.write_line_stderr(&format!(
@@ -188,6 +192,28 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         session_cwd,
     }));
     Box::pin(crate::backup::during(backup_allowed, running)).await
+}
+
+fn startup_model_check(
+    app_mode: AppMode,
+    parsed: &Args,
+    session: &AgentSession,
+    model_runtime: &ModelRuntime,
+) -> (Option<String>, Option<String>) {
+    let missing = app_mode != AppMode::Interactive
+        && !parsed.serve
+        && !parsed.pm_web
+        && session.model().is_none();
+    let error = missing
+        .then(|| models_config_error_for_runtime(model_runtime))
+        .flatten();
+    let help = missing.then(|| {
+        kiana_config::models::resolver::model_selection_hint(
+            &model_runtime.get_available_snapshot(),
+        )
+        .unwrap_or_else(|| NO_MODELS_HELP.to_owned())
+    });
+    (help, error)
 }
 
 // The desk owns a personal team scheduler. It does not start project cron
@@ -385,15 +411,17 @@ async fn initialize_mode_input(
     })
 }
 
-async fn validate_mode_startup(
-    migrations: &mut MigrationResult,
-    app_mode: AppMode,
-    settings_manager: &SettingsManager,
-    session_cwd: &str,
-    diagnostics: &RuntimeDiagnostics,
-    missing_required_model: bool,
-    output: &Output,
-) -> CliResult<bool> {
+async fn validate_mode_startup(input: StartupValidation<'_>) -> CliResult<bool> {
+    let StartupValidation {
+        migrations,
+        app_mode,
+        settings_manager,
+        session_cwd,
+        diagnostics,
+        missing_required_model,
+        models_config_error,
+        output,
+    } = input;
     // 36. 交互模式弃用警告。
     if app_mode == AppMode::Interactive {
         let mut warnings = std::mem::take(&mut migrations.deprecation_warnings);
@@ -422,8 +450,17 @@ async fn validate_mode_startup(
     }
     time("createAgentSession", TimingLabel::Main);
 
-    if missing_required_model {
-        output.write_line_stderr(&Style::detect().red(NO_MODELS_HELP));
+    if missing_required_model.is_some()
+        && let Some(config_error) = models_config_error
+    {
+        output.write_line_stderr(&Style::detect().red(&format!(
+            "{config_error}\n\n{MODELS_CONFIG_UNAVAILABLE_HELP}"
+        )));
+        return Err(CliExit::new(1));
+    }
+
+    if let Some(help) = missing_required_model {
+        output.write_line_stderr(&Style::detect().red(&help));
         return Err(CliExit::new(1));
     }
 
@@ -454,101 +491,17 @@ struct ModeDispatch {
     session_cwd: String,
 }
 
+mod headless;
+use headless::run_headless_mode_inner;
 mod interactive;
 mod unified;
 use interactive::run_interactive_mode;
 
 async fn run_headless_mode(dispatch: ModeDispatch) -> CliResult<i32> {
     if dispatch.parsed.recover.is_some() {
-        return recover::run(dispatch).await;
+        return Box::pin(recover::run(dispatch)).await;
     }
     run_headless_mode_inner(dispatch).await
-}
-
-async fn run_headless_mode_inner(dispatch: ModeDispatch) -> CliResult<i32> {
-    let ModeDispatch {
-        app_mode,
-        runtime,
-        parsed,
-        initial,
-        stream_input,
-        last_message,
-        ..
-    } = dispatch;
-    print_timings();
-    let mode = to_print_output_mode(&parsed, app_mode);
-    let desk_prompt = parsed.pm_desk
-        && !stream_input
-        && mode == PrintOutputMode::Text
-        && initial
-            .initial_message
-            .iter()
-            .chain(&parsed.messages)
-            .any(|s| {
-                let text = s.trim();
-                !text.is_empty() && !text.starts_with(['/', ':', '!'])
-            });
-    let io = global_raw_stdout();
-    let exit_code = if stream_input {
-        let stdio_control =
-            (parsed.permission_prompt_tool.as_deref() == Some("stdio")).then(|| {
-                let io = Arc::clone(&io);
-                StdioControl::new(Arc::new(move |line| {
-                    io.write_raw(&line);
-                    Ok(())
-                }))
-            });
-        run_headless_stream_mode(
-            runtime,
-            HeadlessStreamOptions {
-                mode,
-                auto_approve_ask: parsed.yes,
-                stdio_control,
-                last_message,
-            },
-            tokio::io::stdin(),
-            io,
-        )
-        .await
-    } else {
-        let doctor_policy = kiana_config::settings::load_policy::SettingsLoadPolicy {
-            skip_user_project_local: parsed.no_config,
-            read_only: true,
-        };
-        let doctor_hook = (!parsed.ephemeral).then(|| -> kiana_server::DoctorReportHook {
-            Arc::new(move |doctor_args: String| {
-                Box::pin(async move {
-                    let argv = doctor_args
-                        .split_whitespace()
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>();
-                    crate::doctor::render_headless_doctor_with_policy(&argv, doctor_policy).await
-                })
-            })
-        });
-        run_print_mode_with_last_message_and_doctor(
-            runtime,
-            PrintModeOptions {
-                mode,
-                messages: parsed.messages,
-                initial_message: initial.initial_message,
-                initial_images: initial.initial_images,
-                auto_approve_ask: parsed.yes,
-            },
-            io,
-            last_message,
-            doctor_hook,
-        )
-        .await
-    };
-    stop_theme_watcher();
-    output_guard::restore_stdout();
-    if exit_code != 0 && desk_prompt {
-        Output::process().write_line_stderr(
-            "工作台回复中断不会撤销已入队的委托。重发前请用 kiana work portfolio 核对。",
-        );
-    }
-    Ok(exit_code)
 }
 
 /// `toPrintOutputMode(appMode)`。

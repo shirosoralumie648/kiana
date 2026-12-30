@@ -8,7 +8,7 @@ use kiana_ai::types::{
     StopReason, ToolChoice, TranscriptContext, UserContent, UserMessage, UserRole,
 };
 use kiana_ai::utils::identity::merge_client_identity;
-use kiana_ai::utils::transcript::normalize_context;
+use kiana_ai::utils::transcript::normalize_owned_context;
 use tokio_util::sync::CancellationToken;
 
 use super::run_control::RunControl;
@@ -33,7 +33,7 @@ pub(super) async fn stream_assistant_response(
         .interruptible(open_stream(
             llm_context,
             config,
-            signal,
+            control,
             stream_fn,
             final_turn.is_some(),
         ))
@@ -70,6 +70,18 @@ pub(super) async fn stream_assistant_response(
     Ok(message)
 }
 
+/// 把提醒包成写入会话历史的用户消息，后续请求只在其后追加。
+pub(super) fn reminder_message(reminders: Vec<String>) -> AgentMessage {
+    AgentMessage::Standard(Message::User(UserMessage {
+        role: UserRole::User,
+        content: UserContent::Text(format!(
+            "<system-reminder>\n{}\n</system-reminder>",
+            reminders.join("\n")
+        )),
+        timestamp: now_unix_ms(),
+    }))
+}
+
 async fn project_request_context(
     context: &AgentContext,
     config: &AgentLoopConfig,
@@ -78,21 +90,14 @@ async fn project_request_context(
 ) -> TranscriptContext {
     let mut messages = context.messages.clone();
     if !reminders.is_empty() {
-        messages.push(AgentMessage::Standard(Message::User(UserMessage {
-            role: UserRole::User,
-            content: UserContent::Text(format!(
-                "<system-reminder>\n{}\n</system-reminder>",
-                reminders.join("\n")
-            )),
-            timestamp: now_unix_ms(),
-        })));
+        messages.push(reminder_message(reminders));
     }
     // Hosts can attest the projected request inside transform_context. Include the reminder
     // in that snapshot so the provider receives exactly the messages the host authorized.
     if let Some(transform) = &config.transform_context {
         messages = transform(messages, signal).await;
     }
-    normalize_context(&Context {
+    normalize_owned_context(Context {
         system_prompt: None,
         messages: (config.convert_to_llm)(messages),
         tools: None,
@@ -102,7 +107,7 @@ async fn project_request_context(
 async fn open_stream(
     llm_context: TranscriptContext,
     config: &AgentLoopConfig,
-    signal: Option<CancellationToken>,
+    control: &RunControl,
     stream_fn: &StreamFn,
     final_turn: bool,
 ) -> Result<AssistantMessageEventStream, AgentLoopError> {
@@ -119,7 +124,8 @@ async fn open_stream(
         Some(default_agent_identity()),
         config.options.base.identity.clone(),
     ]);
-    options.base.signal = signal;
+    options.base.signal = control.signal.clone();
+    options.base.retry_deadline = control.deadline;
     if final_turn {
         options.tool_choice = Some(ToolChoice::None);
     }

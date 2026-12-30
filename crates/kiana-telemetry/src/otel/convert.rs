@@ -189,18 +189,14 @@ pub fn resource(
         let hostname = std::env::var("HOSTNAME")
             .or_else(|_| std::env::var("COMPUTERNAME"))
             .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| {
-                #[cfg(unix)]
-                {
-                    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
-                        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-                        .ok()?;
-                    (!hostname.trim().is_empty()).then(|| hostname.trim().to_owned())
-                }
-                #[cfg(not(unix))]
-                None
-            });
+            .filter(|value| !value.trim().is_empty());
+        #[cfg(unix)]
+        let hostname = hostname.or_else(|| {
+            let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+                .ok()?;
+            (!hostname.trim().is_empty()).then(|| hostname.trim().to_owned())
+        });
         if let Some(hostname) = hostname {
             attributes.push(string_key_value("host.name", hostname));
         }
@@ -234,6 +230,16 @@ fn status(span: &StoredSpan) -> Status {
     }
 }
 
+/// 模型调用 span（`chat <model>`）按 OTel GenAI 约定标成 `CLIENT`；
+/// 会话内部 span 保持 `INTERNAL`。
+fn span_kind(stored: &StoredSpan) -> SpanKind {
+    if stored.name == "chat" || stored.name.starts_with("chat ") {
+        SpanKind::Client
+    } else {
+        SpanKind::Internal
+    }
+}
+
 /// 单个 `StoredSpan` → OTLP Span。
 pub fn span(stored: &StoredSpan) -> Span {
     let (start, end) = span_times(stored);
@@ -244,7 +250,7 @@ pub fn span(stored: &StoredSpan) -> Span {
         trace_state: None,
         parent_span_id: stored.parent_id.as_deref().map(derive_span_id),
         name: stored.name.clone(),
-        kind: SpanKind::Internal,
+        kind: span_kind(stored),
         start_time_unix_nano: start,
         end_time_unix_nano: end,
         attributes: attributes(&stored.attributes),
@@ -584,10 +590,12 @@ mod tests {
     #[test]
     fn maps_parent_and_child_spans_into_one_trace() {
         let root = stored("scope:1", "scope:trace", None, "invoke_agent");
-        let child = stored("scope:2", "scope:trace", Some("scope:1"), "chat");
+        let child = stored("scope:2", "scope:trace", Some("scope:1"), "chat gpt-5");
         let request = trace_request("kiana", &[root, child]);
         let spans = &request.resource_spans[0].scope_spans[0].spans;
         assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].kind, SpanKind::Internal);
+        assert_eq!(spans[1].kind, SpanKind::Client);
         assert_eq!(spans[0].trace_id, spans[1].trace_id);
         assert!(spans[0].parent_span_id.is_none());
         assert_eq!(

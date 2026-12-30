@@ -99,6 +99,23 @@ impl ReadStateRegistry {
         )
     }
 
+    /// Access the baseline scope for an explicit session id without an execution context.
+    pub fn session_scope(&self, session_id: &str) -> Arc<ReadScope> {
+        if normalize(session_id) == DEFAULT_SCOPE {
+            return Arc::clone(&self.default);
+        }
+        let mut scopes = self.lock();
+        if !std::ptr::eq(self, GLOBAL_READ_STATE.as_ref()) {
+            scopes.session = Some(session_id.to_owned());
+        }
+        Arc::clone(
+            scopes
+                .named
+                .entry(session_id.to_owned())
+                .or_insert_with(|| Arc::new(ReadScope::new(self.remote))),
+        )
+    }
+
     /// Copy a parent's read records into a detached child baseline.
     pub fn fork_scope(&self, parent: &str, child: &str) {
         let parent = normalize(parent);
@@ -152,6 +169,25 @@ impl ReadStateRegistry {
     /// Restore a verified baseline into the session that owns this registry.
     pub fn restore_snapshot(&self, snapshot: &FileReadSnapshot) -> RestoreOutcome {
         self.compaction_scope().restore_snapshot(snapshot)
+    }
+
+    /// Restore validated snapshots, withholding excerpts whose Work ownership is unknown.
+    pub fn restore_snapshots(
+        &self,
+        mut snapshots: Vec<FileReadSnapshot>,
+        scoped: bool,
+    ) -> Vec<FileReadSnapshot> {
+        for snapshot in &mut snapshots {
+            let outcome = self.restore_snapshot(snapshot);
+            if scoped || outcome != RestoreOutcome::Restored {
+                snapshot.content_excerpt.clear();
+            }
+            if scoped {
+                // The write gate was restored above; Work cannot attribute these ranges.
+                snapshot.ranges.clear();
+            }
+        }
+        snapshots
     }
 
     /// Remove all scopes, retaining the session identity for compaction restore.

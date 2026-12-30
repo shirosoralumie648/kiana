@@ -2,7 +2,7 @@
 //! Reuse Agent's selection, authorization, catalog and rendering logic.
 //! There is no prompt channel here. A key cannot start a conversation.
 use super::*;
-use crate::terminal_ui::mouse::{Gesture, Pointer};
+use crate::terminal_ui::mouse::{self, Gesture, Input, Pointer};
 
 pub(crate) struct Controls(Box<Ui>);
 impl Controls {
@@ -55,6 +55,12 @@ impl Controls {
         }
         ui.poll_catalog().await
     }
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if let Some(wizard) = &self.0.upstream {
+            return wizard.next_deadline(now);
+        }
+        self.0.catalog.next_deadline(now)
+    }
     pub(crate) async fn input(&mut self, input: Input) -> Option<String> {
         let result = match input {
             Input::Key(key) => self.key(&key).await,
@@ -95,6 +101,10 @@ impl Controls {
                     .ok_or("没有选中的模型。")?
                     .id
                     .clone();
+                if let Some(tier) = model_list::tier_from_id(&id) {
+                    ui.notice = format!("「{}」按当前任务推荐，按 Enter 选择。", tier.label());
+                    return Ok(None);
+                }
                 model_catalog::details(&ui.session, &id)?
             } else {
                 format!(

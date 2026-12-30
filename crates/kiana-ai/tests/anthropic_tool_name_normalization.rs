@@ -292,14 +292,14 @@ async fn canonical_names_for_anthropic_planning_tools() {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        // The policy sorts the original names in ASCII order.
+        // #473 preserves the registered declaration order.
         assert_eq!(
             names,
             [
                 "AskUserQuestion",
-                "TodoWrite",
                 "enterplanmode",
                 "exitplanmode",
+                "TodoWrite",
                 "update_plan",
             ]
         );
@@ -335,7 +335,5 @@ async fn canonical_names_pass_through_openai_completions() {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
-    let mut expected = registered.clone();
-    expected.sort();
-    assert_eq!(names, expected);
+    assert_eq!(names, registered);
 }

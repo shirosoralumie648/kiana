@@ -2,9 +2,11 @@
 
 pub mod diff;
 pub mod info;
+pub(crate) mod inspection;
 pub mod process;
 pub mod repo;
 pub mod status;
+pub mod tools;
 
 pub use diff::{DEFAULT_GIT_DIFF_MAX_BYTES, GitDiff, GitDiffScope, collect_git_diff};
 pub use info::{

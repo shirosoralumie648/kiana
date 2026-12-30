@@ -62,6 +62,14 @@ fn missing_contract_fields_cannot_make_a_card_and_an_ordered_goal_stays_serial()
         offer(&h, task, proposal).await;
         let card = h.session.dispatch_card().unwrap();
         let snapshot = serde_json::to_value(&card).unwrap();
+        assert_eq!(snapshot["origin"][0]["text"], task);
+        assert!(
+            snapshot["origin"][0]["source"]
+                .as_str()
+                .is_some_and(|source| !source.is_empty())
+        );
+        assert!(snapshot["origin"][0]["atMs"].as_u64().unwrap() > 0);
+        assert!(snapshot["origin"][0].get("excerpt").is_none());
         assert_eq!(snapshot["delivery"]["shape"], "sequential");
         assert!(
             snapshot["delivery"]["explanation"]
@@ -74,6 +82,7 @@ fn missing_contract_fields_cannot_make_a_card_and_an_ordered_goal_stays_serial()
         let board = portfolio::inspect(&base).unwrap();
         let tickets = board["tickets"].as_array().unwrap();
         assert_eq!(tickets.len(), 1);
+        assert_eq!(tickets[0]["origin"][0]["text"], task);
         assert_eq!(tickets[0]["deliverySpec"]["outOfScope"][0], "publish");
         assert_eq!(tickets[0]["deliverySpec"]["sources"], json!(["README.md"]));
         h.cleanup();

@@ -299,6 +299,12 @@ class CorrectionTrialTests(unittest.TestCase):
         graded = trial.grade_answer(expected, "not an object")
         self.assertFalse(graded["correct"])
         self.assertEqual(graded["missing"], list(expected))
+        for boolean in (False, True):
+            strict_expected = {"arrived": boolean}
+            graded = trial.grade_answer(strict_expected, {"arrived": int(boolean)})
+            self.assertFalse(graded["correct"])
+            self.assertEqual(graded["wrong"], ["arrived"])
+            self.assertFalse(graded["fields"]["arrived"])
 
     def test_self_check_reports_counts_categories_and_delayed_memory_example(self):
         report = trial.self_check()

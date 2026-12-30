@@ -3,6 +3,44 @@ import { relative, resolve, isAbsolute } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import type { Message } from './host';
 
+const bareFileExtensions = new Set([
+  'c',
+  'cfg',
+  'conf',
+  'cpp',
+  'cs',
+  'css',
+  'csv',
+  'go',
+  'h',
+  'hpp',
+  'html',
+  'java',
+  'js',
+  'json',
+  'jsx',
+  'kt',
+  'lock',
+  'md',
+  'mdx',
+  'mjs',
+  'py',
+  'rb',
+  'rs',
+  'scss',
+  'sh',
+  'sql',
+  'swift',
+  'toml',
+  'ts',
+  'tsx',
+  'txt',
+  'vue',
+  'xml',
+  'yaml',
+  'yml',
+]);
+
 function within(root: string, file: string) {
   const path = relative(root, file);
   return path !== '..' && !path.startsWith('../') && !path.startsWith('..\\') && !isAbsolute(path);
@@ -10,10 +48,17 @@ function within(root: string, file: string) {
 
 async function workspacePath(root: string, raw: string) {
   if (!root || !vscode.workspace.isTrusted || /[\u0000-\u001f\\]/u.test(raw)) return;
-  const match = /^([A-Za-z0-9_.\-/]+?)(?::([1-9]\d{0,6}))?$/u.exec(raw);
-  if (!match?.[1] || isAbsolute(match[1]) || match[1].split('/').includes('..')) return;
-  const base = await realpath(root);
-  const file = await realpath(resolve(base, match[1]));
+  if (/^[A-Za-z]:/u.test(raw) || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(raw)) return;
+  const match = /^(.+?)(?::([1-9]\d{0,6}))?$/u.exec(raw);
+  if (!match?.[1] || isAbsolute(match[1]) || match[1].split('/').some((part) => !part || part === '..'))
+    return;
+  const extension = /\.([A-Za-z0-9]+)$/u.exec(match[1])?.[1]?.toLowerCase();
+  if (!match[2] && !match[1].includes('/') && !bareFileExtensions.has(extension ?? '')) return;
+  if (!/(?:^|\/)[^/:]+\.[A-Za-z0-9]+$/u.test(match[1])) return;
+  const base = await realpath(root).catch(() => '');
+  if (!base) return;
+  const file = await realpath(resolve(base, match[1])).catch(() => '');
+  if (!file) return;
   return within(base, file) ? { uri: vscode.Uri.file(file), line: Number(match[2] ?? 1) - 1 } : undefined;
 }
 
@@ -93,8 +138,23 @@ export async function conversationAction(
   }
   if (kind === 'open') {
     const target = await workspacePath(root, value);
-    if (!target) return;
-    const document = await vscode.workspace.openTextDocument(target.uri);
+    if (!target) {
+      await vscode.window.showInformationMessage(
+        '无法打开文件引用：路径无效、文件不存在或不在当前可信工作区内。',
+      );
+      return;
+    }
+    let document: vscode.TextDocument;
+    try {
+      document = await vscode.workspace.openTextDocument(target.uri);
+    } catch {
+      await vscode.window.showInformationMessage('无法打开文件引用：无法读取目标文件。');
+      return;
+    }
+    if (target.line >= document.lineCount) {
+      await vscode.window.showInformationMessage('无法打开文件引用：行号超出文件范围。');
+      return;
+    }
     await vscode.window.showTextDocument(document, {
       selection: new vscode.Range(target.line, 0, target.line, 0),
     });

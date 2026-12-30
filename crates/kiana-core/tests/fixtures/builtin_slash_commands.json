@@ -91,7 +91,7 @@
  {
   "name": "pr",
   "description": "Prepare or update a GitHub pull request",
-  "argumentHint": "[--dry-run]"
+  "argumentHint": "[--dry-run | --checks]"
  },
  {
   "name": "worktree",
@@ -115,6 +115,11 @@
   "name": "plan",
   "description": "Enter, inspect, approve, or exit plan mode",
   "argumentHint": "[prompt|status|edit|approve|off]"
+ },
+ {
+  "name": "goal",
+  "description": "Work toward a goal across turns until evidence proves it is done",
+  "argumentHint": "<goal>"
  },
  {
   "name": "fork",
@@ -196,6 +201,10 @@
   "name": "init",
   "description": "Generate or refine AGENTS.md project instructions",
   "argumentHint": "[instructions]"
+ },
+ {
+  "name": "setup-github",
+  "description": "Create the GitHub Actions workflow for Kiana"
  },
  {
   "name": "skills",

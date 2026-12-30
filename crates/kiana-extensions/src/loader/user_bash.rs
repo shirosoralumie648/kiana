@@ -184,7 +184,7 @@ fn user_bash_result_from_js<'js>(
 // `user_bash` 的 `{ operations }`：JS `exec` → Rust [`BashOperations`]
 // ---------------------------------------------------------------------------
 
-type BashOnDataSender = tokio::sync::mpsc::UnboundedSender<Vec<u8>>;
+type BashOnDataSender = tokio::sync::mpsc::Sender<Vec<u8>>;
 type BashOnDataRegistry = Mutex<HashMap<u64, Weak<BashOnDataSender>>>;
 
 /// 外层 `exec` future 持有此守卫，即使在别的线程被取消也能注销原线程的登记。
@@ -223,7 +223,8 @@ fn send_bash_on_data(id: u64, value: &Value<'_>) {
         .ok()
         .flatten();
     if let Some(sender) = sender {
-        let _ = sender.send(js_data_bytes(value));
+        // 有界队列满时丢弃这块进度输出：onData 是同步 JS 回调，不能阻塞 JS 线程等待接收方。
+        let _ = sender.try_send(js_data_bytes(value));
     }
 }
 
@@ -279,7 +280,7 @@ impl BashOperations for JsBashOperations {
         let on_data = options.on_data;
         // JS 任务只发送拥有所有权的字节块；借用的回调始终由外层 future 调用。
         Box::pin(async move {
-            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
             let sender = Arc::new(sender);
             let registration = OnDataRegistration::register(&sender);
             let on_data_id = registration.id;
@@ -314,7 +315,7 @@ impl BashOperations for JsBashOperations {
                 drop(sender);
                 result
             });
-            // 逐块按发送顺序转发，包括 JS 返回前已经产生的最后一块输出。
+            // 有界队列按发送顺序转发；接收方慢时新进度块被丢弃，队列不会无界增长。
             while let Some(bytes) = receiver.recv().await {
                 on_data(&bytes);
             }

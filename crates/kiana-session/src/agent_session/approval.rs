@@ -1,6 +1,7 @@
 //! 实现 Core 的审批记录和权限持久化，提供审批对话与权限检查所用的辅助项。
 //! 审批 Broker 和工具调用钩子通过这些方法处理请求、决策与执行记录。
 
+mod identity;
 mod standing;
 mod terminal;
 pub(super) use terminal::{
@@ -284,6 +285,10 @@ impl Core {
                     crate::approval_broker::APPROVAL_REQUEST_CUSTOM_TYPE,
                     Some(data),
                 )
+                .and_then(|_| manager.append_custom_entry(
+                    "kiana.approval.instance.v1",
+                    Some(serde_json::json!({"approvalId": record.approval_id, "nonce": uuid::Uuid::new_v4().to_string()})),
+                ))
                 .map(|_| ())
                 .map_err(|error| AgentSessionError::other(error.to_string()));
             if result.is_err() {
@@ -336,30 +341,28 @@ impl Core {
         decided_by: &str,
         reason: Option<String>,
     ) -> Result<crate::approval_broker::ApprovalView, AgentSessionError> {
+        self.decide_approval_bound(approval_id, requested, decided_by, reason, None)
+            .await
+    }
+
+    pub(crate) async fn decide_approval_bound(
+        &self,
+        approval_id: &str,
+        requested: crate::approval_broker::ApprovalDecisionKind,
+        decided_by: &str,
+        reason: Option<String>,
+        expected: Option<(&crate::approval_broker::ApprovalView, &str)>,
+    ) -> Result<crate::approval_broker::ApprovalView, AgentSessionError> {
         use crate::approval_broker::ApprovalDecisionKind;
         use crate::subagent::WorkStore as _;
         use crate::subagent::work_store::WorkLifecycle;
-        let now = crate::approval_broker::now_ms();
-        let branch = self.branch();
-        let Some(view) = crate::approval_broker::fold_approvals(&branch, now)
-            .into_iter()
-            .find(|view| view.record.approval_id == approval_id)
-        else {
-            return Err(AgentSessionError::other(format!(
-                "unknown approval {approval_id}"
-            )));
-        };
-        let existing = view.decision.as_ref();
-        let decision = existing.map(|record| record.decision).unwrap_or_else(|| {
-            if now >= view.record.expires_at_ms {
-                ApprovalDecisionKind::Expired
-            } else {
-                requested
-            }
-        });
-        if existing.is_none() {
-            self.record_approval_decision(approval_id, decision, decided_by, now, reason.clone())?;
-        }
+        let (view, decision, now) = self.prepare_approval_decision(
+            approval_id,
+            requested,
+            decided_by,
+            reason.clone(),
+            expected,
+        )?;
         let owner = self.session_id();
         let store = self.approval_store();
         let header = if let (Some(store), Some(uid)) = (&store, &view.record.work_uid) {
@@ -421,6 +424,7 @@ impl Core {
             );
             let result = crate::subagent::WorkResult {
                 protocol: crate::subagent::WORK_PROTOCOL_VERSION,
+                execution: None,
                 work_id: crate::subagent::WorkId(view.record.work_id),
                 run_id: Some(crate::subagent::RunId::new(view.record.run_id.clone())),
                 terminal: crate::subagent::WorkTerminal::Failed {
@@ -537,6 +541,11 @@ impl Core {
         scope: ApprovalScope,
         prefix: Option<&str>,
     ) -> Result<(), String> {
+        if self.private_content_gate_applies(engine, request) {
+            return Err(
+                "本任务读过私人内容，联网或写外部服务只能本次确认，不能记住授权。".to_string(),
+            );
+        }
         if self.is_space_unverified_command(request) {
             return Err(
                 "Commands whose file effects cannot be verified require one-time approval and cannot be remembered."

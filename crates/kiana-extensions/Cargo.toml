@@ -87,6 +87,8 @@ windows-sys = { workspace = true }
 tempfile = { workspace = true }
 insta = { workspace = true }
 wiremock = { workspace = true }
+# 测试用的临时目录（node_shims 的 shim 测试）。
+kiana-test-support = { workspace = true }
 # 仅测试构建启用 tokio 的 mock 时钟（`start_paused`），引擎的定时器测试因此不依赖墙钟
 # （docs/wiki/reference/ARCHITECTURE.md §4.8 第 8 条）。普通依赖不启用 test-util。
 tokio = { workspace = true, features = ["test-util"] }

@@ -11,7 +11,7 @@ use kiana_session_core::session_manager::{get_default_session_dir, get_default_s
 /// `safePath = --<cwd 去掉开头分隔符、把 / \ : 换成 ->--`，落在 `<agentDir>/sessions/` 下。
 #[test]
 fn encodes_the_cwd_into_the_default_session_dir() {
-    let temp = temp_dir("kiana-session-dir-");
+    let temp = TempProject::with_prefix("kiana-session-dir-");
     let agent = temp.path().to_string_lossy().into_owned();
 
     assert_eq!(
@@ -33,7 +33,7 @@ fn encodes_the_cwd_into_the_default_session_dir() {
 /// 目录不存在时递归创建并返回路径；已存在时原样返回。
 #[test]
 fn creates_the_default_session_dir_when_missing() {
-    let temp = temp_dir("kiana-session-dir-create-");
+    let temp = TempProject::with_prefix("kiana-session-dir-create-");
     let agent = temp.path().to_string_lossy().into_owned();
     let expected = format!("{agent}/sessions/--home-u-proj--");
 
@@ -53,23 +53,10 @@ fn creates_the_default_session_dir_when_missing() {
 #[test]
 fn create_uses_the_env_agent_dir_for_the_default_session_dir() {
     use kiana_session_core::session_manager::SessionManager;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
 
-    fn env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    let _guard = env_lock();
-    let temp = temp_dir("kiana-session-dir-env-");
+    let temp = TempProject::with_prefix("kiana-session-dir-env-");
     let agent = format!("{}/agent", temp.path().to_string_lossy());
-    let previous = std::env::var(kiana_core::config::ENV_AGENT_DIR).ok();
-    // SAFETY: 本测试二进制中只有该用例读取该变量，且由 `env_lock` 串行化。
-    unsafe {
-        std::env::set_var(kiana_core::config::ENV_AGENT_DIR, &agent);
-    }
+    let _env = kiana_test_support::env::EnvGuard::set(kiana_core::config::ENV_AGENT_DIR, &agent);
 
     let session = SessionManager::create("/home/u/proj", None, None).unwrap();
     let expected_dir = format!("{agent}/sessions/--home-u-proj--");
@@ -80,12 +67,4 @@ fn create_uses_the_env_agent_dir_for_the_default_session_dir() {
         file.starts_with(&format!("{expected_dir}/")),
         "unexpected session file {file}"
     );
-
-    // SAFETY: 与 set 相同。
-    unsafe {
-        match previous {
-            Some(value) => std::env::set_var(kiana_core::config::ENV_AGENT_DIR, value),
-            None => std::env::remove_var(kiana_core::config::ENV_AGENT_DIR),
-        }
-    }
 }

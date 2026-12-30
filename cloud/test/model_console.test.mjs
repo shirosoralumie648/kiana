@@ -36,7 +36,11 @@ test('all configured structured-output protocols share PM validation and quota e
     ['sky-chat','/v1/chat/completions'],['sky-msg','/v1/messages'],
     ['sky-responses','/v1/responses'],['sky-gemini','/v1beta/models/actual-gemini:generateContent']
   ]) {
-    assert.equal((await pm({type:'model',model})).status,200);
+    const selected=await pm({type:'model',model});
+    assert.equal(selected.status,200);
+    const snapshot=await selected.json();
+    assert.equal(snapshot.effectiveModel,model);
+    assert.equal(snapshot.plannerAvailable,true);
     const reply=await pm({type:'message',text:'PROTOCOL_PLAN_FIXTURE'});
     assert.equal(reply.status,200);
     assert.match(await reply.text(),/PORTABLE_PLANNING_REPLY/u);

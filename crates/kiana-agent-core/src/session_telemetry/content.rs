@@ -10,16 +10,15 @@ use kiana_telemetry::{AttributeValue, ContentCapture, SpanAttributes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::gen_ai::{
+    INPUT_MESSAGES as INPUT_MESSAGES_KEY, OUTPUT_MESSAGES as OUTPUT_MESSAGES_KEY,
+    SYSTEM_INSTRUCTIONS as SYSTEM_INSTRUCTIONS_KEY,
+    SYSTEM_INSTRUCTIONS_SHA256 as SYSTEM_INSTRUCTIONS_HASH_KEY,
+    TOOL_CALL_ARGUMENTS as TOOL_ARGUMENTS_KEY, TOOL_CALL_RESULT as TOOL_RESULT_KEY,
+    TOOL_DEFINITIONS as TOOL_DEFINITIONS_KEY, TOOL_DEFINITIONS_SHA256 as TOOL_DEFINITIONS_HASH_KEY,
+};
 use super::lifecycle::LifecycleState;
 
-const SYSTEM_INSTRUCTIONS_KEY: &str = "gen_ai.system.instructions";
-const SYSTEM_INSTRUCTIONS_HASH_KEY: &str = "gen_ai.system.instructions.sha256";
-const TOOL_DEFINITIONS_KEY: &str = "gen_ai.tool.definitions";
-const TOOL_DEFINITIONS_HASH_KEY: &str = "gen_ai.tool.definitions.sha256";
-const INPUT_MESSAGES_KEY: &str = "gen_ai.input.messages";
-const OUTPUT_MESSAGES_KEY: &str = "gen_ai.output.messages";
-const TOOL_ARGUMENTS_KEY: &str = "gen_ai.tool.call.arguments";
-const TOOL_RESULT_KEY: &str = "gen_ai.tool.call.result";
 const TRUNCATED_KEY: &str = "truncated";
 
 /// 模型请求开始时写入的内容属性（系统提示、工具定义、输入消息）。

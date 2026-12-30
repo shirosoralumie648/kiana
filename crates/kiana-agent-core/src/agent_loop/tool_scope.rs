@@ -18,6 +18,7 @@ tokio::task_local! {
 #[derive(Clone)]
 pub struct ToolExecutionScope {
     parent_id: String,
+    model_dispatched: bool,
     assistant: Arc<AssistantMessage>,
     context: Arc<AgentContext>,
     hooks: ToolCallHooks,
@@ -28,6 +29,7 @@ pub struct ToolExecutionScope {
 impl ToolExecutionScope {
     pub(super) fn new(
         parent_id: String,
+        model_dispatched: bool,
         assistant: Arc<AssistantMessage>,
         context: Arc<AgentContext>,
         hooks: ToolCallHooks,
@@ -35,6 +37,7 @@ impl ToolExecutionScope {
     ) -> Self {
         Self {
             parent_id,
+            model_dispatched,
             assistant,
             context,
             hooks,
@@ -43,9 +46,25 @@ impl ToolExecutionScope {
         }
     }
 
+    pub(super) fn new_nested(
+        parent_id: String,
+        assistant: Arc<AssistantMessage>,
+        context: Arc<AgentContext>,
+        hooks: ToolCallHooks,
+        budget: Option<BudgetHandle>,
+    ) -> Self {
+        Self::new(parent_id, false, assistant, context, hooks, budget)
+    }
+
     /// Tool call id of this execution (the `tool_call_id` of the tool span).
     pub fn tool_call_id(&self) -> &str {
         &self.parent_id
+    }
+
+    /// Assistant message for a tool dispatched directly by the model's turn.
+    /// Nested and synthetic tool calls do not inherit this provenance.
+    pub fn model_assistant(&self) -> Option<&AssistantMessage> {
+        self.model_dispatched.then_some(&self.assistant)
     }
 
     /// Returns the scope of the current tool executor.
@@ -173,7 +192,15 @@ impl PrepaidToolUsage {
 /// blocked, panicking or cancelled call drops its guard without faking an after-hook.
 /// Model-supplied call IDs are never used to find the guard.
 #[derive(Clone, Default)]
-pub struct ToolHookLease(Arc<std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>>);
+pub struct ToolHookLease(Arc<ToolHookResources>);
+
+type CallResource = std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>;
+
+#[derive(Default)]
+struct ToolHookResources {
+    guard: CallResource,
+    evidence: CallResource,
+}
 
 impl ToolHookLease {
     pub(super) async fn scope<F: Future>(&self, future: F) -> F::Output {
@@ -187,11 +214,43 @@ impl ToolHookLease {
 
     /// Install one guard for the duration of this call, returning false on a duplicate.
     pub fn retain<T: Send + Sync + 'static>(&self, guard: T) -> bool {
-        self.0.set(Box::new(guard)).is_ok()
+        self.0.guard.set(Box::new(guard)).is_ok()
     }
 
     /// Borrow the guard installed by the corresponding before-hook.
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.0.get()?.downcast_ref()
+        self.0.guard.get()?.downcast_ref()
+    }
+
+    /// Attach private evidence at the point a tool commits its effect.
+    pub fn record_effect<T: Send + Sync + 'static>(&self, evidence: T) {
+        drop(self.0.evidence.set(Box::new(evidence)));
+    }
+
+    /// Borrow evidence for this exact call, without passing it through tool output.
+    pub fn effect<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.0.evidence.get()?.downcast_ref()
+    }
+}
+
+/// 在工具执行期间持续把 `onUpdate` 事件按提交顺序 await 掉。
+///
+/// 与 `execute()` 通过 `tokio::join!` 并发推进：长耗时工具（bash、编辑）的进度事件在
+/// 运行中就送达宿主，而不是等工具 settle 后一次性补发。事件之间仍保持提交顺序。
+pub(super) async fn drain_tool_updates(updates: Arc<Mutex<ToolUpdateCollection>>) {
+    loop {
+        let (pending, done, notify) = {
+            let mut state = lock(&updates);
+            let pending = std::mem::take(&mut state.events);
+            let done = !state.accepting && state.in_flight == 0;
+            (pending, done, Arc::clone(&state.notify))
+        };
+        for event in pending {
+            event.await;
+        }
+        if done {
+            return;
+        }
+        notify.notified().await;
     }
 }

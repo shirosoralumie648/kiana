@@ -1,9 +1,12 @@
 //! The visible conversation is scoped to the current foreground. Keep
 //! transient UI actions and tool previews out of the saved model context.
 mod archive;
+mod bash;
 pub(crate) mod desk;
 mod groups;
 mod hooks;
+mod labels;
+mod loop_display;
 mod preview;
 use kiana_config::settings::schema::ToolDisplay;
 mod compaction;
@@ -11,8 +14,11 @@ mod navigation;
 mod thinking;
 mod viewport;
 use super::*;
-use crate::terminal_ui::{prose, style::*};
+use crate::terminal_ui::{diff_preview, prose, style::*};
 use kiana_tui::text::visible_width;
+
+pub(super) use bash::one_line;
+pub(super) use labels::*;
 
 #[derive(Default)]
 pub(super) struct Feed {
@@ -32,20 +38,25 @@ pub(super) struct Feed {
     pub(super) unread: bool,
     work: bool,
     view: viewport::Position,
+    locale: Locale,
+    turn: TurnState,
 }
 
 enum Entry {
     User(String),
+    Steer(String),
     Message(String, String),
     Tool(Value),
     Group(groups::Group),
     Thinking(thinking::Block),
+    Bash(bash::BashEntry),
     Notice(bool, String),
     HookNotice {
         key: String,
         body: String,
         count: usize,
     },
+    Summary(String),
 }
 
 fn text(value: &Value) -> &str {
@@ -70,49 +81,18 @@ pub(super) fn literal(s: &str) -> String {
 }
 
 fn changes(item: &Value) -> String {
-    item["changes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|c| {
-            let kind = match text(&c["kind"]["type"]) {
-                "add" => "写入",
-                "delete" => "删除",
-                _ => "修改",
-            };
-            let moved = c["kind"]["move_path"]
-                .as_str()
-                .map(|name| format!(" → {name}"))
-                .unwrap_or_default();
-            format!("{kind}  {}{moved}\n{}", text(&c["path"]), text(&c["diff"]))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn tool_title(item: &Value) -> String {
-    match text(&item["type"]) {
-        "commandExecution" => format!("运行  {}", text(&item["command"])),
-        "compaction" => text(&item["label"]).to_string(),
-        "providerFailure" => "错误详情".into(),
-        "fileChange" => {
-            let list = item["changes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|c| text(&c["path"]))
-                .collect::<Vec<_>>();
-            format!("文件  {}", list.join(" · "))
-        }
-        _ => {
-            let name = text(&item["tool"]);
-            let arg = ["path", "file_path", "pattern", "query"]
-                .into_iter()
-                .find_map(|key| item["arguments"][key].as_str())
-                .unwrap_or_default();
-            format!("{name}  {arg}")
+    let mut out = Vec::new();
+    for change in diff_preview::parse_changes(item) {
+        out.push(change.header());
+        if let Some(error) = &change.error {
+            out.push(format!("无法预览：{error}"));
+        } else if let Some(diff) = &change.diff {
+            out.push(diff.trim_end_matches('\n').to_owned());
+        } else {
+            out.push("无法预览：没有可显示的差异".into());
         }
     }
+    out.join("\n")
 }
 
 // Full output is retained for expansion. The compact preview only reads
@@ -135,6 +115,14 @@ fn tool_output(item: &Value) -> std::borrow::Cow<'_, str> {
 }
 
 impl Feed {
+    pub(super) fn set_locale(&mut self, locale: Locale) {
+        if self.locale == locale {
+            return;
+        }
+        self.locale = locale;
+        self.mark_changed();
+    }
+
     pub(super) fn set_thinking(
         &mut self,
         display: kiana_config::settings::schema::ThinkingDisplay,
@@ -155,6 +143,7 @@ impl Feed {
         let mut feed = Self {
             archive: archive::Pages::new(session.clone()),
             work,
+            locale: Locale::from_session(session),
             ..Default::default()
         };
         feed.thinking.display = if work {
@@ -184,6 +173,14 @@ impl Feed {
             };
             let body = content(&value);
             match value["role"].as_str() {
+                Some("bashExecution") => {
+                    let command = text(&value["command"]).to_owned();
+                    if !command.trim().is_empty() {
+                        feed.groups.current = None;
+                        feed.rows
+                            .push(Entry::Bash(bash::BashEntry::from_message(&value)));
+                    }
+                }
                 Some("user") if !body.is_empty() => feed.user(body),
                 Some("assistant") => {
                     feed.thinking_message(&value, true);
@@ -192,7 +189,14 @@ impl Feed {
                         feed.rows.push(Entry::Message(String::new(), body))
                     }
                     if value["stopReason"] == "error" {
-                        feed.provider_failure(&value["errorMessage"]);
+                        if value["rawStopReason"] == "loopDetected" {
+                            feed.loop_failure(
+                                &crate::terminal_ui::events::loop_stop_summary(&value),
+                                text(&value["errorMessage"]),
+                            );
+                        } else {
+                            feed.provider_failure(&value["errorMessage"]);
+                        }
                     }
                     for call in value["content"]
                         .as_array()
@@ -209,19 +213,53 @@ impl Feed {
                         );
                     }
                 }
-                Some("toolResult") => feed.history_tool(
-                    &mut tools,
-                    json!({
-                        "type":"tool_execution_end", "toolCallId":value["toolCallId"],
-                        "isError":value["isError"], "result": {"content":value["content"],"details":value["details"]}
-                    }),
-                ),
+                Some("toolResult") => {
+                    feed.history_nested_calls(&mut tools, &value);
+                    feed.history_tool(
+                        &mut tools,
+                        json!({
+                            "type":"tool_execution_end", "toolCallId":value["toolCallId"],
+                            "isError":value["isError"], "result": {"content":value["content"],"details":value["details"]}
+                        }),
+                    );
+                }
                 _ => {}
             }
         }
         feed.groups.current = None;
+        feed.turn = TurnState::default();
         feed
     }
+    fn history_nested_calls(&mut self, events: &mut Events, value: &Value) {
+        let calls = value["nestedCalls"]["calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for call in calls {
+            let args = if call["arguments"].is_object() {
+                call["arguments"].clone()
+            } else {
+                json!({})
+            };
+            self.history_tool(
+                events,
+                json!({
+                    "type":"tool_execution_start", "toolName":call["name"],
+                    "toolCallId":call["id"], "args":args,
+                    "parentToolCallId":value["toolCallId"],
+                }),
+            );
+            self.history_tool(
+                events,
+                json!({
+                    "type":"tool_execution_end", "toolCallId":call["id"],
+                    "isError":call["status"] != "ok", "durationMs":call["durationMs"],
+                    "result": {"content":[{"type":"text","text":call["error"].as_str().unwrap_or_default()}],"details":{}},
+                }),
+            );
+        }
+    }
+
     // Replay only tool start/end metadata through the normal projection.
     // This does not dispatch requests or attach an interactive UI.
     fn history_tool(&mut self, events: &mut Events, event: Value) {
@@ -231,12 +269,19 @@ impl Feed {
     }
 
     pub(super) fn empty(&self) -> bool {
-        !(0..self.rows.len()).any(|id| self.visible(id))
+        !(0..self.rows.len())
+            .any(|id| self.visible(id) && !matches!(self.rows.get(id), Some(Entry::Summary(_))))
     }
     pub(super) fn user(&mut self, body: String) {
         self.groups.current = None;
+        self.turn = TurnState::default();
         self.mark_changed();
         self.rows.push(Entry::User(body))
+    }
+    /// A steer message joins the open turn without starting a new one.
+    pub(super) fn steer(&mut self, body: String) {
+        self.mark_changed();
+        self.rows.push(Entry::Steer(body))
     }
     pub(super) fn note(&mut self, failed: bool, body: impl Into<String>) {
         self.mark_changed();
@@ -319,7 +364,7 @@ impl Feed {
 
     pub(super) fn conversation(&self) -> impl Iterator<Item = (&str, &str)> {
         self.rows.iter().filter_map(|entry| match entry {
-            Entry::User(body) => Some(("你", body.as_str())),
+            Entry::User(body) | Entry::Steer(body) => Some(("你", body.as_str())),
             Entry::Message(_, body) => Some(("Kiana", body.as_str())),
             _ => None,
         })
@@ -329,12 +374,12 @@ impl Feed {
         self.rows
             .iter()
             .filter_map(|entry| match entry {
-                Entry::User(s) => Some(s.clone()),
+                Entry::User(s) | Entry::Steer(s) => Some(s.clone()),
                 _ => None,
             })
             .collect()
     }
-    pub(super) fn diff(&self, id: &Value) -> Option<String> {
+    pub(super) fn diff(&self, id: &Value) -> Option<Vec<diff_preview::FileChange>> {
         self.rows.iter().rev().find_map(|row| match row {
             Entry::Tool(item)
                 if item["type"] == "fileChange"
@@ -342,17 +387,29 @@ impl Feed {
                     && item["status"] != "declined"
                     && item["id"] == *id =>
             {
-                Some(changes(item))
+                Some(diff_preview::parse_changes(item))
             }
             _ => None,
         })
     }
     fn provider_failure(&mut self, message: &Value) {
+        self.show_provider_failure(message);
+    }
+
+    fn show_provider_failure(&mut self, message: &Value) {
         use kiana_core::provider_diagnostic::{
-            classified_request_failure, endpoint_network_hint, hint, is_vision_capability_error,
-            kiana_quota_hint, safe_detail, status_code,
+            FailureKind, diagnose, endpoint_network_hint, hint, safe_detail,
         };
         let raw = message.as_str().unwrap_or("请求失败");
+        if kiana_core::content_retry::is_no_answer_failure(raw) {
+            let body = if raw.contains("/model") {
+                raw.to_owned()
+            } else {
+                kiana_core::content_retry::no_answer_failure_message(0)
+            };
+            self.note(true, body);
+            return;
+        }
         if raw.contains("input exceeds the context window before dispatch") {
             self.note(
                 true,
@@ -362,44 +419,70 @@ impl Feed {
         }
         // 当场失败和重开会话看到的一样：上游原话留着，密钥遮掉。
         let detail = safe_detail(raw);
-        let classified = if let Some(quota) = kiana_quota_hint(raw) {
-            Some(quota)
-        } else if let Some(net) = endpoint_network_hint(raw) {
-            Some(net)
-        } else {
-            classified_request_failure(raw)
-        };
-        if let Some(explained) = classified {
-            let extra = if is_vision_capability_error(raw) || explained.contains("拒绝了图片输入")
-            {
-                " 输入 /model vision 换一个能看图的模型。"
-            } else if matches!(status_code(raw), Some(401 | 403)) {
-                " 输入 /login 重新填写。"
-            } else if status_code(raw) == Some(404) {
-                " 输入 /model 换一个模型。"
-            } else {
-                ""
-            };
-            self.note(true, format!("{explained}{extra}"));
-        } else if let Some(hint) = hint(raw) {
-            self.note(true, hint);
-        } else {
-            self.note(true, detail.clone());
+        let diagnosis = diagnose(raw);
+        if diagnosis.kind == FailureKind::RequestAborted {
+            self.note(true, diagnosis.explanation);
             return;
         }
+        let body = if kiana_core::provider_diagnostic::kiana_quota_hint(raw).is_some() {
+            hint(raw).unwrap_or_else(|| diagnosis.explanation.clone())
+        } else if let Some(net) = endpoint_network_hint(raw) {
+            format!("{net} 检查网络或代理后重试，或输入 /model 换一个模型。")
+        } else {
+            let extra = match diagnosis.kind {
+                FailureKind::InsufficientBalance => " 输入 /model 换一个模型，或充值后重试。",
+                FailureKind::QuotaExhausted
+                | FailureKind::ModelOffline
+                | FailureKind::RateLimited
+                | FailureKind::ServiceError
+                | FailureKind::Overloaded
+                | FailureKind::RegionRestricted
+                | FailureKind::InvalidRequest => " 输入 /model 换一个模型。",
+                FailureKind::ContextTooLong => {
+                    " 输入 /compact 压缩上下文，或输入 /model 换一个模型。"
+                }
+                FailureKind::Auth => " 输入 /login 重新填写。",
+                FailureKind::VisionUnsupported | FailureKind::ImageRejected => {
+                    " 输入 /model vision 换一个能看图的模型。"
+                }
+                FailureKind::ModalityUnsupported => " 输入 /model 换一个支持该类型的模型。",
+                _ => "",
+            };
+            format!("{}{extra}", diagnosis.explanation)
+        };
+        self.note(true, body);
         let id = format!("provider-failure-{}", self.rows.len());
-        self.rows.push(Entry::Tool(
-            json!({"type":"providerFailure","id":id,"status":"failed","detail":detail}),
-        ));
+        self.rows.push(Entry::Tool(json!({
+            "type":"providerFailure",
+            "id":id,
+            "status":"failed",
+            "detail":detail
+        })));
     }
 
     pub(super) fn update(&mut self, method: &str, params: &Value) {
         self.mark_changed();
+        if method != "turn/completed" && self.turn.started_ms.is_none() {
+            self.turn.started_ms = Some(
+                params["startedAtMs"]
+                    .as_u64()
+                    .unwrap_or_else(kiana_config::cloud::now_ms),
+            );
+        }
+        if method == "item/completed"
+            && let Some(ms) = params["completedAtMs"].as_u64()
+        {
+            self.turn.ended_ms = Some(ms);
+        }
         let item = &params["item"];
         match method {
             "item/started" if item["type"] == "agentMessage" => {
-                self.rows
-                    .push(Entry::Message(text(&item["id"]).to_owned(), String::new()));
+                let id = text(&item["id"]).to_owned();
+                if let Some(s) = self.message(&id) {
+                    s.clear();
+                } else {
+                    self.rows.push(Entry::Message(id, String::new()));
+                }
             }
             "item/started" => self.start_tool(item),
             "item/completed" if item["type"] == "agentMessage" => {
@@ -427,13 +510,31 @@ impl Feed {
                 self.end_thinking();
                 self.groups.current = None;
                 match text(&params["turn"]["status"]) {
+                    "failed" if params["turn"]["error"]["kianaLoopStop"].is_string() => self
+                        .loop_failure(
+                            text(&params["turn"]["error"]["message"]),
+                            text(&params["turn"]["error"]["kianaLoopStop"]),
+                        ),
                     "failed" => self.provider_failure(&params["turn"]["error"]["message"]),
                     "interrupted" => self.note(false, "本轮已停止"),
                     _ => {}
                 }
+                self.finish_turn();
             }
             _ => {}
         }
+    }
+    fn finish_turn(&mut self) {
+        let turn = std::mem::take(&mut self.turn);
+        let ended = turn.ended_ms.unwrap_or_else(kiana_config::cloud::now_ms);
+        let started = turn.started_ms.unwrap_or(ended);
+        self.rows.push(Entry::Summary(turn_summary(
+            started,
+            ended,
+            turn.tools,
+            turn.changed.len(),
+            self.locale,
+        )));
     }
     fn tool(&mut self, id: &Value) -> Option<&mut Value> {
         self.rows.iter_mut().rev().find_map(|row| match row {
@@ -471,12 +572,21 @@ impl Feed {
             .iter()
             .rposition(|entry| matches!(entry, Entry::Tool(_)))
     }
+
+    pub(super) fn tool_items(&self) -> impl Iterator<Item = &Value> {
+        self.rows.iter().filter_map(|entry| match entry {
+            Entry::Tool(item) => Some(item),
+            _ => None,
+        })
+    }
 }
 
 #[cfg(test)]
 mod block_tests;
 #[cfg(test)]
 mod tool_tests;
+#[cfg(test)]
+mod tool_text_tests;
 
 #[cfg(test)]
 mod tests {

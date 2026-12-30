@@ -101,11 +101,13 @@ pub mod ansi;
 mod base64_decode;
 // 第 6 周：工具输出落盘 / 预算 / 结构大纲 / 读取缓存（压缩恢复基础设施）。
 pub mod artifact_store;
+pub mod atomic_file;
 pub mod changelog;
 pub mod child_process;
 pub mod clipboard;
 pub mod cloud_capabilities;
 pub mod config;
+pub mod content_retry;
 pub mod diagnostics;
 pub mod doctor;
 pub mod event_bus;

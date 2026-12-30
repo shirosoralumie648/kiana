@@ -53,7 +53,10 @@ class Repo(unittest.TestCase):
             {"name": "编译", "tier": "编译", "paths": ["*.rs"], "run": ["python3", "-c", "pass"]}]}))
         self.run_git("remote", "add", "origin", str(self.top / "remote"))
         self.assertEqual(self.tool("precheck.py", "--install-hooks").returncode, 0)
-        self.commit(GOOD + "分块：只有测试要用的脚本\n")
+        self.run_git("add", "-A")
+        self.run_git("commit", "--no-verify", "-q", "-m", GOOD + "分块：只有测试要用的脚本\n")
+        first = self.run_git("rev-parse", "HEAD").stdout.strip()
+        self.run_git("commit", "--amend", "-q", "-m", GOOD + f"分块：只有测试要用的脚本\n审过：{first}\n")
 
     def write(self, name, text):
         (self.root / name).write_text(text, encoding="utf-8")
@@ -205,6 +208,26 @@ class Hooks(Repo):
         item = {"name": "x", "tier": "快", "paths": ["*"], "run": ["no-such-tool-here"]}
         self.assertEqual(precheck.run_one(item, ["a"], ROOT)["status"], precheck.SKIPPED)
 
+    def test_a_large_change_needs_a_reviewed_commit_number(self):
+        self.write("big.txt", "".join(f"line {n}\n" for n in range(301)))
+        message = GOOD + "分块：只有测试要用的脚本\n"
+        stopped = self.commit(message, ok=False)
+        self.assertIn("审过", stopped.stderr)
+        self.run_git("add", "-A")
+        self.run_git("commit", "--no-verify", "-q", "-m", message)
+        first = self.run_git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.run_git("commit", "--amend", "-q", "-m", message + f"审过：{first}\n").returncode, 0)
+        self.write("big.txt", "".join(f"line {n}\n" for n in range(302)))
+        self.run_git("add", "-A")
+        stale = self.run_git("commit", "-m", message + f"审过：{first}\n", ok=False)
+        self.assertIn("对不上", stale.stderr)
+
+    def test_a_sensitive_path_needs_a_reviewed_commit_number(self):
+        (self.root / "crates/kiana-sandbox/src").mkdir(parents=True)
+        self.write("crates/kiana-sandbox/src/lib.rs", "pub fn x() {}\n")
+        stopped = self.commit(GOOD, ok=False)
+        self.assertIn("审过", stopped.stderr)
+
 
 class CommitRecord(unittest.TestCase):
     def check(self, message, **more):
@@ -224,6 +247,23 @@ class CommitRecord(unittest.TestCase):
         self.assertIn("分块", self.check(GOOD, lines=1001))
         self.assertIn("本机用户名路径", self.check(GOOD + "日志在 /home/" + "alice/kiana/log\n"))
         self.assertIn("密钥", self.check(GOOD + "sk-" + "a" * 24))
+
+    def test_untried_also_refuses_unfinished_words(self):
+        self.assertIn("应该没问题", self.check("加开关\n\n跑过：x，通过\n没试：应该没问题\n"))
+        self.assertIn("还在跑", self.check("加开关\n\n跑过：x，通过\n没试：还在跑\n"))
+        self.assertEqual(self.check("加开关\n\n跑过：x，通过\n没试：macOS\n"), "")
+
+    def test_a_large_or_sensitive_change_needs_a_review(self):
+        self.assertEqual(self.check(GOOD, lines=300), "")
+        self.assertIn("审过", self.check(GOOD, lines=301))
+        for path in ("crates/kiana-sandbox/src/lib.rs", "protocol/x.json", "crates/kiana-ai/src/models/cost.rs"):
+            self.assertIn("审过", self.check(GOOD, files=[path]), path)
+        self.assertEqual(self.check(GOOD, files=["crates/kiana-core/src/lib.rs"]), "")
+        self.assertEqual(self.check(GOOD + "审过：abc1234\n", lines=301, reviewed=True), "")
+        self.assertIn("对不上", self.check(GOOD + "审过：abc1234\n", lines=301, reviewed=False))
+
+    def test_generated_lines_do_not_count(self):
+        self.assertEqual(commit_record.added("5\t0\tsrc/a.py\n400\t0\tschemas/x.json\n400\t0\ta.snap\n"), 5)
 
     def test_weaker_checks_need_reason_consent_and_end_date(self):
         patch = "+++ b/crates/x/tests/a.rs\n+    #[ignore]\n+++ b/.github/workflows/a.yml\n+  continue-on-error: true\n"
@@ -245,6 +285,8 @@ class Gate(unittest.TestCase):
 
     def api(self, path, method="GET", data=None, raw=False):
         self.calls.append((method, path, data))
+        if "gate-check.yml/runs?" in path and path.endswith("per_page=1"):
+            return {"workflow_runs": [dict(id=self.latest, head_sha="c" * 40)]}
         if "/runs?" in path:
             return {"workflow_runs": next((runs for name, runs in self.others.items() if name in path),
                                           self.runs if "gate-check" in path else self.RUNS[2:])}
@@ -252,15 +294,22 @@ class Gate(unittest.TestCase):
             return NEXTEST
         if "/jobs" in path:
             return {"jobs": [dict(id=9, name=self.job, conclusion=self.result, steps=[dict(name="Tests", conclusion=self.result)])]}
+        if path == "labels/gate-red":
+            return {"name": "gate-red"}
         if path.startswith("issues?"):
-            return self.issues
+            if self.issues is None:
+                return None
+            offset = 100 * (int(path.split("&page=")[-1]) - 1) if "&page=" in path else 0
+            return self.issues[offset:offset + 100]
         if method == "POST" and path == "issues":
-            self.issues = [dict(number=7, body=data["body"])]
+            self.issues.insert(0, dict(number=7, body=data["body"], user={"login": "github-actions[bot]"}))
             return self.issues[0]
         if method == "PATCH":
-            self.issues[0].update(data)
+            target = next(i for i in self.issues if path == f"issues/{i['number']}")
+            target.update(data)
             if data.get("state") == "closed":
-                self.issues = []
+                self.issues.remove(target)
+            return target
         return {}
 
     def setUp(self):
@@ -297,6 +346,43 @@ class Gate(unittest.TestCase):
         with mock.patch.object(gate_status, "api", lambda *a, **k: None):
             self.assertEqual(gate_status.read("dev")["state"], "未知")
 
+    def test_claim_only_posts_to_unique_issue_for_current_red_run(self):
+        state = {"state": "红", "sha": "c" * 40, "since": "c" * 40, "streak": 1, "url": "https://example.invalid/run"}
+        matching = dict(
+            number=7, user={"login": "github-actions[bot]"},
+            body=gate_status.issue_body("dev", state, [dict(job="verify", steps=["Tests"], tests=["test_example"])], 1),
+        )
+
+        def claim(found_state, issues):
+            self.calls.clear()
+            self.issues = issues
+
+            def api(path, method="GET", data=None, raw=False):
+                result = self.api(path, method, data, raw)
+                return {"id": 10} if method == "POST" and path.endswith("/comments") else result
+
+            with mock.patch.object(gate_status, "read", return_value=found_state), \
+                    mock.patch.object(gate_status, "api", side_effect=api), \
+                    mock.patch("sys.argv", ["gate_status.py", "--claim", "tester"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                result = gate_status.main()
+            return result, [call for call in self.calls if call[0] == "POST"]
+
+        result, posts = claim(state, [matching])
+        self.assertEqual(result, 0)
+        self.assertEqual(posts, [("POST", "issues/7/comments", {"body": "接手：tester"})])
+        for found_state, issues, expected in (
+            ({"state": "绿", "sha": "c" * 40}, [matching], 0),
+            ({"state": "未知", "sha": "c" * 40}, [matching], 0),
+            (state, [dict(matching, number=8, body=matching["body"].replace("dev", "next"))], 2),
+            (state, [dict(matching, number=9, body=matching["body"].replace("c" * 8, "b" * 8))], 2),
+            (state, [matching, dict(matching, number=8)], 2),
+            (state, None, 2),
+        ):
+            result, posts = claim(found_state, issues)
+            self.assertFalse(posts)
+            self.assertEqual(result, expected)
+
     def test_red_cloud_counts_even_when_the_main_gate_is_green(self):
         self.runs, self.others, self.job = self.RUNS[2:], {"cloud.yml": self.RUNS}, "account-mesh"
         self.assertIn("account-mesh", self.push("再加一个功能"))
@@ -326,8 +412,99 @@ class Gate(unittest.TestCase):
         self.assertEqual(gate_status.read("dev")["state"], "未知")
 
     def report(self, number, **results):
+        self.latest = max(number, getattr(self, "latest", 0))
+        for name in gate_status.OTHERS:
+            self.others.setdefault(name, [dict(self.RUNS[2], head_sha="c" * 40)])
         with mock.patch.dict(os.environ, GITHUB_REF_NAME="dev", GITHUB_REPOSITORY="o/r"):
-            gate_status.report(number, number, "e" * 40, {k: {"result": v} for k, v in results.items()})
+            gate_status.report(number, number, "c" * 40, {k: {"result": v} for k, v in results.items()})
+
+    def test_reports_and_repairs_only_use_the_branch_bots_issue_across_pages(self):
+        self.issues = [dict(number=i, body="ordinary unrelated_test") for i in range(1, 7)]
+        self.report(9, verify="failure")
+        self.assertEqual(len(self.issues), 7)
+        record = self.issues.pop(0)
+        self.issues.extend([dict(record, number=8, pull_request={}),
+                            dict(record, number=9, body=record["body"].replace("dev", "next")),
+                            dict(record, number=10, user={"login": "someone"})])
+        self.issues.extend(dict(number=i, body=None) for i in range(11, 103))
+        self.issues.append(record)
+        state = gate_status.read("dev")
+        self.assertEqual(gate_status.claim_issue("dev", state), (record, None))
+        self.assertIn("先修好", self.push("修复\n\nFixes-red: unrelated_test"))
+        self.calls.clear()
+        self.report(10, verify="failure")
+        self.assertEqual([(m, p) for m, p, _ in self.calls if m != "GET"], [("PATCH", "issues/7")])
+
+        def incomplete(path, *args, **kwargs):
+            return None if "&page=2" in path else self.api(path, *args, **kwargs)
+
+        self.calls.clear()
+        with mock.patch.object(gate_status, "api", incomplete):
+            self.assertIsNone(gate_status.claim_issue("dev", state)[0])
+            self.report(11, verify="failure")
+        self.assertFalse([c for c in self.calls if c[0] != "GET"])
+
+    def test_older_report_must_recheck_after_reading_logs(self):
+        self.report(8, verify="failure")
+        old = self.issues[0]
+        for changed in ("run", "number", "marker"):
+            self.latest = 9
+            self.issues = [old.copy()]
+            self.calls.clear()
+
+            def newer(*args):
+                if changed == "run":
+                    self.latest = 10
+                elif changed == "number":
+                    self.issues[0]["number"] = 8
+                else:
+                    self.issues[0]["body"] = old["body"].replace("run=8", "run=10")
+                return None
+
+            with mock.patch.object(gate_status, "failed_jobs", newer):
+                self.report(9, verify="failure")
+            self.assertFalse([c for c in self.calls if c[0] != "GET"], changed)
+
+    def test_unconfirmed_update_or_closure_is_not_reported_as_done(self):
+        self.report(9, verify="failure")
+
+        def missing(path, method="GET", *args, **kwargs):
+            return None if method == "PATCH" else self.api(path, method, *args, **kwargs)
+
+        for result in ("failure", "success"):
+            self.calls.clear()
+            with mock.patch.object(gate_status, "api", missing), contextlib.redirect_stdout(io.StringIO()) as output:
+                self.report(10, verify=result)
+            self.assertIn("未确认", output.getvalue())
+            self.assertFalse([c for c in self.calls if c[0] == "POST"])
+
+    def test_report_waits_for_both_workflows_on_the_same_commit(self):
+        self.report(10, verify="failure")
+        green = dict(self.RUNS[2], head_sha="c" * 40)
+        for name in gate_status.OTHERS:
+            for runs in ([], self.RUNS[2:], [dict(green, status="queued", conclusion=None), green],
+                         [dict(green, conclusion="cancelled"), green]):
+                self.others = {name: runs}
+                self.calls.clear()
+                self.report(11, verify="success")
+                self.assertTrue(self.issues, (name, runs))
+                self.assertFalse([c for c in self.calls if c[0] != "GET"])
+        self.others = {}
+        self.report(12, verify="success")
+        self.assertEqual(self.issues, [])
+        self.report(10, verify="failure")
+        self.assertEqual(self.issues, [])
+
+    def test_report_ignores_unrelated_label_and_ambiguous_lookup(self):
+        self.report(10, verify="failure")
+        record = self.issues[0]
+        for issues in ([dict(number=1, body="ordinary issue")], [dict(record, user={"login": "someone"})],
+                       [dict(record, body=record["body"].replace("dev", "next"))], [record, dict(record, number=8)],
+                       None):
+            self.issues = issues
+            self.calls.clear()
+            self.report(11, verify="success")
+            self.assertFalse([c for c in self.calls if c[0] != "GET"], issues)
 
     def test_one_issue_per_red_streak_and_closed_when_green(self):
         for number in range(10, 15):

@@ -4,7 +4,8 @@ use super::device::Table;
 use super::filter::{self, Prefs};
 pub(super) use super::items::clean_items;
 use super::items::{
-    clear_resolved, item, prune_deferred, reopen, safe_token, store_resolved, waiting_items,
+    clear_resolved, find_approval, item, key, prune_deferred, reopen, safe_token, store_resolved,
+    waiting_approval, waiting_items,
 };
 use super::*;
 use kiana_pm_core::{Desk, State};
@@ -14,14 +15,8 @@ struct Signal {
     kind: &'static str,
     ticket_id: String,
     request_id: Option<String>,
+    instance_id: Option<String>,
     project: Option<String>,
-}
-
-fn has_approval(ticket: &kiana_pm_core::Ticket, request_id: &str) -> bool {
-    ticket
-        .approvals
-        .iter()
-        .any(|card| card.request_id == request_id)
 }
 
 fn signals(before: &Desk, after: &Desk) -> Vec<Signal> {
@@ -29,7 +24,11 @@ fn signals(before: &Desk, after: &Desk) -> Vec<Signal> {
     for task in &after.tickets {
         let old = before.ticket(&task.task_id);
         for card in &task.approvals {
-            if old.is_none_or(|ticket| !has_approval(ticket, &card.request_id)) {
+            if waiting_approval(task, card)
+                && old.is_none_or(|ticket| {
+                    find_approval(ticket, &card.request_id, card.instance_id.as_deref()).is_none()
+                })
+            {
                 let project = task
                     .project
                     .clone()
@@ -38,6 +37,7 @@ fn signals(before: &Desk, after: &Desk) -> Vec<Signal> {
                     kind: "approval",
                     ticket_id: task.task_id.clone(),
                     request_id: Some(card.request_id.clone()),
+                    instance_id: card.instance_id.clone(),
                     project,
                 });
             }
@@ -46,16 +46,18 @@ fn signals(before: &Desk, after: &Desk) -> Vec<Signal> {
             continue;
         }
         match task.state {
-            State::Accepted => found.push(Signal {
+            State::Accepted | State::AcceptedManual => found.push(Signal {
                 kind: "accepted",
                 ticket_id: task.task_id.clone(),
                 request_id: None,
+                instance_id: None,
                 project: task.project.clone(),
             }),
             State::NeedsReview | State::Failed => found.push(Signal {
                 kind: "review",
                 ticket_id: task.task_id.clone(),
                 request_id: None,
+                instance_id: None,
                 project: task.project.clone(),
             }),
             _ => {}
@@ -71,6 +73,7 @@ fn resolved_patch(before: &Desk, after: &Desk, prefs: &Prefs) -> Map<String, Val
             kind,
             ticket_id: String::new(),
             request_id: None,
+            instance_id: None,
             project: project.map(str::to_string),
         };
         allowed(&signal, prefs)
@@ -79,23 +82,29 @@ fn resolved_patch(before: &Desk, after: &Desk, prefs: &Prefs) -> Map<String, Val
         let now = after.ticket(&ticket.task_id);
         let project = ticket.project.as_deref();
         for card in &ticket.approvals {
-            if now.is_none_or(|current| !has_approval(current, &card.request_id))
+            let project = project.or((!card.project.is_empty()).then_some(card.project.as_str()));
+            if waiting_approval(ticket, card)
+                && now.is_none_or(|current| {
+                    find_approval(current, &card.request_id, card.instance_id.as_deref()).is_none()
+                })
                 && keep("approval", project)
-                && let Some(value) = item("approval", &ticket.task_id, Some(&card.request_id))
+                && let Some(value) = item(
+                    "approval",
+                    &ticket.task_id,
+                    Some(&card.request_id),
+                    card.instance_id.as_deref(),
+                )
             {
-                patch.insert(
-                    format!("approval:{}:{}", ticket.task_id, card.request_id),
-                    value,
-                );
+                patch.insert(key(&value), value);
             }
         }
         if matches!(ticket.state, State::NeedsReview | State::Failed)
             && keep("review", project)
             && now
                 .is_none_or(|current| !matches!(current.state, State::NeedsReview | State::Failed))
-            && let Some(value) = item("review", &ticket.task_id, None)
+            && let Some(value) = item("review", &ticket.task_id, None, None)
         {
-            patch.insert(format!("review:{}", ticket.task_id), value);
+            patch.insert(key(&value), value);
         }
     }
     patch
@@ -129,7 +138,7 @@ fn hint(before: &Desk, after: &Desk) -> Option<String> {
                 .is_none_or(|past| past.state != ticket.state || past.approvals != ticket.approvals)
                 && (matches!(
                     ticket.state,
-                    State::Accepted | State::NeedsReview | State::Failed
+                    State::Accepted | State::AcceptedManual | State::NeedsReview | State::Failed
                 ) || !ticket.approvals.is_empty())
         })
         .map(|ticket| ticket.task_id.clone())
@@ -152,7 +161,7 @@ async fn defer_urgent(
     let at = now();
     let fresh = kiana_json::stringify_native(&json!({"urgent": event, "items": items}));
     let items = kiana_json::stringify_native(items);
-    let waiting = waiting_items();
+    let waiting = waiting_items("?15");
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
             "UPDATE {} SET
@@ -168,7 +177,7 @@ async fn defer_urgent(
                 AND json_extract(deferred,'$.urgent')='approval') THEN 'approval' ELSE ? END,
             urgent=CASE WHEN ?='approval' OR (deferred_until IS NOT NULL AND deferred_until>?
                 AND json_extract(deferred,'$.urgent')='approval') THEN 'approval' ELSE ? END,
-            urgent_until=0,items={waiting},revision=?,delivered_count=0
+            urgent_until=0,{waiting},revision=?,delivered_count=0
             WHERE desk=? AND expires_at>? AND revision<?",
             table.name()
         );
@@ -213,12 +222,13 @@ async fn immediate_urgent(
     let at = now();
     let items = kiana_json::stringify_native(items);
     let mut targets = Vec::new();
-    let waiting = waiting_items();
+    let waiting = waiting_items("?6");
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
             "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?,delivered_count=0,
-            items={waiting},ticket_hint=?
-            WHERE desk=? AND expires_at>? AND revision<?
+            inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN (inflight_id IS NULL AND inflight_ready=0) OR inflight_retry=1 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL OR inflight_retry=1 THEN 1 ELSE inflight_ready END,
+            {waiting},ticket_hint=?
+            WHERE desk=? AND expires_at>? AND revision<? AND pause_until<=?
             RETURNING endpoint,session_digest,{} AS trusted",
             table.name(),
             table.trusted()
@@ -231,11 +241,13 @@ async fn immediate_urgent(
                 event.into(),
                 ms(at + 120_000),
                 ms(after.revision),
+                ms(at + 30_000),
                 items.as_str().into(),
                 js_hint(ticket_hint),
                 desk.into(),
                 ms(at),
                 ms(after.revision),
+                ms(at),
             ],
         )?
         .all()
@@ -257,12 +269,13 @@ async fn immediate_accepted(
     let at = now();
     let items = kiana_json::stringify_native(items);
     let mut targets = Vec::new();
-    let waiting = waiting_items();
+    let waiting = waiting_items("?4");
     for table in [Table::Legacy, Table::Device] {
         let sql = format!(
             "UPDATE {} SET event='accepted',revision=?,delivered_count=?,
-            items={waiting},ticket_hint=?
-            WHERE desk=? AND expires_at>? AND revision<? AND combine=0 AND hold_until<=?
+            inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN (inflight_id IS NULL AND inflight_ready=0) OR inflight_retry=1 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL OR inflight_retry=1 THEN 1 ELSE inflight_ready END,
+            {waiting},ticket_hint=?
+            WHERE desk=? AND expires_at>? AND revision<? AND combine=0 AND hold_until<=? AND pause_until<=?
             RETURNING endpoint,session_digest,{} AS trusted",
             table.name(),
             table.trusted()
@@ -273,11 +286,13 @@ async fn immediate_accepted(
             &[
                 ms(after.revision),
                 ms(count),
+                ms(at + 30_000),
                 items.as_str().into(),
                 js_hint(ticket_hint),
                 desk.into(),
                 ms(at),
                 ms(after.revision),
+                ms(at),
                 ms(at),
             ],
         )?
@@ -318,6 +333,7 @@ async fn finish(
     if let Some(event) = urgent {
         let targets =
             immediate_urgent(&db, &desk, after, event, &urgent_json, hint.as_deref()).await?;
+        digest::arm(state, &db, &desk).await?;
         super::deliver::deliver(state, env, db, keys, targets);
         return Ok(());
     }
@@ -331,6 +347,7 @@ async fn finish(
             hint.as_deref(),
         )
         .await?;
+        digest::arm(state, &db, &desk).await?;
         super::deliver::deliver(state, env, db, keys, targets);
     }
     Ok(())
@@ -354,7 +371,14 @@ pub(in crate::service) async fn notify(
     let urgent_items: Vec<Value> = filtered
         .iter()
         .filter(|signal| matches!(signal.kind, "approval" | "review"))
-        .filter_map(|signal| item(signal.kind, &signal.ticket_id, signal.request_id.as_deref()))
+        .filter_map(|signal| {
+            item(
+                signal.kind,
+                &signal.ticket_id,
+                signal.request_id.as_deref(),
+                signal.instance_id.as_deref(),
+            )
+        })
         .collect();
     let urgent = if filtered.iter().any(|signal| signal.kind == "approval") {
         Some("approval")
@@ -374,9 +398,13 @@ pub(in crate::service) async fn notify(
     let accepted_items: Vec<Value> = filtered
         .iter()
         .filter(|signal| signal.kind == "accepted")
-        .filter_map(|signal| item("accepted", &signal.ticket_id, None))
+        .filter_map(|signal| item("accepted", &signal.ticket_id, None, None))
         .collect();
-    let waiting = |desk: &Desk| desk.tickets.iter().any(|t| !t.approvals.is_empty());
+    let waiting = |desk: &Desk| {
+        desk.tickets
+            .iter()
+            .any(|t| t.approvals.iter().any(|card| waiting_approval(t, card)))
+    };
     let reviewing = |desk: &Desk| {
         desk.tickets
             .iter()
@@ -394,8 +422,7 @@ pub(in crate::service) async fn notify(
         store_resolved(&db, &desk, at, &patch).await?;
         prune_deferred(&db, &desk, at, &patch).await?;
     }
-    // Only a review can come back under the same key; approvals have new ids.
-    if filtered.iter().any(|signal| signal.kind == "review") {
+    if !urgent_items.is_empty() {
         reopen(&db, &desk, &urgent_items).await?;
     }
     if resolved {
@@ -408,7 +435,7 @@ pub(in crate::service) async fn notify(
             db: &db,
             desk: &desk,
             after,
-            ids: &Value::Object(accepted),
+            ids: &Value::Object(accepted.clone()),
             has_urgent: urgent.is_some(),
             hold: quiet.unwrap_or(0),
         })
@@ -417,6 +444,52 @@ pub(in crate::service) async fn notify(
         if urgent.is_none() {
             result?;
         }
+    }
+    // Keep paused deliveries separate from the desk quiet-hours and Later queues.
+    // This allows an early resume without changing either original deadline.
+    let pause_urgent =
+        urgent.is_some_and(|event| quiet.is_none() || (event == "approval" && prefs.urgent_exempt));
+    let paused_items = if pause_urgent {
+        kiana_json::stringify_native(&Value::Array(urgent_items.clone()))
+    } else {
+        "[]".to_string()
+    };
+    let paused_pending = if quiet.is_none() {
+        kiana_json::stringify_native(&Value::Object(accepted.clone()))
+    } else {
+        "{}".to_string()
+    };
+    if pause_urgent || (count != 0 && quiet.is_none()) {
+        let waiting = super::items::bounded_items(
+            "paused_items",
+            "paused_overflow",
+            "paused_overflow",
+            "SELECT value,0 AS age,-CAST(key AS INTEGER) AS position FROM json_each(?1)
+             UNION ALL SELECT value,1,CAST(key AS INTEGER) FROM json_each(paused_items)",
+        );
+        for table in [Table::Legacy, Table::Device] {
+            let sql = format!(
+                "UPDATE {} SET {waiting},
+                paused_pending=CASE WHEN combine=0 AND hold_until<=? THEN (SELECT json_group_object(key,value) FROM (SELECT key,value FROM json_each(json_patch(paused_pending,?)) ORDER BY key LIMIT 20)) ELSE paused_pending END
+                WHERE desk=? AND expires_at>? AND pause_until>? AND revision<?",
+                table.name()
+            );
+            run(
+                &db,
+                &sql,
+                &[
+                    paused_items.as_str().into(),
+                    ms(at),
+                    paused_pending.as_str().into(),
+                    desk.as_str().into(),
+                    ms(at),
+                    ms(at),
+                    ms(after.revision),
+                ],
+            )
+            .await?;
+        }
+        digest::arm(state, &db, &desk).await?;
     }
     let hint = hint(before, after);
     if let Some(event) = urgent {

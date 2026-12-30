@@ -250,7 +250,7 @@ fn system_config_dir() -> PathBuf {
         if let Some(program_data) = std::env::var_os("ProgramData") {
             return PathBuf::from(program_data).join("kiana");
         }
-        return PathBuf::from(r"C:\ProgramData\kiana");
+        PathBuf::from(r"C:\ProgramData\kiana")
     }
     #[cfg(not(windows))]
     {
@@ -832,7 +832,9 @@ fn set_field_severity(
     diagnostic.severity = match diagnostic.code {
         PLANNING_INVALID_VALUE | APPLY_PATCH_FREEFORM_UNSUPPORTED => Severity::Warning,
         _ if diagnostic.key_path == "fallbackModels"
-            || diagnostic.key_path.starts_with("fallbackModels.") =>
+            || diagnostic.key_path.starts_with("fallbackModels.")
+            || diagnostic.key_path == "fallbackDisabled"
+            || diagnostic.key_path.starts_with("fallbackDisabled.") =>
         {
             Severity::Warning
         }
@@ -2105,7 +2107,9 @@ fn record_tree_origins(
                 );
             }
             // An explicit empty fallback list clears inherited candidates.
-            Value::Array(items) if items.is_empty() && path == "fallbackModels" => {
+            Value::Array(items)
+                if items.is_empty() && (path == "fallbackModels" || path == "fallbackDisabled") =>
+            {
                 origins.insert(path, source);
             }
             Value::Array(items) => {

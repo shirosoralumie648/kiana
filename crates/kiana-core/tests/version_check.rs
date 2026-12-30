@@ -5,11 +5,10 @@
 //! `KIANA_OFFLINE` / `KIANA_SKIP_VERSION_CHECK` 与 URL 覆盖都是进程级全局状态，
 //! 本文件所有测试共用一把锁串行执行。
 
-use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use kiana_core::changelog::{
     LatestKianaRelease, VersionCheckOptions, check_for_new_kiana_version, compare_package_versions,
@@ -21,11 +20,11 @@ use kiana_core::management_http::{FetchError, FetchErrorCause};
 use kiana_core::updates::{
     VersionCheckPolicy, VersionCheckSkipReason, check_version, should_skip_version_check,
 };
+use kiana_test_support::env::EnvGuard;
+use kiana_test_support::temp::TempProject;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // `KIANA_OFFLINE`/`KIANA_SKIP_VERSION_CHECK` 之外也清掉代理变量：共享 client 首次构造时读环境，
 // 本地 wiremock 请求不应经过宿主代理。
@@ -43,44 +42,19 @@ const ENV_KEYS: [&str; 11] = [
     "no_proxy",
 ];
 
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// 清掉环境变量，并把 `KIANA_CODING_AGENT_DIR` 指到一个临时目录。
+struct TestEnv {
+    _guard: EnvGuard,
+    agent_dir: TempProject,
 }
 
-struct EnvGuard {
-    saved: Vec<(&'static str, Option<OsString>)>,
-    agent_dir: tempfile::TempDir,
-}
-
-impl EnvGuard {
-    fn clear(keys: &[&'static str]) -> Self {
-        let saved = keys
-            .iter()
-            .map(|key| (*key, std::env::var_os(key)))
-            .collect::<Vec<_>>();
-        for key in keys {
-            // SAFETY: 本文件所有测试持有 `TEST_LOCK`。
-            unsafe { std::env::remove_var(key) };
-        }
-        let agent_dir = tempfile::tempdir().unwrap();
-        // SAFETY: callers hold TEST_LOCK throughout the lifetime of this guard.
-        unsafe { std::env::set_var("KIANA_CODING_AGENT_DIR", agent_dir.path()) };
-        Self { saved, agent_dir }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in &self.saved {
-            match value {
-                // SAFETY: 测试串行化。
-                Some(value) => unsafe { std::env::set_var(key, value) },
-                // SAFETY: 测试串行化。
-                None => unsafe { std::env::remove_var(key) },
-            }
-        }
+async fn clear_env() -> TestEnv {
+    let mut guard = EnvGuard::clear_async(&ENV_KEYS).await;
+    let agent_dir = TempProject::new();
+    guard.set_value("KIANA_CODING_AGENT_DIR", agent_dir.agent_dir());
+    TestEnv {
+        _guard: guard,
+        agent_dir,
     }
 }
 
@@ -272,10 +246,8 @@ fn matches_the_node_semver_golden_fixture() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // 全局 env/URL 覆盖必须串行；block_on 在测试线程上执行。
 async fn skips_when_no_version_endpoint_is_configured() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
 
     assert_eq!(
@@ -288,10 +260,8 @@ async fn skips_when_no_version_endpoint_is_configured() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // 全局 env/URL 覆盖必须串行；block_on 在测试线程上执行。
 async fn returns_only_newer_versions() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     let server = MockServer::start().await;
     mount_json(&server, json!({ "version": "1.2.3" })).await;
@@ -310,10 +280,8 @@ async fn returns_only_newer_versions() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn uses_the_version_check_api_with_a_kiana_user_agent() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     let server = MockServer::start().await;
     mount_json(&server, json!({ "version": "1.2.4" })).await;
@@ -350,10 +318,8 @@ async fn uses_the_version_check_api_with_a_kiana_user_agent() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn retries_a_transient_version_request_when_explicitly_requested() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     // TS：fetch 连续两次 reject（传输失败），第三次成功 → 共 3 次调用。
     let (url, connections) = spawn_flaky_http_server(2, r#"{"version":"1.2.4"}"#);
@@ -380,10 +346,8 @@ async fn retries_a_transient_version_request_when_explicitly_requested() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn keeps_automatic_version_checks_to_one_request() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     // TS：fetch 一直 reject；自动检查只调用一次并吞掉异常。
     let (url, connections) = spawn_flaky_http_server(usize::MAX, "");
@@ -461,10 +425,8 @@ fn formats_nested_network_error_details() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn returns_the_active_package_metadata_from_the_version_check_api() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     let server = MockServer::start().await;
     mount_json(
@@ -487,10 +449,8 @@ async fn returns_the_active_package_metadata_from_the_version_check_api() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn returns_trimmed_update_notes_from_the_version_check_api() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     let server = MockServer::start().await;
     mount_json(
@@ -513,10 +473,8 @@ async fn returns_trimmed_update_notes_from_the_version_check_api() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn skips_automatic_api_calls_when_version_checks_are_disabled() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     let server = MockServer::start().await;
     mount_json(&server, json!({ "version": "1.2.4" })).await;
@@ -529,10 +487,8 @@ async fn skips_automatic_api_calls_when_version_checks_are_disabled() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn allows_direct_api_calls_when_automatic_version_checks_are_disabled() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     let server = MockServer::start().await;
     mount_json(&server, json!({ "version": "1.2.4" })).await;
@@ -550,17 +506,15 @@ async fn allows_direct_api_calls_when_automatic_version_checks_are_disabled() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn kiana_offline_uses_the_shared_boolean_values() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     let server = MockServer::start().await;
     mount_json(&server, json!({ "version": "1.2.4" })).await;
     set_latest_version_url_for_tests(Some(endpoint(&server)));
 
     for value in ["1", " TrUe ", "YES", "on"] {
-        // SAFETY: The environment is serialized by TEST_LOCK.
+        // SAFETY: The environment is serialized by the kiana-test-support env guard.
         unsafe { std::env::set_var("KIANA_OFFLINE", value) };
         assert_eq!(
             get_latest_kiana_release("1.2.3", &VersionCheckOptions::default())
@@ -574,7 +528,7 @@ async fn kiana_offline_uses_the_shared_boolean_values() {
 
     let online_values = ["0", " FaLsE ", "NO", "off", ""];
     for value in online_values {
-        // SAFETY: The environment is serialized by TEST_LOCK.
+        // SAFETY: The environment is serialized by the kiana-test-support env guard.
         unsafe { std::env::set_var("KIANA_OFFLINE", value) };
         assert_eq!(
             get_latest_kiana_release("1.2.3", &VersionCheckOptions::default())
@@ -595,10 +549,8 @@ async fn kiana_offline_uses_the_shared_boolean_values() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn returns_none_for_non_ok_responses() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -617,10 +569,8 @@ async fn returns_none_for_non_ok_responses() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn ignores_payloads_without_a_non_empty_version_string() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
 
     for payload in [
@@ -645,10 +595,8 @@ async fn ignores_payloads_without_a_non_empty_version_string() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn propagates_v8_json_parse_errors() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
 
     // 非 JSON 文本：V8 的 `Unexpected token ... is not valid JSON` 文案（ARCHITECTURE §4.3）。
@@ -703,10 +651,8 @@ async fn propagates_v8_json_parse_errors() {
 /// `response.json()` 的 body 读取失败在 TS 里是 `TypeError("terminated", {cause})`，
 /// `formatVersionCheckError` 渲染为 `terminated (UND_ERR_RES_CONTENT_LENGTH_MISMATCH)`。
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn maps_truncated_response_bodies_to_undici_terminated() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     set_latest_version_url_for_tests(Some(spawn_truncated_body_server()));
 
@@ -723,10 +669,8 @@ async fn maps_truncated_response_bodies_to_undici_terminated() {
 /// `timeoutMs` 是覆盖 body 读取的总预算：响应头及时到达、body 挂起时必须报超时
 /// （TS 的 `AbortSignal.timeout` 与 `response.json()` 的 AbortError）。
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn times_out_stalled_body_reads() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     set_latest_version_url_for_tests(Some(spawn_stalled_body_server()));
 
@@ -755,10 +699,8 @@ async fn times_out_stalled_body_reads() {
 /// `formatVersionCheckError` 读取 `cause.code`：连接被拒 → `fetch failed (ECONNREFUSED)`，
 /// DNS 失败 → `fetch failed (ENOTFOUND)`（与 Node 26 / undici 8.10.2 实测一致）。
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn maps_transport_errnos_like_node() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
 
     // 取一个刚释放的回环端口（连接会被拒绝）。
@@ -789,10 +731,8 @@ async fn maps_transport_errnos_like_node() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn reports_a_null_response_with_the_expected_json_shape() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     let server = MockServer::start().await;
     mount_json(&server, json!(null)).await;
@@ -841,16 +781,14 @@ async fn offline_skips() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn reports_a_failed_connection_via_the_proxy() {
-    let _guard = lock();
-    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _env = clear_env().await;
     let _url = UrlGuard::none();
     let closed = TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = closed.local_addr().expect("address");
     drop(closed);
 
-    // SAFETY: The environment is serialized by TEST_LOCK.
+    // SAFETY: The environment is serialized by the kiana-test-support env guard.
     unsafe {
         std::env::set_var(
             "HTTP_PROXY",
@@ -863,7 +801,7 @@ async fn reports_a_failed_connection_via_the_proxy() {
     ));
 
     let result = get_latest_kiana_release("1.2.3", &VersionCheckOptions::default()).await;
-    // SAFETY: The environment is serialized by TEST_LOCK.
+    // SAFETY: The environment is serialized by the kiana-test-support env guard.
     unsafe { std::env::remove_var("HTTP_PROXY") };
     configure_http_dispatcher(DEFAULT_HTTP_IDLE_TIMEOUT_MS).expect("restore direct routing");
 
@@ -961,26 +899,22 @@ async fn skip_matrix_semantics() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn settings_disable_automatic_checks() {
-    let _guard = lock();
-    let env = EnvGuard::clear(&ENV_KEYS);
+    let env = clear_env().await;
     let _url = UrlGuard::none();
     std::fs::write(
-        env.agent_dir.path().join("settings.json"),
+        env.agent_dir.agent_dir().join("settings.json"),
         "{ // update policy\n \"updates\": { \"check\": false, },\n}",
     )
     .unwrap();
     set_latest_version_url_for_tests(Some("invalid URL".to_owned()));
     assert_eq!(check_for_new_kiana_version("1.2.3").await, None);
-    assert!(!env.agent_dir.path().join("version.lock").exists());
+    assert!(!env.agent_dir.agent_dir().join("version.lock").exists());
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn zero_does_not_skip() {
-    let _guard = lock();
-    let env = EnvGuard::clear(&ENV_KEYS);
+    let env = clear_env().await;
     let _url = UrlGuard::none();
     let policy = VersionCheckPolicy {
         api_base_url: Some("https://example.invalid"),
@@ -994,22 +928,22 @@ async fn zero_does_not_skip() {
         version: "1.2.4".to_owned(),
         ..LatestKianaRelease::default()
     };
-    check_version(env.agent_dir.path(), now_ms, &policy, || async {
+    check_version(env.agent_dir.agent_dir(), now_ms, &policy, || async {
         Ok(Some(release.clone()))
     })
     .await
     .unwrap();
     set_latest_version_url_for_tests(Some("invalid URL".to_owned()));
-    // SAFETY: the environment is serialized by TEST_LOCK.
+    // SAFETY: the environment is serialized by the kiana-test-support env guard.
     unsafe { std::env::set_var("KIANA_SKIP_VERSION_CHECK", "0") };
     assert_eq!(
         check_for_new_kiana_version("1.2.3").await,
         Some(release.clone())
     );
-    // SAFETY: the environment is serialized by TEST_LOCK.
+    // SAFETY: the environment is serialized by the kiana-test-support env guard.
     unsafe { std::env::set_var("KIANA_OFFLINE", "0") };
     assert_eq!(check_for_new_kiana_version("1.2.3").await, Some(release));
-    // SAFETY: the environment is serialized by TEST_LOCK.
+    // SAFETY: the environment is serialized by the kiana-test-support env guard.
     unsafe { std::env::set_var("KIANA_OFFLINE", "1") };
     assert_eq!(check_for_new_kiana_version("1.2.3").await, None);
 }

@@ -23,7 +23,7 @@ use kiana_session_core::work_protocol::errors::ErrorCode;
 
 use crate::lifecycle::{start_log, workspace_directory};
 use crate::logging::Diagnostics;
-use crate::{runtime, sys};
+use crate::{runtime, sys, xlsx_form_guard};
 
 pub(crate) fn migrate() -> io::Result<()> {
     kiana_server::protocol_migration::migrate_if_present(&kiana_core::config::get_agent_dir())
@@ -240,7 +240,15 @@ async fn create_session(
     diagnostics: &Arc<Diagnostics>,
 ) -> Result<CreateAgentSessionRuntimeResult, AgentSessionRuntimeError> {
     let started = Instant::now();
-    let services = runtime::create_services(cwd, agent_dir, no_extensions, diagnostics).await?;
+    let xlsx_guard = xlsx_form_guard::XlsxFormGuardState::new(cwd.clone());
+    let services = runtime::create_services(
+        cwd,
+        agent_dir,
+        no_extensions,
+        diagnostics,
+        Some(xlsx_guard.guard()),
+    )
+    .await?;
     runtime::refresh_catalog(&services, Arc::clone(diagnostics));
     let defaults = (!crate::http::state::is_ephemeral_active()).then(|| {
         kiana_session::continuity::ContinuityOptions::local_host(
@@ -269,6 +277,7 @@ async fn create_session(
     )
     .await
     .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
+    xlsx_guard.bind(&result.session);
     for diagnostic in &services.diagnostics {
         diagnostics.write(&diagnostic.message);
     }

@@ -91,21 +91,37 @@ impl ParseError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JsonDiagnosticKind {
+    /// 输入以 UTF-8 BOM 开头。配置入口会先剥掉 BOM，普通 JSON 入口则报这个错。
     LeadingBom,
+    /// 输入只有空白字符，没有任何 JSON 值。
     EmptyInput,
+    /// JSON 值还没结束输入就到了末尾。
     UnexpectedEnd,
+    /// 没有更具体分类时的兜底：输入不符合 JSON 语法。
     UnexpectedToken,
+    /// `}` 或 `]` 前面多了逗号，严格 JSON 不允许。
     TrailingComma,
+    /// 输入里出现 `//` 或 `/*` 注释，严格 JSON 不允许。
     CommentNotAllowed,
+    /// 字符串或属性名用了单引号，JSON 只接受双引号。
     SingleQuotedString,
+    /// 对象里该出现双引号属性名的位置出现了别的字符。
     ExpectedPropertyName,
+    /// 属性名后面少了冒号。
     MissingColon,
+    /// 一个值后面既没有逗号也没有闭合符。
     MissingCommaOrCloser,
+    /// 合法 JSON 值之后还有多余字符。
     TrailingCharacters,
+    /// 数字写法不合法，或超出有限浮点数范围。
     InvalidNumber,
+    /// 字符串里出现了非法的反斜杠转义。
     InvalidStringEscape,
+    /// 字符串里有未转义的控制字符，JSON 要求转义。
     UnescapedControlCharacter,
+    /// 字符串一直没等到闭合的双引号。
     UnterminatedString,
+    /// 数组或对象嵌套层数超过上限，避免递归解析爆栈。
     NestingLimit,
 }
 
@@ -200,6 +216,7 @@ impl JsonDiagnosticKind {
 /// 面向配置或 CLI 用户的解析诊断。`Display` 和 `Debug` 默认隐去原文。
 #[derive(Clone, PartialEq, Eq)]
 pub struct JsonDiagnostic {
+    /// 诊断分类，决定 `summary` 的固定文案和脱敏输出。
     pub kind: JsonDiagnosticKind,
     /// 从 1 开始的原文行号。
     pub line: usize,

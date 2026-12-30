@@ -18,6 +18,23 @@ fn inline_mode(runtime: &AgentSessionRuntime, parsed: &Args) -> bool {
         .is_some_and(|mode| mode == kiana_config::settings::TuiMode::Regular)
 }
 
+fn report_model_startup_status(runtime: &AgentSessionRuntime, output: &Output) {
+    let config_error = models_config_error_for_runtime(runtime.session().model_runtime());
+    if let Some(error) = &config_error {
+        output.write_line_stderr(error);
+    }
+    if kiana_session::readonly_commands::selected_model_id(&runtime.session()).is_none() {
+        if config_error.is_some() {
+            output.write_line_stderr(MODELS_CONFIG_UNAVAILABLE_HELP);
+        } else {
+            let hint = kiana_config::models::resolver::model_selection_hint(
+                &runtime.session().model_runtime().get_available_snapshot(),
+            );
+            output.write_line_stderr(hint.as_deref().unwrap_or(NO_MODELS_HELP));
+        }
+    }
+}
+
 pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i32> {
     let ModeDispatch {
         runtime,
@@ -25,7 +42,6 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
         mut parsed,
         agent_tab_extensions,
         startup_diagnostics,
-        model_fallback_message,
         initial,
         startup_benchmark,
         agent_dir,
@@ -36,14 +52,11 @@ pub(super) async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i3
         collect_startup_doctor_checks(agent_dir.clone(), session_cwd.clone());
     }
     report_diagnostics(&startup_diagnostics, &output);
-    if kiana_session::readonly_commands::selected_model_id(&runtime.session()).is_none() {
-        output.write_line_stderr(NO_MODELS_HELP);
-    } else if let Some(warning) = model_fallback_message {
-        output.write_line_stderr(&warning);
-    }
+    report_model_startup_status(&runtime, &output);
     stop_theme_watcher();
     output.flush().await;
     print_timings();
+    crate::terminal_ui::signals::install();
     let work = parsed.application == Some(crate::cli::args::Application::Work);
     let mut messages = initial.initial_message.into_iter().collect::<Vec<_>>();
     messages.extend(std::mem::take(&mut parsed.messages));

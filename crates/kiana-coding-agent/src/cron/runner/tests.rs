@@ -1,9 +1,11 @@
 use super::*;
-use crate::cron::ScheduleSpec;
 use crate::cron::security_fs::write_test_script;
-use crate::cron::store::{CronStore, ExecutionStatus, FileCronStore};
+use crate::cron::store::{
+    CronJobReason, CronJobStatus, CronStore, ExecutionOutcome, ExecutionStatus, FileCronStore,
+};
+use crate::cron::{DryRunSample, ScheduleSpec, ScriptDecision};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 #[derive(Default)]
 struct RecordingRunner {
@@ -19,12 +21,22 @@ impl CronTurnRunner for RecordingRunner {
 }
 
 fn test_script_sandbox(workdir: &Path) -> Result<SandboxManager, String> {
-    resolve_cron_script_sandbox(&restrict_sandbox_layers(ConfigLayers::new()), workdir)
+    let state = workdir.join("state");
+    #[cfg(unix)]
+    crate::cron::security_fs::ensure_private_directory(&state).expect("state dir");
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&state).expect("state dir");
+    resolve_cron_script_sandbox(
+        &restrict_sandbox_layers(ConfigLayers::new()),
+        workdir,
+        &state,
+    )
 }
 
-fn job_due_now(store: &FileCronStore, now: i64) -> CronJob {
+fn job_due_now(store: &FileCronStore, now: i64, timezone: &str) -> CronJob {
     let mut job = CronJob::new("daily", "review open PRs", ScheduleSpec::every("60s"));
     job.grace_minutes = 5;
+    job.timezone = timezone.to_string();
     job.skills = vec!["review".to_string()];
     job.model = Some("fake/model".to_string());
     job.context_from = vec!["session-1".to_string()];
@@ -33,6 +45,308 @@ fn job_due_now(store: &FileCronStore, now: i64) -> CronJob {
     job.next_run_at = Some(now);
     store.save_job(&job).expect("save job");
     job
+}
+
+#[tokio::test]
+async fn midnight_tick_passes_slot_and_start_to_real_dispatcher_and_skips_expired() {
+    const SLOT: i64 = 1_767_311_940; // 2026-01-01 23:59 UTC
+    const START: i64 = 1_767_312_060; // 2026-01-02 00:01 UTC
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(FileCronStore::new(temp.path()).unwrap());
+    for (id, prompt, grace) in [
+        ("planned", "按计划日汇总", 5),
+        ("current", "按执行时刻汇总", 5),
+        ("expired", "过期任务", 1),
+    ] {
+        let mut job = CronJob::new(id, prompt, ScheduleSpec::every("24h"));
+        job.grace_minutes = grace;
+        job.next_run_at = Some(SLOT);
+        job.timezone = "UTC".into();
+        job.workdir = Some(temp.path().to_string_lossy().into_owned());
+        store.save_job(&job).unwrap();
+    }
+    let runner = Arc::new(RecordingRunner::default());
+    let dispatcher =
+        SessionJobDispatcher::new(runner.clone(), None).with_turn_clock(Arc::new(|| START));
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        crate::cron::store::ProcessFingerprint::current(),
+        CronConfig::default(),
+        Arc::new(dispatcher),
+    )
+    .with_clock(|| START);
+    let report = scheduler.tick(START).await.unwrap();
+    assert_eq!(report.dispatched.len(), 2);
+    assert_eq!(report.missed, vec!["expired"]);
+    assert!(report.failed.is_empty());
+    let requests = runner.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (id, prompt) in [("planned", "按计划日汇总"), ("current", "按执行时刻汇总")] {
+        let request = requests
+            .iter()
+            .find(|request| request.job_id == id)
+            .unwrap();
+        assert!(request.prompt.starts_with(prompt));
+        assert_eq!(request.slot, SLOT);
+        assert!(
+            request
+                .prompt
+                .contains("scheduled_slot_epoch_seconds: 1767311940")
+        );
+        assert!(
+            request
+                .prompt
+                .contains("scheduled_slot_utc: 2026-01-01T23:59:00Z")
+        );
+        assert!(
+            request
+                .prompt
+                .contains("turn_started_at_epoch_seconds: 1767312060")
+        );
+        assert!(
+            request
+                .prompt
+                .contains("turn_started_at_utc: 2026-01-02T00:01:00Z")
+        );
+        assert!(request.prompt.contains("configured_job_timezone: UTC"));
+        assert!(
+            request
+                .prompt
+                .contains("original scheduled time is unknown")
+        );
+    }
+}
+
+#[derive(Debug)]
+struct ScriptReadSteps {
+    steps: std::collections::VecDeque<Result<Vec<u8>, std::io::ErrorKind>>,
+}
+
+impl ScriptReadSteps {
+    fn new(steps: impl IntoIterator<Item = Result<Vec<u8>, std::io::ErrorKind>>) -> Self {
+        Self {
+            steps: steps.into_iter().collect(),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for ScriptReadSteps {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        match self.steps.pop_front() {
+            Some(Ok(bytes)) => {
+                let take = bytes.len().min(buffer.remaining());
+                buffer.put_slice(&bytes[..take]);
+                if take < bytes.len() {
+                    self.steps.push_front(Ok(bytes[take..].to_vec()));
+                }
+                Poll::Ready(Ok(()))
+            }
+            Some(Err(kind)) => Poll::Ready(Err(std::io::Error::new(kind, "injected read error"))),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+fn read_steps(parts: &[&[u8]], error: Option<std::io::ErrorKind>) -> ScriptReadSteps {
+    ScriptReadSteps::new(
+        parts
+            .iter()
+            .map(|part| Ok(part.to_vec()))
+            .chain(error.map(Err)),
+    )
+}
+
+async fn injected_script_result(
+    stdout: ScriptReadSteps,
+    stderr: ScriptReadSteps,
+    max_bytes: usize,
+) -> Result<
+    (
+        Option<String>,
+        DispatchOutcome,
+        Option<std::io::Error>,
+        ScriptOutput,
+    ),
+    std::io::Error,
+> {
+    let mut stdout = Some(stdout);
+    let mut stderr = Some(stderr);
+    let (out, out_truncated, err, err_truncated, stderr_error) =
+        drain_script_streams(&mut stdout, &mut stderr, max_bytes).await?;
+    let output = ScriptOutput::from_streams(
+        true,
+        Some(0),
+        out,
+        out_truncated,
+        err,
+        err_truncated,
+        max_bytes,
+    );
+    let (input, outcome) = script_turn_input(Some(ScriptRun {
+        text: output.text.clone(),
+        protocol: output.protocol(),
+    }));
+    Ok((input, outcome, stderr_error, output))
+}
+
+#[tokio::test]
+async fn script_read_errors_never_turn_partial_stdout_into_protocol_or_prompt() {
+    let skip = br#"{"decision":"skip","finish":true}"#;
+    let (input, outcome, stderr_error, _) =
+        injected_script_result(read_steps(&[skip], None), read_steps(&[], None), 128)
+            .await
+            .unwrap();
+    assert!(input.is_none());
+    assert!(outcome.skipped && outcome.finish);
+    assert!(stderr_error.is_none());
+
+    for stdout in [
+        read_steps(&[skip], Some(std::io::ErrorKind::Other)),
+        read_steps(&[&skip[..skip.len() - 1]], Some(std::io::ErrorKind::Other)),
+        read_steps(&[], Some(std::io::ErrorKind::Other)),
+    ] {
+        assert!(
+            injected_script_result(stdout, read_steps(&[], None), 128)
+                .await
+                .is_err()
+        );
+    }
+
+    let (input, outcome, _, _) = injected_script_result(
+        read_steps(&[skip, b" more"], None),
+        read_steps(&[], None),
+        128,
+    )
+    .await
+    .unwrap();
+    assert!(!outcome.skipped && !outcome.finish);
+    assert_eq!(
+        input.as_deref(),
+        Some("{\"decision\":\"skip\",\"finish\":true} more")
+    );
+
+    let (input, outcome, stderr_error, _) = injected_script_result(
+        read_steps(&[skip], None),
+        read_steps(&[], Some(std::io::ErrorKind::Other)),
+        128,
+    )
+    .await
+    .unwrap();
+    assert!(input.is_none());
+    assert!(outcome.skipped && outcome.finish);
+    assert!(stderr_error.is_some());
+
+    let mut stdout = Some(read_steps(&[skip], None));
+    let mut stderr = Some(read_steps(
+        &[b"diagnostic prefix"],
+        Some(std::io::ErrorKind::Other),
+    ));
+    let (_, _, stderr_bytes, _, stderr_error) = drain_script_streams(&mut stdout, &mut stderr, 128)
+        .await
+        .unwrap();
+    assert_eq!(stderr_bytes, b"diagnostic prefix");
+    assert!(stderr_error.is_some());
+}
+
+#[tokio::test]
+async fn script_output_interrupted_reads_retry_and_real_overflow_disables_protocol() {
+    let mut stdout = Some(ScriptReadSteps::new([
+        Ok(b"legacy text".to_vec()),
+        Err(std::io::ErrorKind::Interrupted),
+        Ok(b" continued".to_vec()),
+    ]));
+    let mut stderr = Some(read_steps(&[], None));
+    let (bytes, truncated, _, _, stderr_error) =
+        drain_script_streams(&mut stdout, &mut stderr, 128)
+            .await
+            .unwrap();
+    assert!(!truncated && stderr_error.is_none());
+    assert_eq!(String::from_utf8(bytes).unwrap(), "legacy text continued");
+
+    let (input, outcome, _, _) = injected_script_result(
+        read_steps(&[b"{\"decision\":\"skip\",\"finish\":true}"], None),
+        read_steps(&[], None),
+        8,
+    )
+    .await
+    .unwrap();
+    assert!(!outcome.skipped && !outcome.finish);
+    assert!(
+        input.is_some(),
+        "truncated output stays ordinary script text"
+    );
+}
+
+#[tokio::test]
+async fn stderr_size_never_changes_protocol_or_wake_payload() {
+    let cap = DEFAULT_MAX_SCRIPT_OUTPUT_BYTES;
+    let skip = br#"{"decision":"skip","finish":true}"#;
+    assert_eq!(skip.len(), 33);
+
+    for stderr_len in [0, 65_502, 65_503, 65_536] {
+        let stderr = vec![b'x'; stderr_len];
+        let (input, outcome, error, output) =
+            injected_script_result(read_steps(&[skip], None), read_steps(&[&stderr], None), cap)
+                .await
+                .unwrap();
+        assert!(error.is_none());
+        assert!(!output.stdout_truncated);
+        assert!(!output.stderr_truncated);
+        assert_eq!(output.text_truncated, stderr_len >= 65_503);
+        assert!(input.is_none());
+        assert!(outcome.skipped && outcome.finish);
+    }
+
+    let wake = br#"{"decision":"wake","payload":"OK","finish":true}"#;
+    let stderr = vec![b'd'; cap];
+    let (input, outcome, _, output) =
+        injected_script_result(read_steps(&[wake], None), read_steps(&[&stderr], None), cap)
+            .await
+            .unwrap();
+    assert!(!output.stdout_truncated && !output.stderr_truncated && output.text_truncated);
+    assert_eq!(input.as_deref(), Some("OK"));
+    assert!(outcome.finish && !outcome.skipped);
+
+    let long_stdout = vec![b' '; cap + 1];
+    let (_, outcome, _, output) = injected_script_result(
+        read_steps(&[&long_stdout], None),
+        read_steps(&[b"stderr"], None),
+        cap,
+    )
+    .await
+    .unwrap();
+    assert!(output.stdout_truncated);
+    assert!(!outcome.skipped && !outcome.finish);
+
+    let large_stderr = vec![b'e'; cap];
+    let (input, _, _, output) = injected_script_result(
+        read_steps(&["普通输出🙂".as_bytes()], None),
+        read_steps(&[&large_stderr], None),
+        cap,
+    )
+    .await
+    .unwrap();
+    assert!(output.text_truncated);
+    assert!(output.text.contains("普通输出🙂"));
+    assert!(output.text.contains("[script output truncated]"));
+    assert!(input.is_some());
+
+    let output = ScriptOutput::from_streams(
+        true,
+        Some(0),
+        b"12345678901234".to_vec(),
+        false,
+        "汉字".as_bytes().to_vec(),
+        false,
+        17,
+    );
+    assert!(output.text_truncated);
+    assert_eq!(output.text, "12345678901234\n\n[script output truncated]");
 }
 
 #[tokio::test]
@@ -47,7 +361,7 @@ async fn dispatcher_executes_managed_script_and_forwards_turn_fields() {
     write_test_script(&script, "echo script-ok\n").expect("script");
     let store = FileCronStore::new(temp.path()).expect("store");
     let now = now_secs();
-    let mut job = job_due_now(&store, now);
+    let mut job = job_due_now(&store, now, "+08:00");
     job.script = Some("run.sh".to_string());
     job.schedule = ScheduleSpec::every("60s");
     store.save_job(&job).expect("save job");
@@ -64,7 +378,7 @@ async fn dispatcher_executes_managed_script_and_forwards_turn_fields() {
         Arc::new(dispatcher),
     );
     let report = scheduler.tick(now + 1).await.expect("tick");
-    if test_script_sandbox(&std::env::temp_dir()).is_err() {
+    if test_script_sandbox(temp.path()).is_err() {
         assert_eq!(report.failed, ["daily"]);
         assert!(runner.requests.lock().expect("requests").is_empty());
         return;
@@ -72,7 +386,28 @@ async fn dispatcher_executes_managed_script_and_forwards_turn_fields() {
     assert_eq!(report.dispatched, vec!["daily".to_string()]);
     let requests = runner.requests.lock().expect("requests").clone();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].prompt, "review open PRs");
+    assert!(
+        requests[0]
+            .prompt
+            .starts_with("review open PRs\n\n<cron-run-context>")
+    );
+    assert!(
+        requests[0]
+            .prompt
+            .contains(&format!("scheduled_slot_epoch_seconds: {now}")),
+        "{}",
+        requests[0].prompt
+    );
+    assert!(
+        requests[0]
+            .prompt
+            .contains("configured_job_timezone: +08:00")
+    );
+    assert!(
+        requests[0]
+            .prompt
+            .contains("turn_started_at_epoch_seconds: ")
+    );
     assert_eq!(requests[0].skills, vec!["review".to_string()]);
     assert_eq!(requests[0].model.as_deref(), Some("fake/model"));
     assert_eq!(requests[0].context_from, vec!["session-1".to_string()]);
@@ -101,7 +436,7 @@ async fn failed_script_marks_execution_failed_and_does_not_run_a_turn() {
     write_test_script(&scripts.join("bad.sh"), "echo boom >&2\nexit 7\n").expect("script");
     let store = FileCronStore::new(temp.path()).expect("store");
     let now = now_secs();
-    let mut job = job_due_now(&store, now);
+    let mut job = job_due_now(&store, now, "UTC");
     job.script = Some("bad.sh".to_string());
     store.save_job(&job).expect("save job");
 
@@ -161,7 +496,7 @@ async fn cron_tick_waits_for_contended_store_without_blocking_the_runtime() {
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(FileCronStore::new(temp.path()).unwrap());
     let now = now_secs();
-    job_due_now(&store, now);
+    job_due_now(&store, now, "UTC");
     let runner = Arc::new(RecordingRunner::default());
     let scheduler = CronScheduler::new(
         Arc::clone(&store),
@@ -382,6 +717,7 @@ fn cron_scheduler_secures_the_ledger_and_rejects_linked_directories() {
         root.join("jobs"),
         root.join("executions"),
         root.join("scripts"),
+        root.join("state"),
     ] {
         assert_eq!(
             std::fs::metadata(path).unwrap().permissions().mode() & 0o7777,
@@ -396,4 +732,399 @@ fn cron_scheduler_secures_the_ledger_and_rejects_linked_directories() {
     std::fs::create_dir(root.join("scripts")).unwrap();
     std::fs::set_permissions(root.join("scripts"), std::fs::Permissions::from_mode(0o777)).unwrap();
     assert!(build_cron_scheduler(&root, dispatcher).is_err());
+}
+
+/// 一个带受管脚本、可控时钟和真实沙箱的任务，供脚本协议与生命周期测试复用。
+struct ScriptHarness {
+    temp: tempfile::TempDir,
+    store: Arc<FileCronStore>,
+    job: CronJob,
+    runner: Arc<RecordingRunner>,
+    scheduler: CronScheduler<FileCronStore>,
+    clock: Arc<AtomicI64>,
+    now: i64,
+}
+
+impl ScriptHarness {
+    async fn tick_at(&self, time: i64) -> TickReport {
+        self.clock.store(time, Ordering::SeqCst);
+        self.scheduler.tick(time).await.expect("tick")
+    }
+}
+
+fn script_harness(content: &str, schedule: ScheduleSpec) -> Option<ScriptHarness> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let scripts = temp.path().join("scripts");
+    crate::cron::security_fs::ensure_private_directory(&scripts).expect("scripts dir");
+    write_test_script(&scripts.join("run.sh"), content).expect("script");
+    if test_script_sandbox(temp.path()).is_err() {
+        return None;
+    }
+    let store = Arc::new(FileCronStore::new(temp.path()).expect("store"));
+    let now = now_secs();
+    let mut job = CronJob::new("daily", "review open PRs", schedule);
+    job.grace_minutes = 0;
+    job.workdir = Some(temp.path().to_string_lossy().into_owned());
+    job.script = Some("run.sh".to_string());
+    job.next_run_at = Some(now);
+    store.save_job(&job).expect("save job");
+    let runner = Arc::new(RecordingRunner::default());
+    let dispatcher = SessionJobDispatcher::new(runner.clone(), Some(scripts.clone()));
+    let clock = Arc::new(AtomicI64::new(now));
+    let clock_handle = clock.clone();
+    let scheduler = CronScheduler::new(
+        store.clone(),
+        crate::cron::store::ProcessFingerprint::current(),
+        CronConfig {
+            managed_script_dir: Some(scripts),
+            ..Default::default()
+        },
+        Arc::new(dispatcher),
+    )
+    .with_clock(move || clock_handle.load(Ordering::SeqCst));
+    Some(ScriptHarness {
+        temp,
+        store,
+        job,
+        runner,
+        scheduler,
+        clock,
+        now,
+    })
+}
+
+#[tokio::test]
+async fn script_skip_json_skips_model_and_records_no_change() {
+    let Some(harness) = script_harness(
+        "printf '%s\\n' '{\"decision\":\"skip\",\"reason\":\"没有新提交\"}'\n",
+        ScheduleSpec::duration("10m"),
+    ) else {
+        return;
+    };
+    let report = harness.tick_at(harness.now).await;
+    assert_eq!(report.dispatched, vec!["daily"]);
+    assert!(report.failed.is_empty());
+    assert!(report.notices.is_empty());
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+    let executions = harness.store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].status, ExecutionStatus::Completed);
+    assert_eq!(
+        executions[0].outcome,
+        Some(ExecutionOutcome::SkippedNoChange)
+    );
+    assert_eq!(executions[0].reason.as_deref(), Some("没有新提交"));
+    let stored = harness.store.get_job("daily").expect("get").expect("some");
+    assert_eq!(stored.run_count, 1);
+    assert_eq!(stored.status, CronJobStatus::Active);
+    assert!(stored.enabled);
+}
+
+#[tokio::test]
+async fn script_wake_payload_is_only_model_input() {
+    let Some(harness) = script_harness(
+        r#"printf '%s\n' '{"decision":"wake","payload":{"count":2,"title":"新情况"},"reason":"changed"}'"#,
+        ScheduleSpec::duration("10m"),
+    ) else {
+        return;
+    };
+    let report = harness.tick_at(harness.now).await;
+    assert_eq!(report.dispatched, vec!["daily"]);
+    assert!(report.notices.is_empty());
+    let requests = harness.runner.requests.lock().expect("requests").clone();
+    assert_eq!(requests.len(), 1);
+    let output = requests[0].script_output.as_deref().expect("script output");
+    assert!(!output.contains("decision"), "{output}");
+    assert!(!output.contains("payload"), "{output}");
+    let payload = kiana_json::parse(output).expect("payload json");
+    assert_eq!(payload["count"].as_i64(), Some(2));
+    assert_eq!(payload["title"].as_str(), Some("新情况"));
+    let executions = harness.store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].outcome, Some(ExecutionOutcome::ModelTurn));
+    assert_eq!(executions[0].reason.as_deref(), Some("changed"));
+}
+
+#[tokio::test]
+async fn script_non_json_keeps_old_script_output_behavior() {
+    let Some(harness) = script_harness("echo plain-output\n", ScheduleSpec::duration("10m")) else {
+        return;
+    };
+    let report = harness.tick_at(harness.now).await;
+    assert_eq!(report.dispatched, vec!["daily"]);
+    let requests = harness.runner.requests.lock().expect("requests").clone();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .script_output
+            .as_deref()
+            .is_some_and(|output| output.contains("plain-output")),
+        "{:?}",
+        requests[0].script_output
+    );
+    let executions = harness.store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].outcome, Some(ExecutionOutcome::ModelTurn));
+    assert_eq!(executions[0].reason, None);
+}
+
+#[tokio::test]
+async fn script_finish_true_stops_job_and_notifies_once() {
+    let Some(harness) = script_harness(
+        "printf '%s\\n' '{\"decision\":\"skip\",\"finish\":true,\"reason\":\"没有更多了\"}'\n",
+        ScheduleSpec::duration("10m"),
+    ) else {
+        return;
+    };
+    let report = harness.tick_at(harness.now).await;
+    assert_eq!(report.dispatched, vec!["daily"]);
+    assert!(report.failed.is_empty());
+    assert_eq!(report.notices.len(), 1);
+    assert_eq!(report.notices[0].job_id, "daily");
+    assert_eq!(report.notices[0].reason, CronJobReason::ScriptFinished);
+    assert!(report.notices[0].message.contains("daily"));
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+    let stored = harness.store.get_job("daily").expect("get").expect("some");
+    assert!(!stored.enabled);
+    assert_eq!(stored.status, CronJobStatus::Finished);
+    assert_eq!(stored.status_reason, Some(CronJobReason::ScriptFinished));
+    assert_eq!(stored.next_run_at, None);
+    assert!(stored.stop_notified);
+
+    let report = harness.tick_at(harness.now + 60).await;
+    assert!(report.notices.is_empty());
+    assert!(report.dispatched.is_empty());
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+}
+
+#[tokio::test]
+async fn script_state_directory_is_writable_but_workdir_is_not() {
+    let content = r#"printf 'seen\n' > "$KIANA_CRON_STATE_DIR/seen" || exit 8
+if touch "$(pwd)/blocked" 2>/dev/null; then exit 9; fi
+printf '%s\n' '{"decision":"skip","reason":"没有新提交"}'"#;
+    let Some(harness) = script_harness(content, ScheduleSpec::duration("10m")) else {
+        return;
+    };
+    let report = harness.tick_at(harness.now).await;
+    assert_eq!(report.dispatched, vec!["daily"]);
+    assert!(report.failed.is_empty());
+    assert!(
+        harness
+            .temp
+            .path()
+            .join("state")
+            .join("daily")
+            .join("seen")
+            .is_file(),
+        "script must write into KIANA_CRON_STATE_DIR"
+    );
+    assert!(
+        !harness.temp.path().join("blocked").exists(),
+        "workdir must stay read-only"
+    );
+    let executions = harness.store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].status, ExecutionStatus::Completed);
+    assert_eq!(
+        executions[0].outcome,
+        Some(ExecutionOutcome::SkippedNoChange)
+    );
+}
+
+#[tokio::test]
+async fn ten_minute_job_skips_model_for_24_hours_without_changes() {
+    let content = r#"if [ -f "$KIANA_CRON_STATE_DIR/last" ]; then
+  printf '%s\n' '{"decision":"skip","reason":"没有变化"}'
+else
+  printf 'checked\n' > "$KIANA_CRON_STATE_DIR/last" || exit 8
+  printf '%s\n' '{"decision":"skip","reason":"首次检查"}'
+fi"#;
+    let Some(harness) = script_harness(content, ScheduleSpec::duration("10m")) else {
+        return;
+    };
+    for index in 0..144_i64 {
+        let time = harness.now + index * 600;
+        let report = harness.tick_at(time).await;
+        assert_eq!(report.dispatched, vec!["daily"], "tick {index}");
+        assert!(report.failed.is_empty(), "tick {index}");
+        assert!(report.notices.is_empty(), "tick {index}");
+    }
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+    let executions = harness.store.list_executions().expect("executions");
+    assert_eq!(executions.len(), 144);
+    assert!(executions.iter().all(|execution| {
+        execution.status == ExecutionStatus::Completed
+            && execution.outcome == Some(ExecutionOutcome::SkippedNoChange)
+    }));
+    let stored = harness.store.get_job("daily").expect("get").expect("some");
+    assert_eq!(stored.run_count, 144);
+    assert_eq!(stored.status, CronJobStatus::Active);
+    assert!(stored.enabled);
+    assert_eq!(stored.next_run_at, Some(harness.now + 144 * 600));
+    assert!(
+        harness
+            .temp
+            .path()
+            .join("state")
+            .join("daily")
+            .join("last")
+            .is_file()
+    );
+}
+
+#[tokio::test]
+async fn failed_script_three_times_pauses_job_and_notifies_once() {
+    let Some(harness) = script_harness("echo boom >&2\nexit 7\n", ScheduleSpec::duration("10m"))
+    else {
+        return;
+    };
+    for index in 0..2_i64 {
+        let time = harness.now + index * 600;
+        let report = harness.tick_at(time).await;
+        assert_eq!(report.failed, vec!["daily"]);
+        assert!(report.notices.is_empty());
+        let stored = harness.store.get_job("daily").expect("get").expect("some");
+        assert!(stored.enabled);
+        assert_eq!(stored.status, CronJobStatus::Failed);
+        assert_eq!(stored.consecutive_failures, index as u32 + 1);
+    }
+    let report = harness.tick_at(harness.now + 1_200).await;
+    assert_eq!(report.failed, vec!["daily"]);
+    assert_eq!(report.notices.len(), 1);
+    assert_eq!(report.notices[0].reason, CronJobReason::ConsecutiveFailures);
+    assert!(report.notices[0].message.contains("连续失败 3 次"));
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+    let stored = harness.store.get_job("daily").expect("get").expect("some");
+    assert!(!stored.enabled);
+    assert_eq!(stored.status, CronJobStatus::Paused);
+    assert_eq!(
+        stored.status_reason,
+        Some(CronJobReason::ConsecutiveFailures)
+    );
+    assert_eq!(stored.consecutive_failures, 3);
+    assert!(stored.last_error.is_some());
+    assert!(stored.stop_notified);
+
+    let report = harness.tick_at(harness.now + 1_800).await;
+    assert!(report.notices.is_empty());
+    assert!(report.failed.is_empty());
+}
+
+#[tokio::test]
+async fn dry_run_samples_reports_decisions_and_cleans_state() {
+    let content = r#"if [ "$KIANA_CRON_DRY_RUN_SAMPLE" = "wake" ]; then
+  printf '%s\n' '{"decision":"wake","payload":"有新评论"}'
+else
+  printf '%s\n' '{"decision":"skip","reason":"没有变化"}'
+fi"#;
+    let Some(harness) = script_harness(content, ScheduleSpec::duration("10m")) else {
+        return;
+    };
+    let dispatcher = SessionJobDispatcher::new(
+        harness.runner.clone(),
+        Some(harness.temp.path().join("scripts")),
+    );
+    let samples = [
+        DryRunSample::wake("wake", "有新评论"),
+        DryRunSample::skip("skip", "没有变化"),
+    ];
+    let report = dispatcher
+        .dry_run_samples(&harness.job, &samples)
+        .await
+        .expect("dry run");
+    assert!(report.all_correct);
+    assert_eq!(report.samples.len(), 2);
+    assert_eq!(report.samples[0].name, "wake");
+    assert_eq!(
+        report.samples[0].actual_decision,
+        Some(ScriptDecision::Wake)
+    );
+    assert_eq!(report.samples[0].payload.as_deref(), Some("有新评论"));
+    assert!(report.samples[0].correct);
+    assert_eq!(
+        report.samples[1].actual_decision,
+        Some(ScriptDecision::Skip)
+    );
+    assert!(report.samples[1].correct);
+    assert!(harness.runner.requests.lock().expect("requests").is_empty());
+    let state_root = harness.temp.path().join("state");
+    let leftovers: Vec<_> = std::fs::read_dir(&state_root)
+        .expect("state root")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("dry-run-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    let swapped = [
+        DryRunSample {
+            name: "wake".to_string(),
+            expected_decision: ScriptDecision::Skip,
+            context: String::new(),
+        },
+        DryRunSample {
+            name: "skip".to_string(),
+            expected_decision: ScriptDecision::Wake,
+            context: String::new(),
+        },
+    ];
+    let report = dispatcher
+        .dry_run_samples(&harness.job, &swapped)
+        .await
+        .expect("swapped dry run");
+    assert!(!report.all_correct);
+    assert!(report.samples.iter().all(|sample| !sample.correct));
+    assert_eq!(
+        report.samples[0].actual_decision,
+        Some(ScriptDecision::Wake)
+    );
+    assert_eq!(
+        report.samples[1].actual_decision,
+        Some(ScriptDecision::Skip)
+    );
+
+    let one = [DryRunSample::wake("only", "")];
+    assert!(
+        dispatcher
+            .dry_run_samples(&harness.job, &one)
+            .await
+            .is_err()
+    );
+    let both_wake = [DryRunSample::wake("a", ""), DryRunSample::wake("b", "")];
+    assert!(
+        dispatcher
+            .dry_run_samples(&harness.job, &both_wake)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn trusted_schedule_context_is_separate_and_rejects_mismatched_pending() {
+    use crate::cron::store::{CatchUpMode, CatchUpV1};
+    let slot = 1_767_311_940;
+    let mut job = CronJob::new("daily", "按计划日汇总", ScheduleSpec::cron("59 23 * * *"));
+    job.pending_slot = Some(slot);
+    job.catch_up = Some(CatchUpV1 {
+        version: 1,
+        schedule: job.schedule.clone(),
+        timezone: job.timezone.clone(),
+        mode: CatchUpMode::Once,
+        reason: Some("需要补做 <报告>".into()),
+        next_original: Some(slot + 86_400),
+        pending_original: Some(slot),
+        pending_catch_up: true,
+        extra: Default::default(),
+    });
+    let message = cron_run_prompt_with_job(&job, slot, slot + 120);
+    assert!(message.contains("original_scheduled_utc: 2026-01-01T23:59:00Z"));
+    assert!(message.contains("turn_started_at_utc: 2026-01-02T00:01:00Z"));
+    assert!(message.contains("需要补做 &lt;报告&gt;"));
+    job.pending_slot = Some(slot + 1);
+    let unknown = cron_run_prompt_with_job(&job, slot, slot + 120);
+    assert!(!unknown.contains("original_scheduled_utc:"));
+    assert!(unknown.contains("original scheduled time is unknown"));
 }

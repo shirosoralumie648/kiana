@@ -150,9 +150,10 @@ fn is_ignored_snapshot_dir(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    [".git", "target", "targets", "node_modules", ".kiana"]
-        .iter()
-        .any(|skip| name.eq_ignore_ascii_case(skip))
+    name.starts_with(crate::checkpoint::guarded::STAGE_PREFIX)
+        || [".git", "target", "targets", "node_modules", ".kiana"]
+            .iter()
+            .any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
 fn bounded_read(path: &Path, len: u64) -> Option<Vec<u8>> {

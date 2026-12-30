@@ -256,11 +256,33 @@ struct FixedBridge {
 impl MemoryModelBridge for FixedBridge {
     fn complete<'a>(
         &'a self,
+        _: &'static str,
         _system: &'a str,
         _user: &'a str,
         _max_tokens: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>> {
         *lock(&self.calls) += 1;
+        let response = self.response.clone();
+        Box::pin(async move { response })
+    }
+}
+
+struct CapturingBridge {
+    response: Result<String, String>,
+    users: Mutex<Vec<String>>,
+}
+
+impl MemoryModelBridge for CapturingBridge {
+    fn complete<'a>(
+        &'a self,
+        _: &'static str,
+        _system: &'a str,
+        user: &'a str,
+        _max_tokens: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        lock(&self.users).push(user.to_string());
         let response = self.response.clone();
         Box::pin(async move { response })
     }
@@ -580,6 +602,73 @@ async fn recall_uses_the_provider_selector_and_falls_back_on_failure() {
     assert!(report.message.is_some());
 }
 
+#[tokio::test]
+async fn provider_selector_lists_aliases_only_when_present() {
+    let dir = tempdir().unwrap();
+    let memory = SessionMemory::new(
+        &options(dir.path()),
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new()
+                .add(MemoryEntryDraft::new(
+                    "Annual export",
+                    "Annual export",
+                    MemoryType::User,
+                    "Retain the editable workbook.",
+                ))
+                .add(MemoryEntryDraft::new(
+                    "Zircon",
+                    "Zircon",
+                    MemoryType::User,
+                    "Retain the editable workbook.",
+                ))
+                .add(MemoryEntryDraft::new(
+                    "Standalone note",
+                    "Standalone note",
+                    MemoryType::User,
+                    "Keep a separate note.",
+                )),
+            WriteSource::Tool,
+        )
+        .expect("write");
+    let now = kiana_memory::now_millis();
+    let report = memory
+        .project
+        .as_ref()
+        .unwrap()
+        .service
+        .dream_consolidate(now)
+        .expect("dream");
+    assert_eq!(report.merged_duplicates.len(), 1);
+    memory.reset_recall();
+    let bridge = Arc::new(CapturingBridge {
+        response: Ok("[]".to_string()),
+        users: Mutex::new(Vec::new()),
+    });
+    memory.set_model_bridge(bridge.clone());
+    let report = memory.recall_report("zircon").await.unwrap();
+    assert_eq!(report.strategy, kiana_memory::RecallStrategy::None);
+    let users = lock(&bridge.users);
+    assert_eq!(users.len(), 1);
+    let prompt = &users[0];
+    assert!(prompt.contains("- id: annual-export\n"), "{prompt}");
+    assert!(prompt.contains("  aliases: Zircon\n"), "{prompt}");
+    let standalone = prompt
+        .split("- id: ")
+        .skip(1)
+        .find(|section| section.starts_with("standalone-note"))
+        .expect("standalone candidate");
+    assert!(!standalone.contains("aliases:"), "{standalone}");
+}
+
 #[test]
 fn user_and_project_scopes_stay_isolated_and_project_wins_dedup() {
     let dir = tempdir().unwrap();
@@ -773,9 +862,11 @@ impl Default for PhaseBridge {
 impl MemoryModelBridge for PhaseBridge {
     fn complete<'a>(
         &'a self,
+        _: &'static str,
         system: &'a str,
         _user: &'a str,
         _max_tokens: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             let synopsis = if self.include_summary {
@@ -882,7 +973,7 @@ async fn extract_under_default_permissions(
         include_summary: auto_approve_extraction,
     }));
     memory
-        .run_extraction_at(now_millis() + 600_000, None, &NoHooks)
+        .run_extraction_at(now_millis() + 25_200_000, None, &NoHooks)
         .await
         .unwrap()
 }
@@ -961,7 +1052,7 @@ async fn extraction_runs_from_persisted_sessions_and_is_idempotent() {
     memory.set_model_bridge(Arc::new(PhaseBridge::default()));
 
     let outcome = memory
-        .run_extraction_at(now_millis() + 600_000, None, &NoHooks)
+        .run_extraction_at(now_millis() + 25_200_000, None, &NoHooks)
         .await
         .unwrap();
     assert_eq!(
@@ -976,7 +1067,7 @@ async fn extraction_runs_from_persisted_sessions_and_is_idempotent() {
 
     // watermark 前进后重跑不会重复产物。
     let rerun = memory
-        .run_extraction_at(now_millis() + 700_000, None, &NoHooks)
+        .run_extraction_at(now_millis() + 25_300_000, None, &NoHooks)
         .await
         .unwrap();
     assert_eq!(
@@ -1011,7 +1102,7 @@ async fn extraction_skips_current_and_subagent_sessions() {
     .expect("memory enabled");
     memory.set_model_bridge(Arc::new(PhaseBridge::default()));
     let outcome = memory
-        .run_extraction_at(now_millis() + 600_000, Some("current"), &NoHooks)
+        .run_extraction_at(now_millis() + 25_200_000, Some("current"), &NoHooks)
         .await
         .unwrap();
     assert_eq!(
@@ -1039,9 +1130,11 @@ struct SlowPhaseBridge;
 impl MemoryModelBridge for SlowPhaseBridge {
     fn complete<'a>(
         &'a self,
+        _: &'static str,
         system: &'a str,
         _user: &'a str,
         _max_tokens: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             // 让第一个 claim 的抽取停在 side query 上，第二个 job 得以在同一窗口
@@ -1084,7 +1177,7 @@ async fn concurrent_extractions_claim_exactly_one_lease() {
     .expect("memory enabled");
     first.set_model_bridge(Arc::new(SlowPhaseBridge));
     second.set_model_bridge(Arc::new(SlowPhaseBridge));
-    let now = now_millis() + 600_000;
+    let now = now_millis() + 25_200_000;
     let first_task = {
         let first = Arc::clone(&first);
         tokio::spawn(async move { first.run_extraction_at(now, None, &NoHooks).await })
@@ -1111,9 +1204,11 @@ struct HangingBridge(Arc<tokio::sync::Notify>);
 impl MemoryModelBridge for HangingBridge {
     fn complete<'a>(
         &'a self,
+        _: &'static str,
         _system: &'a str,
         _user: &'a str,
         _max_tokens: u64,
+        _: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             self.0.notify_one();
@@ -1203,7 +1298,7 @@ async fn crashed_extraction_retries_without_duplicates() {
     let crash = CrashOnce {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let now = now_millis() + 600_000;
+    let now = now_millis() + 25_200_000;
     memory
         .run_extraction_at(now, None, &crash)
         .await
@@ -1507,4 +1602,164 @@ async fn preview_reports_paused_summary_and_manual_off_separately() {
         restored.summary_states,
         vec![(MemoryScope::Project, SummaryAttachment::Attached)]
     );
+}
+
+fn phase1_extractor(bridge: Arc<CapturingBridge>) -> ProviderPhase1Extractor {
+    ProviderPhase1Extractor {
+        decisions: admission::Decisions::default(),
+        bridge,
+        cancel: tokio_util::sync::CancellationToken::new(),
+    }
+}
+
+#[tokio::test]
+async fn phase1_skips_the_request_when_no_message_fits_the_budget() {
+    let bridge = Arc::new(CapturingBridge {
+        response: Ok("{\"memories\":[]}".to_string()),
+        users: Mutex::new(Vec::new()),
+    });
+    let extractor = phase1_extractor(bridge.clone());
+    let transcript = SessionTranscript {
+        session_id: "session-1".to_string(),
+        messages: vec![TranscriptMessage {
+            role: "user".to_string(),
+            text: "中".repeat(2_000),
+        }],
+        is_subagent: false,
+    };
+    let draft = extractor.extract(&transcript).await.unwrap();
+    assert!(draft.memories.is_empty());
+    assert!(lock(&bridge.users).is_empty());
+}
+
+#[tokio::test]
+async fn phase1_caps_the_transcript_at_the_last_two_hundred_messages() {
+    let bridge = Arc::new(CapturingBridge {
+        response: Ok("{\"memories\":[]}".to_string()),
+        users: Mutex::new(Vec::new()),
+    });
+    let extractor = phase1_extractor(bridge.clone());
+    let messages = (0..250)
+        .map(|_| TranscriptMessage {
+            role: "u".to_string(),
+            text: String::new(),
+        })
+        .collect();
+    let transcript = SessionTranscript {
+        session_id: "session-2".to_string(),
+        messages,
+        is_subagent: false,
+    };
+    extractor.extract(&transcript).await.unwrap();
+    let users = lock(&bridge.users);
+    assert_eq!(users.len(), 1);
+    let timed = TimedTranscript {
+        transcript,
+        spoken_at: Vec::new(),
+    };
+    let rendered = phase1::render_messages(&timed, 100_000);
+    let expected: String = (50..250)
+        .map(|index| format!("[{index}] u (spoken_at: unknown): \n"))
+        .collect();
+    assert_eq!(rendered, expected);
+    let last_two = "[248] u (spoken_at: unknown): \n[249] u (spoken_at: unknown): \n";
+    let budget = json_escaped_len(last_two);
+    assert_eq!(phase1::render_messages(&timed, budget), last_two);
+    assert!(users[0].contains("[249] u (spoken_at: unknown): "));
+    assert!(!users[0].contains("[49] u (spoken_at: unknown): "));
+    assert!(json_escaped_len(&users[0]) < MAX_BACKGROUND_CONTEXT_BYTES);
+}
+
+#[tokio::test]
+async fn phase1_skips_messages_that_do_not_fit_but_keeps_smaller_ones() {
+    let bridge = Arc::new(CapturingBridge {
+        response: Ok("{\"memories\":[]}".to_string()),
+        users: Mutex::new(Vec::new()),
+    });
+    let extractor = phase1_extractor(bridge.clone());
+    let transcript = SessionTranscript {
+        session_id: "session-3".to_string(),
+        messages: vec![
+            TranscriptMessage {
+                role: "user".to_string(),
+                text: "keep me".to_string(),
+            },
+            TranscriptMessage {
+                role: "user".to_string(),
+                text: "中".repeat(3_000),
+            },
+        ],
+        is_subagent: false,
+    };
+    extractor.extract(&transcript).await.unwrap();
+    let users = lock(&bridge.users);
+    assert_eq!(users.len(), 1);
+    assert!(users[0].contains("keep me"));
+    assert!(!users[0].contains("中"));
+}
+
+#[tokio::test]
+async fn ordinary_session_recall_backfills_expired_project_memory() {
+    let dir = tempdir().unwrap();
+    let mut config = MemoryConfig::default();
+    config.limits.scan_max_files = 2;
+    let memory = SessionMemory::new_with_config(
+        &options(dir.path()),
+        &config,
+        &MemoryWritePolicy::default(),
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new()
+                .add(MemoryEntryDraft::new(
+                    "Long Workbook",
+                    "zircon editable workbook",
+                    MemoryType::User,
+                    "Keep the editable workbook.",
+                ))
+                .add(MemoryEntryDraft::new(
+                    "Temporary PDF",
+                    "zircon editable workbook",
+                    MemoryType::User,
+                    "Use the temporary PDF.",
+                ))
+                .add(MemoryEntryDraft::new(
+                    "Meeting",
+                    "unrelated",
+                    MemoryType::User,
+                    "Meeting notes.",
+                )),
+            WriteSource::Tool,
+        )
+        .unwrap();
+    let store = memory.project.as_ref().unwrap().service.store();
+    let mut expired = store.read_entry("temporary-pdf").unwrap();
+    expired.valid_until_ms = Some(now_millis().saturating_sub(1));
+    std::fs::write(
+        store.paths().entry_path("temporary-pdf"),
+        expired.to_file_bytes(),
+    )
+    .unwrap();
+    let now = SystemTime::now();
+    for (id, age) in [("meeting", 1), ("temporary-pdf", 2), ("long-workbook", 3)] {
+        std::fs::File::options()
+            .write(true)
+            .open(store.paths().entry_path(id))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(now - Duration::from_secs(age)))
+            .unwrap();
+    }
+    let scan = memory.merged_recall_scan().unwrap();
+    assert_eq!(scan.manifest.read_files, 3);
+    assert!(!scan.manifest.truncated);
+    let message = memory.recall("zircon editable workbook").await.unwrap();
+    assert!(message.contains("Keep the editable workbook."));
+    assert!(!message.contains("Use the temporary PDF."));
 }

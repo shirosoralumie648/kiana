@@ -40,6 +40,10 @@ pub(super) fn git_head(root: &Path) -> Result<Option<String>, IsolationError> {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git 子进程需保留参数、工作目录与输出解析语义"
+)]
 pub(super) fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, IsolationError> {
     let output = Command::new("git")
         .arg("-C")
@@ -61,6 +65,7 @@ pub(super) fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, IsolationEr
 
 /// 查找工作区里指向外部仓库的 `.git` 指针（linked worktree / submodule 的
 /// `gitdir:` 文件或符号链接）。目录形式的 `.git` 属于独立仓库，可以安全复制。
+#[cfg(target_os = "linux")]
 pub(super) fn find_gitdir_pointer(root: &Path, state_dir: &Path) -> Option<PathBuf> {
     let exclude = nested_state_dir(root, state_dir);
     let mut stack = vec![root.to_path_buf()];

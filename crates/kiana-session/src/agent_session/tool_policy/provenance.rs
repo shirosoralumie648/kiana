@@ -1,6 +1,85 @@
 //! 记录一次工具调用改了哪些文件、算在谁头上：来源、写入账本和删除。
 use super::*;
-use crate::provenance::WorkspaceProvenanceTracker;
+use crate::checkpoint::history::ToolFileChange;
+use crate::provenance::{FileProvenanceRecord, WorkspaceProvenanceTracker};
+
+struct RewindCapture {
+    session: String,
+    history_id: String,
+    workdir: PathBuf,
+}
+
+struct CapturedTool {
+    provenance: ToolCapture,
+    rewind: Option<RewindCapture>,
+}
+
+impl Core {
+    pub(super) async fn prepare_tool_capture(
+        &self,
+        context: &BeforeToolCallContext,
+        provenance_parent: Option<&str>,
+        lease: Option<&ToolHookLease>,
+    ) -> Result<(), String> {
+        let history_id = provenance_parent
+            .is_none()
+            .then(|| self.rewind_history_id(context))
+            .flatten();
+        if provenance_parent.is_none()
+            && let Some(reason) = self.record_tool_dispatch(
+                &context.tool_call.id,
+                &context.tool_call.name,
+                history_id.as_deref(),
+            )
+        {
+            return Err(reason);
+        }
+        // 第 11 周后半：权限层放行后、真正执行前做私有 git checkpoint（每 turn/目录
+        // 最多一次）。只读工具与非 mutating 工具由 is_mutating_tool 过滤。
+        self.checkpoint_before_mutating_tool(context)
+            .map_err(|error| format!("无法保存回退快照，工具未执行：{error}"))?;
+        if let Some(lease) = lease {
+            self.begin_tool_provenance(context, provenance_parent, lease, history_id)
+                .await;
+        }
+        Ok(())
+    }
+
+    pub(super) fn rewind_history_id(&self, context: &BeforeToolCallContext) -> Option<String> {
+        self.continuity.as_ref()?.checkpoint_manager()?;
+        if !crate::checkpoint::is_mutating_tool(&context.tool_call.name)
+            || !self.with_session(SessionManager::is_persisted)
+            || self.settings_manager.get_credentials_store()
+                == kiana_config::settings::schema::CredentialsStoreMode::Ephemeral
+            || crate::provenance::is_ephemeral_env()
+        {
+            return None;
+        }
+        // Mark even a tool that cannot supply local evidence. A missing record then
+        // fails closed instead of being mistaken for an older hash-only session.
+        Some(uuid::Uuid::new_v4().to_string())
+    }
+
+    fn rewind_capture(
+        &self,
+        tool: &str,
+        workdir: &Path,
+        history_id: Option<String>,
+    ) -> Option<RewindCapture> {
+        let history_id = history_id?;
+        if !self.tool_is_builtin(tool)
+            || self.remote_tools.is_some()
+            || workdir.canonicalize().ok()? != Path::new(&self.cwd).canonicalize().ok()?
+        {
+            return None;
+        }
+        Some(RewindCapture {
+            session: self.session_id(),
+            history_id,
+            workdir: workdir.to_owned(),
+        })
+    }
+}
 
 pub(in crate::agent_session) struct ProvenanceSink {
     session_id: String,
@@ -86,17 +165,34 @@ impl Core {
         tracker
     }
 
+    /// 溯源跟踪器使用的工作目录：内建文件工具和 `powershell` 固定项目根，
+    /// `bash` 按本次 `workdir` 或持久 cwd，其他工具保持原有会话目录。
+    fn provenance_workdir_for(&self, tool_name: &str, args: &JsonValue) -> PathBuf {
+        let builtin = self.tool_is_builtin(tool_name);
+        let project_root = self.permission_project_root();
+        if let Some(workdir) =
+            Self::permission_shell_workdir(tool_name, builtin, args, &project_root)
+        {
+            return workdir;
+        }
+        if builtin && tool_name != "bash" {
+            return project_root;
+        }
+        self.bash_cwd_for_spawn()
+    }
+
     /// 工具执行前的溯源快照钩子（远程工具不扫描本地目录）。
     pub(super) async fn begin_tool_provenance(
         &self,
         context: &BeforeToolCallContext,
         parent_tool_call_id: Option<&str>,
         lease: &ToolHookLease,
+        history_id: Option<String>,
     ) {
         if self.remote_tools.is_some() && self.tool_is_builtin(&context.tool_call.name) {
             return;
         }
-        let workdir = self.bash_cwd_for_spawn();
+        let workdir = self.provenance_workdir_for(&context.tool_call.name, &context.args.get());
         let tracker = self.provenance_tracker_for(&workdir);
         let identity = self.host_provenance_context(
             &context.tool_call.name,
@@ -110,8 +206,10 @@ impl Core {
         {
             return;
         }
-        match tokio::task::spawn_blocking(move || {
-            ToolCapture::start(tracker, &name, &args, identity)
+        let rewind = self.rewind_capture(&name, &workdir, history_id);
+        match tokio::task::spawn_blocking(move || CapturedTool {
+            provenance: ToolCapture::start(tracker, &name, &args, identity),
+            rewind,
         })
         .await
         {
@@ -131,12 +229,12 @@ impl Core {
     pub(super) async fn finish_tool_provenance(
         context: &AfterToolCallContext,
         lease: Option<&ToolHookLease>,
-    ) -> Vec<crate::provenance::FileProvenanceRecord> {
+    ) -> (Vec<FileProvenanceRecord>, Option<Vec<ToolFileChange>>) {
         let Some(lease) = lease
-            .filter(|lease| lease.get::<ToolCapture>().is_some())
+            .filter(|lease| lease.get::<CapturedTool>().is_some())
             .cloned()
         else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let (name, args, details, error) = (
             context.tool_call.name.clone(),
@@ -145,10 +243,24 @@ impl Core {
             context.is_error,
         );
         tokio::task::spawn_blocking(move || {
-            lease
-                .get::<ToolCapture>()
-                .map(|capture| capture.finish(&name, &args, &details, error))
-                .unwrap_or_default()
+            let mut history = None;
+            let records = lease
+                .get::<CapturedTool>()
+                .map(|capture| {
+                    let observed = capture.rewind.as_ref().map(|_| &mut history);
+                    capture
+                        .provenance
+                        .finish(&name, &args, &details, error, observed)
+                })
+                .unwrap_or_default();
+            if let Some(changes) = &mut history
+                && let Some(capture) = lease
+                    .get::<CapturedTool>()
+                    .and_then(|capture| capture.rewind.as_ref())
+            {
+                verify_write_history(&lease, &name, &capture.workdir, &details, changes);
+            }
+            (records, history)
         })
         .await
         .unwrap_or_else(|error| {
@@ -157,7 +269,7 @@ impl Core {
                 "provenance",
                 &format!("workspace delta failed: {error}"),
             );
-            Vec::new()
+            (Vec::new(), None)
         })
     }
 
@@ -167,12 +279,26 @@ impl Core {
         context: &AfterToolCallContext,
         lease: Option<&ToolHookLease>,
     ) {
-        let provenance_records = Self::finish_tool_provenance(context, lease).await;
+        let (provenance_records, history) = Self::finish_tool_provenance(context, lease).await;
         let Some(continuity) = &self.continuity else {
             return;
         };
+        if let Some(history) = history
+            && let Some(capture) = lease
+                .and_then(|lease| lease.get::<CapturedTool>())
+                .and_then(|capture| capture.rewind.as_ref())
+            && let Some(manager) = continuity.checkpoint_manager()
+            && let Err(error) = manager.store_tool_history(
+                &capture.workdir,
+                &capture.session,
+                &capture.history_id,
+                history,
+            )
+        {
+            continuity.push_diagnostic(format!("checkpoint history update failed: {error}"));
+        }
         let output = tool_result_text(&context.result.content);
-        let workdir = self.bash_cwd_for_spawn();
+        let workdir = self.provenance_workdir_for(&context.tool_call.name, &context.args);
         continuity.record_execution_with_receipt(
             &context.tool_call.name,
             context.args.clone(),
@@ -248,6 +374,50 @@ impl Core {
         }
         if self.tool_is_builtin(&context.tool_call.name) {
             continuity.record_agent_removals(workdir, &context.tool_call.name, &context.args);
+        }
+    }
+}
+
+fn verify_write_history(
+    lease: &ToolHookLease,
+    name: &str,
+    workdir: &Path,
+    details: &JsonValue,
+    changes: &mut [ToolFileChange],
+) {
+    if matches!(name, "edit" | "write") {
+        let evidence = lease.effect::<kiana_tools::write_evidence::WriteEvidence>();
+        for change in changes {
+            change.proven &= evidence.is_some_and(|evidence| {
+                change.before.as_ref().map(|revision| revision.sha.as_str())
+                    == evidence.before_sha.as_deref()
+                    && change.after.as_ref().map(|revision| revision.sha.as_str())
+                        == Some(evidence.after_sha.as_str())
+            });
+            change.allow_merge = change.proven;
+        }
+    } else if name == "apply_patch" {
+        for change in changes {
+            change.proven &= details["files"].as_array().is_some_and(|files| {
+                files.iter().any(|file| {
+                    let Some(path) = file["path"].as_str() else {
+                        return false;
+                    };
+                    crate::provenance::normalize_workspace_relative(workdir, Path::new(path))
+                        .ok()
+                        .as_deref()
+                        == Some(change.path.as_str())
+                        && file["oldContent"]
+                            .as_str()
+                            .map(|text| crate::subagent::result::sha256_hex(text.as_bytes()))
+                            == change.before.as_ref().map(|revision| revision.sha.clone())
+                        && file["newContent"]
+                            .as_str()
+                            .map(|text| crate::subagent::result::sha256_hex(text.as_bytes()))
+                            == change.after.as_ref().map(|revision| revision.sha.clone())
+                })
+            });
+            change.allow_merge = change.proven;
         }
     }
 }

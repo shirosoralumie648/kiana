@@ -104,7 +104,7 @@ fn install_transform(agent: &Agent) -> Arc<AtomicBool> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn request_projection_reports_four_cache_causes_and_counts_each_request_once() {
+async fn request_projection_reports_every_cache_cause_and_counts_each_request_once() {
     let model = Model {
         id: "cache-ledger-test".into(),
         provider: "test".into(),
@@ -190,10 +190,47 @@ async fn request_projection_reports_four_cache_causes_and_counts_each_request_on
             "compaction_repay": {"requests": 1, "tokens": 45},
             "upstream_ttl_expired": {"requests": 1, "tokens": 100},
             "model_or_prefix_changed": {"requests": 2, "tokens": 120},
+            "provider_miss": {"requests": 0, "tokens": 0},
         })
     );
     assert_eq!(
         wire["system_prompt_layers"][3]["sections"],
         json!(["output_language"])
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_projection_reports_provider_miss_when_cached_prefix_is_not_reused() {
+    let model = Model {
+        id: "cache-ledger-provider-miss".into(),
+        provider: "test".into(),
+        prompt_cache: Some(
+            [(PromptCacheTier::Short, 5.0), (PromptCacheTier::Long, 60.0)]
+                .into_iter()
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let agent = test_agent(model, [usage(80, 0, 20), usage(5, 5, 0)]);
+    let _force_prompt = install_transform(&agent);
+    let reports = Arc::new(Mutex::new(Vec::<ContextXRaySnapshot>::new()));
+    let captured = Arc::clone(&reports);
+    ContextControls::default().bind(
+        &agent,
+        |_| None,
+        move |view| captured.lock().unwrap().push(view),
+    );
+
+    set_context(&agent, "same prefix", "auto", false);
+    agent.prompt_text("First request").await.unwrap();
+    agent.prompt_text("Cache read falls short").await.unwrap();
+
+    let mut latest = reports.lock().unwrap().last().unwrap().clone();
+    latest.apply_usage(&usage(5, 5, 0));
+    let snapshot = latest.cache_ledger.unwrap();
+    assert_eq!(snapshot.latest_reason, Some(CacheMissReason::ProviderMiss));
+    assert_eq!(snapshot.provider_miss.requests, 1);
+    assert_eq!(snapshot.provider_miss.tokens, 5);
+    assert_eq!(snapshot.normal_suffix_growth.requests, 1);
+    assert_eq!(snapshot.normal_suffix_growth.tokens, 100);
 }

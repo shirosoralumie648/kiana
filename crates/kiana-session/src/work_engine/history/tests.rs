@@ -37,6 +37,7 @@ fn add_run(header: &mut WorkHeader, id: &str, fields: Vec<Option<Value>>) {
                 args_artifact: None,
                 output_artifact: None,
                 status: if i % 5 == 0 { "failed" } else { "succeeded" }.into(),
+                failure_stage: None,
                 host_builtin: None,
                 signed_receipt: None,
             }
@@ -46,6 +47,7 @@ fn add_run(header: &mut WorkHeader, id: &str, fields: Vec<Option<Value>>) {
     run.state = WorkState::Terminal {
         result: Box::new(WorkResult {
             protocol: 1,
+            execution: None,
             work_id: run.work_id,
             run_id: Some(run.run_id.clone()),
             terminal: WorkTerminal::Success { output: None },

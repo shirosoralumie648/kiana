@@ -11,6 +11,42 @@ use tokio_util::sync::CancellationToken;
 
 use crate::subagent::IsolationMode;
 
+tokio::task_local! {
+    static OPERATION_ID: String;
+    static OPERATION_MAY_WRITE: std::cell::Cell<bool>;
+    static WORKFLOW_ENGLISH: bool;
+}
+
+/// Identifies the top-level workflow attempt during a host callback. A host
+/// that supports idempotency can bind its own operations to this identity.
+pub fn current_workflow_operation_id() -> Option<String> {
+    OPERATION_ID.try_with(Clone::clone).ok()
+}
+
+pub(super) async fn with_operation_id<T>(id: &str, execute: impl Future<Output = T>) -> T {
+    OPERATION_ID.scope(id.to_owned(), execute).await
+}
+
+pub(crate) fn mark_workflow_may_write() {
+    let _ = OPERATION_MAY_WRITE.try_with(|effects| effects.set(true));
+}
+
+pub(super) async fn capture_effects<T>(
+    english: bool,
+    execute: impl Future<Output = T>,
+) -> (T, bool) {
+    let effects = std::cell::Cell::new(false);
+    WORKFLOW_ENGLISH
+        .scope(
+            english,
+            OPERATION_MAY_WRITE.scope(effects, async {
+                let result = execute.await;
+                (result, OPERATION_MAY_WRITE.with(std::cell::Cell::get))
+            }),
+        )
+        .await
+}
+
 pub(super) const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 pub(super) const CANCELLED_MESSAGE: &str = "execution cancelled";
 
@@ -91,6 +127,10 @@ impl CommandInvocation {
 
     /// Execute argv in a directory already authorized and resolved by the host,
     /// terminating the child process when `cancel` fires or `timeout_ms` elapses.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "workflow 子进程需保留 program、参数、取消与输出语义"
+    )]
     pub async fn run_at_with_cancel(
         &self,
         cwd: &Path,
@@ -120,6 +160,16 @@ impl CommandInvocation {
     }
 }
 
+/// Result of inspecting the host's original attempt by operation ID.
+pub enum AgentRecovery {
+    Unknown,
+    Completed(Value),
+    /// The host verified that the request was never sent.
+    NotDispatched,
+    /// Repeating this operation cannot write externally or incur repeat charges.
+    ReadOnly,
+}
+
 /// All futures run on the caller's LocalSet. Implementations own enforcement for
 /// execution resources, tool dispatch and the immutable snapshots they expose.
 #[allow(clippy::double_must_use)] // async_trait adds must_use to the boxed future.
@@ -130,6 +180,34 @@ pub trait WorkflowHost {
     /// operation or dispatching the next node, including after a restart.
     fn authorization(&self) -> Option<futures::future::LocalBoxFuture<'_, Result<(), String>>> {
         None
+    }
+
+    /// Check an earlier agent attempt without issuing the original request.
+    async fn recover_agent(
+        &self,
+        _run_id: &str,
+        _node_id: &str,
+        _operation_id: &str,
+    ) -> Result<AgentRecovery, String> {
+        Ok(AgentRecovery::Unknown)
+    }
+
+    /// Native adapters can record exact admitted effects for the live node.
+    /// Uninstrumented hosts remain conservatively effectful.
+    #[doc(hidden)]
+    fn tracks_agent_effects(&self) -> bool {
+        false
+    }
+
+    /// Language of workflow diagnostics. Generic and older hosts default to English.
+    #[doc(hidden)]
+    fn workflow_uses_english(&self) -> bool {
+        true
+    }
+
+    /// Enables configured retries only for verified repeat-safe invocations.
+    fn can_retry_agent(&self, _invocation: &AgentInvocation) -> bool {
+        false
     }
 
     async fn agent(&self, invocation: AgentInvocation) -> Result<Value, String>;
@@ -233,6 +311,14 @@ pub(super) async fn invoke_agent_with_cancel<H: WorkflowHost + ?Sized>(
     agent: AgentInvocation,
     cancel: &CancellationToken,
 ) -> Result<Value, String> {
+    if !host.tracks_agent_effects() {
+        mark_workflow_may_write();
+    }
+    let retries = if host.can_retry_agent(&agent) {
+        agent.retries
+    } else {
+        0
+    };
     let mut attempt = 0;
     loop {
         if cancel.is_cancelled() {
@@ -244,7 +330,7 @@ pub(super) async fn invoke_agent_with_cancel<H: WorkflowHost + ?Sized>(
         })
         .await
         .and_then(|value| check_schema(&agent.output_schema, value));
-        if result.is_ok() || cancel.is_cancelled() || attempt >= agent.retries {
+        if result.is_ok() || cancel.is_cancelled() || attempt >= retries {
             return result;
         }
         attempt += 1;
@@ -336,10 +422,15 @@ where
     }
 }
 
-pub(super) fn check_schema(schema: &Value, value: Value) -> Result<Value, String> {
+pub(crate) fn check_schema(schema: &Value, value: Value) -> Result<Value, String> {
     if schema.is_null() || kiana_ai::utils::validation::check_json_schema(schema, &value) {
         Ok(value)
     } else {
-        Err("output does not match the declared schema".into())
+        let message = if WORKFLOW_ENGLISH.try_with(|en| *en).unwrap_or(true) {
+            "output does not match the declared schema"
+        } else {
+            "输出不符合声明的格式"
+        };
+        Err(message.into())
     }
 }

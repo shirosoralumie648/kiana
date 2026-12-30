@@ -210,34 +210,8 @@ impl Core {
                 return;
             }
         };
-        if let Some(reviewed) = self.reviewed_pm_checks() {
-            context
-                .messages
-                .push(AgentMessage::Standard(Message::User(UserMessage {
-                    role: UserRole::User,
-                    content: UserContent::Text(reviewed),
-                    timestamp: now_ms(),
-                })));
-        }
         if home {
-            if let Some(history) = self.pm_history() {
-                context
-                    .messages
-                    .push(AgentMessage::Standard(Message::User(UserMessage {
-                        role: UserRole::User,
-                        content: UserContent::Text(history),
-                        timestamp: now_ms(),
-                    })));
-            }
-            let headers = records
-                .iter()
-                .filter(|record| record.is_writable_by(&session_id))
-                .filter_map(|record| record.projected_header())
-                .collect();
-            // Reports are written while a Work is focused. Read the branch's
-            // bounded custom receipts directly so returning to Home can still
-            // show the latest phase without importing that Work's transcript.
-            self.attach_home_summary(context, headers, desk.as_ref());
+            self.attach_home_work_context(context, records, &session_id, desk.as_ref());
             return;
         }
         let Some(record) = records.into_iter().find(|record| {
@@ -247,8 +221,41 @@ impl Core {
         }) else {
             return;
         };
+        self.attach_selected_work_context(context, &session_id, &record);
+    }
+
+    fn attach_home_work_context(
+        &self,
+        context: &mut AgentContext,
+        records: Vec<crate::work_engine::WorkEngineRecord>,
+        session_id: &str,
+        desk: Option<&crate::personal_home::portfolio::DeskView>,
+    ) {
+        if let Some(reviewed) = self.reviewed_pm_checks() {
+            push_user_context(context, reviewed);
+        }
+        if let Some(history) = self.pm_history() {
+            push_user_context(context, history);
+        }
+        let headers = records
+            .iter()
+            .filter(|record| record.is_writable_by(session_id))
+            .filter_map(|record| record.projected_header())
+            .collect();
+        // Reports are written while a Work is focused. Read the branch's
+        // bounded custom receipts directly so returning to Home can still
+        // show the latest phase without importing that Work's transcript.
+        self.attach_home_summary(context, headers, desk);
+    }
+
+    fn attach_selected_work_context(
+        &self,
+        context: &mut AgentContext,
+        session_id: &str,
+        record: &crate::work_engine::WorkEngineRecord,
+    ) {
         let mut text = if let Some(header) = record.projected_header() {
-            if self.is_pm() && record.is_writable_by(&session_id) {
+            if self.is_pm() && record.is_writable_by(session_id) {
                 self.board_attachment(&header)
             } else {
                 match header.tip_run() {
@@ -264,7 +271,7 @@ impl Core {
             return;
         };
         if self.remote_tools.is_none()
-            && record.is_writable_by(&session_id)
+            && record.is_writable_by(session_id)
             && let Some(header) = record.projected_header()
             && let Some(handoff) = crate::work_engine::rework_handoff::project(
                 &header,
@@ -276,15 +283,34 @@ impl Core {
             text.push_str("\n\n");
             text.push_str(&crate::work_engine::rework_handoff::prompt(&handoff));
         }
+        if let Some(reviewed) = self.reviewed_pm_checks_for_work(record) {
+            push_user_context(context, reviewed);
+        }
         // P2/D4：Work 内容是 user_data，不提升为 system。
-        context
-            .messages
-            .push(AgentMessage::Standard(Message::User(UserMessage {
-                role: UserRole::User,
-                content: UserContent::Text(text),
-                timestamp: now_ms(),
-            })));
+        push_user_context(context, text);
     }
+
+    fn reviewed_pm_checks_for_work(
+        &self,
+        record: &crate::work_engine::WorkEngineRecord,
+    ) -> Option<String> {
+        let context = record.check_context();
+        self.reviewed_pm_checks_for(
+            &record.check_acceptance_criteria(),
+            context.workdir.as_deref(),
+            context.workspace_revision.as_deref(),
+        )
+    }
+}
+
+fn push_user_context(context: &mut AgentContext, text: String) {
+    context
+        .messages
+        .push(AgentMessage::Standard(Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Text(text),
+            timestamp: now_ms(),
+        })));
 }
 
 impl AgentSession {

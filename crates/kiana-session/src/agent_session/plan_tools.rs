@@ -27,6 +27,10 @@ mod plan_approval;
 mod plan_file;
 #[path = "plan_prompt.rs"]
 pub(super) mod plan_prompt;
+mod schema;
+pub(super) use schema::describe_steps;
+#[path = "plan_reminder.rs"]
+pub(super) mod plan_reminder;
 
 pub(super) const UPDATE_PLAN_NAME: &str = "update_plan";
 pub(super) const TODO_WRITE_NAME: &str = "TodoWrite";
@@ -34,58 +38,6 @@ const ENTER_PLAN_MODE_NAME: &str = "EnterPlanMode";
 const EXIT_PLAN_MODE_NAME: &str = "ExitPlanMode";
 const ENTER_SUCCESS: &str = "Entered plan mode. Explore the workspace and design a plan.";
 const TODO_SUCCESS: &str = "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable";
-
-/// Give the provider an explicit array schema. Some compatible endpoints
-/// infer a string from a description-only property and quote the whole plan.
-/// The executor retains its own strict parser so invalid inputs are never
-/// coerced into a plan or persisted before validation.
-pub(super) fn describe_steps(tools: &mut [kiana_ai::types::Tool]) {
-    for tool in tools {
-        let (key, label, required, statuses) = match tool.name.as_str() {
-            UPDATE_PLAN_NAME => (
-                "plan",
-                "step",
-                json!(["step", "status"]),
-                json!(["pending", "in_progress", "completed", "blocked"]),
-            ),
-            TODO_WRITE_NAME => (
-                "todos",
-                "content",
-                json!(["content", "status", "activeForm"]),
-                json!(["pending", "in_progress", "completed"]),
-            ),
-            _ => continue,
-        };
-        let Some(fields) = tool
-            .parameters
-            .get_mut("properties")
-            .and_then(Value::as_object_mut)
-        else {
-            continue;
-        };
-        let Some(steps) = fields.get_mut(key).and_then(Value::as_object_mut) else {
-            continue;
-        };
-        if steps.contains_key("type") {
-            continue;
-        }
-        steps.insert("type".into(), json!("array"));
-        steps.insert(
-            "items".into(),
-            json!({
-                "type": "object", "additionalProperties": false, "required": required,
-                "properties": {
-                    (label): {"type":"string","minLength":1},
-                    "status": {"type":"string", "enum":statuses},
-                    "activeForm": {"type":"string"}
-                }
-            }),
-        );
-        if let Some(explanation) = fields.get_mut("explanation").and_then(Value::as_object_mut) {
-            explanation.insert("type".into(), json!("string"));
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 enum PlanTool {
@@ -102,39 +54,6 @@ impl PlanTool {
             Self::TodoWrite => TODO_WRITE_NAME,
             Self::Enter => ENTER_PLAN_MODE_NAME,
             Self::Exit => EXIT_PLAN_MODE_NAME,
-        }
-    }
-
-    fn schema(self) -> Value {
-        // 通用工具校验器会强制转换类型并先于执行器报错。参数描述交给模型，严格校验
-        // 由执行器完成，确保不会隐式转换输入，并保留计划工具的固定错误文案。
-        match self {
-            Self::UpdatePlan => json!({
-                "type": "object",
-                "required": ["plan"],
-                "properties": {
-                    "plan": {
-                        "description": "Required array of steps, in order. Each item has a nonempty step string, a status (pending, in_progress, completed, or blocked), and optionally an activeForm string. Use [] to clear the plan.",
-                        "examples": [[{"step": "Review the requirements", "status": "in_progress"}]]
-                    },
-                    "explanation": {"description": "Optional string explaining the plan update."}
-                }
-            }),
-            Self::TodoWrite => json!({
-                "type": "object",
-                "required": ["todos"],
-                "properties": {
-                    "todos": {
-                        "description": "Required array of todos, in order. Each item has nonempty content and activeForm strings and a status (pending, in_progress, or completed). Use [] to clear the list.",
-                        "examples": [[{"content": "Review the requirements", "activeForm": "Reviewing the requirements", "status": "in_progress"}]]
-                    }
-                }
-            }),
-            Self::Enter | Self::Exit => json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
         }
     }
 
@@ -361,9 +280,42 @@ impl super::AgentSession {
         self.core
             .save_plan_content_edit(None, content, None, Some(revision))
     }
+
+    /// Whether the current definition for a plan tool is the actual built-in executor.
+    /// Same-name SDK or extension tools are excluded from ACP plan projection.
+    pub fn is_builtin_plan_tool(&self, name: &str) -> bool {
+        self.core.is_builtin_plan_tool(name)
+    }
 }
 
 impl Core {
+    /// Returns the stable identity for a built-in plan-tool slot when the current base
+    /// definitions are session-owned. Rebuilding the definitions keeps this token, while
+    /// a same-name SDK or extension entry is deliberately assigned no token.
+    pub(super) fn builtin_plan_tool_identity_for(&self, name: &str) -> Option<Arc<()>> {
+        if matches!(name, UPDATE_PLAN_NAME | TODO_WRITE_NAME) && self.base_tools_override.is_none()
+        {
+            Some(Arc::clone(&self.builtin_plan_tool_identity))
+        } else {
+            None
+        }
+    }
+
+    /// Returns true when the active definition belongs to the stable built-in plan-tool slot.
+    /// Same-name SDK/extension tools are intentionally excluded from ACP plan projection, even
+    /// when their call succeeds. The active entry may be from before a pending rebuild, so this
+    /// must compare the slot identity rather than the freshly rebuilt executor address.
+    pub(super) fn is_builtin_plan_tool(&self, name: &str) -> bool {
+        if !matches!(name, UPDATE_PLAN_NAME | TODO_WRITE_NAME) || self.base_tools_override.is_some()
+        {
+            return false;
+        }
+        lock(&self.tool_definitions)
+            .get(name)
+            .and_then(|entry| entry.builtin_plan_tool_identity.as_ref())
+            .is_some_and(|identity| Arc::ptr_eq(identity, &self.builtin_plan_tool_identity))
+    }
+
     pub(super) fn plan_session_tool_definitions(
         &self,
         settings: &PlanningSettings,
@@ -402,7 +354,7 @@ impl Core {
             name: name.to_string(),
             label: name.to_string(),
             description: description.to_string(),
-            parameters: tool.schema(),
+            parameters: tool.schema(false),
             prompt_snippet: None,
             prompt_guidelines: None,
             constrained_sampling: None,
@@ -588,5 +540,85 @@ fn tool_error(message: impl Into<String>) -> AgentToolError {
         message: message.into(),
         name: None,
         stack: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::sdk::{CreateAgentSessionOptions, create_agent_session};
+    use indexmap::IndexMap;
+    use kiana_config::settings::schema::Settings;
+
+    #[tokio::test]
+    async fn builtin_plan_tool_identity_survives_pending_rebuild() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_string_lossy().into_owned();
+        let settings = kiana_config::settings::SettingsManager::in_memory(Settings {
+            extra: IndexMap::from([(
+                "planning".to_owned(),
+                serde_json::json!({"tracking": "update_plan"}),
+            )]),
+            ..Default::default()
+        });
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.clone()),
+                    agent_dir: Some(cwd.clone()),
+                    session_manager: Some(
+                        kiana_session_core::session_manager::SessionManager::in_memory(
+                            &cwd, None, None,
+                        )
+                        .unwrap(),
+                    ),
+                    settings_manager: Some(settings),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+
+                assert!(session.is_builtin_plan_tool(UPDATE_PLAN_NAME));
+                let active_before_rebuild = lock(&session.core.tool_definitions)
+                    .get(UPDATE_PLAN_NAME)
+                    .unwrap()
+                    .definition
+                    .execute
+                    .clone();
+                session
+                    .core
+                    .is_agent_run_active
+                    .store(true, Ordering::SeqCst);
+                session.core.rebuild_builtin_tool_definitions();
+                session
+                    .core
+                    .is_agent_run_active
+                    .store(false, Ordering::SeqCst);
+
+                let base_after_rebuild = lock(&session.core.base_tool_definitions)
+                    .get(UPDATE_PLAN_NAME)
+                    .unwrap()
+                    .execute
+                    .clone();
+                assert!(
+                    !Arc::ptr_eq(&active_before_rebuild, &base_after_rebuild),
+                    "rebuild must replace the base executor"
+                );
+                assert!(
+                    session.core.pending_tool_refresh.load(Ordering::SeqCst),
+                    "an active run must leave the registry stale until its safe refresh point"
+                );
+                assert!(session.is_builtin_plan_tool(UPDATE_PLAN_NAME));
+                session
+                    .core
+                    .pending_tool_refresh
+                    .store(false, Ordering::SeqCst);
+                session.dispose();
+            })
+            .await;
     }
 }

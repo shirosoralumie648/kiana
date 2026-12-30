@@ -113,6 +113,14 @@ impl ApiKeyAuth for Device {
 }
 
 impl HttpClient for Device {
+    fn execute_model<'a>(
+        &'a self,
+        request: HttpRequest,
+        signal: Option<&'a CancellationToken>,
+    ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
+        self.execute(request, signal)
+    }
+
     fn execute<'a>(
         &'a self,
         mut request: HttpRequest,
@@ -142,7 +150,7 @@ impl HttpClient for Device {
             ReqwestHttpClient::with_read_timeout_no_redirects(
                 ReqwestHttpClient::default_read_timeout(),
             )?
-            .execute(request, signal)
+            .execute_model(request, signal)
             .await
         })
     }

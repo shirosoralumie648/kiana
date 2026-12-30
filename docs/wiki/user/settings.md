@@ -201,11 +201,14 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `enabledModels` | string[] | — | 可用 glob 与模糊匹配，影响 Kiana 新会话的默认模型候选和会话模型循环范围；显式 `--model` 覆盖此范围，当前 Agent 会话的 `/model` 菜单不按此键过滤 |
 | `thinkingBudgets` | object | — | 各思考等级的 token 预算，见下表 |
 | `alwaysThinkingEnabled` | bool | `true` | `false` 将隐式默认思考等级设为 `off`，必需推理的模型使用所支持的最低档。显式思考等级或正数预算优先 |
-| `fallbackModels` | string[] | `[]` | 按顺序尝试的 `provider/model` 引用，连续 3 次过载后进入候选链。CLI 可用 `--fallback-model` 全量覆盖 |
+| `fallbackDisabled` | string[] | `[]` | 关闭对应原因的备用模型切换：`insufficient_balance`、`quota_exhausted`、`service_error`、`network_error`、`model_offline`、`overloaded` |
+| `fallbackModels` | string[] | `[]` | 按顺序尝试的 `provider/model` 引用；余额不足、额度用完、服务持续出错、连不上、模型下线或连续 3 次过载时切换，短期 429 限流不切换。CLI 可用 `--fallback-model` 全量覆盖 |
 | `fastMode` | bool | `false` | 为支持快速模式的模型请求更快的服务档位 |
 | `fastModel` | string | 未设置 | `/fast` 可临时切到指定的 `provider/model`。`/fast off` 恢复切换前的模型和推理强度。缺省时使用当前模型支持的快速服务档位。 |
 | `fastModePerSessionOptIn` | bool | `false` | 为 `true` 时，新会话需要显式启用快速模式 |
 | `textVerbosity` | `low` / `medium` / `high` | 未设置 | 支持的 Responses 模型可通过该键设置输出详细程度，缺省按模型及适配器默认值决定 |
+
+`background.model` 是后台杂事的独立模型设置，与 `fastModel` 无关：默认 `auto` 按当前服务商在同一厂商家族里选最便宜够用的小模型，没有合适的就不做，不拿主模型顶替。见[Shell 运行时](../reference/shell-runtime.md)。
 
 ### 会话、上下文与网络
 
@@ -221,6 +224,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `sessionDir` | string | — | 会话存储目录；优先级 `--session-dir` > `KIANA_CODING_AGENT_SESSION_DIR` > `sessionDir` > 默认目录 |
 | `sessionRetention` | object | 见下表 | 会话文件清理策略 |
 | `cacheWarming` | `off` / `streaming` / `idle` | `streaming` | 缓存预热策略 |
+| `cacheRetention` | `auto` / `5m` / `1h` | `auto` | 提示缓存的保留时长：`auto` 按模型能力与对话规模自动选择（上下文估算达到 32k token 且渠道支持长保留时用 1 小时），`5m` 固定 5 分钟，`1h` 固定 1 小时。1 小时写缓存更贵，但能避免空闲后重付全部输入；短对话或不会久置时 5 分钟更省。不支持长保留的渠道不会收到 1 小时参数。显式的 `5m` / `1h` 优先于 `KIANA_CACHE_RETENTION` 环境变量；`KIANA_CACHE_RETENTION=long` 在 `auto` 未选择长保留时仍生效。`KIANA_CACHE_RETENTION` 只读进程环境变量，scoped `ProviderEnv` 里的同名变量读不到 |
 | `httpProxy` | string | — | HTTP/HTTPS 代理地址；启动时从全局设置读取 |
 | `httpIdleTimeoutMs` | number 或 `"disabled"` | `300000`（5 分钟） | 等待响应头/响应体的最大空闲间隔；`disabled` 表示不限制 |
 | `websocketConnectTimeoutMs` | number 或 `"disabled"` | — | WebSocket 连接超时；`disabled` 表示不限制 |
@@ -243,7 +247,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `fullscreenCopyOnSelect` | bool | `true` | 旧 Kiana TUI 的全屏选中复制设置 |
 | `fullscreenWheelScrollLines` | number 或 `"auto"` | `auto` | 旧 Kiana TUI 的滚轮滚动设置 |
 | `hideThinkingBlock` | bool | `false` | 旧版会话的思考块开关。Agent 终端请使用 `ui.thinking` |
-| `showCacheMissNotices` | bool | `false` | 旧版缓存成本与渠道恢复诊断的显示项。当前终端未使用 |
+| `showCacheMissNotices` | bool | `false` | 打开后，终端在最近一次缓存未命中时主动提示原因；`/status`、`/cost` 与 `/usage` 始终显示最近一次未命中原因 |
 | `quietStartup` | bool 或 `"header"` | `false` | 关闭启动期详细输出；`header` 只保留启动 header |
 | `collapseChangelog` | bool | `false` | 更新后显示精简 changelog |
 | `terminal` | object | 见下表 | 终端显示能力与图片设置 |
@@ -252,7 +256,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `workbench` | object | 见下表 | Work 工作台开关和只读模式 |
 | `diff` | object | 见下表 | 原生审批卡直接按新增、删除和分块着色，未使用这些差异参数 |
 | `statusLine` | object | 见下表 | Kiana 附加页脚状态栏设置；当前 Agent 会话未接入此配置 |
-| `terminalTitle` | object | 见下表 | 终端标签标题模板。当前原生界面的页眉不读取该模板 |
+| `terminalTitle` | object | 见下表 | 终端标签标题设置。`enabled` 控制原生 Agent/Work 的状态标题，`template` 仍未应用 |
 | `accessibility` | object | 见下表 | 线性阅读模式 |
 | `notifications` | object | 见下表 | 终端通知和可选的 OSC 9 通道 |
 | `markdown` | object | 见下表 | Markdown 渲染 |
@@ -293,7 +297,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `tools` | object | 见下表 | 内建工具的单项配置 |
 | `web` | object | 见下表 | 网页抓取与搜索设置 |
 | `sandbox` | object | 见下表 | 操作系统沙箱模式、后端、文件系统与网络 |
-| `codemode` | object | 见下表 | codemode 工具描述与内联预算 |
+| `codemode` | object | 见下表 | codemode 工具描述与内联预算。按模型默认开启 `codemode` 不是设置项，由内置模型名单控制，当前名单为空；显式配置优先 |
 | `instructions` | object | 见下表 | 项目指令的加载与提示视图 |
 
 ### 沙箱
@@ -329,7 +333,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `memory.limits.maxTotalBytes` | integer | `2000000` | 单个范围的正文预算，范围 1–100,000,000 字节 |
 | `memory.recall.maxSelected` | integer | `5` | 每次最多召回的条数，范围 1–20 |
 | `memory.recall.tokenBudget` | integer | `2000` | 召回 token 预算，范围 200–32,000 |
-| `memory.extraction.minSessionAgeMs` | integer | `300000` | 抽取前会话的最短闲置时间，范围 0–604,800,000 ms |
+| `memory.extraction.minSessionAgeMs` | integer | `21600000` | 抽取前会话的最短闲置时间（默认 6 小时），范围 0–604,800,000 ms |
 | `memory.extraction.maxRunsPerDay` | integer | `12` | 每日抽取次数上限，范围 1–144 |
 | `memory.extraction.maxBytesPerDay` | integer | `4000000` | 每日写入字节上限，范围 1,024–1,000,000,000 |
 | `memory.lockTimeoutMs` | integer | `2000` | 写锁等待时间，范围 100–60,000 ms |
@@ -339,7 +343,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `memory.writes.autoApproveSources` | string[] | `["extraction"]` | 自动批准的来源，支持 `extraction` 和 `tool` |
 
 覆盖记忆根时使用绝对路径。项目、项目本地、Profile 和会话层的根目录覆盖会被忽略。
-抽取和整理沿用当前会话模型。记忆条目可通过 [`kiana memory`](cli.md#kiana-memory) 子命令查看和维护；`memory.model` 和 `memory.consolidationModel` 尚无独立配置。
+抽取和整理改用 `background.model` 的后台小模型（默认 `auto`，`off` 时不做后台抽取）。记忆条目可通过 [`kiana memory`](cli.md#kiana-memory) 子命令查看和维护；`memory.model` 和 `memory.consolidationModel` 是保留键，设置后产生诊断，不生效。
 
 ### 工具配置
 
@@ -368,8 +372,10 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 `tools.read` 的 schema 包含 `lineNumbers`、`unchangedStub`（布尔），`maxFileBytes`、
 `maxOutputBytes`、`maxOutputTokens`（整数），`encoding`（字符串），以及
 `pdf.maxPages`、`pdf.inlinePages`、`pdf.extractThresholdBytes`（整数）。
-文本读取器的内建默认值依次为 `true`、`true`、256 KiB、50 KiB、25,000 token 和 `auto`。
+文本读取器的内建默认值依次为 `true`、`true`、256 KiB、50 KiB、25,000 token 和 `auto`。`encoding` 只是读取提示，只影响当前文件；默认 `auto` 会逐个文件识别 UTF-8、UTF-16、GBK/GB18030。
 标准会话会把这些值交给[内置 read 工具](tools.md#read)。显式设置的正数 `maxOutputTokens` 优先于环境变量。PDF 读取器默认每次最多 20 页，最多内联 10 页。当前标准会话只传入这两项页数设置，不能依赖 `pdf.extractThresholdBytes` 改变读取方式。
+
+在持久化会话中读取 PDF 时，页码、逐页状态和文字片段会另外记录在会话旁的 `<会话文件名>.pdf-reads.jsonl`，不写入会话 JSONL；该记录按文件版本区分，文件换版后旧记录标 `stale`，可用 `kiana_tools::read::clear_pdf_records` 清除。`pdf.maxPages` 与 `pdf.inlinePages` 会影响一次能选中/内联的页数，也会记入资料记录的 `settings`。
 
 ### 网页抓取与搜索
 
@@ -681,7 +687,7 @@ WP15 的命令模式要求当前目录在项目信任存储中的有效决定为
 | `enabled` | bool | `true` | 开启终端标题更新 |
 | `template` | string | `"{app} - {model} - {cwd}"` | 标题模板，支持应用名、模型和工作目录占位符 |
 
-两个键均可省略。设置管理器保留标题配置，当前原生终端没有应用此模板。
+两个键均可省略。`enabled` 默认开启，原生 Agent 与 Work 会把当前状态写入终端标签标题（Agent：等你确认 / 在做 / 做完了；Work 有待处理时显示需要你 N），退出或清除标题时恢复原标签；设为 `false` 后不再写入。设置管理器保留标题配置，当前原生终端没有应用 `template` 模板。
 
 ### `accessibility`
 
@@ -729,11 +735,13 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 | `mode` | `on` / `only` | `on` | codemode 工具描述的呈现方式 |
 | `inlineBudget` | number | `3000` | 内联工具声明的 token 预算 |
 
+按模型默认开启 `codemode` 不是设置项：由内置模型名单控制，当前名单为空（未列出模型默认不激活）。显式配置优先：`defaultTools`、`--tools +codemode`、`-codemode`、`--exclude-tools codemode`、`--no-tools`、`--no-builtin-tools` 都会覆盖默认名单。`codemode.mode` 仍只有 `on` / `only`，不新增设置项。
+
 ### `sessionRetention`
 
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
-| `cleanupPeriodDays` | `30` | 将超过给定天数未更新的会话纳入清理计划。设为 `0` 禁用会话保留策略 |
+| `cleanupPeriodDays` | `30` | 将超过给定天数未更新的会话纳入清理计划；启动时和 `sessions purge --apply` 也按同一期限清理 `<agentDir>/outputs/` 下的完整命令输出文件（正在使用的不删）。设为 `0` 禁用会话保留策略和输出文件清理 |
 | `maxSessionsPerProject` | `500` | 每个项目按更新时间保留的最大数量，至少为 `1` |
 | `dryRun` | `true` | 默认只报告清理计划 |
 | `trashFirst` | `true` | 先将清理项移入 `.trash/<run-id>/`。关闭后实际清理会直接删除 |
@@ -792,14 +800,15 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 
 ## 运行期按原始 JSON 读取的键
 
-下列四个键通过有效配置中的原始 JSON 读取，并收录在编辑器使用的 JSON Schema 中。
+下列五个键通过有效配置中的原始 JSON 读取，并收录在编辑器使用的 JSON Schema 中。
 
 | 键 | 形状 | 说明 |
 | --- | --- | --- |
 | `permissions` | object | 权限模式与规则，见下表 |
 | `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }` | hooks 配置；事件名开放 |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | 定时任务；默认关闭（每个任务的 `graceMinutes` 是最晚允许启动余量，见下段） |
-| `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, work, acceptance, checkpointRetention }` | 本地交互和 `--serve` 默认启用 checkpoints、work、acceptance，临时会话、远程工作区、帮助和列出模型除外。其他无头模式及 SDK 默认关闭。显式 `false` 关闭所有分项 |
+| `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, work, acceptance, checkpointRetention }` | 本地交互和 `--serve` 默认启用 checkpoints、background、work、acceptance，临时会话（`--no-session` 或 `--ephemeral`）、远程工作区、帮助和列出模型除外。其他无头模式及 SDK 默认关闭。显式 `false` 关闭所有分项 |
+| `background` | `{ maxConcurrency, model, retentionMs }` | 后台任务并发数、保留时长和后台小模型。见[Shell 运行时](../reference/shell-runtime.md) |
 
 其他组件也会从有效配置读取下列键。
 
@@ -821,6 +830,10 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 - 错过的槽位不会在下一次 tick 或重启后补发；下一次正常计划时间照常计算（仍按 `next_run_at` 与 catch-up 规则推进，不会把后一次正常任务一并跳过）。
 - 执行历史里 `status = "missed"` 的记录的 `error` 字段会区分两种情况：`exceeded grace at scan (...)` 表示扫描时就已经超过宽限，`exceeded grace after queueing (...)` 表示扫描时未过期、排队等待时被前一个任务拖过了截止时间。
 
+### 定时任务的脚本约定与结束条件
+
+定时任务可以用 `script` 运行受管脚本，按 `{"decision":"wake"|"skip","payload":...,"finish":...,"reason":...}` 约定决定是否叫模型，脚本还能通过 `KIANA_CRON_STATE_DIR` 使用每任务状态目录。任务可选字段 `deadline`（截止时间）和 `max_runs`（运行次数上限）与脚本的 `finish: true` 一起作为结束条件；停止、失败和暂停都会在任务记录里写明 `status` / `status_reason`，连续失败 3 次会自动暂停并只通知一次。完整约定、原因表和试跑用法见[后台任务与对话结束后的收尾](background-tasks.md#定时任务)。
+
 ### 启用 Work / 审批 / 验收（Preview）
 
 本地交互和 `--serve` 通常已经启用 Work 账本和验收记录。后台任务与执行所有权需要显式开启。
@@ -840,7 +853,7 @@ JSON 配置。省略该配置且不设置环境变量时保留默认布局。当
 - `/work accept`、`/work reject` 和旧 RPC 方法 `work.verify`、`work.accept`、`work.reject` 已移除。兼容模式用 `/work rework <id> [reason]` 提交修改请求，工作台使用统一验收协议。
 - RPC 客户端可使用 `work.approvals`、`work.approve`、`work.deny`。
 
-`/fleet`、`/workflow` 和 `/charter` 属于旧 Kiana 交互命令，当前 Agent 会话没有对应的 Kiana 命令入口。运行期的 Fleet、Workflow 和 charter 配置仍由各自的配置及 API 路径管理。
+`/fleet` 和 `/charter` 属于旧 Kiana 交互命令，当前 Agent 会话没有对应的 Kiana 命令入口。项目流程用 `/flow`（`/workflow` 是同一个命令）运行，见 [agent-and-work.md](agent-and-work.md)。运行期的 Fleet 和 charter 配置仍由各自的配置及 API 路径管理。
 
 安全边界不随 continuity 改变：PermissionEngine、凭据安全地板与（显式配置的）沙箱
 仍然生效。Worker 审批默认仍是 Headless（Ask→Deny）；需要人工审批时必须显式选择

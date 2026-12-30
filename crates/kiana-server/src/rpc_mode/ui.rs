@@ -28,6 +28,8 @@ use super::lock;
 
 mod permission;
 mod plan;
+mod question;
+use question::QuestionChannel;
 
 /// 登记了 pending 请求的清理守卫。
 ///
@@ -63,6 +65,7 @@ pub(super) struct RpcUiContext {
     send_request: Arc<SendUiRequest>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     send_dialog: Option<Arc<SendDialog>>,
+    question_channel: Option<QuestionChannel>,
     worker: bool,
     mcp_recovery_commands: bool,
 }
@@ -77,6 +80,7 @@ impl RpcUiContext {
             send_request,
             pending,
             send_dialog,
+            question_channel: None,
             worker: false,
             mcp_recovery_commands: false,
         }
@@ -319,31 +323,7 @@ impl ExtensionUiContext for RpcUiContext {
         request: AskUserRequest,
         opts: Option<ExtensionUIDialogOptions>,
     ) -> LocalBoxFuture<'_, Result<Vec<AskUserPromptAnswer>, String>> {
-        let Some(send) = self.send_dialog.as_ref() else {
-            return Box::pin(async { Err(ASK_USER_REQUIRES_UI.into()) });
-        };
-        Box::pin(async move {
-            self.wait_for_dialog(
-                opts,
-                None,
-                |id| {
-                    send(&json!({
-                        "type":"extension_ui_request","method":"ask_user","id":id,
-                        "questions":request.questions,
-                    }))
-                },
-                |reply| {
-                    if is_truthy(reply.get("cancelled")) {
-                        return None;
-                    }
-                    let answers: Vec<AskUserPromptAnswer> =
-                        serde_json::from_value(reply["value"].clone()).ok()?;
-                    (answers.len() == request.questions.len()).then_some(answers)
-                },
-            )
-            .await
-            .ok_or_else(|| ASK_USER_DECLINED.to_owned())
-        })
+        self.question_dialog(request, opts)
     }
 
     fn select(
@@ -620,6 +600,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn structured_ask_user_sends_pending_only_for_pending_requests() {
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ui = RpcUiContext::new(
+            Arc::new(|_| panic!("unexpected legacy request")),
+            Default::default(),
+            Some(Arc::new(move |packet| sender.send(packet.clone()).is_ok())),
+        );
+        for pending in [false, true] {
+            let request: AskUserRequest = serde_json::from_value(json!({
+                "questions": [{"question": "Which target?", "header": "Tests",
+                    "options": [{"label": "Unit"}]}], "pending": pending
+            }))
+            .unwrap();
+            let mut dialog = ui.ask_user(request, None);
+            assert!(futures::poll!(&mut dialog).is_pending());
+            let packet = received.try_recv().unwrap();
+            assert_eq!(packet["method"], "ask_user");
+            if pending {
+                assert_eq!(packet["pending"], true);
+            } else {
+                assert!(packet.get("pending").is_none());
+            }
+            let id = packet["id"].as_str().unwrap();
+            let reply = lock(&ui.pending).remove(id).unwrap();
+            reply
+                .send(json!({"value": [{"selectedIndices": [0], "other": null}]}))
+                .unwrap();
+            assert_eq!(
+                dialog.await.unwrap(),
+                vec![AskUserPromptAnswer {
+                    selected_indices: vec![0],
+                    other: None,
+                }]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn closed_transport_rejects_commands_and_declines_questions() {
         let ui = RpcUiContext::new(
             Arc::new(|_| false),
@@ -630,7 +648,10 @@ mod tests {
             ui.permission_card(card()).await,
             Some(PermissionCardChoice::Reject { .. })
         ));
-        let request = AskUserRequest { questions: vec![] };
+        let request = AskUserRequest {
+            questions: vec![],
+            pending: false,
+        };
         assert_eq!(
             ui.ask_user(request, None).await.unwrap_err(),
             ASK_USER_DECLINED
@@ -651,7 +672,10 @@ mod tests {
         let mut prompt = ui.permission_card(card());
         assert!(futures::poll!(&mut prompt).is_pending());
         drop(prompt);
-        let request = AskUserRequest { questions: vec![] };
+        let request = AskUserRequest {
+            questions: vec![],
+            pending: false,
+        };
         assert_eq!(
             ui.ask_user(request, None).await.unwrap_err(),
             ASK_USER_REQUIRES_UI

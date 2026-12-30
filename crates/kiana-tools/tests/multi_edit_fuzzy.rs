@@ -2,14 +2,7 @@ use kiana_ext_api::tool_types::ReplaceEdit;
 use kiana_tools::multi_edit::{EditStrategy, FileEditOutcome, plan_file_edits};
 
 fn plan(original: &str, old: &str, new: &str) -> FileEditOutcome {
-    plan_file_edits(
-        "fixture.py",
-        original,
-        &[ReplaceEdit {
-            old_text: old.to_owned(),
-            new_text: new.to_owned(),
-        }],
-    )
+    plan_file_edits("fixture.py", original, &[ReplaceEdit::new(old, new)])
 }
 
 #[test]
@@ -181,10 +174,12 @@ fn fuzzy_replacement_keeps_nesting_when_the_block_gets_simpler_or_deeper() {
         "def run():\n    if ready:\n        work_all(items)\n    finish()\n"
     );
 
-    // 单独一行时，行尾多的空格不影响原样匹配；行中间多一个空格才会走模糊匹配。
-    let flat = "def run():\n    if ready:\n        work_all( items)\n    finish()\n";
-    let FileEditOutcome::Applied(edit) = plan(flat, single, nested) else {
-        panic!("should match despite the extra space");
+    // #419 保留行内空格：用多一级的外部缩进触发模糊匹配。
+    let flat = "def run():\n    if ready:\n        work_all(items)\n    finish()\n";
+    let deeper_single = "            work_all(items)";
+    let deeper_nested = "            for item in items:\n                work(item)";
+    let FileEditOutcome::Applied(edit) = plan(flat, deeper_single, deeper_nested) else {
+        panic!("should match despite the deeper indentation");
     };
     assert_eq!(edit.strategy, EditStrategy::Fuzzy);
     assert_eq!(

@@ -58,6 +58,8 @@ kiana-tui = { workspace = true, optional = true }
 windows-sys.workspace = true
 
 [dev-dependencies]
+proptest = { workspace = true }
+kiana-test-support = { workspace = true }
 filetime = { workspace = true }
 insta = { workspace = true }
 

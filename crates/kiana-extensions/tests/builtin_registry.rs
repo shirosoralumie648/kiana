@@ -1,5 +1,5 @@
 //! `extensions/index.ts`：`builtInExtensions` 的顺序、名字与标志位，
-//! 以及四个工厂都能用假的 `ExtensionApi` 调用。
+//! 以及五个工厂都能用假的 `ExtensionApi` 调用。
 
 // 假 `ExtensionApi` 是单线程的（`ExtensionApi` 本身 `!Send`），`Arc` 只用于工厂签名。
 #![allow(clippy::arc_with_non_send_sync)]
@@ -31,12 +31,13 @@ use mcp_extension_support::FakeExtensionApi;
 #[allow(clippy::arc_with_non_send_sync)] // 假 ExtensionApi 故意是单线程的（ExtensionApi 本身 !Send）。
 fn registry_orders_mcp_before_the_codemode_catalog_hook() {
     let extensions = builtin_extensions();
-    assert_eq!(extensions.len(), 4);
-    let expected: [(&str, Option<bool>, Option<bool>); 4] = [
+    assert_eq!(extensions.len(), 5);
+    let expected: [(&str, Option<bool>, Option<bool>); 5] = [
         ("llama.cpp", None, Some(true)),
         ("mcp", Some(true), Some(true)),
         ("codemode", Some(true), Some(true)),
         ("tool-search", Some(true), Some(true)),
+        ("xlsx-form", Some(true), Some(true)),
     ];
     for (extension, (name, replaceable, builtin)) in extensions.iter().zip(expected) {
         let InlineExtension::Named {
@@ -80,6 +81,9 @@ fn every_factory_can_be_invoked_with_a_fake_extension_api() {
                 }
                 "tool-search" => {
                     assert!(api.tool_names().iter().any(|tool| tool == "tool_search"));
+                }
+                "xlsx-form" => {
+                    assert!(api.tool_names().iter().any(|tool| tool == "xlsx_form"));
                 }
                 "mcp" => {
                     assert!(api.command_names().iter().any(|command| command == "mcp"));
@@ -145,7 +149,7 @@ async fn builtin_bridges_release_the_api_after_each_session_teardown() {
                     models.clone(),
                 );
                 let apis = observed.take();
-                assert_eq!(apis.len(), 3);
+                assert_eq!(apis.len(), 4);
                 assert!(apis.iter().all(|api| api.strong_count() > 0));
 
                 match stage {
@@ -172,7 +176,7 @@ async fn builtin_bridges_release_the_api_after_each_session_teardown() {
                     }
                 }
                 // Tool definitions and event handlers can outlive their session.
-                assert_eq!(extensions.len(), 3);
+                assert_eq!(extensions.len(), 4);
             }
         })
         .await;

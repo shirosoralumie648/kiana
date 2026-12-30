@@ -14,6 +14,12 @@ pub(super) struct Approval {
     job: tokio::task::JoinHandle<Result<&'static str, String>>,
 }
 
+impl Approval {
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        Some(now + Duration::from_millis(25))
+    }
+}
+
 pub(super) fn body(plan: &SessionPlanState) -> String {
     let mut parts = Vec::new();
     if let Some(explanation) = &plan.explanation {
@@ -53,7 +59,7 @@ pub(super) fn prompt(session: &AgentSession, source: &Value) -> Option<Value> {
             .is_none_or(|mode| mode.as_str() != "read-only");
     let note = if allow_auto {
         options.push("accept_auto");
-        "批准当前版本会恢复原权限。选择自动编辑会将本次会话切换到自动编辑模式。"
+        "批准当前版本会恢复原权限。选择「改文件不问」会将本次会话切换到该档位。"
     } else {
         "批准后退出计划模式，恢复之前的权限。"
     };
@@ -113,6 +119,7 @@ impl Edit {
 
 impl Ui {
     pub(super) fn edit_plan(&mut self) -> Result<(), String> {
+        self.ensure_writable()?;
         if !self.session.plan_state().plan_mode {
             self.session.enter_plan_mode().map_err(|e| e.to_string())?
         }
@@ -127,22 +134,28 @@ impl Ui {
     }
     pub(super) fn edit_key(&mut self, key: &str) -> Result<(), String> {
         let is = |s| matches_key(key, s);
-        let Some(edit) = self.plan_editor.as_mut() else {
+        if self.plan_editor.is_none() {
             return Ok(());
-        };
+        }
         if is("escape") || is("ctrl+c") {
             self.plan_editor = None;
             self.notice = "已放弃本次修改".into()
         } else if is("ctrl+s") {
+            self.ensure_writable()?;
+            let Some(edit) = self.plan_editor.as_ref() else {
+                return Ok(());
+            };
             if edit.text.rejected {
                 return Err(Editor::TOO_LONG.into());
             }
             if self.session.plan_state() != edit.base {
                 return Err("计划版本已变化。请按 Esc 退出后重新打开。".into());
             }
+            let path = edit.base.path.clone();
+            let text = edit.text.text.clone();
             let changed = self
                 .session
-                .save_plan_content_edit(edit.base.path.clone(), edit.text.text.clone())
+                .save_plan_content_edit(path, text)
                 .map_err(|e| e.to_string())?;
             self.plan_editor = None;
             if changed {
@@ -151,13 +164,19 @@ impl Ui {
                 self.notice = "计划没有变化".into();
             }
         } else if is("enter") {
-            edit.text.key("\n")
-        } else {
+            if let Some(edit) = self.plan_editor.as_mut() {
+                edit.text.key("\n")
+            }
+        } else if let Some(edit) = self.plan_editor.as_mut() {
             edit.text.key(key)
         }
         Ok(())
     }
     pub(super) fn approve_plan(&mut self) {
+        if let Err(error) = self.ensure_writable() {
+            self.notice = error;
+            return;
+        }
         let session = self.session.clone();
         let cancel = CancellationToken::new();
         let token = cancel.clone();

@@ -90,6 +90,7 @@ async fn begin_fails_closed_when_the_records_map_is_missing() {
     );
 }
 
+mod execution;
 mod ledger_cost;
 
 #[test]
@@ -790,6 +791,7 @@ async fn large_u64_fields_survive_the_durable_round_trip() {
         args_artifact: None,
         output_artifact: None,
         status: "completed".to_string(),
+        failure_stage: None,
         host_builtin: Some(true),
         signed_receipt: None,
     });

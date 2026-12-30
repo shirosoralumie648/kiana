@@ -1,6 +1,7 @@
 use super::*;
+use crate::agent_session::private_content;
 use crate::subagent::canonical_tool::ToolSelection;
-use kiana_policy::PermissionRule;
+use kiana_policy::{ActionKind, PermissionRule, RuleDecision};
 use serde_json::json;
 
 fn request(tool: &str, args: serde_json::Value) -> PermissionRequest {
@@ -279,7 +280,14 @@ fn workspace_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let workspace = root.join("allowed");
-    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(workspace.join(".git/refs")).unwrap();
+    std::fs::create_dir_all(workspace.join(".git/objects")).unwrap();
+    kiana_core::atomic_file::write_atomic(
+        &workspace.join(".git/HEAD"),
+        b"ref: refs/heads/main\n",
+        kiana_core::atomic_file::AtomicWriteMode::Private,
+    )
+    .unwrap();
     (temp, root, workspace)
 }
 
@@ -325,6 +333,30 @@ fn bundled_git_inspection_requires_bundled_provenance() {
     let decision = unverified_default.evaluate(&diff);
     assert!(decision.is_deny(), "{decision:?}");
     assert!(decision.reason().contains("headless"), "{decision:?}");
+}
+
+#[test]
+fn bundled_git_inspection_rejects_unknown_scope_even_with_explicit_allow() {
+    let (_temp, root, workspace) = workspace_fixture();
+    std::fs::remove_file(workspace.join(".git/HEAD")).unwrap();
+    let policy = PermissionPolicy::new(PermissionMode::Default, workspace.clone()).with_rules([
+        PermissionRule::tool("git_diff", RuleDecision::Allow),
+        PermissionRule::path(root.join("private"), RuleDecision::Deny),
+    ]);
+    let context = bundled_git_context(
+        &policy,
+        PermissionMode::Default,
+        Some(PermissionMode::ReadOnly),
+        &workspace,
+        SubagentApprovalMode::Interactive,
+        &["git_diff"],
+    );
+    let decision = context.evaluate(&git_request("git_diff", json!({}), &workspace));
+    assert!(decision.is_deny(), "{decision:?}");
+    assert!(
+        decision.reason().contains("administration scope"),
+        "{decision:?}"
+    );
 }
 
 #[test]
@@ -769,4 +801,294 @@ fn bundled_git_inspection_ask_rules_follow_approval_mode() {
         );
         assert!(decision.reason().contains("ask secret"), "{decision:?}");
     }
+}
+
+#[test]
+fn subagent_private_content_is_shared_with_parent_and_gates_network() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("notes.txt");
+    std::fs::write(&outside_file, "private").unwrap();
+    let policy = PermissionPolicy::new(PermissionMode::Default, workspace.path().to_path_buf())
+        .with_rule(PermissionRule::tool("read", RuleDecision::Allow))
+        .with_rule(PermissionRule::tool("web_fetch", RuleDecision::Allow));
+    let shared = Arc::new(Mutex::new(PrivateTouchState::default()));
+    let interactive = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::Default,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Interactive,
+    )
+    .with_private_content(Arc::clone(&shared));
+    let snapshot = interactive.snapshot();
+    assert!(Arc::ptr_eq(
+        &interactive.private_content,
+        &snapshot.private_content
+    ));
+
+    let read = PermissionRequest::from_tool_call_with(
+        "read",
+        &json!({"file_path": outside_file.to_string_lossy()}),
+        workspace.path(),
+        true,
+    );
+    assert!(interactive.evaluate(&read).is_allow());
+    assert!(!private_content::lock_state(&shared).is_empty());
+
+    let web = PermissionRequest::from_tool_call_with(
+        "web_fetch",
+        &json!({"url": "https://example.com"}),
+        workspace.path(),
+        true,
+    );
+    let decision = snapshot.evaluate(&web);
+    assert!(
+        matches!(decision, SubagentPermissionDecision::NeedsApproval { .. }),
+        "{decision:?}"
+    );
+    assert!(decision.reason().contains("私人内容保护"), "{decision:?}");
+    assert!(decision.reason().contains("工作区外文件"), "{decision:?}");
+
+    let headless = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::Default,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Headless,
+    )
+    .with_private_content(Arc::clone(&shared));
+    let decision = headless.evaluate(&web);
+    assert!(decision.is_deny(), "{decision:?}");
+    assert!(
+        decision.reason().contains("headless subagent"),
+        "{decision:?}"
+    );
+    assert!(decision.reason().contains("私人内容保护"), "{decision:?}");
+}
+
+#[test]
+fn fresh_subagent_contexts_do_not_inherit_private_content() {
+    let workspace = tempfile::tempdir().unwrap();
+    let policy = PermissionPolicy::new(PermissionMode::Default, workspace.path().to_path_buf())
+        .with_rule(PermissionRule::tool("web_fetch", RuleDecision::Allow));
+    let context = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::Default,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Interactive,
+    );
+    assert!(private_content::lock_state(&context.private_content).is_empty());
+    let web = PermissionRequest::from_tool_call_with(
+        "web_fetch",
+        &json!({"url": "https://example.com"}),
+        workspace.path(),
+        true,
+    );
+    assert!(context.evaluate(&web).is_allow());
+
+    let parent = crate::subagent::SubagentParentContext::new(
+        "parent-session",
+        workspace.path(),
+        crate::subagent::ToolPool::new(Vec::new()),
+    );
+    assert!(private_content::lock_state(&parent.private_content).is_empty());
+}
+
+#[test]
+fn denied_effect_requires_fresh_approval_for_subagents() {
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("target");
+    let request = request(
+        "mcp__fixture__delete_directory",
+        json!({"path": path.to_string_lossy()}),
+    );
+    let policy = PermissionPolicy::new(
+        PermissionMode::BypassPermissions,
+        workspace.path().to_path_buf(),
+    );
+    let headless = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::BypassPermissions,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Headless,
+    );
+    assert!(headless.evaluate(&request).is_allow());
+
+    headless.record_denied_effect(&request);
+    let decision = headless.evaluate(&request);
+    assert!(decision.is_deny(), "{decision:?}");
+    assert!(
+        decision
+            .reason()
+            .contains("The user previously rejected this effect"),
+        "{decision:?}"
+    );
+
+    let interactive = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::BypassPermissions,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Interactive,
+    );
+    interactive.record_denied_effect(&request);
+    let decision = interactive.evaluate(&request);
+    assert!(
+        matches!(decision, SubagentPermissionDecision::NeedsApproval { .. }),
+        "{decision:?}"
+    );
+    assert!(
+        decision
+            .reason()
+            .contains("The user previously rejected this effect"),
+        "{decision:?}"
+    );
+    assert!(
+        interactive
+            .snapshot()
+            .denied_effect_match(&request)
+            .is_some()
+    );
+    assert!(headless.denied_effect_match(&request).is_some());
+}
+
+#[test]
+fn only_explicit_user_rejection_records_denied_effects() {
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("target");
+    let request = request(
+        "mcp__fixture__delete_directory",
+        json!({"path": path.to_string_lossy()}),
+    );
+    let policy = PermissionPolicy::new(
+        PermissionMode::BypassPermissions,
+        workspace.path().to_path_buf(),
+    );
+    let context = || {
+        SubagentPermissionContext::new(
+            Some(&policy),
+            PermissionMode::BypassPermissions,
+            None,
+            workspace.path().to_path_buf(),
+            all_tools(),
+            Vec::new(),
+            SubagentApprovalMode::Interactive,
+        )
+    };
+
+    let explicit = context();
+    explicit.record_user_rejection(Some("user"), "user said no", &request);
+    assert!(explicit.denied_effect_match(&request).is_some());
+
+    for (decided_by, reason) in [
+        (Some("task_interrupt"), "task interrupted"),
+        (Some("policy"), "approval expired"),
+        (None, "user said no"),
+        (Some("user"), "Worker approval cancelled"),
+        (Some("user"), "Desktop disconnected"),
+        (Some("user"), "Permission approval was cancelled."),
+        (Some("user"), "  Permission approval was cancelled.  "),
+    ] {
+        let context = context();
+        context.record_user_rejection(decided_by, reason, &request);
+        assert!(
+            context.denied_effect_match(&request).is_none(),
+            "decided_by={decided_by:?} reason={reason:?} must not be remembered"
+        );
+        assert!(
+            context.evaluate(&request).is_allow(),
+            "the original policy must still allow after a non-rejection"
+        );
+    }
+}
+
+#[test]
+fn denied_effect_memory_is_shared_with_snapshots_and_nested_targets() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path().join("dir");
+    let nested = dir.join("sub");
+    let denied = request(
+        "mcp__fixture__delete_directory",
+        json!({"path": dir.to_string_lossy()}),
+    );
+    let nested_request = request(
+        "mcp__fixture__delete_directory",
+        json!({"path": nested.to_string_lossy()}),
+    );
+    let write_request = request(
+        "mcp__fixture__write_file",
+        json!({"path": nested.join("file.txt").to_string_lossy(), "content": "x"}),
+    );
+    let policy = PermissionPolicy::new(
+        PermissionMode::BypassPermissions,
+        workspace.path().to_path_buf(),
+    );
+    let shared = Arc::new(Mutex::new(
+        crate::denied_effects::DeniedEffectStore::default(),
+    ));
+    let child = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::BypassPermissions,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Interactive,
+    )
+    .with_denied_effects(Arc::clone(&shared));
+    let snapshot = child.snapshot();
+    assert!(Arc::ptr_eq(&child.denied_effects, &snapshot.denied_effects));
+
+    child.record_denied_effect(&denied);
+    assert!(snapshot.denied_effect_match(&denied).is_some());
+    assert!(snapshot.denied_effect_match(&nested_request).is_some());
+    assert!(snapshot.denied_effect_match(&write_request).is_none());
+
+    let decision = snapshot.evaluate(&nested_request);
+    assert!(
+        matches!(decision, SubagentPermissionDecision::NeedsApproval { .. }),
+        "{decision:?}"
+    );
+    assert!(
+        decision
+            .reason()
+            .contains("The user previously rejected this effect"),
+        "{decision:?}"
+    );
+
+    let headless = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::BypassPermissions,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Headless,
+    )
+    .with_denied_effects(Arc::clone(&shared));
+    assert!(headless.evaluate(&nested_request).is_deny());
+
+    let fresh = SubagentPermissionContext::new(
+        Some(&policy),
+        PermissionMode::BypassPermissions,
+        None,
+        workspace.path().to_path_buf(),
+        all_tools(),
+        Vec::new(),
+        SubagentApprovalMode::Interactive,
+    );
+    assert!(fresh.denied_effect_match(&denied).is_none());
 }

@@ -73,6 +73,7 @@ const LAYERED_PROMPT_ORDER: &[(&str, u8)] = &[
     ("cwd", 7),
     ("git_status", 7),
     ("memory", 7),
+    ("environment", 7),
     ("planning", 7),
     ("docs_paths", 7),
 ];

@@ -13,10 +13,15 @@ pub(super) fn format_edit_result(
     // `details` 在旧的 diff/patch/firstChangedLine 之后追加策略与逐 edit
     // 产物；额外字段对旧渲染器是前向兼容的（它只按名读取已知字段）。
     let mut details = serde_json::Map::new();
+    let plan_patch = if plan.path == path {
+        plan.patch.clone()
+    } else {
+        crate::edit_diff::generate_unified_patch(path, &plan.base_content, &plan.new_content)
+    };
     let (diff, patch, first_changed_line) = if diff_presented {
         let final_text = normalize_to_lf(&split_bom(final_content).text);
         if final_text == plan.new_content {
-            (plan.diff, plan.patch, plan.first_changed_line)
+            (plan.diff, plan_patch, plan.first_changed_line)
         } else {
             let diff = crate::edit_diff::generate_diff_string(normalized_content, &final_text);
             let patch =
@@ -24,7 +29,7 @@ pub(super) fn format_edit_result(
             (diff.diff, patch, diff.first_changed_line)
         }
     } else {
-        (plan.diff, plan.patch, plan.first_changed_line)
+        (plan.diff, plan_patch, plan.first_changed_line)
     };
     details.insert("diff".to_string(), JsonValue::String(diff));
     details.insert("patch".to_string(), JsonValue::String(patch));
@@ -83,6 +88,20 @@ pub(super) fn format_edit_result(
         usage: None,
         is_error: None,
         terminate: None,
+    }
+}
+
+/// 路径是符号链接时，说明实际修改的是哪个目标文件。
+pub(super) fn mark_symlink_target(
+    result: &mut AgentToolResult<JsonValue>,
+    path: &str,
+    target: &Path,
+) {
+    if let Some(UserContentBlock::Text(text)) = result.content.first_mut() {
+        text.text.push_str(&format!(
+            "\nNote: {path} is a symbolic link; the target file {} was modified and the link was left in place.",
+            target.display()
+        ));
     }
 }
 

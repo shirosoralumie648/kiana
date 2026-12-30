@@ -164,8 +164,7 @@ pub fn build_base_options(
         thinking_level,
         options.and_then(|options| options.base.sampling_params.as_ref()),
     );
-    // TS: `clampMaxTokensToContext(model, context, options?.maxTokens ?? model.maxTokens)`。
-    // 两者都缺省时 TS 的结果是 NaN，序列化为 null。Rust 用 None 保留未指定上限的语义。
+    // 无输出上限配置时保留 None（TS 序列化为 null）。
     let max_tokens = options
         .and_then(|options| options.base.max_tokens)
         .or(model.max_tokens)
@@ -200,6 +199,7 @@ pub fn build_base_options(
         fetch: base.and_then(|base| base.fetch.clone()),
         upstream_gateway: base.and_then(|base| base.upstream_gateway.clone()),
         telemetry: base.and_then(|base| base.telemetry.clone()),
+        retry_deadline: base.and_then(|base| base.retry_deadline),
         on_retry: base.and_then(|base| base.on_retry.clone()),
     }
 }

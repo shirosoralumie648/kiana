@@ -15,6 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 async-trait = { workspace = true }
 tokio-util = { workspace = true, features = ["io-util"] }
 uuid = { workspace = true }
@@ -92,6 +93,8 @@ web-sys = { workspace = true, features = ["AbortController", "AbortSignal", "Hea
 aws-lc-rs = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
+kiana-test-support = { workspace = true }
 # `#[tokio::test(start_paused = true)]`（`auth/oauth/device-code.rs` 的假时钟测试）。
 tokio = { workspace = true, features = ["test-util"] }
 # 默认 `HttpClient` 的 e2e 测试（docs/wiki/reference/spec/ai-core.md §4.8 第 6 条）。
@@ -100,6 +103,7 @@ wiremock = { workspace = true }
 flate2 = { workspace = true }
 # `tests/build_script.rs` 把 build.rs 当模块引入，`Date.parse` 的本地时区期望值也用它计算。
 chrono = { workspace = true }
+pretty_assertions = { workspace = true }
 
 [[bin]]
 name = "kiana-ai"

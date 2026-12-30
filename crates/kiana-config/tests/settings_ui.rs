@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use kiana_config::settings::schema::Settings;
 use kiana_config::settings::strict::{parse_strict_settings, strict_settings_schema};
 use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
+use kiana_test_support::temp::TempProject;
 use serde_json::{Value, json};
 
 const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
@@ -24,18 +25,16 @@ fn manager_from(value: Value) -> SettingsManager {
 }
 
 struct TestDirs {
-    _temp: tempfile::TempDir,
+    _temp: TempProject,
     agent_dir: PathBuf,
     project_dir: PathBuf,
 }
 
 impl TestDirs {
     fn new() -> Self {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path().to_path_buf();
-        let agent_dir = root.join("agent");
-        let project_dir = root.join("project");
-        fs::create_dir_all(&agent_dir).expect("agent dir");
+        let temp = TempProject::new();
+        let agent_dir = temp.agent_dir().to_path_buf();
+        let project_dir = temp.project_dir().to_path_buf();
         fs::create_dir_all(project_dir.join(".kiana")).expect("project dir");
         Self {
             _temp: temp,

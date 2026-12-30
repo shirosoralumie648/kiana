@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use filetime::{FileTime, set_file_mtime};
 use kiana_core::file_lock::FileLock;
+use kiana_session_core::session_writer_lease::SessionWriterLease;
 use ops_support::{Workspace, code, json_output, session, session_for_cwd};
 
 const DATE: &str = "2026-01-01T00:00:00.000Z";
@@ -339,6 +340,67 @@ fn sessions_purge_applies_retention_and_keeps_named_sessions() {
 }
 
 #[test]
+fn sessions_purge_cleans_old_output_files_and_skips_in_use_files() {
+    let w = Workspace::new();
+    let outputs = w.agent.join("outputs");
+    fs::create_dir_all(&outputs).unwrap();
+
+    let mut old = kiana_core::output_files::create_bounded_output_file_in(
+        &outputs,
+        "kiana-bash",
+        ".log",
+        1024,
+    )
+    .unwrap();
+    old.write_all(b"old").unwrap();
+    old.finish().unwrap();
+    let old_path = old.path().to_path_buf();
+    drop(old);
+    set_file_mtime(&old_path, FileTime::from_unix_time(1_000, 0)).unwrap();
+
+    let mut locked = kiana_core::output_files::create_bounded_output_file_in(
+        &outputs,
+        "kiana-bash",
+        ".log",
+        1024,
+    )
+    .unwrap();
+    locked.write_all(b"live").unwrap();
+    locked.finish().unwrap();
+    let locked_path = locked.path().to_path_buf();
+    set_file_mtime(&locked_path, FileTime::from_unix_time(1_000, 0)).unwrap();
+
+    let recent = kiana_core::output_files::create_bounded_output_file_in(
+        &outputs,
+        "kiana-bash",
+        ".log",
+        1024,
+    )
+    .unwrap();
+    let recent_path = recent.path().to_path_buf();
+    drop(recent);
+
+    fs::write(
+        w.agent.join("settings.json"),
+        r#"{"sessionRetention":{"cleanupPeriodDays":1}}"#,
+    )
+    .unwrap();
+
+    let purge = w.run(&["sessions", "purge", "--apply"]);
+    code(&purge, 0);
+    assert!(!old_path.exists());
+    assert!(locked_path.exists());
+    assert!(recent_path.exists());
+
+    drop(locked);
+    let purge = w.run(&["sessions", "purge", "--apply"]);
+    code(&purge, 0);
+    assert!(!locked_path.exists());
+    assert!(recent_path.exists());
+    let _ = fs::remove_file(recent_path);
+}
+
+#[test]
 fn stats_and_purge_share_the_session_directory_override() {
     let workspace = Workspace::new();
     let configured = workspace.root().join("configured");
@@ -456,7 +518,7 @@ fn interactive_and_serve_default_to_checkpoints_and_work_receipts() {
             .expect("interactive mode must default to continuity");
     assert!(interactive.checkpoints);
     assert!(!interactive.execution);
-    assert!(!interactive.background);
+    assert!(interactive.background);
     assert!(interactive.work);
     assert!(interactive.acceptance);
     assert_eq!(interactive.state_dir, w.agent.join("continuity"));
@@ -492,7 +554,13 @@ fn interactive_and_serve_default_to_checkpoints_and_work_receipts() {
     let output = ops_support::run(&mut pty);
     code(&output, 0);
     let continuity = w.agent.join("continuity");
-    for dir in ["executions", "background", "work", "acceptance"] {
+    for dir in [
+        "executions",
+        "checkpoints",
+        "background",
+        "work",
+        "acceptance",
+    ] {
         assert!(!continuity.join(dir).exists());
     }
 }
@@ -525,4 +593,246 @@ fn project_list_and_repairs_check_the_header_even_when_default_directories_colli
     assert!(!String::from_utf8_lossy(&diagnosis.stdout).contains("foreign.jsonl"));
     code(&invoke(&["sessions", "repair", "--apply"]), 0);
     assert_eq!(fs::read(foreign_file).unwrap(), foreign);
+}
+
+#[test]
+fn second_window_gets_chinese_handoff_error_without_path_or_english_busy() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("shared.jsonl");
+    session_for_cwd(&path, "shared", DATE, 3, &w.cwd);
+    let _lease = SessionWriterLease::acquire(&path).unwrap();
+    let path_arg = path.to_str().unwrap();
+    let cwd_arg = w.cwd.to_string_lossy().to_string();
+    for args in [
+        vec!["--session", path_arg],
+        vec!["--session-id", "shared"],
+        vec!["--continue"],
+    ] {
+        let output = w.run(&args);
+        code(&output, 1);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("正在另一个窗口使用"), "{args:?}: {stderr}");
+        assert!(stderr.contains("当前不是交互终端"), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("Session file is busy"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains(path_arg), "{args:?}: {stderr}");
+        assert!(!stderr.contains(&cwd_arg), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn occupied_legacy_session_is_not_migrated_by_another_window() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("legacy-busy.jsonl");
+    let original = session_for_cwd(&path, "legacy-busy", DATE, 1, &w.cwd);
+    let _lease = SessionWriterLease::acquire(&path).unwrap();
+    let output = w.run(&["--session", path.to_str().unwrap()]);
+    code(&output, 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("正在另一个窗口使用"));
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+// A local command needs a selected model at startup, but /cost never calls it.
+// No server is started; the isolated workspace has no real credentials or user data.
+fn configure_local_command_model(w: &Workspace) {
+    let models = serde_json::json!({"providers": {"offline-fixture": {
+        "api": "openai-completions", "baseUrl": "http://127.0.0.1:9",
+        "apiKey": "not-a-real-key", "models": [{"id": "fixture-model",
+            "name": "Fixture", "contextWindow": 32000, "maxTokens": 1024,
+            "input": ["text"]}]
+    }}});
+    fs::write(w.agent.join("models.json"), kiana_json::stringify(&models)).unwrap();
+}
+
+fn assert_legacy_migration(path: &std::path::Path, original: &[u8]) {
+    let migrated = fs::read_to_string(path).unwrap();
+    let before = std::str::from_utf8(original).unwrap();
+    let parse = |s: &str| {
+        s.lines()
+            .map(|line| kiana_json::parse(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let old = parse(before);
+    let new = parse(&migrated);
+    assert_eq!(new[0]["version"], 4);
+    assert_eq!(
+        &new[1..old.len()],
+        &old[1..],
+        "every original entry must survive"
+    );
+    let prefix = format!("{}.bak-", path.file_name().unwrap().to_string_lossy());
+    let backup = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .unwrap();
+    assert_eq!(fs::read(backup.path()).unwrap(), original);
+}
+
+#[test]
+fn legacy_print_entry_migrates_and_preserves_backup_without_claiming_another_window() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("legacy-print.jsonl");
+    let original = session_for_cwd(&path, "legacy-print", DATE, 3, &w.cwd);
+    configure_local_command_model(&w);
+    let output = w.run(&[
+        "--provider",
+        "offline-fixture",
+        "--model",
+        "fixture-model",
+        "--session",
+        path.to_str().unwrap(),
+        "-p",
+        "/cost",
+    ]);
+    code(&output, 0);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("正在另一个窗口使用"), "{stderr}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Total cost:"));
+    assert_legacy_migration(&path, &original);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_terminal_entry_migrates_without_handoff_prompt() {
+    use std::process::Stdio;
+    let w = Workspace::new();
+    let path = w.project_sessions().join("legacy-terminal.jsonl");
+    let original = session_for_cwd(&path, "legacy-terminal", DATE, 3, &w.cwd);
+    let command = w.command();
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let mut pty = std::process::Command::new("script");
+    pty.args(["-q", "-e", "-c"])
+        .arg(format!(
+            "{} --session {} --trust-project",
+            quote(env!("CARGO_BIN_EXE_kiana")),
+            quote(path.to_str().unwrap())
+        ))
+        .arg("/dev/null")
+        .current_dir(&w.cwd)
+        .env_clear()
+        .envs(
+            command
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        )
+        .env("KIANA_STARTUP_BENCHMARK", "1")
+        .stdin(Stdio::null());
+    let output = ops_support::run(&mut pty);
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(!shown.contains("正在另一个窗口使用"), "{shown}");
+    code(&output, 0);
+    assert_legacy_migration(&path, &original);
+}
+
+#[test]
+fn legacy_resume_without_terminal_lists_without_migrating() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("legacy-resume.jsonl");
+    let original = session_for_cwd(&path, "legacy-resume", DATE, 3, &w.cwd);
+    let output = w.run(&["--resume"]);
+    code(&output, 0);
+    // Non-terminal startup reserves stdout for the headless protocol; the
+    // human-readable session list and hint are routed to stderr.
+    assert!(output.stdout.is_empty(), "protocol stdout must stay empty");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    assert!(shown.contains("legacy-resume"), "{shown}");
+    assert!(shown.contains("fixture"), "{shown}");
+    assert!(shown.contains("kiana --session <id>"), "{shown}");
+    assert!(!shown.contains("正在另一个窗口使用"), "{shown}");
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_resume_terminal_selects_and_migrates_the_listed_session() {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::time::Instant;
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                self.0.kill().expect("stop terminal child");
+                self.0.wait().expect("reap terminal child");
+            }
+        }
+    }
+
+    let w = Workspace::new();
+    let path = w.project_sessions().join("legacy-selector.jsonl");
+    let original = session_for_cwd(&path, "legacy-selector", DATE, 3, &w.cwd);
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: 36,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &raw mut size,
+            )
+        },
+        0
+    );
+    let (mut master, slave) = unsafe {
+        (
+            std::fs::File::from_raw_fd(master_fd),
+            std::fs::File::from_raw_fd(slave_fd),
+        )
+    };
+    assert_ne!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        -1
+    );
+    assert_ne!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+        -1
+    );
+    let mut child = ChildGuard(
+        w.command()
+            .args(["--resume", "--trust-project"])
+            .env("KIANA_STARTUP_BENCHMARK", "1")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut bytes = Vec::new();
+    let mut selected = false;
+    loop {
+        let mut buf = [0; 4096];
+        match master.read(&mut buf) {
+            Ok(n) if n > 0 => bytes.extend_from_slice(&buf[..n]),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => {}
+            Err(error) => panic!("read terminal: {error}"),
+        }
+        let shown = kiana_tui::text::strip_terminal_sequences(&String::from_utf8_lossy(&bytes));
+        if !selected && shown.contains("fixture") {
+            master.write_all(b"\r").unwrap();
+            selected = true;
+        }
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(selected, "selector did not show the old message: {shown}");
+            assert_eq!(status.code(), Some(0), "{shown}");
+            assert!(!shown.contains("正在另一个窗口使用"), "{shown}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "selector timed out: {shown}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_legacy_migration(&path, &original);
 }

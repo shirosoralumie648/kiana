@@ -24,13 +24,13 @@ fn collect(daemon: &mut Daemon, id: u32) -> (Vec<Value>, Vec<u8>, Value) {
 
 #[test]
 fn sends_stdout_and_stderr_apart_with_the_exit_code() {
-    let dir = TempDir::new("exec-basic");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-basic-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         1,
         "exec",
-        json!({ "argv": ["sh", "-c", "printf out; printf err >&2; exit 3"], "cwd": dir.str() }),
+        json!({ "argv": ["sh", "-c", "printf out; printf err >&2; exit 3"], "cwd": dir.path_str() }),
     );
     let (events, _, result) = collect(&mut daemon, 1);
     assert_eq!(result, json!({ "exitCode": 3 }));
@@ -49,10 +49,14 @@ fn sends_stdout_and_stderr_apart_with_the_exit_code() {
 
 #[test]
 fn a_string_command_runs_through_the_shell() {
-    let dir = TempDir::new("exec-shell");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-shell-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    daemon.request(1, "exec", json!({ "command": "echo hi", "cwd": dir.str() }));
+    daemon.request(
+        1,
+        "exec",
+        json!({ "command": "echo hi", "cwd": dir.path_str() }),
+    );
     let (_, payload, result) = collect(&mut daemon, 1);
     assert_eq!(result, json!({ "exitCode": 0 }));
     assert_eq!(payload, b"hi\n");
@@ -60,13 +64,13 @@ fn a_string_command_runs_through_the_shell() {
 
 #[test]
 fn a_command_killed_by_a_signal_reports_128_plus_the_signal() {
-    let dir = TempDir::new("exec-signal");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-signal-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         1,
         "exec",
-        json!({ "argv": ["sh", "-c", "kill -TERM $$"], "cwd": dir.str() }),
+        json!({ "argv": ["sh", "-c", "kill -TERM $$"], "cwd": dir.path_str() }),
     );
     let (_, _, result) = collect(&mut daemon, 1);
     assert_eq!(result["exitCode"], json!(143));
@@ -74,13 +78,13 @@ fn a_command_killed_by_a_signal_reports_128_plus_the_signal() {
 
 #[test]
 fn environment_and_inherit_env_follow_node() {
-    let dir = TempDir::new("exec-env");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-env-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         1,
         "exec",
-        json!({ "command": "printf %s \"$FOO\"", "cwd": dir.str(), "env": { "FOO": "bar" } }),
+        json!({ "command": "printf %s \"$FOO\"", "cwd": dir.path_str(), "env": { "FOO": "bar" } }),
     );
     let (_, payload, _) = collect(&mut daemon, 1);
     assert_eq!(payload, b"bar");
@@ -89,7 +93,7 @@ fn environment_and_inherit_env_follow_node() {
         "exec",
         json!({
             "argv": ["sh", "-c", "printf %s \"${HOME:-none}\""],
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "env": {},
             "inheritEnv": false,
         }),
@@ -100,10 +104,10 @@ fn environment_and_inherit_env_follow_node() {
 
 #[test]
 fn reports_the_documented_spawn_errors() {
-    let dir = TempDir::new("exec-errors");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-errors-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let missing = dir.join("missing");
+    let missing = dir.join_str("missing");
     assert_error(
         &daemon.call_error(
             1,
@@ -116,7 +120,7 @@ fn reports_the_documented_spawn_errors() {
         ),
     );
     assert_error(
-        &daemon.call_error(2, "exec", json!({ "argv": [], "cwd": dir.str() })),
+        &daemon.call_error(2, "exec", json!({ "argv": [], "cwd": dir.path_str() })),
         "spawn_error",
         "Empty argv: no program to run. Put the executable name or path first in argv.",
     );
@@ -126,31 +130,38 @@ fn reports_the_documented_spawn_errors() {
         "exec needs cwd",
     );
     assert_error(
-        &daemon.call_error(4, "exec", json!({ "cwd": dir.str() })),
+        &daemon.call_error(4, "exec", json!({ "cwd": dir.path_str() })),
         "EINVAL",
         "exec needs command or argv",
     );
-    let shell_path = dir.join("missing-shell");
+    let shell_path = dir.join_str("missing-shell");
     let failure = daemon.call_error(
         5,
         "exec",
-        json!({ "command": "true", "cwd": dir.str(), "shellPath": shell_path }),
+        json!({ "command": "true", "cwd": dir.path_str(), "shellPath": shell_path }),
     );
     assert_eq!(failure["code"], "shell_unavailable");
     let message = failure["message"].as_str().expect("shell diagnostic");
     assert!(message.contains(&format!("{shell_path:?}")), "{message}");
     assert!(message.contains("omit shellPath"), "{message}");
 
-    let executable = dir.join("missing-executable");
-    let failure = daemon.call_error(6, "exec", json!({ "argv": [executable], "cwd": dir.str() }));
+    let executable = dir.join_str("missing-executable");
+    let failure = daemon.call_error(
+        6,
+        "exec",
+        json!({ "argv": [executable], "cwd": dir.path_str() }),
+    );
     assert_eq!(failure["code"], "spawn_error");
     let message = failure["message"].as_str().expect("spawn diagnostic");
     assert!(message.contains(&format!("{executable:?}")), "{message}");
-    assert!(message.contains(&format!("{:?}", dir.str())), "{message}");
+    assert!(
+        message.contains(&format!("{:?}", dir.path_str())),
+        "{message}"
+    );
     assert!(message.contains("executable path or PATH"), "{message}");
 
-    dir.write("not-a-directory", b"");
-    let cwd = dir.join("not-a-directory");
+    dir.write_file("not-a-directory", b"");
+    let cwd = dir.join_str("not-a-directory");
     assert_error(
         &daemon.call_error(7, "exec", json!({ "argv": ["sh"], "cwd": cwd })),
         "spawn_error",
@@ -159,7 +170,11 @@ fn reports_the_documented_spawn_errors() {
         ),
     );
 
-    let failure = daemon.call_error(8, "exec", json!({ "argv": ["sh", 42], "cwd": dir.str() }));
+    let failure = daemon.call_error(
+        8,
+        "exec",
+        json!({ "argv": ["sh", 42], "cwd": dir.path_str() }),
+    );
     assert_eq!(failure["code"], "EINVAL");
     assert!(
         failure["message"]
@@ -171,7 +186,7 @@ fn reports_the_documented_spawn_errors() {
 
 #[test]
 fn times_out_and_still_reports_the_spill_path() {
-    let dir = TempDir::new("exec-timeout");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-timeout-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
@@ -179,7 +194,7 @@ fn times_out_and_still_reports_the_spill_path() {
         "exec",
         json!({
             "argv": ["sh", "-c", "printf 'a\\nb\\nc\\n'; sleep 5"],
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "timeoutMs": 100,
             "spill": { "afterBytes": 2, "afterLines": 1 },
         }),
@@ -195,7 +210,7 @@ fn times_out_and_still_reports_the_spill_path() {
         "timeout",
         &format!(
             "Command \"sh\" in {:?} timed out after 100 ms. Check the command's output and increase timeoutMs if it needs more time.",
-            dir.str()
+            dir.path_str()
         ),
     );
     let spill = failure["spillPath"].as_str().expect("spillPath");
@@ -212,7 +227,7 @@ fn times_out_and_still_reports_the_spill_path() {
 
 #[test]
 fn a_spill_below_the_threshold_leaves_no_file() {
-    let dir = TempDir::new("exec-nospill");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-nospill-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
@@ -220,7 +235,7 @@ fn a_spill_below_the_threshold_leaves_no_file() {
         "exec",
         json!({
             "argv": ["sh", "-c", "printf hello"],
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "spill": { "afterBytes": 1000, "afterLines": 1000 },
         }),
     );
@@ -231,16 +246,16 @@ fn a_spill_below_the_threshold_leaves_no_file() {
 #[cfg(unix)]
 #[test]
 fn a_truncated_spill_preserves_its_prefix_and_the_real_exit_code() {
-    let dir = TempDir::new("exec-spill-truncated");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-spill-truncated-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         1,
         "exec",
         json!({
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "argv": ["sh", "-c", "printf 123456789; printf done > finished; exit 17"],
-            "spill": { "afterBytes": 0, "afterLines": 0, "maxBytes": 5, "dir": dir.str() },
+            "spill": { "afterBytes": 0, "afterLines": 0, "maxBytes": 5, "dir": dir.path_str() },
         }),
     );
     let (events, payload, result) = collect(&mut daemon, 1);
@@ -255,22 +270,22 @@ fn a_truncated_spill_preserves_its_prefix_and_the_real_exit_code() {
         std::fs::read(result["spillPath"].as_str().unwrap()).unwrap(),
         b"12345"
     );
-    assert_eq!(std::fs::read(dir.join("finished")).unwrap(), b"done");
+    assert_eq!(std::fs::read(dir.join_str("finished")).unwrap(), b"done");
 }
 
 #[cfg(unix)]
 #[test]
 fn a_spill_io_error_preserves_the_command_output_and_exit() {
-    let dir = TempDir::new("exec-spill-io-error");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-spill-io-error-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         1,
         "exec",
         json!({
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "argv": ["sh", "-c", "printf continued; exit 9"],
-            "spill": { "afterBytes": 0, "afterLines": 0, "dir": dir.join("missing") },
+            "spill": { "afterBytes": 0, "afterLines": 0, "dir": dir.join_str("missing") },
         }),
     );
     let (_, payload, result) = collect(&mut daemon, 1);
@@ -284,14 +299,14 @@ fn a_spill_io_error_preserves_the_command_output_and_exit() {
 #[cfg(unix)]
 #[test]
 fn streams_binary_stdin_in_order_before_closing_the_pipe() {
-    let dir = TempDir::new("exec-pipe-stdin");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-pipe-stdin-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         1,
         "exec",
         json!({
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "argv": ["sh", "-c", "cat > received; printf finished"],
             "pipeStdin": true,
         }),
@@ -312,12 +327,12 @@ fn streams_binary_stdin_in_order_before_closing_the_pipe() {
     assert_eq!(result["exitCode"], 0);
     assert_eq!(output, b"finished");
     first.extend_from_slice(b"second");
-    assert_eq!(std::fs::read(dir.join("received")).unwrap(), first);
+    assert_eq!(std::fs::read(dir.join_str("received")).unwrap(), first);
 }
 
 #[test]
 fn an_immediate_cancel_settles_as_aborted() {
-    let dir = TempDir::new("exec-cancel");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-cancel-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     // The daemon registers each request before running it, so a cancel right behind it is never lost.
@@ -327,7 +342,7 @@ fn an_immediate_cancel_settles_as_aborted() {
         daemon.request(
             id,
             "exec",
-            json!({ "argv": ["sleep", "5"], "cwd": dir.str() }),
+            json!({ "argv": ["sleep", "5"], "cwd": dir.path_str() }),
         );
         daemon.cancel(id, false);
         let failure = error(daemon.reply(id));
@@ -340,13 +355,13 @@ fn an_immediate_cancel_settles_as_aborted() {
 
 #[test]
 fn a_kill_cancel_settles_with_the_killed_process_status() {
-    let dir = TempDir::new("exec-kill");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-kill-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         1,
         "exec",
-        json!({ "argv": ["sleep", "5"], "cwd": dir.str() }),
+        json!({ "argv": ["sleep", "5"], "cwd": dir.path_str() }),
     );
     std::thread::sleep(Duration::from_millis(200));
     daemon.cancel(1, true);
@@ -358,12 +373,12 @@ fn a_kill_cancel_settles_with_the_killed_process_status() {
 #[cfg(unix)]
 #[test]
 fn abort_and_timeout_give_a_termination_handler_time_to_run() {
-    let dir = TempDir::new("exec-graceful");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-graceful-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     for (id, timeout, expected) in [(1, None, "aborted"), (2, Some(500), "timeout")] {
         daemon.request(id, "exec", json!({
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "argv": ["sh", "-c", "trap 'printf cleaned > handled; exit 43' TERM; printf ready; while :; do sleep 1; done"],
             "timeoutMs": timeout,
             "graceMs": 600,
@@ -378,22 +393,22 @@ fn abort_and_timeout_give_a_termination_handler_time_to_run() {
         let reply = daemon.reply(id);
         assert_eq!(reply.kind, common::ERROR);
         assert_eq!(reply.json["code"], expected);
-        assert_eq!(std::fs::read(dir.join("handled")).unwrap(), b"cleaned");
-        std::fs::remove_file(dir.join("handled")).unwrap();
+        assert_eq!(std::fs::read(dir.join_str("handled")).unwrap(), b"cleaned");
+        std::fs::remove_file(dir.join_str("handled")).unwrap();
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn sends_an_explicit_interrupt_and_reports_the_handler_exit_code() {
-    let dir = TempDir::new("exec-explicit-signal");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-explicit-signal-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         1,
         "exec",
         json!({
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "argv": ["sh", "-c", "trap 'exit 42' INT; printf ready; while :; do sleep 1; done"],
         }),
     );
@@ -411,14 +426,14 @@ fn sends_an_explicit_interrupt_and_reports_the_handler_exit_code() {
 #[cfg(unix)]
 #[test]
 fn escalates_when_the_process_ignores_termination() {
-    let dir = TempDir::new("exec-grace-escalation");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-grace-escalation-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         1,
         "exec",
         json!({
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "argv": ["sh", "-c", "trap '' TERM; printf ready; while :; do sleep 1; done"],
         }),
     );
@@ -441,14 +456,14 @@ fn escalates_when_the_process_ignores_termination() {
 
 #[test]
 fn times_out_a_command_that_produces_no_output() {
-    let dir = TempDir::new("exec-quiet-timeout");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-quiet-timeout-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     let started = Instant::now();
     let failure = daemon.call_error(
         1,
         "exec",
-        json!({ "argv": ["sleep", "5"], "cwd": dir.str(), "timeoutMs": 300 }),
+        json!({ "argv": ["sleep", "5"], "cwd": dir.path_str(), "timeoutMs": 300 }),
     );
     assert_eq!(failure["code"], "timeout");
     assert!(failure["message"].as_str().unwrap().contains("300 ms"));
@@ -457,7 +472,7 @@ fn times_out_a_command_that_produces_no_output() {
 
 #[test]
 fn keeps_fractional_timeout_and_a_bounded_shell_command_in_the_diagnostic() {
-    let dir = TempDir::new("exec-timeout-context");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-timeout-context-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     let command = format!("sleep 5 # {}", "界".repeat(500));
@@ -467,7 +482,7 @@ fn keeps_fractional_timeout_and_a_bounded_shell_command_in_the_diagnostic() {
         json!({
             "command": command,
             "shellPath": "/bin/sh",
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "timeoutMs": 25.5,
         }),
     );
@@ -482,7 +497,7 @@ fn keeps_fractional_timeout_and_a_bounded_shell_command_in_the_diagnostic() {
 #[test]
 fn transfers_only_about_a_window_of_output_with_exact_counts() {
     // packages/env/test/remote.test.ts, "transfers only about a window of output a caller keeps, with exact counts".
-    let dir = TempDir::new("exec-window");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-window-");
     let total = 5_000_000usize;
     let full: String = "0123456789abcdef\n".repeat(total.div_ceil(17));
     let full = &full[..total];
@@ -493,7 +508,7 @@ fn transfers_only_about_a_window_of_output_with_exact_counts() {
         "exec",
         json!({
             "argv": ["sh", "-c", format!("yes 0123456789abcdef | head -c {total}")],
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "window": { "maxBytes": 1000, "maxLines": 20, "minIntervalMs": 20, "bytesPerSecond": 1_000_000 },
         }),
     );
@@ -536,7 +551,7 @@ fn transfers_only_about_a_window_of_output_with_exact_counts() {
 
 #[test]
 fn a_window_without_skips_delivers_each_stream_apart() {
-    let dir = TempDir::new("exec-window-small");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-window-small-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
@@ -544,7 +559,7 @@ fn a_window_without_skips_delivers_each_stream_apart() {
         "exec",
         json!({
             "argv": ["sh", "-c", "printf a; printf b >&2; printf c"],
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "window": { "maxBytes": 1000, "maxLines": 1000, "minIntervalMs": 0, "bytesPerSecond": 1e12 },
         }),
     );
@@ -567,7 +582,7 @@ fn a_window_without_skips_delivers_each_stream_apart() {
 
 #[test]
 fn rejects_malformed_window_and_spill_before_spawn() {
-    let dir = TempDir::new("exec-bad-output-options");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-bad-output-options-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     for (option, value, diagnostic) in [
@@ -586,7 +601,8 @@ fn rejects_malformed_window_and_spill_before_spawn() {
             "256 MiB spill limit",
         ),
     ] {
-        let mut request = json!({ "argv": ["kiana-env-no-such-executable"], "cwd": dir.str() });
+        let mut request =
+            json!({ "argv": ["kiana-env-no-such-executable"], "cwd": dir.path_str() });
         request[option] = value;
         let error = daemon.call_error(1, "exec", request);
         assert_eq!(error["code"], "EINVAL");
@@ -597,7 +613,7 @@ fn rejects_malformed_window_and_spill_before_spawn() {
 #[cfg(unix)]
 #[test]
 fn window_skip_metadata_accounts_for_each_stream_on_the_wire() {
-    let dir = TempDir::new("exec-window-streams");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-window-streams-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
@@ -609,7 +625,7 @@ fn window_skip_metadata_accounts_for_each_stream_on_the_wire() {
                 "i=0; while [ \"$i\" -lt 4096 ]; do ",
                 "printf 'OOOO\\n'; printf 'EEEE\\n' >&2; i=$((i+1)); done"
             )],
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "window": { "maxBytes": 64, "maxLines": 64, "minIntervalMs": 60_000, "bytesPerSecond": 1_000_000 },
         }),
     );
@@ -617,7 +633,7 @@ fn window_skip_metadata_accounts_for_each_stream_on_the_wire() {
     let ready = daemon.wait_event(1, Duration::from_secs(10));
     assert_eq!(ready.payload, b"ready\n");
     assert!(ready.json.get("skipped").is_none());
-    dir.write("go", b"");
+    dir.write_file("go", b"");
     let (events, reply) = daemon.reply_with_events(1);
     assert_eq!(reply.kind, common::RESULT);
     assert_eq!(reply.json["exitCode"], 0);
@@ -662,13 +678,13 @@ fn window_skip_metadata_accounts_for_each_stream_on_the_wire() {
 
 #[test]
 fn a_large_stdout_arrives_in_order() {
-    let dir = TempDir::new("exec-big");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-big-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         1,
         "exec",
-        json!({ "argv": ["sh", "-c", "seq 1 20000"], "cwd": dir.str() }),
+        json!({ "argv": ["sh", "-c", "seq 1 20000"], "cwd": dir.path_str() }),
     );
     let (_, payload, result) = collect(&mut daemon, 1);
     assert_eq!(result["exitCode"], json!(0));
@@ -678,13 +694,13 @@ fn a_large_stdout_arrives_in_order() {
 
 #[test]
 fn events_carry_the_request_id() {
-    let dir = TempDir::new("exec-ids");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-ids-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
         77,
         "exec",
-        json!({ "argv": ["sh", "-c", "printf x"], "cwd": dir.str() }),
+        json!({ "argv": ["sh", "-c", "printf x"], "cwd": dir.path_str() }),
     );
     let event = daemon.wait_event(77, Duration::from_secs(10));
     assert_eq!(event.kind, EVENT);
@@ -695,7 +711,7 @@ fn events_carry_the_request_id() {
 #[cfg(unix)]
 #[test]
 fn a_chatty_descendant_cannot_extend_exec_drain_indefinitely() {
-    let dir = TempDir::new("exec-hard-drain");
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-hard-drain-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     let started = Instant::now();
@@ -708,7 +724,7 @@ fn a_chatty_descendant_cannot_extend_exec_drain_indefinitely() {
                 "-c",
                 r#"(i=0; while [ "$i" -lt 100 ]; do printf x; sleep .04; i=$((i+1)); done) & exit 47"#
             ],
-            "cwd": dir.str()
+            "cwd": dir.path_str()
         }),
     );
     let (events, result) = daemon.reply_with_events(1);
@@ -723,8 +739,8 @@ fn a_chatty_descendant_cannot_extend_exec_drain_indefinitely() {
 #[cfg(target_os = "linux")]
 #[test]
 fn exec_receives_sigterm_after_abrupt_daemon_death() {
-    let dir = TempDir::new("exec-parent-death");
-    let marker = dir.str().to_owned() + "/stopped";
+    let dir = TempDir::with_prefix("kiana-env-rs-exec-parent-death-");
+    let marker = dir.path_str().to_owned() + "/stopped";
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     daemon.request(
@@ -736,7 +752,7 @@ fn exec_receives_sigterm_after_abrupt_daemon_death() {
                 "-c",
                 r#"trap 'printf stopped > "$MARKER"; exit 0' TERM; printf ready; i=0; while [ "$i" -lt 100 ]; do sleep .02; i=$((i+1)); done"#
             ],
-            "cwd": dir.str(),
+            "cwd": dir.path_str(),
             "env": { "MARKER": marker },
         }),
     );

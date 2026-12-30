@@ -311,3 +311,74 @@ async fn abort_during_context_update_skips_model_and_allows_next_turn() {
     })
     .await;
 }
+
+/// A prompt submitted during IDE preparation must not be stranded if that turn is cancelled.
+#[tokio::test]
+async fn late_prompt_during_cancelled_ide_update_is_not_stranded() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_from_json(json!({}))),
+            ..Default::default()
+        })
+        .await;
+        let mut ide = ContextIde::new(Ok(true));
+        ide.pending = Some(Notify::new());
+        let ide = Arc::new(ide);
+        harness.session.set_ide_runtime(Some(ide.clone()));
+
+        let first_session = harness.session.clone();
+        let first = tokio::task::spawn_local(async move {
+            first_session
+                .prompt("first".into(), PromptOptions::default())
+                .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ide.pending.as_ref().unwrap().notified(),
+        )
+        .await
+        .expect("first IDE update did not start");
+        assert!(harness.session.is_streaming());
+
+        let mut late = Box::pin(harness.session.prompt(
+            "late".into(),
+            PromptOptions {
+                streaming_behavior: Some(kiana_ext_api::events::StreamingBehavior::Steer),
+                ..Default::default()
+            },
+        ));
+        assert!(matches!(
+            futures::poll!(&mut late),
+            std::task::Poll::Pending
+        ));
+        assert_eq!(harness.session.pending_message_count(), 0);
+        harness.session.request_abort();
+        let first_result = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("first prompt did not finish")
+            .unwrap();
+        assert_eq!(
+            first_result.unwrap_err().to_string(),
+            "Prompt submission was cancelled"
+        );
+
+        let (late_result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(late, async {
+                ide.pending.as_ref().unwrap().notified().await;
+                assert_eq!(harness.session.pending_message_count(), 0);
+                harness.session.request_abort();
+            })
+        })
+        .await
+        .expect("late prompt did not enter and exit IDE preparation");
+        assert_eq!(
+            late_result.unwrap_err().to_string(),
+            "Prompt submission was cancelled"
+        );
+        assert_eq!(ide.calls.lock().unwrap().len(), 2);
+        assert_eq!(harness.session.pending_message_count(), 0);
+        assert_eq!(harness.faux.state().call_count(), 0);
+        harness.cleanup();
+    })
+    .await;
+}

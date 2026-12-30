@@ -117,7 +117,7 @@ mod session_manager_new_session_with_custom_id {
     /// TS: "uses the provided id when creating a persisted session"
     #[test]
     fn uses_the_provided_id_when_creating_a_persisted_session() {
-        let temp = temp_dir("kiana-session-manager-");
+        let temp = TempProject::with_prefix("kiana-session-manager-");
         let dir = temp.path().to_string_lossy().into_owned();
         let session = SessionManager::create(
             &dir,
@@ -154,7 +154,7 @@ mod session_manager_new_session_with_custom_id {
     /// TS: "generates a UUIDv7 id when forking from another session file"
     #[test]
     fn generates_a_uuidv7_id_when_forking_from_another_session_file() {
-        let temp = temp_dir("kiana-session-manager-");
+        let temp = TempProject::with_prefix("kiana-session-manager-");
         let dir = temp.path().to_string_lossy().into_owned();
         let source_path = format!("{dir}/source.jsonl");
         let lines = [
@@ -181,7 +181,7 @@ mod session_manager_new_session_with_custom_id {
     /// TS: "uses the provided id when forking from another session file"
     #[test]
     fn uses_the_provided_id_when_forking_from_another_session_file() {
-        let temp = temp_dir("kiana-session-manager-");
+        let temp = TempProject::with_prefix("kiana-session-manager-");
         let dir = temp.path().to_string_lossy().into_owned();
         let source_path = format!("{dir}/source.jsonl");
         let header = session_header("source-session-id", Some(&dir), None);
@@ -213,7 +213,7 @@ mod session_manager_fork_from {
     /// TS: "copies all entries unchanged into the forked session"
     #[test]
     fn copies_all_entries_unchanged_into_the_forked_session() {
-        let temp = temp_dir("kiana-session-manager-");
+        let temp = TempProject::with_prefix("kiana-session-manager-");
         let dir = temp.path().to_string_lossy().into_owned();
         let source_path = format!("{dir}/source.jsonl");
         let mut lines: Vec<String> = vec![entry_json_string(&FileEntry::Header(session_header(

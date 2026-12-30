@@ -177,7 +177,10 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+mod identity;
+pub use identity::approval_instance_id;
 mod journal;
+pub(crate) use journal::run_stopped_by_expiry;
 pub use journal::{decision_data, parse_decision, parse_request, request_data};
 
 /// 按 append 顺序折叠：第一条 request 与第一条 decision 生效；无 decision 时按
@@ -369,6 +372,9 @@ pub enum ApprovalOutcome {
     Denied {
         /// 原因。
         reason: String,
+        /// 决定者（`user` / `policy` / `task_interrupt` 等）。取消/断连复用 Denied
+        /// 时也是 `user`，调用方还需结合 reason 区分是否为用户明确拒绝。
+        decided_by: Option<String>,
     },
     /// 过期。
     Expired,

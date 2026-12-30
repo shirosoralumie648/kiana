@@ -73,6 +73,11 @@
 //! [`read_google_events`] / [`handle_google_chunk`]（流式状态机）。`build_wire_body` 及
 //! 其 `t_*` / `*_to_wire` 辅助函数是 SDK 序列化器的逐条复刻，只在排查请求体差异时细读。
 
+#[path = "google_usage_tests_module.rs"]
+mod usage_tests_module;
+pub(crate) use usage_tests_module::GoogleUsageState;
+pub use usage_tests_module::handle_google_chunk;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
@@ -80,6 +85,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 mod adc_cache;
+mod ordered_tool_result;
 
 use self::adc_cache::{
     AccessToken, impersonated_token_lifetime, relative_token_lifetime, vertex_access_token,
@@ -104,9 +110,7 @@ use crate::types::{
 };
 use crate::utils::identity::{ClientIdentityTarget, get_identity_headers};
 use crate::utils::provider_env::get_provider_env_value;
-use crate::utils::provider_retry::{
-    ProviderError, get_retry_delay_ms, is_retryable_provider_error,
-};
+use crate::utils::provider_retry::RateLimitRetry;
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::transcript::{
     collapse_system_messages, get_initial_system_message, without_initial_system_message,
@@ -505,8 +509,8 @@ fn supports_multimodal_function_response(model_id: &str) -> bool {
 ///    - assistant：**同 provider 且同 model** 时保留 thinking 块与 thought signature，
 ///      否则 thinking 降级成普通文本、签名丢弃；空白文本/思考块只有在带合法签名时才保留
 ///      （Gemini 会把签名挂在文本为空的 part 上，丢掉它会让推理链断裂）；
-///    - toolResult：文本用 `\n` 拼接后放进 `functionResponse.response.output`
-///      （错误则用 `error` 键），图片按模型能力嵌进 `functionResponse.parts` 或另起一轮
+///    - toolResult：纯文本放进 `functionResponse.response.output`（错误用 `error`）；
+///      多模态结果按原位置引用图片，图片按模型能力嵌入或另起一轮
 ///      user 消息；
 /// 4. 连续的 toolResult 会追加到上一个“含 functionResponse 的 user 轮”，而不是新建一轮。
 ///
@@ -517,7 +521,6 @@ pub fn convert_messages(model: &Model, context: &TranscriptContext) -> Value {
     let collapsed = collapse_system_messages(context);
     let conversation = without_initial_system_message(&collapsed.0.messages);
     let mut contents: Vec<Value> = Vec::new();
-
     // Gemini 3+ 的 tool call id 只允许 `[A-Za-z0-9_-]`、最长 64 字符；这里的清洗规则
     // 必须与结果消息一侧一致，transform_messages_with 会把映射同时套到两边。
     let normalize_ref: &NormalizeToolCallIdFn =
@@ -540,7 +543,7 @@ pub fn convert_messages(model: &Model, context: &TranscriptContext) -> Value {
     let transformed = transform_messages_with(&conversation, model, Some(normalize_ref));
 
     // 首条 system 已被剥离；其余 System 在 Gemini 协议里没有位置，直接忽略。
-    for message in &transformed {
+    for (message_index, message) in transformed.iter().enumerate() {
         match message {
             Message::User(user) => match &user.content {
                 UserContent::Text(text) => {
@@ -668,6 +671,7 @@ pub fn convert_messages(model: &Model, context: &TranscriptContext) -> Value {
                             }
                             parts.push(Value::Object(part));
                         }
+                        _ => {}
                     }
                 }
                 if parts.is_empty() {
@@ -714,25 +718,21 @@ pub fn convert_messages(model: &Model, context: &TranscriptContext) -> Value {
                 let has_text = !kiana_json::js_string::js_trim(&text_result).is_empty();
                 let has_images = !image_content.is_empty();
                 let supports_multimodal = supports_multimodal_function_response(&model.id);
-                let response_value = if has_text {
-                    sanitize_surrogates(&text_result)
-                } else if has_images {
-                    "(see attached image)".to_string()
+                let ordered = has_images && (has_text || image_content.len() > 1);
+                let response_value =
+                    ordered_tool_result::legacy_text(&text_result, has_text, has_images);
+                let (response_value, image_parts) = if ordered {
+                    ordered_tool_result::convert(
+                        &tool_result.content,
+                        supports_multimodal,
+                        message_index + 1,
+                    )
                 } else {
-                    String::new()
+                    (
+                        Value::String(response_value),
+                        ordered_tool_result::legacy_images(&image_content),
+                    )
                 };
-                let image_parts: Vec<Value> = image_content
-                    .iter()
-                    .map(|image| {
-                        object([(
-                            "inlineData",
-                            object([
-                                ("mimeType", Value::String(image.mime_type.clone())),
-                                ("data", Value::String(image.data.clone())),
-                            ]),
-                        )])
-                    })
-                    .collect();
 
                 let include_id = requires_tool_call_id(&model.id);
                 let mut function_response = Map::new();
@@ -741,9 +741,9 @@ pub fn convert_messages(model: &Model, context: &TranscriptContext) -> Value {
                 function_response.insert(
                     "response".into(),
                     if tool_result.is_error {
-                        object([("error", Value::String(response_value))])
+                        object([("error", response_value)])
                     } else {
-                        object([("output", Value::String(response_value))])
+                        object([("output", response_value)])
                     },
                 );
                 if has_images && supports_multimodal {
@@ -1454,9 +1454,13 @@ where
         },
         options,
         options.max_retries,
+        &mut None,
     )
     .await
 }
+
+mod retry;
+use retry::retry_google_attempt;
 
 struct GoogleAttemptFailure {
     error: GoogleFailure,
@@ -1474,97 +1478,6 @@ impl From<GoogleFailure> for GoogleAttemptFailure {
             transport_retryable: None,
         }
     }
-}
-
-async fn retry_google_attempt<T, F, Fut>(
-    mut request: F,
-    options: &StreamOptions,
-    max_retries: Option<u32>,
-) -> Result<T, GoogleFailure>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, GoogleAttemptFailure>>,
-{
-    let max_retries = max_retries.unwrap_or(0);
-    let mut retry_index = 0;
-    loop {
-        let attempt = match request().await {
-            Ok(value) => return Ok(value),
-            Err(attempt) => attempt,
-        };
-        if options.signal.as_ref().is_some_and(|s| s.is_cancelled()) {
-            return Err(GoogleFailure::new("Request aborted"));
-        }
-        let status = attempt.response_status.or(attempt.error.status);
-        let provider_error = ProviderError {
-            message: attempt.error.message.clone(),
-            status,
-            header: attempt.retry_after.map(|retry_after| {
-                std::sync::Arc::new(move |name: &str| {
-                    (name == "retry-after").then(|| retry_after.clone())
-                }) as _
-            }),
-        };
-        let retryable = if let Some(retryable) = attempt.transport_retryable {
-            retryable
-        } else if status.is_some() {
-            is_retryable_provider_error(&provider_error)
-        } else {
-            transient_google_transport(&attempt.error.message)
-        };
-        if retry_index == max_retries || !retryable {
-            return Err(attempt.error);
-        }
-        let delay_ms = get_retry_delay_ms(
-            &provider_error,
-            retry_index.min(4),
-            options.max_retry_delay_ms,
-        )
-        .map_err(|message| GoogleFailure {
-            message,
-            ..attempt.error
-        })?;
-        options.notify_retry(status, &provider_error.message, retry_index + 1, delay_ms);
-        let delay =
-            crate::timers::sleep(std::time::Duration::from_millis(delay_ms.max(0.0) as u64));
-        if let Some(signal) = options.signal.as_ref() {
-            tokio::select! {
-                biased;
-                _ = signal.cancelled() => return Err(GoogleFailure::new("Request aborted")),
-                _ = delay => {}
-            }
-        } else {
-            delay.await;
-        }
-        retry_index += 1;
-    }
-}
-
-fn transient_google_transport(message: &str) -> bool {
-    use crate::http::reqwest_client::{TERMINATED_MESSAGE, TIMEOUT_MESSAGE};
-
-    // Compatibility for errors returned without a transport category.
-    if matches!(
-        message,
-        "fetch failed" | TERMINATED_MESSAGE | TIMEOUT_MESSAGE
-    ) {
-        return true;
-    }
-    let message = message.to_ascii_lowercase();
-    [
-        "network error",
-        "connection reset",
-        "connection closed",
-        "connection refused",
-        "econnreset",
-        "eai_again",
-        "socket hang up",
-        "broken pipe",
-        "epipe",
-        "timed out",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
 }
 
 /// `patchHttpOptions(base, request)`：请求级 `config.httpOptions` 覆盖客户端选项。
@@ -1703,6 +1616,15 @@ pub async fn request_stream(
     params: &Value,
     options: &StreamOptions,
 ) -> Result<ByteStream, GoogleFailure> {
+    request_stream_with_retry_hint(client, params, options, &mut None).await
+}
+
+pub(crate) async fn request_stream_with_retry_hint(
+    client: &GoogleClientConfig,
+    params: &Value,
+    options: &StreamOptions,
+    final_retry_hint: &mut Option<RateLimitRetry>,
+) -> Result<ByteStream, GoogleFailure> {
     // model 来自 params（on_payload 可改写），不是 model.id；非法 id 在这里就失败。
     let model = params.get("model").cloned().unwrap_or(Value::Null);
     let model_path = client.model_path(&model)?;
@@ -1787,7 +1709,7 @@ pub async fn request_stream(
             let signal = options.signal.clone();
             async move {
                 let response = client_handle
-                    .execute(request, signal.as_ref())
+                    .execute_model(request, signal.as_ref())
                     .await
                     .map_err(|error| {
                         if signal
@@ -1813,6 +1735,7 @@ pub async fn request_stream(
         },
         options,
         max_retries,
+        final_retry_hint,
     )
     .await
 }
@@ -3934,11 +3857,12 @@ pub enum GoogleBlockKind {
 ///
 /// 未知 `finishReason` 由 [`map_stop_reason`] 返回 `AiError`，适配器会把它转成错误事件
 /// 并终止流。`stream.push` 的错误被 `let _ =` 丢弃，本函数不会因此中止。
-pub fn handle_google_chunk(
+pub(crate) fn handle_google_chunk_with_usage_state(
     model: &Model,
     output: &mut crate::types::AssistantMessage,
     stream: &crate::event_stream::AssistantMessageEventStream,
     state: &mut GoogleStreamState,
+    usage_state: &mut GoogleUsageState,
     chunk: &Value,
 ) -> Result<(), AiError> {
     use crate::types::{
@@ -4129,10 +4053,36 @@ pub fn handle_google_chunk(
 
     // usageMetadata 是累计值，直接覆盖；非对象（null、数组）忽略。
     if let Some(usage) = chunk.get("usageMetadata").filter(|value| value.is_object()) {
-        let prompt = json_number(usage.get("promptTokenCount"));
-        let cached = json_number(usage.get("cachedContentTokenCount"));
-        let candidates = json_number(usage.get("candidatesTokenCount"));
-        let thoughts = json_number(usage.get("thoughtsTokenCount"));
+        let previous = &output.usage;
+        let previous_reported = usage_state.cache_read_reported;
+        let reported = usage
+            .get("cachedContentTokenCount")
+            .and_then(crate::api::usage_token_count);
+        if let Some(prompt) = usage
+            .get("promptTokenCount")
+            .and_then(crate::api::usage_token_count)
+        {
+            usage_state.cache_prompt = Some(prompt);
+        }
+        let prompt = usage_state.cache_prompt.unwrap_or(0) as f64;
+        usage_state.cache_read_reported |= reported.is_some();
+        let cached = reported.unwrap_or(if previous_reported {
+            previous.cache_read
+        } else {
+            0
+        }) as f64;
+        let thoughts = usage
+            .get("thoughtsTokenCount")
+            .and_then(crate::api::usage_token_count)
+            .unwrap_or(previous.reasoning.unwrap_or(0)) as f64;
+        let candidates = usage
+            .get("candidatesTokenCount")
+            .and_then(crate::api::usage_token_count)
+            .unwrap_or_else(|| {
+                previous
+                    .output
+                    .saturating_sub(previous.reasoning.unwrap_or(0))
+            }) as f64;
         // TS 保留原始 JS 数字：`input = (promptTokenCount || 0) - (cachedContentTokenCount || 0)`
         // 可以是负数或小数。`Usage.input` 是冻死的 `u64`（ARCHITECTURE §4.9），因此负值饱和到
         // 0、小数被截断（f64→u64 的 `as` 是饱和转换，不会 panic）。这是类型层面的被迫偏差。
@@ -4140,26 +4090,28 @@ pub fn handle_google_chunk(
             input: (prompt - cached) as u64,
             output: (candidates + thoughts) as u64,
             cache_read: cached as u64,
-            cache_write: 0,
-            cache_write1h: None,
             reasoning: Some(thoughts as u64),
-            total_tokens: json_number(usage.get("totalTokenCount")) as u64,
-            cost: crate::types::UsageCost::default(),
+            total_tokens: usage
+                .get("totalTokenCount")
+                .and_then(crate::api::usage_token_count)
+                .unwrap_or(previous.total_tokens),
+            ..crate::types::Usage::default()
         };
+        if usage_state.cache_prompt.is_none()
+            || (usage_state.cache_read_reported && cached > prompt)
+        {
+            output.usage.cache_read_evidence = Some(crate::types::CacheReadEvidence {
+                legacy_unknown: true,
+                ..Default::default()
+            });
+        } else {
+            output
+                .usage
+                .set_cache_read_evidence(usage_state.cache_read_reported);
+        }
         crate::models::calculate_cost(model, &mut output.usage);
     }
     Ok(())
-}
-
-/// `json_number`（TS 的 `|| 0`）。
-///
-/// 缺失、`null`、非数字、`NaN`、`Infinity` 都返回 0；负数原样保留（JS 里负数是真值），
-/// 后续转 `u64` 时按饱和转换变成 0。
-fn json_number(value: Option<&Value>) -> f64 {
-    match value.and_then(Value::as_f64) {
-        Some(number) if number.is_finite() => number,
-        _ => 0.0,
-    }
 }
 
 /// 结束当前块并 push 对应的 end 事件。

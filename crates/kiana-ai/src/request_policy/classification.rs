@@ -297,7 +297,7 @@ pub fn classify_typed(error: &TypedProviderError<'_>) -> ProviderErrorClass {
     if status.is_some_and(|status| AUTH_STATUSSES.contains(&status)) {
         return ProviderErrorClass::Auth;
     }
-    if is_quota_code(code) || any_match(quota_patterns(), message) {
+    if status == Some(402) || is_quota_code(code) || any_match(quota_patterns(), message) {
         return ProviderErrorClass::Quota;
     }
     if status == Some(429) || any_match(rate_limit_patterns(), message) {
@@ -459,7 +459,8 @@ fn verdict_from_signals(signals: &ProviderErrorSignals) -> ProviderErrorClass {
     {
         return ProviderErrorClass::Auth;
     }
-    if signals.codes.iter().any(|code| is_quota_code(code))
+    if signals.statuses.contains(&402)
+        || signals.codes.iter().any(|code| is_quota_code(code))
         || matches_any_message(quota_patterns(), &signals.messages)
     {
         return ProviderErrorClass::Quota;
@@ -487,11 +488,7 @@ fn verdict_from_signals(signals: &ProviderErrorSignals) -> ProviderErrorClass {
     {
         return ProviderErrorClass::Transient;
     }
-    if signals
-        .statuses
-        .iter()
-        .any(|status| (400..=499).contains(status))
-    {
+    if signals.statuses.iter().any(|s| (400..=499).contains(s)) {
         return ProviderErrorClass::InvalidRequest;
     }
     if signals.codes.iter().any(|code| is_auth_code(code))
@@ -554,7 +551,9 @@ fn retryable_from_signals(signals: &ProviderErrorSignals) -> bool {
     {
         return false;
     }
-    if signals.codes.iter().any(|code| is_quota_code(code)) {
+    if signals.codes.iter().any(|code| is_quota_code(code))
+        || matches_any_message(quota_patterns(), &signals.messages)
+    {
         return false;
     }
     if signals.statuses.contains(&429) {

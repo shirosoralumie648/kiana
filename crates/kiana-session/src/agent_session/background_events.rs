@@ -4,6 +4,15 @@
 use super::*;
 use kiana_agent_core::types::{PrepareRequestContext, PrepareRequestFn};
 
+fn append_background_output_tail(content: &mut String, output_path: &str) -> Option<String> {
+    let output_tail = crate::background::read_output_tail(output_path, 2048);
+    if let Some(tail) = output_tail.as_deref().filter(|tail| !tail.is_empty()) {
+        content.push_str("\nOutput tail:\n");
+        content.push_str(tail);
+    }
+    output_tail
+}
+
 impl Core {
     pub(super) fn active_notification_scope(&self) -> (Option<i64>, Option<String>) {
         let (work_id, uid, legacy) = self.with_session(|manager| {
@@ -68,7 +77,7 @@ impl Core {
         let background = self
             .continuity
             .as_ref()
-            .and_then(|state| state.background_ready());
+            .and_then(|state| state.background_ready(&self.session_id()));
         local.spawn_local(async move {
             loop {
                 tokio::select! {
@@ -80,7 +89,7 @@ impl Core {
                     () = runtime.rewake_ready.notified() => {}
                     () = async {
                         match &background {
-                            Some(ready) => ready.notified().await,
+                            Some((ready, _, _)) => ready.notified().await,
                             None => std::future::pending::<()>().await,
                         }
                     } => {}
@@ -223,6 +232,8 @@ impl Core {
                     content.push('\n');
                     content.push_str(notice);
                 }
+                let output_tail =
+                    append_background_output_tail(&mut content, &notification.output_path);
                 hook_inputs.push(self.hook_input(HookEvent::Notification).with_notification(
                     "background_task_completed",
                     content.clone(),
@@ -256,6 +267,7 @@ impl Core {
                         "scopeWorkUid": notification.scope_work_uid,
                         "chargeSource": charge_source.map(|source| source.as_str()),
                         "completionNotice": completion_notice,
+                        "outputTail": output_tail,
                     })),
                     timestamp: now_ms() as f64,
                 }

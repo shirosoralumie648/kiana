@@ -2,7 +2,6 @@
 """Drive actual branch changes, restoration and credential input through a PTY."""
 import json
 import subprocess
-import time
 import unittest
 
 import test_agent_tui as agent
@@ -43,11 +42,17 @@ class Restore(Mouse):
                         "commit", "-q", "-m", "initial"], cwd=self.project, check=True)
         super().launch_agent()
 
+    def expect_startup(self):
+        if "-r" in self.args:
+            self.expect("CHECK_WRITE")
+            self.press("\r")
+        super().expect_startup()
+
     def edit(self):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
         answer = self.approve("1", "已收到工具结果")
         self.assertEqual(self.path.read_text(), "APPROVAL_SENTINEL", self.requests[-1]["messages"][-1])
-        if "Esc 停止" in answer:
+        if "描述任务" not in answer.split("已收到工具结果", 1)[-1]:
             self.expect("描述任务")
         self.assertEqual(len(self.requests), 3)
 
@@ -61,6 +66,54 @@ class Restore(Mouse):
         self.send("/undo", "已恢复 1 个文件")
         self.assertEqual(self.path.read_text(), "BEFORE")
         self.check_conversation(False)
+
+    def test_undo_survives_process_exit_and_continue(self):
+        self.edit()
+        self.send("/undo", "已恢复 1 个文件")
+        self.assertEqual(self.path.read_text(), "BEFORE")
+        self.quit()
+        self.args = ["--app", "agent", "-c"]
+        agent.Terminal.launch_agent(self)
+        self.send("AFTER_RESTART", "确认完成")
+        self.assertNotIn("CHECK_WRITE", json.dumps(self.requests[-1]["messages"]))
+        self.assertNotIn("APPROVAL_SENTINEL", json.dumps(self.requests[-1]["messages"]))
+        self.quit()
+
+    def test_rewind_survives_forced_exit_and_resume_picker(self):
+        self.edit()
+        self.send("/rewind", "回退到问题之前")
+        self.key("\r", "回退代码和对话")
+        self.key(DOWN + "\r", "已恢复 1 个文件")
+        self.proc.kill()
+        self.proc.wait(timeout=8)
+        self.args = ["--app", "agent", "-r"]
+        agent.Terminal.launch_agent(self)
+        self.send("AFTER_KILL", "确认完成")
+        self.assertNotIn("CHECK_WRITE", json.dumps(self.requests[-1]["messages"]))
+        self.assertEqual(self.path.read_text(), "BEFORE")
+        self.quit()
+
+    def test_tree_selection_survives_exit_and_resume_command(self):
+        self.edit()
+        view = self.send("DISCARDED_BY_TREE", "确认完成")
+        if "描述任务" not in view.split("确认完成", 1)[-1]:
+            self.expect("描述任务")
+        self.send("/tree DISCARDED_BY_TREE", "当前分支")
+        self.key("\r", "已切换分支")
+        self.key("\x03", "描述任务")
+        self.quit()
+
+        self.args = ["--app", "agent"]
+        agent.Terminal.launch_agent(self)
+        self.send("/resume", "CHECK_WRITE")
+        self.key("\r", "已恢复会话")
+        count = len(self.requests)
+        self.send("AFTER_TREE_RESUME", "确认完成")
+        messages = json.dumps(self.requests[count]["messages"])
+        self.assertIn("CHECK_WRITE", messages)
+        self.assertNotIn("DISCARDED_BY_TREE", messages)
+        self.assertEqual(self.path.read_text(), "APPROVAL_SENTINEL")
+        self.quit()
 
     def test_explicit_rewind_code_and_conversation(self):
         self.edit()
@@ -110,6 +163,190 @@ class Restore(Mouse):
         self.quit()
 
 
+class RewindFlowModel(agent.Model):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.requests.append(request)
+        prompt, results = agent.current_turn(request["messages"])
+        step = prompt.removeprefix("WRITE_")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            if prompt == "CHECK_LS" and not results:
+                self.tool("bash", {"command": "ls"})
+            elif prompt == "READ_CONVERSATION":
+                self.chunk({"content": "读取会话操作完成"}, "stop")
+            elif prompt.startswith("WRITE_") and not results:
+                self.tool("read", {"path": "price.py"}, call_id="read-" + step)
+            elif prompt.startswith("WRITE_") and len(results) == 1:
+                content = f"total = {step if step.isdigit() else '1'}\n"
+                if step == "CONFLICT":
+                    content += "unchanged = 0\nfee = 1\n"
+                self.tool("write", {"path": "price.py", "content": content}, call_id="edit-" + step)
+            elif prompt == "WRITE_AND_HOLD":
+                self.chunk({"content": "文件已改，正在等待"})
+                self.server.release.wait(timeout=20)
+                self.chunk({"content": "可以结束"}, "stop")
+            elif prompt.startswith("WRITE_"):
+                self.chunk({"content": "操作完成 " + step}, "stop")
+            else:
+                self.chunk({"content": "操作完成"}, "stop")
+            self.wfile.write(b"data: [DONE]\n\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class RewindFlow(Mouse):
+    args = ["--app", "agent", "--permission-mode", "default"]
+    width = 160
+
+    def launch_agent(self):
+        self.server.RequestHandlerClass = RewindFlowModel
+        self.price = self.project / "price.py"
+        self.price.write_text("total = 0\n")
+        if self._testMethodName.endswith(("_in_uncommitted_git", "_in_committed_git")):
+            subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+            subprocess.run(["git", "add", "price.py"], cwd=self.project, check=True)
+        if self._testMethodName.endswith("_in_committed_git"):
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Local",
+                    "-c",
+                    "user.email=local@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "initial",
+                ],
+                cwd=self.project,
+                check=True,
+            )
+        super().launch_agent()
+
+    def write_price(self, step, answer="操作完成"):
+        prompt = "WRITE_" + step
+        card = self.send(prompt, "请求修改文件")
+        self.assertIn("price.py", card)
+        label = answer + " " + step if answer == "操作完成" else answer
+        view = self.approve("1", label)
+        _, results = agent.current_turn(self.requests[-1]["messages"])
+        self.assertEqual([result["tool_call_id"] for result in results], ["read-" + step, "edit-" + step])
+        if answer == "操作完成" and "描述任务" not in view.split(label, 1)[-1]:
+            self.expect("描述任务")
+
+    def reopen(self):
+        self.args = [*type(self).args, "-c"]
+        Mouse.launch_agent(self)
+
+    def test_undo_reuses_snapshot_from_earlier_read_only_command(self):
+        self.send("CHECK_LS", "请求运行命令")
+        if "描述任务" not in self.approve("1", "操作完成").split("操作完成", 1)[-1]:
+            self.expect("描述任务")
+        self.write_price("1")
+        self.assertEqual(self.price.read_text(), "total = 1\n")
+        self.send("/undo", "已恢复 1 个文件")
+        self.assertEqual(self.price.read_text(), "total = 0\n")
+        self.quit()
+        self.reopen()
+        # A repaint of CHECK_LS already contains the generic completion text.
+        before = len(self.requests)
+        self.send("READ_CONVERSATION", "读取会话操作完成")
+        self.assertEqual(len(self.requests), before + 1)
+        messages = self.requests[before]["messages"]
+        prompt, results = agent.current_turn(messages)
+        self.assertTrue(prompt == "READ_CONVERSATION", "未收到重开会话后的提问")
+        self.assertEqual(len(results), 0)
+        history = json.dumps(messages)
+        self.assertTrue("CHECK_LS" in history, "缺少撤销前保留的只读轮次")
+        for marker in ("WRITE_1", "read-1", "edit-1"):
+            self.assertFalse(marker in history, f"撤销后仍有 {marker}")
+        self.quit()
+
+    def test_undo_reuses_snapshot_after_git_reset_in_a_new_session(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        subprocess.run(["git", "add", "price.py"], cwd=self.project, check=True)
+        self.write_price("1")
+        self.quit()
+        subprocess.run(["git", "restore", "--", "price.py"], cwd=self.project, check=True)
+        self.assertEqual(self.price.read_text(), "total = 0\n")
+        Mouse.launch_agent(self)
+        self.write_price("1")
+        self.send("/undo", "已恢复 1 个文件")
+        self.assertEqual(self.price.read_text(), "total = 0\n")
+        self.quit()
+
+    def test_undo_after_killing_streaming_session(self):
+        self.write_price("AND_HOLD", "文件已改，正在等待")
+        self.assertEqual(self.price.read_text(), "total = 1\n")
+        self.proc.kill()
+        self.proc.wait(timeout=8)
+        self.server.release.set()
+        self.reopen()
+        self.send("/undo", "已恢复 1 个文件")
+        self.assertEqual(self.price.read_text(), "total = 0\n")
+        self.quit()
+
+    def test_undo_without_snapshot_defaults_to_cancel(self):
+        if "Esc 停止" in self.send("READ_CONVERSATION", "操作完成"):
+            self.expect("描述任务")
+        self.send("/undo", "这一轮没有代码快照")
+        self.key("\r", "描述任务")
+        self.send("/undo", "这一轮没有代码快照")
+        self.key(DOWN + "\r", "对话已回退")
+        self.assertEqual(self.price.read_text(), "total = 0\n")
+        self.quit()
+
+    def assert_recovery_copy(self, view, content):
+        archives = self.root.rglob(".kiana-rewind-*/original/price.py")
+        matches = [archive for archive in archives if str(archive) in view]
+        self.assertTrue(matches, "终端没有显示可找到的原文件路径")
+        self.assertTrue(any(archive.read_text() == content for archive in matches))
+
+    def three_undos_keep_the_users_appended_function_and_redo_one(self):
+        for step in ("1", "2", "3"):
+            self.write_price(step)
+        appended = "\ndef mine():\n    return 42\n"
+        self.price.write_text(self.price.read_text() + appended)
+        for expected in ("2", "1", "0"):
+            original = self.price.read_text()
+            view = self.send("/undo", "已保留原文件备份")
+            self.assertIn("已恢复 1 个文件", view)
+            self.assert_recovery_copy(view, original)
+            self.assertEqual(self.price.read_text(), f"total = {expected}\n" + appended)
+        original = self.price.read_text()
+        view = self.send("/redo", "已保留原文件备份")
+        self.assertIn("已撤回上次撤销", view)
+        self.assert_recovery_copy(view, original)
+        self.assertEqual(self.price.read_text(), "total = 1\n" + appended)
+        self.quit()
+
+    def test_three_undos_keep_manual_function_without_git(self):
+        self.three_undos_keep_the_users_appended_function_and_redo_one()
+
+    def test_three_undos_keep_manual_function_in_uncommitted_git(self):
+        self.three_undos_keep_the_users_appended_function_and_redo_one()
+
+    def test_three_undos_keep_manual_function_in_committed_git(self):
+        self.three_undos_keep_the_users_appended_function_and_redo_one()
+
+    def test_undo_same_line_conflict_preserves_file_and_reports_remaining_changes(self):
+        self.price.write_text("total = 0\nunchanged = 0\nfee = 0\n")
+        self.write_price("CONFLICT")
+        self.assertEqual(self.price.read_text(), "total = 1\nunchanged = 0\nfee = 1\n")
+        manual = "total = 100  # 手写内容\nunchanged = 0\nfee = 1\n"
+        self.price.write_text(manual)
+        view = self.send("/undo", "没恢复")
+        self.assertEqual(self.price.read_text(), manual)
+        self.assertIn("price.py", view)
+        self.assertIn("第 1 行冲突", view)
+        self.assertIn("Agent 的改动仍保留", view)
+        self.assertIn("第 3 行", view)
+        self.quit()
+
+
 class ShellUndoModel(agent.Model):
     # `command` is the HTTP method on a request handler, so it needs its own name.
     shell_command = "mv check.py renamed.py"
@@ -152,7 +389,7 @@ class ShellUndoRestore(Mouse):
         self.approve("1", "命令已完成")
         self.expect("描述任务")
 
-    def test_undo_restores_bash_rename_and_second_undo_restores_after_undo(self):
+    def test_undo_restores_bash_change_and_redo_restores_after_undo(self):
         self.run_command("CHECK_RENAME")
         self.assertFalse(self.check.exists())
         self.assertEqual(self.renamed.read_text(), "print('ok')\n")
@@ -160,7 +397,7 @@ class ShellUndoRestore(Mouse):
         self.assertTrue(self.check.is_file())
         self.assertEqual(self.check.read_text(), "print('ok')\n")
         self.assertFalse(self.renamed.exists())
-        self.send("/undo", "已撤回上次撤销")
+        self.send("/redo", "已撤回上次撤销")
         self.assertFalse(self.check.exists())
         self.assertTrue(self.renamed.is_file())
         self.quit()
@@ -191,12 +428,12 @@ class GitMvUndoRestore(ShellUndoRestore):
 class RemoveUndoRestore(ShellUndoRestore):
     command = "rm check.py"
 
-    def test_undo_restores_bash_rename_and_second_undo_restores_after_undo(self):
+    def test_undo_restores_bash_change_and_redo_restores_after_undo(self):
         self.run_command("CHECK_REMOVE")
         self.assertFalse(self.check.exists())
         self.send("/undo", "已恢复 1 个文件")
         self.assertEqual(self.check.read_text(), "print('ok')\n")
-        self.send("/undo", "已撤回上次撤销")
+        self.send("/redo", "已撤回上次撤销")
         self.assertFalse(self.check.exists())
         self.quit()
 

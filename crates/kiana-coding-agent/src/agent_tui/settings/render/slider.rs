@@ -2,7 +2,10 @@
 use super::*;
 
 pub(super) fn is_model(row: &Choice) -> bool {
-    row.id != upstream::ADD && row.id != selection::SHOW_ALL && !row.hint.starts_with("未配置")
+    row.id != upstream::ADD
+        && row.id != selection::SHOW_ALL
+        && !row.hint.starts_with("未配置")
+        && crate::agent_tui::model_list::tier_from_id(&row.id).is_none()
 }
 
 pub(super) fn line(
@@ -17,7 +20,7 @@ pub(super) fn line(
     let Some(level) = options.levels.get(selected).copied() else {
         return unsupported(theme, width);
     };
-    let name = level_name(level);
+    let name = options.name(level);
     let title = if focused {
         "› 思考强度  "
     } else {
@@ -75,7 +78,7 @@ pub(super) fn names(
         if i > 0 {
             text.push_str("  ·  ");
         }
-        let name = level_name(level);
+        let name = options.name(level);
         let x = visible_width(&text);
         text.push_str(&name);
         if visible_width(&text) <= width {
@@ -107,6 +110,11 @@ mod tests {
             "id",
             "未配置 · provider"
         )));
+        assert!(!is_model(&Choice::new(
+            crate::agent_tui::model_list::TIER_CHEAP,
+            "省钱",
+            "按当前任务推荐"
+        )));
         assert!(is_model(&Choice::new("provider/id", "id", "provider")));
     }
 
@@ -115,6 +123,7 @@ mod tests {
         let efforts = Efforts {
             levels: vec![Level::Off, Level::Low, Level::High],
             selected: 1,
+            minimum_level: None,
         };
         let mut hits = Hits::new(80, 1);
         let value = line(&efforts, Theme::Plain, false, 80, &mut hits, 0);
@@ -134,10 +143,26 @@ mod tests {
     }
 
     #[test]
+    fn lowest_supported_level_is_labelled_minimum_thinking_when_off_is_unavailable() {
+        let efforts = Efforts {
+            levels: vec![Level::Low, Level::Medium, Level::High],
+            selected: 0,
+            minimum_level: Some(Level::Low),
+        };
+        let value = line(&efforts, Theme::Plain, false, 80, &mut Hits::new(80, 1), 0);
+        assert!(value.contains("最少思考"));
+        assert!(!value.contains("low"));
+        let labels = names(&efforts, Theme::Plain, 80, &mut Hits::new(80, 1), 0);
+        assert!(labels.contains("最少思考"));
+        assert!(labels.contains("medium") && labels.contains("high"));
+    }
+
+    #[test]
     fn compact_and_unsupported_fit_narrow_terminals() {
         let efforts = Efforts {
             levels: vec![Level::Low, Level::High],
             selected: 1,
+            minimum_level: None,
         };
         for width in 1..=80 {
             let mut hits = Hits::new(width, 1);

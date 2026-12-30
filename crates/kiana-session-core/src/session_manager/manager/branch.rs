@@ -10,11 +10,27 @@ use super::super::js::now_iso_string;
 use super::super::paths::path_join;
 use super::super::stored_entry::StoredFileEntry;
 use super::super::{
-    BranchSummaryEntry, BranchSummaryType, CURRENT_SESSION_VERSION, FileEntry, LabelEntry,
-    LabelType, SessionEntry, SessionHeader, SessionManagerError, SessionTypeMarker,
-    create_session_id, js_to_string,
+    BranchSummaryEntry, BranchSummaryType, CURRENT_SESSION_VERSION, CustomEntry, CustomEntryType,
+    FileEntry, LabelEntry, LabelType, SessionEntry, SessionHeader, SessionManagerError,
+    SessionTypeMarker, create_session_id, js_to_string,
 };
 use super::{LeafPointer, SessionManager};
+
+const BRANCH_SELECTION_TYPE: &str = "kiana.branch.selection";
+
+pub(super) fn is_branch_selection(entry: &SessionEntry) -> bool {
+    matches!(
+        entry,
+        SessionEntry::Custom(custom)
+            if custom.custom_type == BRANCH_SELECTION_TYPE
+                && custom
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("schemaVersion"))
+                    .and_then(JsonValue::as_u64)
+                    == Some(1)
+    )
+}
 
 impl SessionManager {
     /// `branch(branchFromId)`。
@@ -30,6 +46,7 @@ impl SessionManager {
         }
         self.leaf_id = LeafPointer::Id(branch_from_id.to_string());
         self.leaf_selected = true;
+        self.invalidate_projection();
         Ok(())
     }
 
@@ -41,6 +58,48 @@ impl SessionManager {
     pub fn reset_leaf(&mut self) {
         self.leaf_id = LeafPointer::Null;
         self.leaf_selected = true;
+        self.invalidate_projection();
+    }
+
+    /// Persist a selected conversation branch as a versioned V3 custom entry.
+    /// Older readers follow its parent as an ordinary non-message entry.
+    pub fn select_branch_durable(
+        &mut self,
+        target: Option<&str>,
+    ) -> Result<(), SessionManagerError> {
+        let previous_leaf = self.leaf_id.clone();
+        self.with_refreshed_writer(|manager| {
+            if manager.leaf_id != previous_leaf {
+                return Err(SessionManagerError::SessionFileConflict {
+                    path: manager.session_file.clone().unwrap_or_default(),
+                    reason: "active branch changed before selecting a branch".into(),
+                });
+            }
+            if let Some(id) = target
+                && !manager.by_id.contains_key(id)
+            {
+                return Err(SessionManagerError::EntryNotFound { id: id.to_owned() });
+            }
+            let id = generate_id(|id| manager.by_id.contains_key(id));
+            let mut data = serde_json::Map::new();
+            data.insert("schemaVersion".into(), 1.into());
+            let entry = SessionEntry::Custom(CustomEntry {
+                kind: CustomEntryType::Marker,
+                id: id.clone(),
+                parent_id: target.map(str::to_owned),
+                timestamp: now_iso_string(),
+                custom_type: BRANCH_SELECTION_TYPE.to_owned(),
+                data: Some(JsonValue::Object(data)),
+            });
+            let stored = StoredFileEntry::new(FileEntry::Entry(entry.clone()));
+            manager.publish_branch_selection(&stored)?;
+            manager.file_entries.push(stored);
+            manager.by_id.insert(id, entry);
+            manager.leaf_id = target.map_or(LeafPointer::Null, |id| LeafPointer::Id(id.to_owned()));
+            manager.leaf_selected = false;
+            manager.invalidate_projection();
+            Ok(())
+        })
     }
 
     /// `branchWithSummary(branchFromId, summary, details?, fromHook?, usage?)`。
@@ -58,6 +117,7 @@ impl SessionManager {
         from_hook: Option<bool>,
         usage: Option<Usage>,
     ) -> Result<String, SessionManagerError> {
+        self.invalidate_projection();
         self.with_refreshed_writer(|manager| {
             if let Some(branch_from_id) = branch_from_id
                 && !manager.by_id.contains_key(branch_from_id)
@@ -95,6 +155,7 @@ impl SessionManager {
             let result = manager.append_entry(SessionEntry::BranchSummary(entry));
             if result.is_err() {
                 manager.leaf_id = previous_leaf;
+                manager.invalidate_projection();
             }
             result
         })
@@ -124,6 +185,7 @@ impl SessionManager {
         &mut self,
         leaf_id: &str,
     ) -> Result<Option<String>, SessionManagerError> {
+        self.invalidate_projection();
         let previous_session_file = self.session_file.clone();
         let path = self.get_branch(Some(leaf_id));
         if path.is_empty() {

@@ -566,6 +566,24 @@ pub fn redact_secrets(content: &str) -> (String, bool) {
     (result, changed)
 }
 
+/// 返回文本中所有已知 secret 模式的字节区间（`start, end`），按起点排序。
+///
+/// 与 [`redact_secrets`] 共用 `SECRET_PATTERNS`，供分享前的敏感内容扫描复用，
+/// 不另抄一份模式。
+pub fn secret_pattern_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = SECRET_PATTERNS
+        .iter()
+        .flat_map(|pattern| {
+            pattern
+                .regex
+                .find_iter(text)
+                .map(|matched| (matched.start(), matched.end()))
+        })
+        .collect();
+    spans.sort_unstable();
+    spans
+}
+
 #[cfg(test)]
 #[path = "artifact_store/tests.rs"]
 mod retention_tests;

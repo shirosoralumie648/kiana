@@ -66,9 +66,11 @@ git push origin origin/dev:refs/heads/master
 
 1. `git fetch origin && git switch -c batch/2026-12-26 origin/next`，提 PR 到 `dev`。别人照常往 `next` 合，不影响这一批。
 2. PR 上跑全部检查。同时把这批碰到的功能[从用户入口真的走一遍](product/users-and-experience.md)，不能只看测试。
-3. 有问题就在这个分支上修，不退回去重做。修一条是一个提交。
+3. 有问题就在这个分支上修，不退回去重做。修一条是一个提交。当天从最新的 `origin/next` 拉修复分支，用 `git cherry-pick -x <修复提交>` 逐条带回，提 PR 到 `next`。已有等效修复时核对测试，避免重复。
 4. 全绿、走通以后，把结果告诉用户，问过再合。用合并提交，不要压成一个：每条改动才能单独撤回，原来的 PR 也才会显示已合并。
-5. 合完把 `dev` 合回 `next` 推上去，这批里修的东西后面的人才拿得到。这一次是直接推送，会把 `next` 整个编一遍。
+5. 批次负责人从切批当天起，每天至少把批次合回 `next` 一次，不等第 4 步完成。从最新的 `origin/next` 拉临时分支，合入批次、解决冲突并核对测试，提 PR 到 `next`。已包含批次最新提交时不用空提 PR。批次合进 `dev` 后仍把 `dev` 合回 `next` 直接推送，触发完整编译。
+
+`python3 scripts/gate_status.py` 另报一行，按目标为 `dev` 的未关闭 `batch/*` PR 的创建时间算最早一批开了多久，逐批列出与 `next` 冲突的文件数。任一批超过 10 个文件或超过 48 小时就标黄。按 GitHub 返回的提交在本地试合，不自动拉取。各批次本地试合共用 5 秒预算。超时、缺提交、Git 不支持或查询失败时对应项显示未知。提示不改变门禁退出码、认领和 CI 报告，也不改变 `--json` 输出。
 
 ### 规则、自查和复盘
 
@@ -76,7 +78,7 @@ git push origin origin/dev:refs/heads/master
 
 | 什么时候 | 命令 | 作用 |
 | --- | --- | --- |
-| 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖 |
+| 每个克隆一次 | `python3 scripts/precheck.py --install-hooks` | 装好提交和推送钩子。已有别的钩子目录时不会覆盖。`scripts/lane.py` 新开或复用的工作树会自动装好 |
 | 开工 | `python3 scripts/gate_status.py` | 看共享分支是红、绿还是未知，红在哪里，谁在修 |
 | 改之前 | `python3 scripts/rules_for.py 文件…` | 只列出有关的决定、规则和教训，不超过 2 KB |
 | 推送前 | `python3 scripts/precheck.py --fast` | 不编译，一两分钟。编译在 PR 的 CI 里做，全部测试在进 `dev` 的 PR 里跑。直接推 `dev` 或 `release` 的，要先在本机跑完整的 `precheck.py` |
@@ -85,11 +87,15 @@ git push origin origin/dev:refs/heads/master
 | 用户说“复盘” | `python3 scripts/daily_review.py` | 收集返工和红灯，步骤见[每日复盘](maintainer/daily-review.md) |
 | 改了检查以后 | `python3 scripts/replay_lessons.py` | 在当时出错的提交上重跑，确认检查还灵 |
 
-推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”；任务分支的快档检查必须在同样的文件内容上跑过（编译档交给 PR 的 CI），`dev`/`release`/`master` 则要求编译档也在本机跑过。读不到 CI 状态时会提醒，但不拦。
+推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”，超过 300 行或碰到权限、沙箱、数据格式、计费的还要写 `审过：<提交号>`（由另一个 Agent 按 `.kiana/agents/reviewer.md` 核对，改过要重看）；任务分支的快档检查必须在同样的文件内容上跑过（编译档交给 PR 的 CI），`dev`/`release`/`master` 则要求编译档也在本机跑过。读不到 CI 状态时会提醒，但不拦。
+
+快档运行不编译的检查脚本测试；工作树编译复用的真实工程测试属于编译档，由 GitHub gate 显式运行。
 
 任务分支不在本机编译：用户的电脑要留着干别的（用户 2026-12-26 定的）。编译没有省掉，合进 `next` 或 `dev` 之前 GitHub 上一定会编。
 
-`gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。共享分支变红时，`gate-check` 最后的 `gate-red` 任务开一条带 `gate-red` 标签的 issue，之后只更新这一条，变绿后自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。
+`gate_status.py` 同时看 `gate-check`、`cloud` 和 `Kiana IDE`，有一个红就算红。任务只是排队太久被取消时算未知，不算绿，也不拦推送。
+
+`dev` 的最新一次推送由 `gate-check` 最后的 `gate-red` 任务维护红灯记录。只认 `github-actions[bot]` 为本分支开的、带运行编号的 `gate-red` 工单。普通工单和 PR 即使同名或共用标签也不算。写入前再次核对运行和工单。查不全、记录已变或有多条记录时停止更新。写入结果不明时不自动重发。首次失败建单，连红更新同一条。只有本次检查通过且同一提交的云端和 IDE 检查均已通过，才自动关闭。云端或 IDE 在它之后才跑完的，下一次推送时才更新这条 issue。认领前必须确认当前分支仍为红，且唯一未关闭的 `gate-red` issue 同时匹配分支和最近一次红灯提交；状态未知、已变绿、记录过期或匹配多条时不写评论。
 
 钩子只管本机，`--no-verify` 能绕过。要在服务器端强制，需要仓库管理员在 GitHub 上给共享分支加保护规则。
 
@@ -125,7 +131,7 @@ git push origin origin/dev:refs/heads/master
 2. **先提交文档**。协调者从最新的 `next` 拉出批次分支，例如 `feat/work-inbox`。第一个提交只写 Wiki，把这批要改的行为都标成在做。
 3. **一条一个工作树**。用 `python3 scripts/lane.py ../kiana-310 -b task/310` 拉出，编过的部分直接沿用，见[新工作树不从头编](#新工作树不从头编)。Agent 只改自己那条的文件，跑对应的测试，做完留一个本地提交，不推送。提交里包括改好的 Wiki 小节。
 4. **公用文件最后改**。`CHANGELOG.md`、版本号、Wiki 目录页和依赖版本由协调者统一改，其他 Agent 只在交活时说明需要改什么。
-5. **换一个 Agent 核对**。没写这段代码的 Agent 对着 issue 的验收标准看改动，并亲自做一次反证。没通过就退回去。
+5. **换一个 Agent 核对**。没写这段代码的 Agent 对着 issue 的验收标准看改动，并亲自做一次反证。没通过就退回去。超过 300 行或碰到权限、沙箱、数据格式、计费的提交必须这样做：核对报告写明被核对的提交号，作者在提交说明写 `审过：<提交号>`；之后又改过要重看。提交标题写用户能看到的变化，纯内部改动写“内部整理，用户看不到变化”。
 6. **一条一条收**。协调者用 `git cherry-pick` 按依赖顺序拿过来，每拿一条就跑 `python3 scripts/precheck.py`。有冲突时，让写的人在最新的批次分支上重做，不要猜着合。
 7. **推一次，提一个 PR**。全部收完后从用户入口走一遍，再推送批次分支，提 PR 到 `next`。每条 issue 保留自己的提交，合并时不要压成一个，出问题才能单独撤回。
 8. **收拾**。合并后用 `git worktree remove` 清掉工作树，删掉本地的 `task/…` 分支。
@@ -308,6 +314,8 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 
 不要把运行中的 session、线程级 trace context 或 provider 私有对象直接作为 durable 应用状态。产品 Work、运行和审批账本由 `kiana-session` 与其 work store 管理，与 JSONL 的 Agent 对话记录分开核对。
 
+只读跟随在运行完全结束后采纳外部会话更新，同步消息与上下文；运行中保留当前消息，稍后刷新。接手仍须取得独占租约。
+
 ### 跨会话记忆
 
 `kiana-memory` 按用户或项目 scope 保存索引、主题文件、审计记录、抽取状态和 tombstone。用户记忆默认位于 `~/.kiana/memory`。项目记忆按 repo key 存放在 `<metadata-root>/projects/<repo-key>/memory`。metadata root 依次尝试 `~/.kiana`、平台用户数据目录下的 `kiana` 和仓库上级目录中的 `.kiana`，目标必须位于 Git checkout 外部。具体路径由 `ScopePaths::project_at` 计算。`.kiana/memory` 是显式旧库迁移入口，不是当前默认项目库。写入要经过权限 gate、脱敏、审计和版本校验。记忆可被召回为上下文，召回内容被标记为参考资料，不能成为工具权限来源。
@@ -348,6 +356,20 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 | 公共模型目录 | `python3 -B scripts/catalog_refresh/tool.py verify`、目录生成对照和离线发布契约，见 [模型目录更新与发布](13-release-and-compatibility.md#公共模型目录的更新与发布) |
 | 发布/安装/升级 | 安装器脚本测试、发行物扫描、SBOM/校验和验证、跨平台 CI |
 
+### 会话启动的栈预算
+
+`kiana-session` 的 `suite_agent` 里，`creates_session_and_reads_settings_on_one_mib_stack` 在 1 MiB 栈上创建会话，从会话读回合并后的主题设置（#1176）。公用测试入口在进入 `LocalSet` 前把测试任务放到堆上，夹具创建任务也放在堆上。跑 `suite_agent`、`suite_rules`、`suite_work` 时保留默认测试线程栈。
+
+### 检查整套测试后的终端进程
+
+Linux 上可用下面的命令跑整套 Rust 测试并检查 Kiana 进程残留。
+
+```bash
+python3 -B scripts/check_terminal_leaks.py cargo test --locked --workspace
+```
+
+脚本为该命令在 `/tmp` 下创建一个独占的短 `TMPDIR`。例如 U3 和规划恢复的 PTY 用例会把项目建在里面。测试结束后，脚本给正常退出留出最多 5 秒，只检查当前用户可读、可执行文件名为 `kiana`、工作目录在本轮临时目录内的进程。若发现残留，脚本报告 PID 并保留目录，由调用者决定如何处理。测试命令本身失败时保留其退出码，只有检测到残留且测试原本成功时才另返回 1。工作目录在临时目录外、进程信息不可读或已经退出而尚未回收的记录不在覆盖范围内。
+
 ### CI 中的门禁
 
 提到 `next` 的 PR 只跑 [`next.yml`](../../.github/workflows/next.yml)，一台机器，[只编译，编过就合](#合进-next)。下面说的都是推送到 `dev`，和提到 `dev` 的 PR。
@@ -357,9 +379,15 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 - Python 工程脚本、离线评测工具、评测题目自带的测试和 gate record 自检，并核对每个测试文件都有人跑。
 - 架构边界、代码规模、JSON 序列化、文档和仓库卫生检查。
 - CPO redline、WASM portability、Desktop 隔离、i18n catalog、Work command map、结构化错误、Work governance matrix 和 shell approval 边界。
-- CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。
+- 工作流文件由 `gate-contract` 里的 actionlint、zizmor 和推送前的 `scripts/check_workflows.py` 检查，工具固定版本；规则见[规则表](maintainer/rules.md) R30。
+- CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。Windows 和 macOS 的检查也跑与 Linux 相同的 workspace clippy（`cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings`）。
+- Linux 检查在编译和测试程序构建成功后继续收集独立测试结果；严格 Clippy 失败后补采分组诊断，保留失败状态。只有全部通过才写 G0 记录。
 - 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
 - Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。Work 和它的网页另用编译好的程序加 Chrome 走一遍。
+
+每晚 [`nightly.yml`](../../.github/workflows/nightly.yml) 在 UTC 18:23 对 `dev` 跑 Windows 和 macOS 的全量 Rust 测试（`cargo nextest run --locked --workspace --profile ci --test-threads 4`），不参与白天的推送拦截。每轮开始只解析一次 `dev` 完整提交号，两个系统、快照检查和汇总都检出该版本及其失败名单。结果摘要写明各跑了多少条、跳过多少条；汇总核验两份摘要的完整提交号与计划版本一致，缺失或不一致时保留结果与失败详情，不自动关单。同一次夜里还有一个 Linux 的 `snapshots` 任务，跑 `cargo insta test --workspace --unreferenced=reject --check --test-runner nextest` 检查没人引用的快照（`--unreferenced=reject` 让未引用的快照直接判失败）。当前在这两个系统上过不了的测试记在 [`scripts/nightly_failures.txt`](../../scripts/nightly_failures.txt)，这份名单只许变短：修好一条就删掉对应行，名单里的测试不再失败或消失时夜检也会红。出现名单外失败、名单过期、测试报告缺失、任务失败或未引用快照检查失败时，`report` 任务会自动新建或更新一条带 `nightly-red` 标签的 issue；两个系统都通过且未引用快照检查也通过后自动关闭。手动触发用 `workflow_dispatch`。
+
+每晚 [`perf.yml`](../../.github/workflows/perf.yml) 在固定 `ubuntu-24.04` 上用正式版编译设置测 `--help` 冷启动、第一屏、2,000 行一帧、流式一帧，写进 `perf-trend` issue 的最近 30 天表；连续两晚比前 7 晚中位数慢 20% 以上才开 `perf-regression` issue。PR 的 `perf-smoke` 只跑两个 bench 的 `--smoke` 确认没坏，不看快慢。汇总和判定在 [`scripts/perf_report.py`](../../scripts/perf_report.py)。手动触发用 `workflow_dispatch`。
 
 以下命令对应仓库质量门禁中的常用检查。
 
@@ -390,7 +418,7 @@ python3 -m unittest discover -s evals/tools -p 'test_*.py'
 
 PR 上还有两条，让 Agent 开很多 PR 时也不用排半天队（2026-12-26 用户同意）：
 
-- **先编译，过了才跑别的**：`gate-check` 的 `changes` 任务看完改了哪些文件，接着查格式、跑 clippy、编译全部代码和测试。有一步不过，后面的测试、Windows、Mac 和安装包任务都不启动。`cloud` 和 `Kiana IDE` 是另外两次运行，不等它，各自一开始就编译程序，编不过也会停。
+- **先编译，过了才跑别的**：`gate-check` 的 `changes` 任务看完改了哪些文件，接着编译全部代码和测试。编不过，后面的测试、Windows、Mac 和安装包任务都不启动。格式和 clippy 不过不拦测试，和测试结果在同一轮里报出来。`cloud` 和 `Kiana IDE` 是另外两次运行，不等它，各自一开始就编译程序，编不过也会停。
 - **Mac 和 Windows 安装包看改动再跑**：账号同时只能用 5 台 Mac，一个 PR 全跑要占 78 分钟。
 
 | 任务 | PR 改到什么才跑 |

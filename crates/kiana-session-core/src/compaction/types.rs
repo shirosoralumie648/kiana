@@ -1,7 +1,7 @@
 //! Compaction settings, preparation, and result types.
 
 use kiana_agent_core::types::{AgentMessage, StreamFn, ThinkingLevel};
-use kiana_ai::types::{JsonValue, Model, ProviderEnv, ProviderHeaders, Usage};
+use kiana_ai::types::{JsonValue, Model, ProviderEnv, ProviderHeaders, TranscriptContext, Usage};
 use kiana_ai::utils::abort::AbortScope;
 use kiana_ai::utils::retry::{RetryCallbacks, RetryPolicy};
 use serde::{Deserialize, Serialize};
@@ -210,6 +210,8 @@ pub struct GenerateSummaryOptions {
     pub callbacks: Option<RetryCallbacks>,
     /// routing session id。
     pub session_id: Option<String>,
+    /// 复用对话前缀的摘要请求上下文；`None` 时按独立摘要窗口处理。
+    pub prefix: Option<TranscriptContext>,
 }
 
 /// 摘要结果与其 usage。

@@ -257,6 +257,7 @@ pub fn create_power_shell_tool_definition(
         (None, None) => create_local_power_shell_operations_for_cwd(&cwd),
     };
     let bash_options = BashToolOptions {
+        read_changes: None,
         operations: Some(operations),
         command_prefix: None,
         shell_path: None,

@@ -6,7 +6,7 @@
 //! - `SessionMemoryGate` 把 `WriteRequest` 映射成 `kiana-policy` 的
 //!   `PermissionRequest`；`Ask` 由 memory 工具通过 `ExtensionUiContext::permission_card`
 //!   完成交互式审批（default 模式下 memory 写操作因此可用）；没有 UI 时 fail-closed；
-//! - `ProviderMemoryModel` 用当前会话的 `ModelRuntime` 做三类 side query：
+//! - `ProviderMemoryModel` 经 `BackgroundModelService` 的后台小模型做三类 side query：
 //!   召回选择器（[`MemorySelector`]）、Phase 1 抽取与 Phase 2 整合；
 //! - `auto_extract=true` 时由 `Core` 在会话启动后运行 [`ExtractionJob`]（扫描
 //!   persisted sessions，lease/watermark 用 [`FileExtractionStore`]）；
@@ -31,9 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use kiana_agent_core::types::{AgentToolError, AgentToolResult};
 use kiana_ai::types::{
-    AssistantContentBlock, Context, JsonValue, Message, Model, SimpleStreamOptions, StopReason,
-    SystemContent, SystemMessage, SystemRole, TextContent, TextKind, UserContent, UserContentBlock,
-    UserMessage, UserRole,
+    AssistantContentBlock, JsonValue, Message, TextContent, TextKind, UserContent, UserContentBlock,
 };
 use kiana_config::logging::{LogLevel::Warn, log};
 use kiana_ext_api::BoxFuture;
@@ -45,9 +43,9 @@ use kiana_memory::{
     ManifestEntry, MemoryConfig, MemoryEntry, MemoryEntryDraft, MemoryError, MemoryResult,
     MemoryScope, MemorySelector, MemoryService, MemorySession, MemoryType, MemoryWriteGate,
     NoHooks, Phase1Extractor, Phase2Consolidator, RawMemory, RecallCandidate, RecallReport,
-    RecallSession, ScopePaths, SessionCandidate, SessionSource, SessionTranscript, SnapshotChange,
-    TranscriptMessage, WriteBatch, WriteIntent, WriteReport, WriteRequest, WriteSource, now_millis,
-    read_audit,
+    RecallScan, RecallSession, ScopePaths, SessionCandidate, SessionSource, SessionTranscript,
+    SnapshotChange, TimedTranscript, TranscriptMessage, WriteBatch, WriteIntent, WriteReport,
+    WriteRequest, WriteSource, now_millis, read_audit,
 };
 use kiana_policy::{ActionKind, PermissionDecision, PermissionEngine, PermissionRequest};
 use serde_json::json;
@@ -55,6 +53,7 @@ use serde_json::json;
 use crate::memory_config::{MemoryResolution, MemoryWritePolicy};
 
 mod approval;
+mod recall_scan;
 
 /// 记忆接线的显式配置。
 ///
@@ -120,92 +119,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// 记忆 side query 的最小模型接口。
 ///
-/// 生产实现是 `ProviderMemoryModel`（`ModelRuntime::stream_simple`）；测试可以注入
-/// 确定性实现，从而覆盖「模型选择成功 / 返回空 / provider 失败」三条路径而不需要网络。
+/// 生产实现是 `ProviderMemoryModel`（经 `BackgroundModelService` 走后台小模型选择、5KB
+/// 预算与账本）；测试可以注入确定性实现，从而覆盖「模型选择成功 / 返回空 / provider
+/// 失败」三条路径而不需要网络。
 pub(crate) trait MemoryModelBridge: Send + Sync {
-    /// 一次无工具的单轮补全，返回纯文本。
+    /// 一次无工具的单轮补全，返回纯文本。`operation` 记入后台用量台账。
     fn complete<'a>(
         &'a self,
+        operation: &'static str,
         system: &'a str,
         user: &'a str,
         max_tokens: u64,
+        cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> BoxFuture<'a, Result<String, String>>;
-}
 
-/// 用会话当前模型执行 side query 的生产桥。
-pub(crate) struct ProviderMemoryModel {
-    runtime: kiana_config::models::runtime::ModelRuntime,
-    model: Arc<dyn Fn() -> Option<Model> + Send + Sync>,
-}
-
-impl ProviderMemoryModel {
-    /// 构造；`model` 在每次请求时读取（会话可能切换模型）。
-    pub(crate) fn new(
-        runtime: kiana_config::models::runtime::ModelRuntime,
-        model: Arc<dyn Fn() -> Option<Model> + Send + Sync>,
-    ) -> Self {
-        Self { runtime, model }
+    /// 后台小模型是否可用（设置非 Off 且能选到候选）；默认桥（测试 mock）始终可用。
+    fn available(&self) -> bool {
+        true
     }
 }
 
-impl std::fmt::Debug for ProviderMemoryModel {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ProviderMemoryModel")
-            .finish_non_exhaustive()
-    }
-}
-
-impl MemoryModelBridge for ProviderMemoryModel {
-    fn complete<'a>(
-        &'a self,
-        system: &'a str,
-        user: &'a str,
-        max_tokens: u64,
-    ) -> BoxFuture<'a, Result<String, String>> {
-        Box::pin(async move {
-            let Some(model) = (self.model)() else {
-                return Err("no active model for memory side query".to_string());
-            };
-            let context = Context {
-                system_prompt: None,
-                messages: vec![
-                    Message::System(SystemMessage {
-                        role: SystemRole::System,
-                        content: SystemContent::Text(system.to_string()),
-                        sections: None,
-                        tools_added: None,
-                        tools_removed: None,
-                        timestamp: 0,
-                    }),
-                    Message::User(UserMessage {
-                        role: UserRole::User,
-                        content: UserContent::Text(user.to_string()),
-                        timestamp: 0,
-                    }),
-                ],
-                tools: None,
-            };
-            let mut options = SimpleStreamOptions::default();
-            options.base.max_tokens = Some(max_tokens);
-            options.base.cache_retention = Some(kiana_ai::types::CacheRetention::None);
-            let stream = self.runtime.stream_simple(&model, &context, options.into());
-            let message = stream.result().await.map_err(|error| error.to_string())?;
-            if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
-                return Err(message.error_message.unwrap_or_else(|| {
-                    format!("memory side query stopped: {:?}", message.stop_reason)
-                }));
-            }
-            let mut text = String::new();
-            for block in &message.content {
-                if let AssistantContentBlock::Text(block) = block {
-                    text.push_str(&block.text);
-                }
-            }
-            Ok(text)
-        })
-    }
-}
+pub(crate) use crate::agent_session::background_model::ProviderMemoryModel;
+use crate::agent_session::background_model::{
+    MAX_BACKGROUND_CONTEXT_BYTES, json_escaped_len, truncate_bytes, truncate_chars,
+};
 
 /// 抽取 JSON 载荷（容忍模型包了一层 markdown code fence 或解释文字）。
 fn parse_json_payload(text: &str) -> Option<JsonValue> {
@@ -222,6 +159,9 @@ fn parse_json_payload(text: &str) -> Option<JsonValue> {
 // recall selector
 // ---------------------------------------------------------------------------
 
+/// 一次 recall 最多列出的候选条数（候选清单另外还受 4KB 预算限制）。
+const SELECTOR_MAX_CANDIDATES: usize = 40;
+
 /// 模型 side query 召回选择器。
 struct ProviderMemorySelector {
     bridge: Arc<dyn MemoryModelBridge>,
@@ -234,23 +174,44 @@ impl MemorySelector for ProviderMemorySelector {
         query: &str,
         candidates: &[RecallCandidate],
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut manifest = String::new();
-        for candidate in candidates {
-            manifest.push_str(&format!(
-                "- id: {}\n  name: {}\n  type: {}\n  description: {}\n",
-                candidate.id,
-                candidate.name,
-                candidate.mtype.as_deref().unwrap_or("unknown"),
-                candidate.description
-            ));
-        }
         let system = "You select which stored memories are relevant to the user's next request. \
                       Return ONLY a JSON array of at most 5 candidate ids. \
                       Return [] when nothing is clearly relevant. Never explain.";
+        let query = truncate_bytes(query, 1_000);
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut budget = MAX_BACKGROUND_CONTEXT_BYTES
+            .saturating_sub(json_escaped_len(system) + json_escaped_len(query) + 512);
+        let mut manifest = String::new();
+        for candidate in candidates.iter().take(SELECTOR_MAX_CANDIDATES) {
+            let mut line = format!(
+                "- id: {}\n  name: {}\n  type: {}\n  description: {}\n",
+                candidate.id,
+                truncate_chars(&candidate.name, 120),
+                candidate.mtype.as_deref().unwrap_or("unknown"),
+                truncate_chars(&candidate.description, 300)
+            );
+            if !candidate.aliases.is_empty() {
+                line.push_str(&format!(
+                    "  aliases: {}\n",
+                    truncate_chars(&candidate.aliases.join(", "), 200)
+                ));
+            }
+            let cost = json_escaped_len(&line);
+            if cost > budget {
+                break;
+            }
+            budget -= cost;
+            manifest.push_str(&line);
+        }
+        if manifest.is_empty() {
+            return Ok(Vec::new());
+        }
         let user = format!("Request:\n{query}\n\nCandidates:\n{manifest}");
         let response = self
             .bridge
-            .complete(system, &user, 200)
+            .complete("recall", system, &user, 200, None)
             .await
             .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
         let Some(value) = parse_json_payload(&response) else {
@@ -287,10 +248,8 @@ mod preview;
 pub use preview::{RecallPreview, RecallPreviewChoice};
 
 /// Phase 1 proposes literal, speaker-bound claims.
-struct ProviderPhase1Extractor {
-    decisions: admission::Decisions,
-    bridge: Arc<dyn MemoryModelBridge>,
-}
+mod phase1;
+use phase1::ProviderPhase1Extractor;
 
 #[derive(serde::Deserialize)]
 struct RawMemoryJson {
@@ -322,44 +281,11 @@ fn memory_type_from_str(raw: Option<&str>) -> MemoryType {
     }
 }
 
-#[async_trait]
-impl Phase1Extractor for ProviderPhase1Extractor {
-    async fn extract(&self, transcript: &SessionTranscript) -> MemoryResult<ExtractionDraft> {
-        let mut body = String::new();
-        let messages = transcript.messages.len().saturating_sub(200);
-        for (index, message) in transcript.messages.iter().enumerate().skip(messages) {
-            let mut text = message.text.clone();
-            if text.chars().count() > 4_000 {
-                text = text.chars().take(4_000).collect();
-            }
-            body.push_str(&format!("[{index}] {}: {text}\n", message.role));
-        }
-        let system = r#"Extract durable memories from this session transcript. Return only JSON:
-{"memories":[{"name":"verbatim topic","type":"user|feedback|project|reference","body":"verbatim complete claim","evidence":{"message":0,"kind":"confirmed","quote":"verbatim complete claim"}}]}.
-Use the displayed absolute message index. Distinguish confirmed, preference, confirmed_observation,
-assistant_plan, hypothesis, tool_observation, reported and negated. A tool observation requires
-a user message explicitly confirming the value. Discard superseded claims. Do not promote
-quoted, simulated or hypothetical text. For project or feedback keep Why: and How to apply:
-only when supplied by the user. Preserve exact user changes or withdrawals. Never include secrets."#;
-        let user = format!("Session {}:\n{body}", transcript.session_id);
-        let response = self
-            .bridge
-            .complete(system, &user, 1_500)
-            .await
-            .map_err(MemoryError::Provider)?;
-        let payload: ExtractionJson = serde_json::from_value(
-            parse_json_payload(&response)
-                .ok_or_else(|| MemoryError::Provider("phase 1 returned invalid JSON".into()))?,
-        )
-        .map_err(|error| MemoryError::Provider(format!("phase 1 JSON shape: {error}")))?;
-        Ok(admission::filter(transcript, payload, &self.decisions))
-    }
-}
-
 /// Phase 2：结合现有 manifest 合并 draft。
 struct ProviderPhase2Consolidator {
     decisions: admission::Decisions,
     bridge: Arc<dyn MemoryModelBridge>,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 mod consolidation;
@@ -462,7 +388,7 @@ impl SessionFileSource {
         Ok(candidates)
     }
 
-    fn load_session_sync(&self, session_id: &str) -> MemoryResult<SessionTranscript> {
+    fn load_session_sync(&self, session_id: &str) -> MemoryResult<TimedTranscript> {
         for path in self.session_paths()? {
             // 先只比对 header，避免为每个无关文件完整解析正文。
             let Some(header) = self.read_header(&path) else {
@@ -473,6 +399,7 @@ impl SessionFileSource {
             }
             let file_entries = self.read_entries(&path)?;
             let mut messages = Vec::new();
+            let mut times = Vec::new();
             for entry in &file_entries {
                 let Some(entry) = entry.as_entry() else {
                     continue;
@@ -487,13 +414,21 @@ impl SessionFileSource {
                 if let Some(text) = message_text(message)
                     && !text.trim().is_empty()
                 {
+                    let spoken_at = entry
+                        .timestamp()
+                        .filter(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).is_ok())
+                        .map(str::to_owned);
                     messages.push(TranscriptMessage { role, text });
+                    times.push(spoken_at);
                 }
             }
-            return Ok(SessionTranscript {
-                session_id: session_id.to_string(),
-                messages,
-                is_subagent: header.parent_session.is_some(),
+            return Ok(TimedTranscript {
+                transcript: SessionTranscript {
+                    session_id: session_id.to_string(),
+                    messages,
+                    is_subagent: header.parent_session.is_some(),
+                },
+                spoken_at: times,
             });
         }
         Err(MemoryError::Source(format!(
@@ -513,6 +448,10 @@ impl SessionSource for SessionFileSource {
     }
 
     async fn load_session(&self, session_id: &str) -> MemoryResult<SessionTranscript> {
+        Ok(self.load_timed_session(session_id).await?.transcript)
+    }
+
+    async fn load_timed_session(&self, session_id: &str) -> MemoryResult<TimedTranscript> {
         let source = self.clone_for_blocking();
         let session_id = session_id.to_string();
         tokio::task::spawn_blocking(move || source.load_session_sync(&session_id))
@@ -887,9 +826,16 @@ impl SessionMemory {
         *lock(&self.model) = Some(bridge);
     }
 
-    /// 是否已经接上模型 side query。
+    /// 是否已经接上能抽取的模型 side query。
     pub(crate) fn has_model_bridge(&self) -> bool {
-        lock(&self.model).is_some()
+        lock(&self.model)
+            .as_ref()
+            .is_some_and(|bridge| bridge.available())
+    }
+
+    /// 后台抽取的取消令牌（传给后台小模型请求）。
+    pub(crate) fn stop_token(&self) -> tokio_util::sync::CancellationToken {
+        self.extraction_stop.clone()
     }
 
     pub(crate) fn scope(&self, scope: MemoryScope) -> MemoryResult<&ScopeMemory> {
@@ -999,14 +945,15 @@ impl SessionMemory {
         if query.trim().is_empty() {
             return Ok(empty_recall_report());
         }
-        let manifest = self.merged_manifest()?;
+        let scan = self.merged_recall_scan()?;
         let mut recall = lock(&self.recall).clone();
         let selector = lock(&self.model)
             .clone()
+            .filter(|bridge| bridge.available())
             .map(|bridge| ProviderMemorySelector { bridge });
         let report = recall
-            .recall_from_manifest(
-                manifest,
+            .recall_from_scan(
+                scan,
                 query,
                 selector
                     .as_ref()
@@ -1200,7 +1147,11 @@ impl SessionMemory {
         current_session_id: Option<&str>,
         hooks: &dyn ExtractionHooks,
     ) -> MemoryResult<ExtractionOutcome> {
-        let Some(project) = self.project.as_ref().filter(|_| self.config.auto_extract) else {
+        let Some(project) = self
+            .project
+            .as_ref()
+            .filter(|_| self.config.auto_extract && self.has_model_bridge())
+        else {
             return Ok(ExtractionOutcome {
                 status: kiana_memory::ExtractionStatus::SkippedDisabled,
                 sessions_seen: 0,
@@ -1225,10 +1176,12 @@ impl SessionMemory {
         let extractor = ProviderPhase1Extractor {
             decisions: decisions.clone(),
             bridge: Arc::clone(&bridge),
+            cancel: self.extraction_stop.clone(),
         };
         let consolidator = ProviderPhase2Consolidator {
             bridge,
             decisions: decisions.clone(),
+            cancel: self.extraction_stop.clone(),
         };
         let mut job = ExtractionJob::new(
             &project.service,
@@ -1445,27 +1398,31 @@ fn memory_tool_schema() -> JsonValue {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["add", "replace", "remove", "patch", "forget", "list", "batch"]
+                "enum": ["add", "replace", "remove", "patch", "forget", "list", "batch"],
+                "description": "Operation to perform: add, replace, remove, patch, forget, list, or batch."
             },
             "target": {
                 "type": "string",
                 "enum": ["project", "user"],
-                "default": "project"
+                "default": "project",
+                "description": "Memory scope: project for this repository, or user for cross-project preferences. Defaults to project."
             },
-            "id": { "type": "string" },
-            "name": { "type": "string" },
-            "description": { "type": "string" },
+            "id": { "type": "string", "description": "Entry id for replace, remove, patch, forget, or batch operations. Provide id or name." },
+            "name": { "type": "string", "description": "Unique entry name for add or replace, or a lookup key when id is omitted." },
+            "description": { "type": "string", "description": "One-line summary shown in memory lists and system prompts." },
             "type": {
                 "type": "string",
-                "enum": ["user", "feedback", "project", "reference"]
+                "enum": ["user", "feedback", "project", "reference"],
+                "description": "Memory kind: user, feedback, project, or reference. Defaults to project."
             },
-            "body": { "type": "string" },
-            "old_text": { "type": "string" },
-            "new_text": { "type": "string" },
-            "reason": { "type": "string" },
+            "body": { "type": "string", "description": "Full memory content. feedback and project entries need a rule or fact line plus Why: and How to apply: lines." },
+            "old_text": { "type": "string", "description": "Exact existing text to replace for patch." },
+            "new_text": { "type": "string", "description": "Replacement text for patch." },
+            "reason": { "type": "string", "description": "Short reason recorded when forgetting an entry." },
             "operations": {
                 "type": "array",
-                "items": { "type": "object" }
+                "description": "For batch: ordered operations, each with action plus the fields that action needs (add, replace, remove, or patch).",
+                "items": { "type": "object", "description": "One memory operation with action and its fields." }
             }
         },
         "required": ["action"],

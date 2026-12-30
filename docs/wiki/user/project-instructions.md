@@ -1,6 +1,6 @@
 # 项目指令
 
-Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录构建、检查和测试命令，以及需要跨文件理解的仓库结构。子目录指令随文件访问按需加入当前会话。[持久记忆](memory.md) 则负责跨会话保存和召回。
+Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录构建、检查和测试命令，以及需要跨文件理解的仓库结构。子目录指令和按路径规则随文件访问按需加入当前会话。[持久记忆](memory.md) 则负责跨会话保存和召回。
 
 ## 快速开始
 
@@ -23,7 +23,38 @@ Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录�
 
 `--no-context-files`（`-nc`）或 `instructions.enabled: false` 关闭所有层的自动发现、导入和子目录按需加载。`--add-dir` 的工具权限语义独立于指令发现。[CLI 参考](cli.md#扩展资源)
 
-### 为什么管家没引用项目说明
+其他工具的全局指令（如 `~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`、`~/.gemini/GEMINI.md`）可用 `kiana import` 预览并导入到 Kiana 的全局指令文件，见 [CLI 参考](cli.md#kiana-import)。
+
+## 按路径加载规则
+
+规则文件只在一类文件被读到、修改或新建时进入上下文。默认查找以下位置，递归收集扩展名为 `.md` 的文件（忽略大小写），跳过符号链接：
+
+| 位置 | 来源标记 | 说明 |
+| --- | --- | --- |
+| `<agentDir>/rules/**/*.md`（默认 `~/.kiana/agent/rules`） | `user-rule` | 全局规则，始终发现。 |
+| 项目根到 cwd 的 `.kiana/rules/**/*.md` | `rule` | 项目规则，按祖先到 cwd 的顺序发现。 |
+| 项目根到 cwd 的 `.claude/rules/**/*.md` | `rule` | 兼容 Claude Code 的规则目录，格式与 `.kiana/rules` 相同。 |
+
+项目根取 cwd 最近含 `.git` 的祖先目录；找不到 Git 时只检查 cwd。项目规则受 `instructions.requireTrust` 信任门保护，未受信时只探测文件并给出跳过诊断，不读取正文。规则文件继续受 `instructions.exclude`、单文件字节上限、导入允许根和总字节预算限制。
+
+规则文件开头可以写 YAML frontmatter。`paths` 是 glob 模式字符串（用逗号或换行分隔）或字符串数组：
+
+```markdown
+---
+paths:
+  - "migrations/**"
+  - "src/**/*.sql"
+---
+所有新建的迁移文件都要包含回滚步骤，并在文件名开头写时间戳。
+```
+
+没有 `paths` 键的规则和 `AGENTS.md` 一起在开场加载，来源仍为 `rule` 或 `user-rule`。写了 `paths` 的规则按目标路径匹配，支持 `*`、`**`、`?` 和 `{a,b}`，与现有排除模式一样不要求分隔符严格匹配。匹配同时检查原始路径、按 cwd 解析后的路径、cwd 相对路径和实际路径；新建文件即使还不存在，也会按目标路径匹配。
+
+内置 `read` 成功读取 cwd 下的普通文件后加载对应规则。`write`、`edit`、`apply_patch`、`notebook_edit` 等写工具在执行前检查目标路径：如果匹配到尚未让模型看到的规则，先拦下这次调用并加载规则，工具结果会说明原因。规则作为临时 user 消息在下一次模型请求前加入，格式为 `Rule {path} (matched by {trigger}):\n\n{content}`，模型重试同一工具调用即可继续。同一批工具调用中，规则未进入请求前不会被后续写工具绕过。
+
+每条规则在一个会话中只加载一次，按实际路径去重。规则 overlay 和子目录指令一样跨 run 保留在会话内存中，不写入会话文件；手动或自动压缩后，仍在处理的文件对应的规则仍会附加到后续请求。`/reload` 会清空已加载的按路径规则和 overlay，恢复为开场加载的无 `paths` 规则。规则文件的 frontmatter 写错、`paths` 类型不对或 glob 模式非法时，会产生带文件路径和行号的诊断并跳过该规则。在 IDE 里可以用“Kiana: 查看项目规则”查看这些规则，或用“Kiana: 把这条要求存成规则”从对话保存一条规则，见 [Kiana IDE](kiana-ide.md#查看和保存项目规则)。
+
+## 为什么管家没引用项目说明
 
 以同一个 Git 项目为例。用户档案里有一份通用说明，仓库的上一级有一份构建约定，仓库根又有 `AGENTS.md`、`AGENTS.override.md` 和 `CLAUDE.md`。覆盖文件还引用了 `@./guide.md`。在默认指令设置下，[回环服务收到的请求](../../../scripts/test_personal_desk_adapter.mjs)如下。
 
@@ -97,7 +128,7 @@ Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录�
 | 输入 | 行为 |
 | --- | --- |
 | `/init` | 原生 Agent 用当前模型根据有限的项目资料起草 `AGENTS.md`，并展示写入预览。按 `Y` 确认，按 `Esc` 放弃。文本 print 模式或 SDK 模板路径要求模型记录常用命令、单测和架构，已有 `AGENTS.md` 时提出改进。 |
-| `/context` | 在空闲会话显示 `Context Usage`。有已加载指令时列出 `Instruction Files (N)`，包含路径、字节、估算 token、来源及适用的导入父文件。 |
+| `/context` | 在空闲会话显示 `Context Usage`。有已加载指令时列出 `Instruction Files (N)`，包含路径、字节、估算 token、来源及适用的导入父文件。按路径加载的规则在来源后显示 `(matched by {触发文件})`。 |
 | `/context peek` | 预览当前请求的分段来源和受保护范围，不调用模型。 |
 | `/context undo [id]` | 撤销本 Work 当前已记录的[上下文编辑](subagents.md)，可附记录编号。 |
 | `/context all` | 追加 `Segments` 以及非空的 `Instruction diagnostics (N)`，包括已发现的子目录指令诊断。 |
@@ -118,7 +149,7 @@ kiana --print "/init"
 
 文本 print 模式在本地生成 `/context` 报告，写入 stdout，无需请求模型。上下文估算仍需要已选模型。JSON print 模式把 `/context` 作为普通提示提交。`--print "/init"` 展开模板并走模型请求流程。
 
-`/context` 列表中的来源标记为 `managed`、`user`、`project`、`additional`、`import` 或 `subdirectory`。cwd 内的文件以相对路径显示。
+`/context` 列表中的来源标记为 `managed`、`user`、`project`、`additional`、`import`、`subdirectory`、`rule` 或 `user-rule`。cwd 内的文件以相对路径显示。按路径加载的规则在行尾显示 `(matched by {触发文件})`，触发文件同样在 cwd 内时显示相对路径。
 
 ## 检查已加载的路径和测试入口
 
@@ -146,6 +177,10 @@ Agent 用 `/reload` 刷新资源，再用 `/context all` 核对。CLI 可运行 
 | 路径数组中的无效路径 | `Ignored instruction file pattern {path:?} in instructions.{key}` |
 | 排除模式无效 | `Invalid instruction exclude pattern {pattern}: {error}` |
 | 未受信项目跳过候选 | `Project instructions skipped because the project is not trusted: {path}` |
+| 未受信项目跳过规则 | `Project rules skipped because the project is not trusted: {path}` |
+| 规则 frontmatter 解析失败 | `Invalid rule frontmatter in {path}{location}: {error}`，`{error}` 自带行列位置，未带时 `{location}` 为 ` at line {line}` |
+| 规则 `paths` 类型错误 | `Invalid rule paths value in {path} at line {line}: expected a string or a list of strings` |
+| 规则 glob 模式无效 | `Invalid rule path pattern {pattern:?} in {path} at line {line}: {error}` |
 | 读取失败 | `Instruction file could not be read: {path}` |
 | 管理文件读取失败 | `Managed instructions file could not be read: {path}` |
 | 追加目录不可用 | `Additional instruction directory not found: {source_dir}` |

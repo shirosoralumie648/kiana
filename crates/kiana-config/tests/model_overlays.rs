@@ -254,3 +254,48 @@ async fn drop_ins_load_without_the_primary_file_and_strict_load_stays_single_fil
     let (_, registry) = harness.registry().await;
     assert!(registry.find("local", "extra").is_some());
 }
+
+async fn auto_choice(providers: Value) -> kiana_config::models::resolver::InitialModelResult {
+    use kiana_config::models::resolver::{FindInitialModelOptions, find_initial_model};
+    let harness = Harness::new();
+    harness.write_providers(providers);
+    let runtime = harness.create().await;
+    find_initial_model(&FindInitialModelOptions {
+        scoped_models: &[],
+        is_continuing: false,
+        default_provider: None,
+        default_model_id: None,
+        default_thinking_level: None,
+        model_thinking_levels: None,
+        model_runtime: runtime.as_ref(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn private_definitions_keep_file_order_even_without_window_metadata() {
+    for ids in [vec!["z"], vec!["z", "a"], vec!["a", "z"]] {
+        let models: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
+        let result = auto_choice(json!({"my-gateway":{
+            "api":"openai-completions", "baseUrl":"https://example.invalid/v1",
+            "apiKey":"fixture-test", "models":models
+        }}))
+        .await;
+        assert_eq!(result.model.unwrap().id, ids[0]);
+        if ids.len() > 1 {
+            let notice = result.fallback_message.unwrap();
+            assert!(notice.contains(&format!("用的是 {}", ids[0])) && notice.contains("/model"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicitly_configured_openai_endpoint_keeps_recommendation() {
+    let result = auto_choice(json!({"openai":{
+        "baseUrl":"https://example.invalid/v1", "apiKey":"fixture-test"
+    }}))
+    .await;
+    let selected = result.model.unwrap();
+    assert_eq!(selected.id, "gpt-5.5");
+    assert_eq!(selected.base_url, "https://example.invalid/v1");
+}

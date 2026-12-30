@@ -19,10 +19,11 @@ routes! {
     Quit => "/quit" | "/exit" | "/q",
     Help => "/help" | "/hotkeys" | "/?" | "/",
     Init => "/init",
+    SetupGithub => "/setup-github",
     Trust => "/trust",
     Login => "/login" | "/logout",
     Compact => "/compact",
-    Rewind => "/rewind" | "/undo" | "/checkpoint",
+    Rewind => "/rewind" | "/undo" | "/redo" | "/checkpoint",
     Config => "/settings" | "/config" | "/hooks" | "/theme" | "/scoped-models" | "/reload" | "/autocompact" | "/fast",
     New => "/new",
     Resume => "/resume",
@@ -37,9 +38,11 @@ routes! {
     Model => "/model",
     Effort => "/effort" | "/thinking",
     Plan => "/plan",
+    Goal => "/goal",
     Rename => "/rename" | "/name",
     Home => "/home",
     Work => "/work" | ":work",
+    Flow => "/flow" | "/workflow",
     Ultra => "/ultra",
     LocalReport => "/doctor" | "/stats" | "/worktree" | "/release-notes" | "/changelog",
     Integration => "/ide" | "/review" | "/security-review" | "/commit" | "/pr",
@@ -49,15 +52,16 @@ routes! {
     Attach => "/attach",
     Detach => "/detach",
     Copy => "/copy",
+    Phone => "/phone",
     Report => "/session" | "/runtime" | ":runtime" | "/status" | "/cost" | "/usage" | "/context"
-        | "/permissions" | "/tasks" | "/todos" | "/agents",
+        | "/permissions" | "/tasks" | "/todos" | "/agents" | "/requirements",
 }
 
 impl Action {
     pub(super) fn needs_project(self) -> bool {
         matches!(
             self,
-            Self::Files | Self::Diff | Self::Ultra | Self::Integration
+            Self::Files | Self::Diff | Self::Ultra | Self::Integration | Self::Flow
         )
     }
 }

@@ -36,6 +36,8 @@ fn blocked_in_ephemeral(command: &str) -> bool {
             | "mcp"
             | "memory"
             | "doctor"
+            | "import"
+            | "ide"
     )
 }
 
@@ -143,6 +145,24 @@ async fn dispatch_cloud_commands(
     None
 }
 
+async fn run_cloud_command(args: &[String], flags: GlobalFlags, output: &Output) -> i32 {
+    crate::cloud_cli::run(args, flags.ephemeral, flags.no_config, output).await
+}
+
+fn dispatch_protocol(args: &[String], output: &Output) -> i32 {
+    crate::protocol_cli::run(&args[1..], &get_agent_dir(), output)
+}
+
+fn dispatch_import(args: &[String], flags: GlobalFlags, output: &Output) -> i32 {
+    crate::import_cli::run(
+        &args[1..],
+        &process_cwd(),
+        &get_agent_dir().to_string_lossy(),
+        flags.no_config,
+        output,
+    )
+}
+
 pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> Option<i32> {
     let output = Output::process();
     let command = args.first().map(String::as_str);
@@ -189,18 +209,18 @@ pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> O
         );
     }
     match command {
+        Some("cloud") => Some(run_cloud_command(&args[1..], flags, &output).await),
         Some("sync") => Some(crate::sync_cli::run(
             &args[1..],
             flags.ephemeral,
             &get_agent_dir(),
             &output,
         )),
-        Some("work") => {
-            Some(crate::work_cli::run(&args[1..], flags.settings_policy(), &output).await)
-        }
+        Some("work") => Some(work_command(&args[1..], flags.settings_policy(), &output).await),
         Some("worktree") => {
             Some(crate::worktree_cli::run(&args[1..], flags.no_config, &output).await)
         }
+        Some("flow") => Some(dispatch_flow(args, flags, &output).await),
         Some("sessions") if args.get(1).is_none_or(|arg| arg != "purge") => {
             Some(crate::sessions_cli::run_read_only(
                 &args[1..],
@@ -235,17 +255,15 @@ pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> O
                 Err(exit) => exit.code,
             },
         ),
-        Some("protocol") => Some(crate::protocol_cli::run(
-            &args[1..],
-            &get_agent_dir(),
-            &output,
-        )),
+        Some("protocol") => Some(dispatch_protocol(args, &output)),
         Some("skill") => Some(super::skill_cli::run(
             &args[1..],
             &process_cwd(),
             &get_agent_dir().to_string_lossy(),
             &output,
         )),
+        Some("import") => Some(dispatch_import(args, flags, &output)),
+        Some("ide") => Some(crate::ide_cli::run(&args[1..], &output)),
         Some("update") if crate::package_manager_cli::is_native_update(args) => Some(
             handle_package_command_with_policy(
                 args,
@@ -262,6 +280,17 @@ pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> O
         ),
         _ => None,
     }
+}
+
+async fn dispatch_flow(args: &[String], flags: GlobalFlags, output: &Output) -> i32 {
+    crate::flow_cli::run(
+        &args[1..],
+        flags.no_config,
+        flags.offline,
+        flags.ephemeral,
+        output,
+    )
+    .await
 }
 
 pub(super) async fn dispatch_resource_commands(
@@ -339,4 +368,11 @@ pub(super) async fn dispatch_resource_commands(
         return Some(outcome.exit_code);
     }
     None
+}
+
+async fn work_command(args: &[String], policy: SettingsLoadPolicy, output: &Output) -> i32 {
+    if args.first().is_some_and(|command| command == "auto") {
+        return crate::work_cli::auto::run(&args[1..], policy, output).await;
+    }
+    crate::work_cli::run(args, policy, output).await
 }

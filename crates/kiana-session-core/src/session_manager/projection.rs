@@ -121,42 +121,44 @@ impl<'a> From<&'a str> for LeafId<'a> {
 /// 直接返回空路径；具体 id 找不到、或 id 为空串时回退到 `entries` 的最后一条；
 /// `Unspecified` 同样回退到最后一条。`by_id` 传入时直接复用（同 id 后者覆盖），否则现场
 /// 建索引。父链遇到缺失、空串或重复 id 即停止，返回已收集的路径。
-pub(super) fn build_session_path<'a>(
+fn build_session_path<'a>(
     entries: &'a [SessionEntry],
     leaf_id: LeafId<'_>,
     by_id: Option<&'a IndexMap<String, SessionEntry>>,
-) -> Vec<SessionEntry> {
-    let owned_index;
-    let index: &IndexMap<String, SessionEntry> = match by_id {
-        Some(index) => index,
-        None => {
-            owned_index = {
-                let mut map = IndexMap::with_capacity(entries.len());
-                for entry in entries {
-                    map.insert(entry.id().to_string(), entry.clone());
-                }
-                map
-            };
-            &owned_index
-        }
-    };
+) -> Vec<&'a SessionEntry> {
+    if let Some(index) = by_id {
+        return indexed_session_path(|| entries.last(), leaf_id, |id| index.get(id));
+    }
+    let index: IndexMap<_, _> = entries.iter().map(|entry| (entry.id(), entry)).collect();
+    indexed_session_path(|| entries.last(), leaf_id, |id| index.get(id).copied())
+}
 
-    let leaf: Option<&SessionEntry> = match leaf_id {
+fn indexed_session_path<'a>(
+    last: impl FnOnce() -> Option<&'a SessionEntry>,
+    leaf_id: LeafId<'_>,
+    lookup: impl Fn(&str) -> Option<&'a SessionEntry>,
+) -> Vec<&'a SessionEntry> {
+    let leaf = match leaf_id {
         LeafId::Null => return Vec::new(),
-        // TS 的 `if (leafId)`：空串也是假值 → 回退到最后一个条目。
-        LeafId::Id("") => entries.last(),
-        LeafId::Id(id) => index.get(id).or_else(|| entries.last()),
-        LeafId::Unspecified => entries.last(),
+        LeafId::Id(id) if !id.is_empty() => lookup(id).or_else(last),
+        _ => last(),
     };
-    let mut path: Vec<_> = walk_parent_chain(leaf, index).cloned().collect();
+    let mut path: Vec<_> = walk_parent_chain_with(leaf, lookup).collect();
     path.reverse();
     path
 }
 
 /// 从 leaf 向根迭代，每个 id 最多访问一次。
 pub(super) fn walk_parent_chain<'a>(
-    mut current: Option<&'a SessionEntry>,
+    current: Option<&'a SessionEntry>,
     index: &'a IndexMap<String, SessionEntry>,
+) -> impl Iterator<Item = &'a SessionEntry> {
+    walk_parent_chain_with(current, move |id| index.get(id))
+}
+
+fn walk_parent_chain_with<'a>(
+    mut current: Option<&'a SessionEntry>,
+    lookup: impl Fn(&str) -> Option<&'a SessionEntry>,
 ) -> impl Iterator<Item = &'a SessionEntry> {
     let mut seen: HashSet<&str> = HashSet::new();
     std::iter::from_fn(move || {
@@ -167,7 +169,7 @@ pub(super) fn walk_parent_chain<'a>(
         current = entry
             .parent_id()
             .filter(|id| !id.is_empty())
-            .and_then(|id| index.get(id));
+            .and_then(&lookup);
         Some(entry)
     })
 }
@@ -180,7 +182,7 @@ pub(super) fn walk_parent_chain<'a>(
 ///
 /// TS 直接读取 `entry.message.role` 与 `.provider`/`.model`；宽松解析成
 /// `AgentMessage::Custom` 的 assistant 消息同样参与模型推导。
-fn get_session_context_settings(path: &[SessionEntry]) -> (String, Option<ModelRef>) {
+fn get_session_context_settings(path: &[&SessionEntry]) -> (String, Option<ModelRef>) {
     let mut thinking_level = "off".to_string();
     let mut model: Option<ModelRef> = None;
     for entry in path {
@@ -274,28 +276,36 @@ pub fn build_context_entries(
     leaf_id: LeafId<'_>,
     by_id: Option<&IndexMap<String, SessionEntry>>,
 ) -> Vec<SessionEntry> {
-    let path = build_session_path(entries, leaf_id, by_id);
-    let mut compaction: Option<&SessionEntry> = None;
-    // 顺序扫描覆盖前值，循环结束时留下路径上最后一条 compaction（最新压缩）。
-    for entry in &path {
-        // TS 判断 `entry.type === "compaction"`：无法 typed 解析的 compaction 条目同样参与。
-        if entry.kind() == "compaction" {
-            compaction = Some(entry);
-        }
-    }
-    let Some(compaction) = compaction else {
+    context_entries_for_path(build_session_path(entries, leaf_id, by_id))
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+pub(super) fn build_indexed_context_entries<'a>(
+    last: impl FnOnce() -> Option<&'a SessionEntry>,
+    leaf_id: LeafId<'_>,
+    by_id: &'a IndexMap<String, SessionEntry>,
+) -> Vec<SessionEntry> {
+    context_entries_for_path(indexed_session_path(last, leaf_id, |id| by_id.get(id)))
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+fn context_entries_for_path(path: Vec<&SessionEntry>) -> Vec<&SessionEntry> {
+    // 无法 typed 解析的 compaction 条目同样参与。
+    let Some(compaction_index) = path.iter().rposition(|entry| entry.kind() == "compaction") else {
         return path;
     };
-    let Some(compaction_index) = path.iter().position(|entry| entry.id() == compaction.id()) else {
-        return path;
-    };
+    let compaction = path[compaction_index];
     let first_kept_entry_id = entry_first_kept_entry_id(compaction);
 
     // 结果固定以 compaction 自身开头；随后是保留区与压缩后的全部条目。
-    let mut context_entries: Vec<SessionEntry> = vec![compaction.clone()];
+    let mut context_entries = vec![compaction];
     let retained = retained_requests(compaction, &path[..compaction_index]);
     let mut found_first_kept = false;
-    for entry in &path[..compaction_index] {
+    for &entry in &path[..compaction_index] {
         if Some(entry.id()) == first_kept_entry_id.as_deref() {
             found_first_kept = true;
         }
@@ -306,10 +316,10 @@ pub fn build_context_entries(
             SessionEntry::Message(message_entry) if message_entry.message.role() == "system"
         );
         if (found_first_kept && !is_system_message) || retained.contains(entry.id()) {
-            context_entries.push(entry.clone());
+            context_entries.push(entry);
         }
     }
-    context_entries.extend(path[compaction_index + 1..].iter().cloned());
+    context_entries.extend_from_slice(&path[compaction_index + 1..]);
     context_entries
 }
 
@@ -318,7 +328,7 @@ pub fn build_context_entries(
 /// message. In particular a prior redaction must not be undone by compaction.
 fn retained_requests<'a>(
     compaction: &SessionEntry,
-    branch: &'a [SessionEntry],
+    branch: &[&'a SessionEntry],
 ) -> HashSet<&'a str> {
     let SessionEntry::Compaction(c) = compaction else {
         return HashSet::new();
@@ -332,15 +342,16 @@ fn retained_requests<'a>(
         return HashSet::new();
     };
     let mut wanted: HashSet<_> = ids.iter().take(3).filter_map(JsonValue::as_str).collect();
-    for e in branch {
+    for &e in branch {
         if let SessionEntry::ContextEdit(edit) = e {
             wanted.remove(edit.target_id.as_str());
         }
     }
     branch
         .iter()
+        .copied()
         .filter(|e| wanted.contains(e.id()) && e.message().is_some_and(|m| m.role() == "user"))
-        .map(SessionEntry::id)
+        .map(|entry| entry.id())
         .collect()
 }
 
@@ -364,25 +375,36 @@ pub fn build_session_projection(
     leaf_id: LeafId<'_>,
     by_id: Option<&IndexMap<String, SessionEntry>>,
 ) -> SessionProjection {
-    let path = build_session_path(entries, leaf_id, by_id);
+    project_session_path(build_session_path(entries, leaf_id, by_id))
+}
+
+pub(super) fn build_indexed_session_projection<'a>(
+    last: impl FnOnce() -> Option<&'a SessionEntry>,
+    leaf_id: LeafId<'_>,
+    by_id: &'a IndexMap<String, SessionEntry>,
+) -> SessionProjection {
+    project_session_path(indexed_session_path(last, leaf_id, |id| by_id.get(id)))
+}
+
+fn project_session_path(path: Vec<&SessionEntry>) -> SessionProjection {
     // 设置从完整路径推导：压缩裁剪只影响模型消息，不应改变当前生效的模型/thinking。
     let (thinking_level, model) = get_session_context_settings(&path);
-    let context_entries = build_context_entries(entries, leaf_id, by_id);
-    let mut edits: IndexMap<String, ContextEditEntry> = IndexMap::new();
+    let context_entries = context_entries_for_path(path);
+    let mut edits: IndexMap<&str, &ContextEditEntry> = IndexMap::new();
     // 同 targetId 后出现的编辑覆盖先前的（对应 TS 的 `Map.set`）。
-    for entry in &context_entries {
+    for &entry in &context_entries {
         if let SessionEntry::ContextEdit(edit) = entry {
-            edits.insert(edit.target_id.clone(), edit.clone());
+            edits.insert(edit.target_id.as_str(), edit);
         }
     }
     let projected_entries: Vec<ProjectedSessionEntry> = context_entries
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(index, source_entry)| {
             let messages = if source_entry.kind() == "compaction" && index > 0 {
                 Vec::new()
             } else {
-                project_context_entry(source_entry, edits.get(source_entry.id()))
+                project_context_entry(source_entry, edits.get(source_entry.id()).copied())
             };
             ProjectedSessionEntry {
                 source_entry: source_entry.clone(),
@@ -399,6 +421,28 @@ pub fn build_session_projection(
         messages,
         thinking_level,
         model,
+    }
+}
+
+/// Extend a unique cached projection by one message on the same branch.
+pub(super) fn append_projected_message(projection: &mut SessionProjection, entry: &SessionEntry) {
+    // A loaded edit can target a message whose ID was not in the file yet.
+    let edit = projection
+        .entries
+        .iter()
+        .rev()
+        .find_map(|prior| match &prior.source_entry {
+            SessionEntry::ContextEdit(edit) if edit.target_id == entry.id() => Some(edit),
+            _ => None,
+        });
+    let messages = project_context_entry(entry, edit);
+    projection.messages.extend(messages.iter().cloned());
+    projection.entries.push(ProjectedSessionEntry {
+        source_entry: entry.clone(),
+        messages,
+    });
+    if let Some((provider, model_id)) = entry.message().and_then(assistant_model_ref) {
+        projection.model = Some(ModelRef { provider, model_id });
     }
 }
 

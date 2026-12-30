@@ -78,6 +78,28 @@ impl HostedFailure {
         Self(Some(response))
     }
 
+    pub(super) fn message_with_retry(
+        &self,
+        fallback: String,
+        aborted: bool,
+        retry: Option<crate::utils::provider_retry::RateLimitRetry>,
+    ) -> String {
+        let mut message = self.message(fallback, aborted);
+        if !aborted
+            && let Some(hint) = retry
+            && !self.0.as_ref().is_some_and(|response| {
+                response
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .is_some_and(|response| response.quota.is_some())
+            })
+        {
+            hint.append_retry_message(&mut message);
+        }
+        message
+    }
+
     pub(super) fn message(&self, fallback: String, aborted: bool) -> String {
         let Some(response) = &self.0 else {
             return fallback;
@@ -123,13 +145,26 @@ struct TrackingHttpClient {
 }
 
 impl HttpClient for TrackingHttpClient {
+    fn execute_model<'a>(
+        &'a self,
+        request: HttpRequest,
+        signal: Option<&'a CancellationToken>,
+    ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
+        self.execute(request, signal)
+    }
+
     fn execute<'a>(
         &'a self,
         request: HttpRequest,
         signal: Option<&'a CancellationToken>,
     ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
-            let result = self.inner.execute(request, signal).await;
+            let result = self.inner.execute_model(request, signal).await;
+            if result.as_ref().is_err_and(|error| {
+                error.kind() == Some(crate::http::TransportErrorKind::ModelDispatchBlocked)
+            }) {
+                return result;
+            }
             if let (Some((callback, model)), Ok(reply)) = (&self.on_headers, &result)
                 && (200..300).contains(&reply.response.status)
             {

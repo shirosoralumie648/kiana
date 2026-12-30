@@ -28,6 +28,18 @@ impl HookStderrGate {
         match event {
             AgentSessionEvent::HookNotification {
                 message,
+                hook_event,
+                ..
+            } if hook_event == "background_closeout" => {
+                let summary = message
+                    .lines()
+                    .filter(|line| !line.starts_with("用 /tasks closeout"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                errors.write_line(&format!("{summary}\n非交互进程退出后不能在此进程选择收尾策略；外部命令可能继续产生费用。"));
+            }
+            AgentSessionEvent::HookNotification {
+                message,
                 level,
                 hook_event,
             } if level == "warning" => {
@@ -71,6 +83,24 @@ mod tests {
         fn write_line(&self, text: &str) {
             self.0.lock().unwrap().push(text.to_string());
         }
+    }
+
+    #[test]
+    fn print_reports_closeout_and_its_noninteractive_limit() {
+        let gate = HookStderrGate::default();
+        let sink = CollectSink::default();
+        gate.handle(
+            &AgentSessionEvent::HookNotification {
+                message: "后台任务仍可能产生费用\n用 /tasks closeout finish 选择。".into(),
+                level: "info".into(),
+                hook_event: "background_closeout".into(),
+            },
+            &sink,
+        );
+        let lines = sink.0.lock().unwrap();
+        assert!(lines[0].contains("仍可能产生费用"));
+        assert!(lines[0].contains("不能在此进程选择"));
+        assert!(!lines[0].contains("用 /tasks closeout finish"));
     }
 
     #[test]

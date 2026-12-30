@@ -309,6 +309,7 @@ async fn infer(
 fn fault(e: core::Error) -> Fault {
     match e {
         core::Error::Invalid => INVALID,
+        core::Error::ReworkObjectiveTooLong => Fault(400, "pm_rework_objective_too_long"),
         core::Error::Conflict => Fault(409, "pm_state_changed"),
         core::Error::Unavailable => Fault(503, "pm_unavailable"),
         core::Error::Full => Fault(409, "pm_inbox_full"),
@@ -329,7 +330,8 @@ impl Store for Account {
         } else {
             None
         };
-        self.write_pm_snapshot(desk, uncompacted).await?;
+        self.write_pm_snapshot(desk, uncompacted, desk.revision.saturating_sub(1))
+            .await?;
         self.changed();
         if let Some(previous) = before {
             let _ = crate::service::push::notify(&self.state, &self.env, &previous, desk).await;
@@ -415,6 +417,68 @@ impl Account {
         }
         Ok(())
     }
+    /// Active models from the admin config merged with the deployment catalog.
+    /// A failed lookup is logged, not silently treated as "no planner".
+    async fn planner_models(&self) -> Result<Vec<crate::catalog::Model>, &'static str> {
+        let origin = value(&self.env, "PUBLIC_ORIGIN").ok_or("public_origin_unset")?;
+        let db = self.env.d1("DB").map_err(|_| "d1_unbound")?;
+        crate::service::admin::active_models(&db, &self.env, &origin)
+            .await
+            .map_err(|fault| fault.1)
+    }
+    /// `id` 还在 active 模型里并且能规划才算可用；查询失败记安全错误码。
+    async fn usable_planner_model(&self, id: &str) -> Option<String> {
+        let models = match self.planner_models().await {
+            Ok(models) => models,
+            Err(code) => {
+                worker::console_warn!(
+                    "{}",
+                    json!({"kind":"pm_planner_models_query_failed","code":code})
+                );
+                return None;
+            }
+        };
+        match crate::catalog::planner_model(&models, id) {
+            Some(model) => Some(model),
+            None => {
+                worker::console_warn!(
+                    "{}",
+                    json!({"kind":"pm_planner_model_unavailable","model":id})
+                );
+                None
+            }
+        }
+    }
+    /// Deployment default planner model from `PM_DEFAULT_MODEL`, only while it
+    /// is still an active model that can plan.
+    async fn default_planner_model(&self) -> Option<String> {
+        let id = value(&self.env, "PM_DEFAULT_MODEL")?;
+        self.usable_planner_model(&id).await
+    }
+    /// The planning model in effect. An explicit choice only counts while that
+    /// model is still active and can plan; a user who turned planning off stays
+    /// off; otherwise the deployment default applies.
+    async fn planner_model(&self, desk: &Desk) -> Option<String> {
+        if let Some(id) = desk.preferences.model.as_deref() {
+            return self.usable_planner_model(id).await;
+        }
+        if desk.preferences.model_disabled {
+            return None;
+        }
+        self.default_planner_model().await
+    }
+    pub(super) async fn snapshot_with_planner(
+        &self,
+        desk: &Desk,
+        devices: &[Device],
+    ) -> serde_json::Value {
+        let mut snapshot = desk.snapshot(devices);
+        let model = self.planner_model(desk).await;
+        let available = model.is_some();
+        snapshot["effectiveModel"] = json!(model);
+        snapshot["plannerAvailable"] = json!(available);
+        snapshot
+    }
     pub(super) async fn pm_plan(&self, mut req: Request, account: &str) -> Api {
         let command = serde_json::from_str::<core::Request>(&req.text().await?)?;
         let _guard = self.pm_lock.lock().await;
@@ -425,14 +489,15 @@ impl Account {
             return json(json!({"duplicate":true}));
         }
         self.plan_begin(&command.id).await?;
-        if desk.preferences.model.is_none() {
+        let Some(model) = self.planner_model(&desk).await else {
             return json(json!({}));
-        }
+        };
         let devices = self.pm_devices(account).await?;
-        json(json!({"revision":desk.revision,"payload":desk.planning_request(&command,&devices)}))
+        json(json!({"revision":desk.revision,
+            "payload":desk.planning_request_for(Some(&model),&command,&devices)}))
     }
     pub(super) async fn pm_request(&self, mut req: Request, account: &str) -> Api {
-        let (request, proposal, expected_revision) = if req.method() == Method::Post {
+        let (mut request, proposal, expected_revision) = if req.method() == Method::Post {
             let s: Submission = serde_json::from_str(&req.text().await?)?;
             (Some(s.action), s.proposal, s.expected_revision)
         } else {
@@ -452,13 +517,42 @@ impl Account {
                 Some("planning") => Some(command.id.clone()),
                 Some("completed") => {
                     let devices = self.pm_devices(account).await?;
-                    return json(self.load().await?.snapshot(&devices));
+                    let desk = self.load().await?;
+                    return json(self.snapshot_with_planner(&desk, &devices).await);
                 }
                 _ => None,
             }
         } else {
             None
         };
+        let actor_device = req.headers().get("X-Kiana-Device")?;
+        let mut review_redispatch = None;
+        if let Some(command) = &mut request {
+            let request_id = command.id.clone();
+            if let core::Action::Review {
+                task_id,
+                decision,
+                actor,
+                actor_kind,
+                actor_device: target,
+                ..
+            } = &mut command.action
+            {
+                *actor = Some(account.to_owned());
+                *actor_kind = Some(
+                    if actor_device.is_some() {
+                        "device"
+                    } else {
+                        "browser"
+                    }
+                    .to_owned(),
+                );
+                *target = actor_device.clone();
+                if *decision == core::ReviewDecision::Rework {
+                    review_redispatch = Some((task_id.clone(), format!("pm-{request_id}-0")));
+                }
+            }
+        }
         let redispatch = if let Some(command) = &request
             && let core::Action::Redispatch { task_id, .. } = &command.action
         {
@@ -500,9 +594,11 @@ impl Account {
                 }
             }
         }
-        let actor_device = req.headers().get("X-Kiana-Device")?;
         let applied = if let Some(cmd) = request {
-            core::apply_advised(self, &devices, cmd, now(), proposal).await
+            let desk = self.load().await?;
+            let model = self.planner_model(&desk).await;
+            core::apply_advised_with_model(self, &devices, cmd, now(), proposal, model.as_deref())
+                .await
         } else {
             core::advance(self, now()).await
         };
@@ -537,13 +633,21 @@ impl Account {
         if let Some((parent, child)) = redispatch {
             self.link_redispatch(&parent, &child).await?;
         }
+        if let Some((parent, child)) = review_redispatch {
+            self.link_redispatch(&parent, &child).await?;
+        }
         if let Some(operation) = planned_operation {
             let _ = self.plan_finish(&operation).await;
         }
-        if desk.tickets.iter().any(|t| t.state.active()) {
+        if desk
+            .tickets
+            .iter()
+            .any(|t| t.state.active() || !t.approval_receipts.is_empty())
+        {
             self.schedule().await?;
         }
-        for job in out {
+        for mut job in out {
+            self.upgrade_approval(&desk, &mut job)?;
             if let Err(err) = self.send_job(&job).await {
                 match &job.frame {
                     Frame::TaskDispatch(t) => {
@@ -562,7 +666,52 @@ impl Account {
                 }
             }
         }
-        json(desk.snapshot(&devices))
+        json(self.snapshot_with_planner(&desk, &devices).await)
+    }
+
+    fn upgrade_approval(&self, desk: &Desk, job: &mut Outbound) -> Api<()> {
+        let Frame::StreamChunk {
+            task_id, content, ..
+        } = &job.frame
+        else {
+            return Ok(());
+        };
+        let Ok(WorkMessage::ApprovalDecision {
+            request_id,
+            decision,
+            reason,
+        }) = WorkMessage::parse(content)
+        else {
+            return Ok(());
+        };
+        let Some(peer) = self.socket(&job.device).ok().and_then(|ws| identity(&ws)) else {
+            return Ok(());
+        };
+        if !peer.approval_v2.iter().any(|task| task == task_id) {
+            return Ok(());
+        }
+        let pending = desk
+            .ticket(task_id)
+            .and_then(|ticket| {
+                ticket
+                    .pending_approvals
+                    .iter()
+                    .find(|p| p.request_id == request_id && p.decision == decision)
+            })
+            .ok_or(INVALID)?;
+        let Some(instance_id) = pending.instance_id.clone() else {
+            return Ok(());
+        };
+        job.frame = WorkMessage::ApprovalDecisionV2 {
+            request_id,
+            instance_id,
+            decision_id: pending.decision_id.clone(),
+            decision,
+            reason,
+        }
+        .frame(task_id)
+        .map_err(|_| INVALID)?;
+        Ok(())
     }
 
     async fn send_job(&self, job: &Outbound) -> Api<()> {
@@ -615,7 +764,17 @@ impl Account {
                 .get::<Route>(&format!("route/{}", digest(id)))
                 .await?
                 .ok_or(EXPIRED)?;
-            if route.finished
+            let late_control = if let Frame::StreamChunk { content, .. } = &job.frame {
+                matches!(
+                    WorkMessage::parse(content),
+                    Ok(WorkMessage::ApprovalCapabilityProbeV2 {}
+                        | WorkMessage::ApprovalReceiptAckV2 { .. })
+                )
+            } else {
+                false
+            };
+            if (route.finished && !late_control)
+                || route.expires <= now()
                 || route.from != PM
                 || route.destination(PM, &job.frame) != Some(job.device.as_str())
             {
@@ -648,6 +807,31 @@ impl Account {
         let desk = core::receive(self, device, frame, at)
             .await
             .map_err(fault)?;
+        if let Frame::StreamChunk {
+            task_id, content, ..
+        } = frame
+            && let Ok(WorkMessage::ApprovalResultV2 {
+                request_id,
+                decision_id,
+                outcome,
+            }) = WorkMessage::parse(content)
+            && desk.ticket(task_id).is_some_and(|ticket| {
+                ticket.expires_at > now()
+                    && ticket.knows_approval_receipt(&request_id, &decision_id, outcome)
+            })
+        {
+            let ack = WorkMessage::ApprovalReceiptAckV2 {
+                request_id,
+                decision_id,
+            }
+            .frame(task_id)
+            .map_err(|_| INVALID)?;
+            self.send_job(&Outbound {
+                device: device.to_owned(),
+                frame: ack,
+            })
+            .await?;
+        }
         if let Some((task_id, request_id, tool)) = closed
             && desk.ticket(&task_id).is_some_and(|ticket| {
                 ticket
@@ -680,6 +864,9 @@ impl Account {
         for job in out {
             let _ = self.send_job(&job).await;
         }
-        Ok(desk.tickets.iter().any(|t| t.state.active()))
+        Ok(desk
+            .tickets
+            .iter()
+            .any(|t| t.state.active() || !t.approval_receipts.is_empty()))
     }
 }

@@ -7,8 +7,8 @@
 ## 离线结果（2026-12-26 本地运行）
 
 固定 `crates/kiana-tools/tests/fixtures/tool-definitions.golden.json` 里的 `read` 声明文案，
-只把 `properties` 键序从 `path, offset, limit, previewVersion, pages` 倒成
-`pages, previewVersion, limit, offset, path`。两份声明的字段类型、说明、默认值和 `required`
+只把 `properties` 键序从 `path, offset, limit, previewVersion, byteStart, byteEnd, pages` 倒成
+`pages, byteEnd, byteStart, previewVersion, limit, offset, path`。两份声明的字段类型、说明、默认值和 `required`
 完全一致；说明串错或增加必填的变体会被“只差键序”检查拒绝。
 
 用 56 行合成文件（`line 01` 到 `line 56`）回放六个范围：`1-1`、`1-20`、`11-30`、`21-40`、

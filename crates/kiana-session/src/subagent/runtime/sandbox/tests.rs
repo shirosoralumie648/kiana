@@ -164,3 +164,74 @@ async fn read_only_child_rebinds_a_writable_parents_shell() {
         .await;
     assert!(!temp.path().join("new.txt").exists(), "{result:?}");
 }
+
+#[test]
+fn merge_check_sandbox_rebinds_writable_root_and_unreadable_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let source = base.join("project");
+    let merged = base.join("merged");
+    std::fs::create_dir_all(source.join("secret")).unwrap();
+    std::fs::create_dir_all(merged.join("secret")).unwrap();
+    let mut snapshot = parent(&source).sandbox_snapshot.unwrap();
+    snapshot.execution = ExecutionPolicy::new(
+        SandboxPolicy::workspace_write(&source).with_unreadable_paths(vec![source.join("secret")]),
+        &source,
+    );
+    let manager = snapshot.bind_workspace_root(
+        &source,
+        &merged,
+        PermissionMode::Workspace,
+        PermissionMode::Workspace,
+    );
+    assert_eq!(manager.cwd(), merged.as_path());
+    assert_eq!(manager.policy().writable_roots(), [merged.clone()]);
+    let execution = manager.execution_policy();
+    assert!(execution.check_write_path(&merged.join("ok.txt")).is_ok());
+    assert!(
+        execution
+            .check_write_path(&source.join("outside.txt"))
+            .is_err()
+    );
+    assert!(!read_allowed(&execution, &merged.join("secret")));
+    assert!(!read_allowed(&execution, &merged.join("secret/file.txt")));
+}
+
+#[test]
+fn bind_permission_root_remaps_deny_prefixes_and_keeps_allow_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("project");
+    let merged = temp.path().join("merged");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&merged).unwrap();
+    let mut policy = PermissionPolicy::new(PermissionMode::Workspace, &source);
+    policy.rules.push(PermissionRule::PathPrefix {
+        prefix: source.join("secret"),
+        actions: None,
+        decision: RuleDecision::Deny,
+        reason: Some("secret".to_string()),
+    });
+    policy.rules.push(PermissionRule::PathPrefix {
+        prefix: source.join("allowed"),
+        actions: None,
+        decision: RuleDecision::Allow,
+        reason: None,
+    });
+    bind_permission_root(&mut policy, &source, &merged);
+    assert_eq!(policy.workspace_roots, vec![merged.clone()]);
+    assert!(policy.rules.iter().any(|rule| matches!(
+        rule,
+        PermissionRule::PathPrefix { prefix, decision, .. }
+            if *decision == RuleDecision::Deny && prefix == &merged.join("secret")
+    )));
+    assert!(!policy.rules.iter().any(|rule| matches!(
+        rule,
+        PermissionRule::PathPrefix { prefix, decision, .. }
+            if *decision == RuleDecision::Allow && prefix == &merged.join("allowed")
+    )));
+    assert!(policy.rules.iter().any(|rule| matches!(
+        rule,
+        PermissionRule::PathPrefix { prefix, decision, .. }
+            if *decision == RuleDecision::Allow && prefix == &source.join("allowed")
+    )));
+}

@@ -18,6 +18,7 @@ pub enum TransportErrorKind {
     Network,
     Timeout,
     InvalidRequest,
+    ModelDispatchBlocked,
     Redirect,
 }
 
@@ -73,6 +74,10 @@ impl TransportErrorKind {
                 "The HTTP request configuration is invalid",
                 "Check that `baseUrl` is an absolute HTTP(S) URL and review the configured request method and headers",
             ),
+            Self::ModelDispatchBlocked => (
+                "Background model request blocked",
+                "Check the background task closeout permission",
+            ),
             Self::Redirect => (
                 "The server returned an invalid or excessive series of redirects",
                 "Check `baseUrl` and configure the final HTTPS endpoint directly",
@@ -100,6 +105,14 @@ impl HttpError {
             status: None,
             kind: None,
             endpoint: None,
+        }
+    }
+
+    /// The model payload was blocked before submission and should not be retried.
+    pub fn model_blocked(reason: impl Into<String>) -> Self {
+        Self {
+            kind: Some(TransportErrorKind::ModelDispatchBlocked),
+            ..Self::new(reason)
         }
     }
 

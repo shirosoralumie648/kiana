@@ -3,6 +3,7 @@
 mod account;
 mod attachments;
 mod authorization;
+mod bash;
 mod commands;
 mod context_review;
 mod controls;
@@ -12,10 +13,16 @@ mod composer;
 mod dialog;
 pub(crate) use dialog::project;
 mod diff;
+mod exit_prompt;
 mod feed;
+mod follower;
 pub(crate) use feed::desk;
 pub(crate) mod answer_brief;
+pub(crate) mod extension_keys;
+pub(crate) use extension_keys::ExtensionKeys;
 mod files;
+mod flow;
+mod goal;
 mod init;
 mod input;
 mod inspector;
@@ -27,7 +34,9 @@ mod memory_review;
 mod model_list;
 mod notify;
 mod panels;
+mod path_scan;
 mod paths;
+mod phone;
 mod picker;
 mod plan;
 mod pointer;
@@ -41,12 +50,19 @@ mod routes;
 mod selection;
 mod sessions;
 mod settings;
+mod setup_github;
+mod side;
+mod stale_cache;
+mod start;
 mod turn;
 mod upstream;
+mod wake;
 
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 use crate::terminal_ui::events::{Events, content};
-use crate::terminal_ui::mouse::{self, Hits, Input};
+use crate::terminal_ui::idle_cpu::IdleCpuSampler;
+use crate::terminal_ui::mouse::Hits;
+use crate::terminal_ui::wait::Wakes;
 use crate::terminal_ui::{
     Editor, Screen,
     locale::Locale,
@@ -63,7 +79,7 @@ use panels::Panel;
 use pointer::Target;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     time::{Duration, Instant},
 };
@@ -89,6 +105,13 @@ pub(crate) enum Exit {
     Desk,
 }
 
+/// 用户在“长时间没有新内容”提醒里选择重试或换模型后，先停下当前请求再执行。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterAbort {
+    Retry,
+    Model,
+}
+
 struct Ui {
     nav: crate::terminal_ui::shell::Navigation,
     locale: Locale,
@@ -97,21 +120,30 @@ struct Ui {
     notifier: notify::Notifier,
     retry: turn::Retry,
     ultra_keys: Vec<String>,
+    extension_keys: ExtensionKeys,
     upstream: Option<upstream::Wizard>,
     hits: Hits<Target>,
     session: AgentSession,
     sessions: sessions::Sessions,
+    follower: follower::Follower,
     cwd: String,
     work: bool,
     local_project: bool,
     init: Option<init::Draft>,
+    setup_github: Option<setup_github::Draft>,
     diff: Option<diff::View>,
     theme: Theme,
     help: Option<crate::terminal_ui::help::Help>,
     fast: Option<local_actions::FastSelection>,
     events: Events,
-    steering: HashSet<String>,
+    steering: HashMap<String, turn::SteerDraft>,
+    rejected_steering: VecDeque<turn::SteerDraft>,
+    reclaim_paths: bool,
+    recovered_steer: bool,
+    /// 本轮因用户直接拒绝（没写理由）而停下，等 `turn/completed` 时暂停队列并提示。
+    stopped_by_reject: bool,
     feed: Feed,
+    bash: bash::State,
     // Computing a projection can traverse the entire session branch.
     context_percent: std::cell::OnceCell<Option<(String, bool)>>,
     dialogs: VecDeque<Dialog>,
@@ -124,6 +156,7 @@ struct Ui {
     compaction: Option<compact::Pending>,
     context_review: Option<context_review::Review>,
     interruption: Option<interruption::Pending>,
+    goal: goal::State,
     restart_draft: bool,
     restore: rewind::Restore,
     picker: Option<Picker>,
@@ -138,6 +171,7 @@ struct Ui {
     paths: paths::Paths,
     plan_editor: Option<plan::Edit>,
     approval: Option<plan::Approval>,
+    flow: flow::State,
     approvals: crate::terminal_ui::approvals::Approvals,
     query: Editor,
     selected: usize,
@@ -151,9 +185,17 @@ struct Ui {
     notice: String,
     started: Instant,
     progress: progress::Progress,
+    idle: progress::Idle,
+    after_abort: Option<AfterAbort>,
+    side: side::Side,
+    phone: phone::Phone,
     can_return_to_desk: bool,
+    background_notice_shown: bool,
     pending_key: Option<PendingKey>,
+    stale_cache: Option<stale_cache::Pending>,
+    stale_cache_resend: Option<String>,
     exit: Option<Exit>,
+    exit_prompt: Option<exit_prompt::Prompt>,
 }
 
 impl Ui {
@@ -171,12 +213,15 @@ impl Ui {
 
     fn new(session: AgentSession, opts: Launch, can_return_to_desk: bool) -> Self {
         let feed = Feed::load(&session, opts.work);
+        let bash = bash::State::new(feed.bash_commands());
         let theme = session
             .settings_manager()
             .get_theme()
             .map_or_else(Theme::detect, |name| Theme::from_setting(Some(&name)));
         let mut events = Events::default();
         events.set_cwd(&opts.cwd);
+        let extension_keys = ExtensionKeys::load(&session);
+        let extension_notice = extension_keys.notice().to_owned();
         Self {
             hits: Hits::new(0, 0),
             nav: Default::default(),
@@ -186,13 +231,16 @@ impl Ui {
             notifier: Default::default(),
             retry: Default::default(),
             ultra_keys: Self::ultra_keys(&session),
+            extension_keys,
             approvals: crate::terminal_ui::approvals::Approvals::new(&session, opts.local_project),
             session,
             sessions: Default::default(),
+            follower: Default::default(),
             cwd: opts.cwd,
             work: opts.work,
             local_project: opts.local_project,
             init: None,
+            setup_github: None,
             manager: Default::default(),
             upstream: None,
             diff: None,
@@ -200,10 +248,15 @@ impl Ui {
             help: None,
             fast: None,
             events,
-            steering: HashSet::new(),
+            steering: HashMap::new(),
+            rejected_steering: VecDeque::new(),
+            reclaim_paths: false,
+            recovered_steer: false,
+            stopped_by_reject: false,
             history: feed.history(),
             context_percent: Default::default(),
             feed,
+            bash,
             dialogs: VecDeque::new(),
             last_typed: None,
             draft: Editor::new(opts.messages.join("\n")),
@@ -214,6 +267,7 @@ impl Ui {
             compaction: None,
             context_review: None,
             interruption: None,
+            goal: Default::default(),
             restart_draft: false,
             restore: Default::default(),
             picker: None,
@@ -227,6 +281,7 @@ impl Ui {
             paths: paths::Paths::default(),
             plan_editor: None,
             approval: None,
+            flow: Default::default(),
             query: Editor::default(),
             selected: 0,
             image_prompt: None,
@@ -238,50 +293,22 @@ impl Ui {
             notice: if can_return_to_desk {
                 "已恢复个人事务   /work home 返回团队工作台".into()
             } else {
-                String::new()
+                extension_notice
             },
             started: Instant::now(),
             progress: Default::default(),
+            idle: Default::default(),
+            after_abort: None,
+            side: Default::default(),
+            phone: Default::default(),
             can_return_to_desk,
+            background_notice_shown: false,
             pending_key: None,
+            stale_cache: None,
+            stale_cache_resend: None,
             exit: None,
+            exit_prompt: None,
         }
-    }
-
-    async fn start(
-        session: AgentSession,
-        rpc: &mut Rpc,
-        opts: Launch,
-        can_return_to_desk: bool,
-    ) -> io::Result<Self> {
-        // Wait until the session RPC has installed extension UI and event handlers.
-        let mut updates = Vec::new();
-        let resources = rpc
-            .call_observing(json!({"type":"get_commands"}), |event| updates.push(event))
-            .await?;
-        let mut ui = Ui::new(session, opts, can_return_to_desk);
-        ui.resources = commands::resources(&resources);
-        ui.show_interruption();
-        for update in updates {
-            ui.feed.extension_update(&update);
-        }
-        if !ui.work
-            && ui.draft.text.is_empty()
-            && ui.feed.empty()
-            && readonly_commands::selected_model_id(&ui.session).is_none()
-            && model_catalog::available(&ui.session).is_empty()
-            && !kiana_core::config::is_offline_mode_enabled()
-            && !ui.session.settings_manager().load_policy().read_only
-            && !ui
-                .session
-                .settings_manager()
-                .load_policy()
-                .skip_user_project_local
-            && let Err(reason) = ui.add_upstream()
-        {
-            ui.notice = reason;
-        }
-        Ok(ui)
     }
 
     fn overlay_open(&self) -> bool {
@@ -294,15 +321,24 @@ impl Ui {
             || self.ultra.visible()
             || self.upstream.is_some()
             || self.init.is_some()
+            || self.setup_github.is_some()
             || self.diff.is_some()
             || self.model_quote_pending()
+            || self.side.is_open()
+            || self.phone.panel_open()
+    }
+
+    fn busy(&self) -> bool {
+        self.events.active() || self.bash.running.is_some() || self.side.running
     }
 
     fn idle(&self) -> Result<(), String> {
-        if self.events.active() || !self.steering.is_empty() || self.compaction.is_some() {
+        if self.bash.running.is_some() {
+            Err("命令仍在运行，请等它结束或按 Esc 停止。".into())
+        } else if self.events.active() || !self.steering.is_empty() || self.compaction.is_some() {
             Err("本轮仍在运行，请等它结束或按 Esc 停止。".into())
         } else {
-            Ok(())
+            self.goal.ensure_idle()
         }
     }
 
@@ -318,6 +354,22 @@ impl Ui {
         // a stationary control. A new dialog or a relayout always does.
         let old = std::mem::replace(&mut self.hits, Hits::new(cols.saturating_sub(1), rows));
         let dialog = self.dialogs.front().map(|d| d.id.clone());
+        let waiting = !self.dialogs.is_empty()
+            || !self.approvals.cards.is_empty()
+            || self.approvals.active()
+            || self.approval.is_some()
+            || !self.events.pending_ids().is_empty();
+        let minutes = self.started.elapsed().as_secs() / 60;
+        let enabled = self
+            .session
+            .settings_manager()
+            .get_terminal_title_settings()
+            .enabled;
+        let title = self
+            .locale
+            .agent_title(enabled, waiting, self.busy(), minutes);
+        self.sync_session_status(screen, waiting, minutes, title.as_deref());
+        screen.set_title(title.as_deref());
         let painted = screen.show(self.render(cols, rows, screen.mouse_enabled()));
         stale |= dialog != *last_dialog
             || (painted && dialog.is_some())
@@ -341,8 +393,16 @@ impl Ui {
         if self.events.active() || !self.steering.is_empty() {
             self.interrupt()
         }
+        if self.bash.running.is_some() {
+            let _ = rpc.send(&json!({"type":"abort_bash"})).await;
+        }
         self.stop_compaction();
         self.finish_approval().await;
+        self.finish_flow().await;
+        if self.side.is_open() {
+            let _ = side::send(rpc, "side_close", json!({})).await;
+            self.side.close();
+        }
     }
 
     async fn poll_updates(&mut self, rpc: &mut Rpc) -> io::Result<bool> {
@@ -355,8 +415,11 @@ impl Ui {
             dirty = true;
         }
         dirty |= self.poll_compaction(rpc).await?;
+        dirty |= self.poll_goal(rpc).await?;
         dirty |= self.poll_approval().await;
+        dirty |= self.poll_flow().await;
         dirty |= self.approvals.poll(&mut self.notice).await;
+        dirty |= self.poll_follower().await;
         dirty |= self.poll_catalog().await;
         dirty |= self.poll_login().await;
         dirty |= self.poll_sessions().await;
@@ -364,6 +427,7 @@ impl Ui {
         dirty |= self.ultra.poll(&mut self.notice).await;
         dirty |= self.poll_paths().await;
         dirty |= self.poll_preview().await;
+        dirty |= self.poll_phone(rpc).await;
         if let Some(wizard) = &mut self.upstream {
             dirty |= wizard.poll().await;
         }
@@ -391,6 +455,7 @@ impl Ui {
         let screen = screen.unwrap_or_else(|| Screen::open(inline));
         ui.nav.link = screen.configure_input(&ui.session);
         ui.locale = screen.locale();
+        ui.feed.set_locale(ui.locale);
         if initial && ui.interruption.is_none() && !ui.restart_draft {
             ui.submit_initial(rpc, screen.size().1).await;
         }
@@ -399,13 +464,13 @@ impl Ui {
 
     async fn submit_initial(&mut self, rpc: &mut Rpc, rows: usize) {
         if (!self.draft.text.is_empty() || !self.images.is_empty())
-            && let Err(error) = Box::pin(self.key(rpc, "\r", rows)).await
+            && let Err(error) = Box::pin(self.follower_key(rpc, "\r", rows)).await
         {
             self.feed.note(true, error);
         }
     }
 
-    async fn shared_updates(&mut self, rpc: &mut Rpc) -> bool {
+    async fn shared_updates(&mut self, rpc: &mut Rpc, screen: &Screen) -> bool {
         let mut dirty = false;
         if let Some(link) = self.nav.link.clone() {
             dirty |= self
@@ -418,6 +483,7 @@ impl Ui {
                 )
                 .await;
             if let Some(command) = link.command(&mut self.notice) {
+                screen.begin_submission();
                 if self.overlay_open() {
                     self.notice = "请先完成当前对话框，再执行跨标签命令。".into()
                 } else if let Err(e) = Box::pin(self.command(rpc, &command)).await {
@@ -440,20 +506,37 @@ pub(crate) async fn open(
     let benchmark = opts.benchmark;
     let (mut ui, mut screen) =
         Ui::open_screen(session, rpc, opts, can_return_to_desk, screen).await?;
+    // 开发构建下监测主线程卡顿：UI 初始化完成后才启动。
+    let stall_monitor = crate::app::MainThreadStallMonitor::start("agent_idle");
     let mut dirty = true;
     let mut last_dialog = None;
     let mut last = Instant::now();
+    let mut idle = None;
     loop {
+        let mut wakes = Wakes::new(
+            screen.subscribe_wake(),
+            Some(rpc.subscribe_wake()),
+            screen.link_wake(),
+        );
+        stall_monitor.beat("agent_poll");
         ui.notifier.focus(screen.focused());
         let was_open = ui.approvals.active();
-        dirty |= ui.poll_updates(rpc).await?;
-        dirty |= ui.shared_updates(rpc).await;
-        let (resized, keys) = screen.poll();
+        if let Err(error) = ui.poll_updates(rpc).await.map(|changed| dirty |= changed) {
+            ui.finish_open(rpc, &mut screen, benchmark, &mut idle).await;
+            return Err(error);
+        }
+        dirty |= ui.shared_updates(rpc, &screen).await;
+        let (resized, mut keys) = screen.poll();
+        dirty |= ui.phone_keys(&mut keys).await;
         dirty |= screen.repaint_requested();
+        if idle.is_some() && (dirty || !keys.is_empty() || ui.busy()) {
+            wake::record_idle_window(&mut idle, &ui.session);
+        }
         let rows = screen.size().1;
         let mut stale = resized;
         let mut changed = None;
-        if dirty || resized || ui.events.active() && last.elapsed() >= Duration::from_millis(250) {
+        if dirty || resized || ui.busy() && last.elapsed() >= Duration::from_millis(250) {
+            stall_monitor.beat("agent_draw");
             (stale, changed) = ui.draw(&mut screen, &mut last_dialog, resized);
             last = Instant::now();
             dirty = false;
@@ -462,92 +545,43 @@ pub(crate) async fn open(
             break;
         }
         ui.pause_auto_resume(!keys.is_empty());
-        for input in keys {
-            if was_open && !ui.approvals.active() {
-                break;
-            }
-            if ui.approvals.active() {
-                ui.approvals
-                    .input(input, stale || dirty, &mut ui.notice)
-                    .await;
-                dirty = true;
-                if !ui.approvals.active() {
-                    break;
-                }
-                continue;
-            }
-            if !matches!(&input, Input::Key(_)) {
-                ui.pending_key = None;
-            }
-            let modal = ui.dialogs.front().map(|d| d.id.clone());
-            let result = match input {
-                Input::Pointer(p) => {
-                    if let Some(help) = &mut ui.help {
-                        help.wheel(p.gesture);
-                        dirty = true;
-                        continue;
-                    }
-                    // A wheel movement can change the decision under Enter.
-                    // Show the new selection before accepting a click.
-                    if ui.image_prompt.is_some()
-                        || stale
-                        || p.gesture == mouse::Gesture::Click
-                            && (dirty
-                                || changed
-                                    .as_ref()
-                                    .is_some_and(|old| !pointer::stable(old, &ui.hits, p)))
-                    {
-                        continue;
-                    }
-                    let Some((target, x)) = ui.hits.target(p) else {
-                        continue;
-                    };
-                    let target = *target;
-                    stale = p.gesture == mouse::Gesture::Click;
-                    if let Target::Key("\x1c") = target {
-                        ui.notice = screen.select_text();
-                        Ok(())
-                    } else {
-                        Box::pin(ui.pointer(rpc, target, x, p.gesture, rows)).await
-                    }
-                }
-                Input::Key(k) => {
-                    stale = true;
-                    Box::pin(ui.key(rpc, &k, rows)).await
-                }
-                Input::Capture(on) => {
-                    stale = true;
-                    ui.notice = mouse::notice(on).into();
-                    Ok(())
-                }
-            };
-            if let Err(error) = result {
-                ui.notice = error
-            }
-            dirty = true;
-            if !screen.active()
-                || ui.exit.is_some()
-                || modal.is_some() && modal.as_ref() != ui.dialogs.front().map(|d| &d.id)
-            {
-                break;
-            }
-        }
+        stall_monitor.beat("agent_input");
+        let submission = screen.protect_submission(&keys);
+        dirty = ui
+            .handle_inputs(
+                &mut screen,
+                rpc,
+                input::InputBatch {
+                    keys,
+                    stale,
+                    dirty,
+                    changed,
+                    was_open,
+                    rows,
+                },
+            )
+            .await;
+        dirty |= submission;
         if ui.exit.is_some() {
             break;
         }
+        stall_monitor.beat("agent_dispatch");
         dirty |= ui.resume_after_paint(rpc).await;
         dirty |= ui.dispatch(rpc).await;
         // Input runs after the current hit map is painted. Redraw edits
         // immediately, keeping the normal poll interval on idle frames.
+        stall_monitor.beat("agent_idle");
         if dirty {
             tokio::task::yield_now().await;
         } else {
-            tokio::time::sleep(Duration::from_millis(16)).await;
+            let deadline = ui.wait_deadline(&screen, last, Instant::now());
+            if idle.is_none() && ui.idle_for_metrics() {
+                idle = Some(IdleCpuSampler::start());
+            }
+            wakes.wait_until(deadline).await;
         }
     }
-    ui.finish_requests(rpc).await;
-    ui.finish_screen(&mut screen, benchmark).await;
-    Ok(ui.exit.unwrap_or(Exit::Quit))
+    Ok(ui.finish_open(rpc, &mut screen, benchmark, &mut idle).await)
 }
 
 // Register new picker routes here and add primary ones to the PTY matrix in

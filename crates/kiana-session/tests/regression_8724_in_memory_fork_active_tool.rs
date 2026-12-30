@@ -187,7 +187,8 @@ async fn does_not_append_the_aborted_turn_to_the_replacement_session() {
             .iter()
             .map(|message| message.role().to_string())
             .collect();
-        assert_eq!(roles, vec!["system"]);
+        assert!(!roles.is_empty());
+        assert!(roles.iter().all(|role| role == "system"), "{roles:?}");
         let persisted: Vec<String> = runtime
             .session()
             .session_manager()
@@ -200,21 +201,18 @@ async fn does_not_append_the_aborted_turn_to_the_replacement_session() {
                 _ => None,
             })
             .collect();
-        assert_eq!(persisted, vec!["system"]);
+        assert!(!persisted.is_empty());
+        assert!(
+            persisted.iter().all(|role| role == "system"),
+            "{persisted:?}"
+        );
 
-        let captured: Arc<std::sync::Mutex<Vec<String>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::new(std::sync::Mutex::new(None));
         let sink = Arc::clone(&captured);
         harness.set_responses(vec![FauxResponseStep::factory(move |input| {
             let sink = Arc::clone(&sink);
             async move {
-                *sink.lock().unwrap() = input
-                    .context
-                    .as_context()
-                    .messages
-                    .iter()
-                    .map(|message| message.role().to_string())
-                    .collect();
+                *sink.lock().unwrap() = Some(input.context.as_context().clone());
                 Ok(faux_assistant_message("next response", Default::default()))
             }
         })]);
@@ -223,14 +221,44 @@ async fn does_not_append_the_aborted_turn_to_the_replacement_session() {
             .prompt("next prompt".to_string(), PromptOptions::default())
             .await
             .expect("next prompt");
-        assert_eq!(
-            captured.lock().unwrap().clone(),
-            vec![
-                "system".to_string(),
-                "system".to_string(),
-                "user".to_string()
-            ]
-        );
+        {
+            let captured = captured.lock().unwrap();
+            let request = captured.as_ref().expect("next model request");
+            let users = common::user_texts_in_context(request);
+            assert_eq!(users.len(), 2, "{users:?}");
+            assert_eq!(
+                users
+                    .iter()
+                    .filter(|text| text.starts_with("Session context changed")
+                        && text.contains("Tools removed: block"))
+                    .count(),
+                1,
+                "{users:?}"
+            );
+            assert_eq!(
+                users
+                    .iter()
+                    .filter(|text| text.as_str() == "next prompt")
+                    .count(),
+                1
+            );
+            assert!(
+                users
+                    .iter()
+                    .all(|text| !text.contains("start blocking tool")),
+                "{users:?}"
+            );
+            assert!(
+                request.messages.iter().all(|message| {
+                    matches!(
+                        message,
+                        kiana_ai::types::Message::System(_) | kiana_ai::types::Message::User(_)
+                    )
+                }),
+                "{:?}",
+                request.messages
+            );
+        }
         runtime.dispose().await;
         harness.cleanup();
     })

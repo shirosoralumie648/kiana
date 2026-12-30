@@ -1,26 +1,21 @@
 //! Compact views over the active Kiana session. Detailed reports and JSON
 //! stay with the session command handlers.
 use super::*;
-use crate::terminal_ui::style::{Ink, Ink::*};
+use crate::terminal_ui::style::{Hint, Ink, permission_badge};
 use std::path::Path;
 
 impl Ui {
-    pub(super) fn permission(&self) -> (Ink, &'static str) {
-        use kiana_policy::PermissionMode::*;
-        let Some(mode) = self.session.permission_mode() else {
-            return if self.work {
-                (Hint, "默认权限")
-            } else {
-                (Red, "权限检查已关闭")
-            };
-        };
-        let ink = match mode {
-            ReadOnly => Blue,
-            AcceptEdits => Peach,
-            BypassPermissions => Red,
-            Workspace | Default => Hint,
-        };
-        (ink, settings::label(mode))
+    pub(super) fn permission(&self) -> (Ink, String) {
+        let mode = self.session.permission_mode();
+        if mode.is_none() && self.work {
+            return (Hint, "默认权限".into());
+        }
+        let (symbol, ink) = permission_badge(mode);
+        let label = mode.map_or_else(
+            || self.locale.text("native.permission.off"),
+            |mode| self.locale.permission(Some(mode)),
+        );
+        (ink, format!("{symbol} {label}"))
     }
 
     pub(super) fn environment_source(&self) -> Option<String> {
@@ -79,21 +74,32 @@ impl Ui {
             format!("全局配置   {}", display_path(&global)),
             format!("项目配置   {}", display_path(&project)),
             format!("会话编号   {}", stats.session_id),
-            stats.tokens.cache_hit_rate().map_or_else(
-                || "缓存命中   暂无数据".to_owned(),
-                |rate| {
-                    format!(
-                        "缓存命中 {rate:.0}%   ·   本会话累计读取 {:.0} token",
-                        stats.tokens.cache_read
-                    )
-                },
-            ),
+            if self.locale == Locale::English {
+                format!("Cache hit   {}", stats.tokens.cache_hit_summary_en())
+            } else {
+                format!("缓存命中   {}", stats.tokens.cache_hit_summary())
+            },
         ];
+        if let Some(summary) = readonly_commands::cache_miss_summary(&self.session) {
+            lines.push(summary);
+        }
         if let Some(path) = stats.session_file {
             lines.push(format!("会话文件   {}", display_path(Path::new(&path))));
         }
+        lines.push(self.session.background_usage_line());
         lines.extend(self.environment_source());
         lines.extend(self.feed.extension_lines());
+        let metrics = self.session.runtime_metrics();
+        lines.push(match (metrics.first_ms, metrics.latest_ms, metrics.max_ms) {
+            (Some(first), Some(latest), Some(max)) => format!(
+                "Kiana 自身耗时   首次 {first:.1} ms   ·   最新 {latest:.1} ms   ·   最大 {max:.1} ms"
+            ),
+            _ => "Kiana 自身耗时   暂无数据".to_owned(),
+        });
+        lines.push(metrics.idle_cpu_percent.map_or_else(
+            || "空闲 CPU   暂无数据".to_owned(),
+            |percent| format!("空闲 CPU   {percent:.1}%"),
+        ));
         lines.join("\n")
     }
 
@@ -114,7 +120,13 @@ impl Ui {
         );
         let last =
             kiana_session_core::virtual_models::find_latest_response(&self.session.messages())
-                .map(|message| format!("{} token", message.usage.cache_read))
+                .map(|message| match message.usage.cache_read_evidence {
+                    Some(evidence) if evidence.reported_requests > 0 => {
+                        format!("{} token", evidence.reported_read)
+                    }
+                    Some(evidence) if evidence.unreported_requests > 0 => "未报告".to_owned(),
+                    _ => "未知".to_owned(),
+                })
                 .unwrap_or_else(|| "暂无数据".to_owned());
         let history = kiana_session::context_command::tool_history(&report)
             .map(|line| format!("\n{line}"))

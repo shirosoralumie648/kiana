@@ -14,9 +14,33 @@ impl AgentSession {
             .refresh_skills()
             .await
             .map_err(|e| e.to_string())?;
-        let _ = self
-            .core
-            .rebuild_system_prompt(&self.core.get_active_tool_names());
+        // Registration depends on the refreshed definitions. Reuse the live
+        // extension runner so refreshing skills never reconnects paused MCP servers.
+        let skills = self.loader().get_skills().skills;
+        self.core.sync_skill_definitions(&skills, false);
+        let mut revoked = false;
+        if let Some(tool) = lock(&self.core.skill_tool).clone() {
+            // An activation belongs to its original file. A same-named
+            // replacement must not inherit its permissions, hooks or model.
+            let retained: HashSet<_> = skills
+                .iter()
+                .map(|skill| (skill.name.as_str(), skill.file_path.as_str()))
+                .collect();
+            for previous in tool.definitions() {
+                if !retained.contains(&(previous.name(), previous.file_path())) {
+                    revoked |= tool.deactivate(previous.name());
+                }
+            }
+            if skills.is_empty() {
+                // The registry skips empty skill tools, but host activation
+                // still has access to the shared handle.
+                tool.update_definitions(Vec::new());
+            }
+        }
+        self.core.refresh_tool_registry(None, false);
+        if revoked {
+            self.core.sync_skill_runtime();
+        }
         Ok(())
     }
 
@@ -131,6 +155,7 @@ impl AgentSession {
         &self,
         before_session_start: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), AgentSessionError> {
+        self.core.ensure_prompt_snapshot_loaded();
         let _ = self.refresh_memory();
         let Some(old_runner) = self.core.runner() else {
             return Ok(());
@@ -171,8 +196,9 @@ impl AgentSession {
         kiana_ai::compat::reset_api_providers();
         let loader = self.loader();
         if loader.reload(None).await.is_ok() {
-            self.core
-                .reset_instruction_state(&loader.get_instructions());
+            let instructions = loader.get_instructions();
+            self.core.reset_instruction_state(&instructions);
+            self.core.reset_rule_state(&instructions);
         }
         let added_default_tools: Vec<String> = get_default_tools(&self.core)
             .into_iter()

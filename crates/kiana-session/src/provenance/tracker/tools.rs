@@ -1,6 +1,7 @@
 //! Capture tool inputs, then record only the effects observed for that exact call.
 
 use super::*;
+use crate::checkpoint::history::{FileRevision, ToolFileChange};
 
 impl WorkspaceProvenanceTracker {
     /// Starts pre-tool provenance tracking for `tool_call_id`.
@@ -86,6 +87,28 @@ impl WorkspaceProvenanceTracker {
         is_error: bool,
         fallback_context: ProvenanceContext,
     ) -> Vec<FileProvenanceRecord> {
+        self.finish_with_history(
+            ToolEvidence {
+                tool_name,
+                args,
+                result_details,
+            },
+            tool_call_id,
+            is_error,
+            fallback_context,
+            None,
+        )
+    }
+
+    pub(super) fn finish_with_history(
+        &self,
+        evidence: ToolEvidence<'_>,
+        tool_call_id: &str,
+        is_error: bool,
+        fallback_context: ProvenanceContext,
+        history: Option<&mut Option<Vec<ToolFileChange>>>,
+    ) -> Vec<FileProvenanceRecord> {
+        let tool_name = evidence.tool_name;
         let key = capture_key(tool_call_id, &fallback_context);
         let pending = lock(&self.pending_calls).remove(&key);
         if pending.is_none() && !tool_name.eq_ignore_ascii_case("read") {
@@ -97,14 +120,16 @@ impl WorkspaceProvenanceTracker {
             .map(|capture| capture.context.clone())
             .unwrap_or(fallback_context);
 
-        let lower = tool_name.to_ascii_lowercase();
         let mut produced = Vec::new();
-
-        if lower == "read" {
+        if tool_name.eq_ignore_ascii_case("read") {
             if is_error {
                 return Vec::new();
             }
-            for target in extract_structured_tool_targets(tool_name, args, Some(result_details)) {
+            for target in extract_structured_tool_targets(
+                tool_name,
+                evidence.args,
+                Some(evidence.result_details),
+            ) {
                 let Ok(relative) =
                     normalize_workspace_relative(&self.workdir, Path::new(&target.path))
                 else {
@@ -135,7 +160,7 @@ impl WorkspaceProvenanceTracker {
                 self.release_mutator(&key);
                 return Vec::new();
             }
-            return self.record_structured(tool_name, args, result_details, pending, &key, context);
+            return self.record_structured(evidence, pending, &key, context, history);
         }
 
         if pending.as_ref().is_some_and(|capture| capture.is_black_box)
@@ -146,8 +171,11 @@ impl WorkspaceProvenanceTracker {
                 return Vec::new();
             };
             let post_snapshot = WorkspaceFileSnapshot::capture(&self.workdir);
-            let observed_concurrency = self.release_mutator(&key);
+            let (observed_concurrency, overlapped) = self.release_tool_mutator(&key);
             let deltas = pre_snapshot.diff_against(&post_snapshot);
+            if let Some(history) = history {
+                *history = Some(shell_changes(&deltas, !overlapped));
+            }
             for delta in deltas {
                 let (source, reason_summary) = if observed_concurrency {
                     (
@@ -189,12 +217,15 @@ impl WorkspaceProvenanceTracker {
 
     fn record_structured(
         &self,
-        tool_name: &str,
-        args: &JsonValue,
-        result_details: &JsonValue,
+        ToolEvidence {
+            tool_name,
+            args,
+            result_details,
+        }: ToolEvidence<'_>,
         pending: Option<PendingToolCapture>,
         key: &str,
         context: ProvenanceContext,
+        history: Option<&mut Option<Vec<ToolFileChange>>>,
     ) -> Vec<FileProvenanceRecord> {
         let mut produced = Vec::new();
         let lower = tool_name.to_ascii_lowercase();
@@ -210,17 +241,31 @@ impl WorkspaceProvenanceTracker {
                 let relative =
                     normalize_workspace_relative(&self.workdir, Path::new(&target.path)).ok()?;
                 let after = read_pre_tool_state(&self.workdir, &relative);
-                Some((target, relative, after))
+                let old_relative = target.old_path.as_deref().and_then(|path| {
+                    normalize_workspace_relative(&self.workdir, Path::new(path)).ok()
+                });
+                let old_after = history
+                    .as_ref()
+                    .and(old_relative.as_deref())
+                    .filter(|old| *old != relative)
+                    .map(|old| read_pre_tool_state(&self.workdir, old));
+                Some((target, relative, after, old_relative, old_after))
             })
             .collect();
-        let observed_concurrency = self.release_mutator(key);
-        for (target, relative, after) in observed {
-            let old_relative = target
-                .old_path
-                .as_deref()
-                .and_then(|old| normalize_workspace_relative(&self.workdir, Path::new(old)).ok());
+        let (observed_concurrency, overlapped) = self.release_tool_mutator(key);
+        let mut changes = history.is_some().then(Vec::new);
+        for (target, relative, after, old_relative, old_after) in observed {
             let before_key = old_relative.as_deref().unwrap_or(&relative);
             let before = pre_targets.get(before_key);
+            if let Some(changes) = &mut changes {
+                extend_structured_changes(
+                    changes,
+                    &pre_targets,
+                    (&relative, &after),
+                    old_relative.as_deref().zip(old_after.as_ref()),
+                    !overlapped,
+                );
+            }
             let kind = match target.kind {
                 FileChangeKind::Modify => {
                     if before.is_some_and(|state| !state.existed) {
@@ -275,9 +320,133 @@ impl WorkspaceProvenanceTracker {
                 }
             }
         }
+        if let Some(history) = history {
+            *history = changes.map(unique_paths);
+        }
         produced
     }
 }
+
+fn extend_structured_changes(
+    changes: &mut Vec<ToolFileChange>,
+    pre_targets: &HashMap<String, PreToolFileState>,
+    (relative, after): (&str, &PreToolFileState),
+    old: Option<(&str, &PreToolFileState)>,
+    exclusive: bool,
+) {
+    if let Some((old, old_after)) = old {
+        changes.push(structured_change(
+            old,
+            pre_targets.get(old),
+            old_after,
+            Some(relative.to_owned()),
+            exclusive,
+        ));
+    }
+    changes.push(structured_change(
+        relative,
+        pre_targets.get(relative),
+        after,
+        old.map(|(path, _)| path.to_owned()),
+        exclusive,
+    ));
+}
+
+fn observed_revision(state: &PreToolFileState) -> Option<FileRevision> {
+    state.sha256.as_ref().map(|sha| FileRevision {
+        sha: sha.clone(),
+        text: state.text.clone(),
+    })
+}
+
+fn structured_change(
+    path: &str,
+    before: Option<&PreToolFileState>,
+    after: &PreToolFileState,
+    peer: Option<String>,
+    exclusive: bool,
+) -> ToolFileChange {
+    ToolFileChange {
+        path: path.to_owned(),
+        before: before.and_then(observed_revision),
+        after: observed_revision(after),
+        peer,
+        allow_merge: false,
+        proven: exclusive
+            && before.is_some_and(|before| !before.existed || before.sha256.is_some())
+            && (!after.existed || after.sha256.is_some()),
+    }
+}
+
+fn unique_paths(changes: Vec<ToolFileChange>) -> Vec<ToolFileChange> {
+    let mut paths = BTreeMap::<String, ToolFileChange>::new();
+    for change in changes {
+        match paths.entry(change.path.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(change);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                if entry.get() != &change {
+                    entry.get_mut().proven = false;
+                }
+            }
+        }
+    }
+    paths.into_values().collect()
+}
+
+fn shell_changes(deltas: &[SnapshotDelta], exclusive: bool) -> Vec<ToolFileChange> {
+    let mut creates = BTreeMap::<&str, Vec<&str>>::new();
+    let mut deletes = BTreeMap::<&str, Vec<&str>>::new();
+    for delta in deltas {
+        if let (None, Some(sha)) = (&delta.before_sha256, &delta.after_sha256) {
+            creates.entry(sha).or_default().push(&delta.path);
+        }
+        if let (Some(sha), None) = (&delta.before_sha256, &delta.after_sha256) {
+            deletes.entry(sha).or_default().push(&delta.path);
+        }
+    }
+    deltas
+        .iter()
+        .map(|delta| {
+            let sha = match delta.kind {
+                FileChangeKind::Create => delta.after_sha256.as_deref(),
+                FileChangeKind::Delete => delta.before_sha256.as_deref(),
+                _ => None,
+            };
+            let pair = sha.and_then(|sha| creates.get(sha).zip(deletes.get(sha)));
+            let peer = match pair {
+                Some((created, deleted)) if created.len() == 1 && deleted.len() == 1 => {
+                    Some(if delta.kind == FileChangeKind::Create {
+                        deleted[0]
+                    } else {
+                        created[0]
+                    })
+                }
+                _ => None,
+            };
+            ToolFileChange {
+                path: delta.path.clone(),
+                before: delta.before_sha256.as_ref().map(|sha| FileRevision {
+                    sha: sha.clone(),
+                    text: delta.before_text.clone(),
+                }),
+                after: delta.after_sha256.as_ref().map(|sha| FileRevision {
+                    sha: sha.clone(),
+                    text: delta.after_text.clone(),
+                }),
+                peer: peer.map(str::to_owned),
+                allow_merge: false,
+                proven: exclusive
+                    && (peer.is_some()
+                        || sha.is_none()
+                        || creates.is_empty()
+                        || deletes.is_empty()),
+            }
+        })
+        .collect()
+}
+
 fn build_structured_reason(tool_name: &str, details: &JsonValue) -> Option<String> {
     if tool_name == "notebook_edit" {
         let mode = details
@@ -297,17 +466,22 @@ fn read_pre_tool_state(workdir: &Path, relative: &str) -> PreToolFileState {
     let absolute = workdir.join(relative);
     let metadata = match fs::symlink_metadata(&absolute) {
         Ok(metadata) => metadata,
-        Err(_) => {
+        Err(error) => {
             return PreToolFileState {
-                existed: false,
+                existed: error.kind() != std::io::ErrorKind::NotFound,
                 sha256: None,
                 text: None,
             };
         }
     };
-    if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_FILE_BYTES {
+    if !metadata.is_file()
+        || metadata.len() > MAX_SNAPSHOT_FILE_BYTES
+        || !absolute
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(canonical_or_owned(workdir)))
+    {
         return PreToolFileState {
-            existed: metadata.is_file(),
+            existed: true,
             sha256: None,
             text: None,
         };

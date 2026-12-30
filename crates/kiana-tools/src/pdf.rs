@@ -12,9 +12,22 @@ use kiana_ai::types::{ImageContent, ImageKind, TextContent, TextKind, UserConten
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::read::pdf_assembly::{assemble_mixed_pages, assemble_text_pages_detailed};
+use crate::read::pdf_records::{PdfPageOutcome, PdfReadFailure, PdfReadOutcome};
+
 const DEFAULT_MAX_PAGES: usize = 20;
 const PASSWORD_MESSAGE: &str = "PDF 受密码保护，当前无法提取文字；请先解密或提供未加密副本。";
-const MAX_TEXT_CHARS: usize = 120_000;
+pub(crate) const MAX_TEXT_CHARS: usize = 120_000;
+
+pub(crate) fn failed_pages(start: usize, end: usize, reason: &str) -> Vec<PdfPageOutcome> {
+    (start..=end)
+        .map(|page| PdfPageOutcome::skipped(page, "failed", reason))
+        .collect()
+}
+
+pub(crate) fn digest_hex(bytes: &[u8]) -> String {
+    format!("{:016x}", crate::read::fingerprint_bytes(bytes))
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct PdfReadSettings {
@@ -118,6 +131,20 @@ pub async fn read_pdf_pages(
     signal: Option<&CancellationToken>,
     path_env: Option<&OsStr>,
 ) -> Result<Vec<UserContentBlock>, String> {
+    read_pdf_pages_detailed(path, pages, settings, signal, path_env)
+        .await
+        .map(|outcome| outcome.content)
+        .map_err(|failure| failure.message)
+}
+
+/// 与 [`read_pdf_pages`] 相同，但同时返回逐页状态、片段文本和失败原因。
+pub(crate) async fn read_pdf_pages_detailed(
+    path: &Path,
+    pages: Option<&str>,
+    settings: &PdfReadSettings,
+    signal: Option<&CancellationToken>,
+    path_env: Option<&OsStr>,
+) -> Result<PdfReadOutcome, PdfReadFailure> {
     let cancelled = async {
         match signal {
             Some(token) => token.cancelled().await,
@@ -127,14 +154,20 @@ pub async fn read_pdf_pages(
     let timeout = Duration::from_millis(settings.timeout_ms);
     tokio::select! {
         biased;
-        _ = cancelled => Err("PDF read cancelled".to_string()),
-        result = tokio::time::timeout(timeout, extract_pages(path, pages, settings, path_env)) => {
-            result.map_err(|_| format!("PDF read timed out after {} ms", settings.timeout_ms))?
+        _ = cancelled => Err(PdfReadFailure::new("PDF read cancelled".to_string())),
+        result = tokio::time::timeout(timeout, extract_pages_detailed(path, pages, settings, path_env)) => {
+            match result {
+                Ok(outcome) => outcome,
+                Err(_) => Err(PdfReadFailure::new(format!(
+                    "PDF read timed out after {} ms",
+                    settings.timeout_ms
+                ))),
+            }
         }
     }
 }
 
-fn text_block(text: String) -> UserContentBlock {
+pub(crate) fn text_block(text: String) -> UserContentBlock {
     UserContentBlock::Text(TextContent {
         kind_text: TextKind::Text,
         text,
@@ -258,33 +291,55 @@ async fn render_page_pngs(
     Ok((temp, images))
 }
 
-async fn push_image(content: &mut Vec<UserContentBlock>, image: &Path) -> Result<(), String> {
+pub(crate) async fn push_image(
+    content: &mut Vec<UserContentBlock>,
+    image: &Path,
+) -> Result<String, String> {
     let bytes = tokio::fs::read(image)
         .await
         .map_err(|error| format!("Could not read rendered PDF pages: {error}"))?;
+    let digest = digest_hex(&bytes);
     content.push(UserContentBlock::Image(ImageContent {
         kind_image: ImageKind::Image,
         mime_type: "image/png".to_string(),
-        data: STANDARD.encode(bytes),
+        data: STANDARD.encode(&bytes),
     }));
-    Ok(())
+    Ok(digest)
 }
 
-async fn render_range(
+async fn render_range_detailed(
     path: &Path,
     start: usize,
     end: usize,
     total: usize,
     path_env: Option<&OsStr>,
-) -> Result<Vec<UserContentBlock>, String> {
-    let (_temp, images) = render_page_pngs(path, start, end, path_env).await?;
+) -> Result<PdfReadOutcome, PdfReadFailure> {
+    let fail = |message: String| {
+        let pages = failed_pages(start, end, &message);
+        PdfReadFailure::with_pages(message, total, pages)
+    };
+    let (_temp, images) = render_page_pngs(path, start, end, path_env)
+        .await
+        .map_err(fail)?;
     let mut content = vec![text_block(format!(
         "Read PDF pages {start}-{end} of {total}."
     ))];
-    for (_, image) in images {
-        push_image(&mut content, &image).await?;
+    let mut pages = Vec::new();
+    for (page, image) in images {
+        let digest = push_image(&mut content, &image).await.map_err(fail)?;
+        pages.push(PdfPageOutcome::rendered(
+            page,
+            "image",
+            false,
+            None,
+            Some(digest),
+        ));
     }
-    Ok(content)
+    Ok(PdfReadOutcome {
+        content,
+        pages,
+        total,
+    })
 }
 
 fn is_page_number_line(line: &str) -> bool {
@@ -317,54 +372,15 @@ fn page_text_usable(s: &str) -> bool {
     n >= 20 && bad * 5 <= n
 }
 
-fn assemble_text_pages(start: usize, total: usize, parts: &[&str]) -> Vec<UserContentBlock> {
-    let mut body_out = String::new();
-    let mut budget = MAX_TEXT_CHARS;
-    let mut last_page = start.saturating_sub(1);
-    let mut written = 0usize;
-    let mut truncated = false;
-    for (idx, part) in parts.iter().enumerate() {
-        let page = start + idx;
-        if budget == 0 {
-            truncated = true;
-            break;
-        }
-        let body = part.trim();
-        let prefix = format!("\n\n--- Page {page} ---\n");
-        let prefix_len = prefix.chars().count();
-        let remaining = budget.saturating_sub(prefix_len);
-        let taken: String = body.chars().take(remaining).collect();
-        let full = taken.chars().count() == body.chars().count() && prefix_len <= budget;
-        budget = budget.saturating_sub(prefix_len + taken.chars().count());
-        body_out.push_str(&prefix);
-        body_out.push_str(&taken);
-        last_page = page;
-        written += 1;
-        if !full {
-            truncated = true;
-            break;
-        }
-    }
-    let range_label = if written == 0 {
-        format!("{start}-{start}")
-    } else {
-        format!("{start}-{last_page}")
-    };
-    let mut text =
-        format!("Read PDF pages {range_label} of {total} as text ({written} pages).{body_out}");
-    if truncated {
-        text.push_str("\n…(已截断，请用 pages 参数分段读取)");
-    }
-    vec![text_block(text)]
-}
-
-async fn extract_pages(
+async fn extract_pages_detailed(
     path: &Path,
     pages: Option<&str>,
     settings: &PdfReadSettings,
     path_env: Option<&OsStr>,
-) -> Result<Vec<UserContentBlock>, String> {
-    let (abs, total, start, end) = inspect_range(path, pages, settings, path_env).await?;
+) -> Result<PdfReadOutcome, PdfReadFailure> {
+    let (abs, total, start, end) = inspect_range(path, pages, settings, path_env)
+        .await
+        .map_err(PdfReadFailure::new)?;
     let extracted = run_poppler("pdftotext", path_env, |command| {
         command
             .arg("-layout")
@@ -378,8 +394,10 @@ async fn extract_pages(
     .await;
     let out = match extracted {
         Ok(out) => out,
-        Err(error) if is_password_error(&error) => return Err(PASSWORD_MESSAGE.to_string()),
-        Err(_) => return render_range(&abs, start, end, total, path_env).await,
+        Err(error) if is_password_error(&error) => {
+            return Err(PdfReadFailure::new(PASSWORD_MESSAGE.to_string()));
+        }
+        Err(_) => return render_range_detailed(&abs, start, end, total, path_env).await,
     };
     let raw = String::from_utf8_lossy(&out.stdout);
     let mut parts: Vec<&str> = raw.split('\u{c}').collect();
@@ -387,14 +405,14 @@ async fn extract_pages(
         parts.pop();
     }
     if parts.len() != end - start + 1 {
-        return render_range(&abs, start, end, total, path_env).await;
+        return render_range_detailed(&abs, start, end, total, path_env).await;
     }
     let usable: Vec<bool> = parts.iter().map(|s| page_text_usable(s)).collect();
     if !usable.iter().any(|u| *u) {
-        return render_range(&abs, start, end, total, path_env).await;
+        return render_range_detailed(&abs, start, end, total, path_env).await;
     }
     if usable.iter().all(|u| *u) {
-        return Ok(assemble_text_pages(start, total, &parts));
+        return Ok(assemble_text_pages_detailed(start, total, &parts));
     }
     let mut rendered: Vec<(usize, PathBuf)> = Vec::new();
     let mut temps = Vec::new();
@@ -408,62 +426,27 @@ async fn extract_pages(
         while idx < usable.len() && !usable[idx] {
             idx += 1;
         }
-        let (temp, images) =
-            render_page_pngs(&abs, start + run_start, start + idx - 1, path_env).await?;
+        let first = start + run_start;
+        let last = start + idx - 1;
+        let (temp, images) = match render_page_pngs(&abs, first, last, path_env).await {
+            Ok(value) => value,
+            Err(message) => {
+                let pages = failed_pages(first, last, &message);
+                return Err(PdfReadFailure::with_pages(message, total, pages));
+            }
+        };
         rendered.extend(images);
         temps.push(temp);
     }
-    let mut body = Vec::new();
-    // Keep room for the header line so the whole text stays within MAX_TEXT_CHARS.
-    let mut budget = MAX_TEXT_CHARS.saturating_sub(128);
-    let mut last_page = start.saturating_sub(1);
-    let mut written = 0usize;
-    let mut truncated = false;
-    for (i, part) in parts.iter().enumerate() {
-        let page = start + i;
-        if budget == 0 {
-            truncated = true;
-            break;
-        }
-        if usable[i] {
-            let prefix = format!("--- Page {page} ---\n");
-            let prefix_len = prefix.chars().count();
-            let remaining = budget.saturating_sub(prefix_len);
-            let text = part.trim();
-            let taken: String = text.chars().take(remaining).collect();
-            let full = taken.chars().count() == text.chars().count() && prefix_len <= budget;
-            budget = budget.saturating_sub(prefix_len + taken.chars().count());
-            body.push(text_block(format!("{prefix}{taken}")));
-            last_page = page;
-            written += 1;
-            if !full {
-                truncated = true;
-                break;
-            }
-        } else if let Some((_, image)) = rendered.iter().find(|(p, _)| *p == page) {
-            push_image(&mut body, image).await?;
-            last_page = page;
-            written += 1;
-        }
-    }
-    let header = if truncated {
-        let range_label = if written == 0 {
-            format!("{start}-{start}")
-        } else {
-            format!("{start}-{last_page}")
-        };
-        format!(
-            "Read PDF pages {range_label} of {total} ({written} pages).\n…(已截断，请用 pages 参数分段读取)"
-        )
-    } else {
-        format!("Read PDF pages {start}-{end} of {total}.")
-    };
-    let mut content = vec![text_block(header)];
-    content.extend(body);
+    let outcome = assemble_mixed_pages(start, end, total, &parts, &usable, &rendered).await;
     drop(temps);
-    Ok(content)
+    outcome
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "pdftotext 子进程需保留参数与输出/错误语义"
+)]
 async fn run_poppler(
     program: &str,
     path_env: Option<&OsStr>,

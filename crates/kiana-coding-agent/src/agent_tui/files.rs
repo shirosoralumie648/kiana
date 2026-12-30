@@ -1,9 +1,11 @@
 //! Browse the local project. A preview stays local. Only an explicitly
 //! inserted line range can attach source text to a prompt.
+mod attach;
 mod controller;
 mod preview;
 mod source;
 use super::*;
+pub(super) use attach::{Attached, accepts_images, check_images, expand, has_inline_mention};
 use kiana_tui::autocomplete::CombinedAutocompleteProvider;
 pub(super) use source::Reference;
 use std::path::{Component, Path};
@@ -13,6 +15,15 @@ pub(super) struct FileMenu {
     pub(super) dir: String,
     pub(super) choices: Vec<Choice>,
     preview: preview::Preview,
+}
+
+impl FileMenu {
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.preview
+            .job
+            .as_ref()
+            .map(|_| now + Duration::from_millis(25))
+    }
 }
 
 /// Only a user action can open a diagnostic. No reference is inserted

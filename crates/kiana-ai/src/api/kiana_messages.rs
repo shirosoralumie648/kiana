@@ -79,6 +79,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use serde_json::{Map, Value};
 
+use crate::api::kiana_messages_usage::usage_from_json;
 use crate::api::lazy::{lazy_stream_error, spawn_forward};
 use crate::api::upstream_gateway::unsupported_adapter_error;
 use crate::error::{AiError, AiErrorKind};
@@ -89,7 +90,7 @@ use crate::types::{
     AssistantContentBlock, AssistantMessage, AssistantMessageDiagnostic, AssistantMessageEvent,
     AssistantRole, CacheRetention, DiagnosticErrorInfo, DoneReason, ErrorReason, JsonObject, Model,
     SimpleStreamOptions, StopReason, StreamOptions, TextContent, TextKind, ThinkingContent,
-    ThinkingKind, ThinkingLevel, ToolCall, ToolCallKind, TranscriptContext, Usage, UsageCost,
+    ThinkingKind, ThinkingLevel, ToolCall, ToolCallKind, TranscriptContext, Usage,
 };
 use crate::utils::diagnostics::{
     ThrownValue, append_assistant_message_diagnostic, create_assistant_message_diagnostic,
@@ -844,58 +845,6 @@ fn merge_tool_call(existing: &mut ToolCall, value: &Value) {
     }
 }
 
-/// `usage` JSON → [`Usage`]（缺字段按 0）。
-///
-/// 计数类字段只接受有限非负数：缺失、负数、非数字都按 0（TS 类型上这些字段是必填
-/// number，这里是防御性收敛）。`cacheWrite1h`/`reasoning` 缺省为 `None`；`cost` 里的数字
-/// 不做过滤（与 TS 一样原样取 number）。协议允许可选的 `cost.totalFromProvider`
-/// （`docs/wiki/reference/spec/ai-core.md` 的 `Usage` 定义），但本函数不读取它，恒为 `None`；TS 的 `done`
-/// 处理器把 `event.usage` 整体赋给 partial，会原样保留该字段——这是与 TS 的差异。
-fn usage_from_json(value: Option<&Value>) -> Usage {
-    let object = value.and_then(Value::as_object);
-    let number = |key: &str| {
-        object
-            .and_then(|object| object.get(key))
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|value| value as u64)
-            .unwrap_or(0)
-    };
-    let optional_number = |key: &str| {
-        object
-            .and_then(|object| object.get(key))
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|value| value as u64)
-    };
-    let cost_object = object
-        .and_then(|object| object.get("cost"))
-        .and_then(Value::as_object);
-    let cost_number = |key: &str| {
-        cost_object
-            .and_then(|cost| cost.get(key))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-    };
-    Usage {
-        input: number("input"),
-        output: number("output"),
-        cache_read: number("cacheRead"),
-        cache_write: number("cacheWrite"),
-        cache_write1h: optional_number("cacheWrite1h"),
-        reasoning: optional_number("reasoning"),
-        total_tokens: number("totalTokens"),
-        cost: UsageCost {
-            input: cost_number("input"),
-            output: cost_number("output"),
-            cache_read: cost_number("cacheRead"),
-            cache_write: cost_number("cacheWrite"),
-            total: cost_number("total"),
-            total_from_provider: None,
-        },
-    }
-}
-
 /// 流式 UTF-8 解码：等价于 `new TextDecoder()` 的 `decode(value, { stream: true })`。
 ///
 /// `pending` 保存上一个块末尾不完整的多字节序列（最多 3 字节），下一次 `decode` 时与新
@@ -1369,7 +1318,7 @@ async fn run_stream(
     // 单次请求；取消令牌直接交给 HttpClient，由底层负责中断（本层不设整体超时）。
     let client = resolve_client(&base).map_err(|error| StreamFailure::Other(error.message))?;
     let response = client
-        .execute(request, base.signal.as_ref())
+        .execute_model(request, base.signal.as_ref())
         .await
         .map_err(|error| http_error_to_ai_failure(error, base.signal.as_ref()))?;
 

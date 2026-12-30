@@ -2,8 +2,25 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {waitFor} from './fixture.mjs';
 import {setup} from './model_fixture.mjs';
+import {priceText} from '../web/model-price.js';
 
 const chat='/v1/chat/completions', messages='/v1/messages';
+
+test('模型页价格展示：缓存读/写与 5 分钟 / 1 小时单价有值才显示', () => {
+  const cash = value => '$' + value;
+  const text = zh => zh;
+  assert.equal(priceText({pricing: 'free'}, cash, text), '免费');
+  assert.equal(priceText({pricing: 'unlisted', cost: {input: 1, output: 2}}, cash, text), '未提供价格');
+  assert.equal(priceText({pricing: 'published', cost: {input: 1.2, output: 3.5}}, cash, text),
+    '$1.2 / $3.5 每百万输入 / 输出 token');
+  const full = priceText({pricing: 'published',
+    cost: {input: 1.2, output: 3.5, cacheRead: 0.3, cacheWrite: 3.75, cacheWrite5m: 2, cacheWrite1h: 4}}, cash, text);
+  assert.match(full, /缓存读取 \$0\.3/);
+  assert.match(full, /缓存写入 \$3\.75/);
+  assert.match(full, /缓存写入 5 分钟 \$2/);
+  assert.match(full, /缓存写入 1 小时 \$4/);
+  assert.doesNotMatch(priceText({pricing: 'published', cost: {input: 1.2, output: 3.5}}, cash, text), /缓存/);
+});
 
 test('catalog, per-account atomic allowance, streamed accounting and upstream isolation',
  {timeout:120000},async t=>{

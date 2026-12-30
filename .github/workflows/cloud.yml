@@ -104,7 +104,8 @@ jobs:
           # The binary and both fixtures must use this same loopback address.
           origin=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print("http://127.0.0.1:%d" % s.getsockname()[1])')
           export KIANA_DEFAULT_CLOUD_ORIGIN="$origin"
-          export KIANA_CATALOG_TEST_PEM="$(mktemp "$RUNNER_TEMP/kiana-catalog.XXXXXXXX")"
+          KIANA_CATALOG_TEST_PEM="$(mktemp "$RUNNER_TEMP/kiana-catalog.XXXXXXXX")"
+          export KIANA_CATALOG_TEST_PEM
           trap 'rm -f -- "$KIANA_CATALOG_TEST_PEM"' EXIT
           openssl genpkey -algorithm Ed25519 -out "$KIANA_CATALOG_TEST_PEM"
           pub=$(openssl pkey -in "$KIANA_CATALOG_TEST_PEM" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')

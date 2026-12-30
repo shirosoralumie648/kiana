@@ -1,0 +1,29 @@
+# zizmor 配置。只忽略逐条核对过的现有告警，并在下面写明为什么安全；
+# 能就地写在旁边的告警用工作流里的 `# zizmor: ignore[规则] 原因` 注释，不放这里。
+# 不要整条禁用规则，也不要为了变绿扩大这里的范围。
+rules:
+  cache-poisoning:
+    ignore:
+      # 这几个 CI 工作流同时监听 push 到 release/** 分支，zizmor 因此把它们当成
+      # 发布工作流。它们的缓存按 ref 隔离：PR 的缓存在 refs/pull/<n>/merge 作用域，
+      # 写不进 refs/heads/release/**，也读不到分支缓存；release/** 分支只有仓库
+      # 写权限的人能推。真正的发布由 release.yml 完成，缓存 key 单独区分，见下。
+      - cloud.yml
+      - gate-check.yml
+      - ide.yml
+      # release.yml 是发布红线文件，不在这里改。它用 Swatinem/rust-cache 的
+      # shared-key: kiana-release-${{ matrix.target }}，这些 key 只由受信任的发布
+      # 工作流读写；PR 和日常 CI 的缓存作用域不同，也不会写这些 key，因此不存在
+      # 不可信代码投毒发布缓存的路径。
+      - release.yml
+  adhoc-packages:
+    ignore:
+      # gate-check.yml 里唯一的 ad-hoc 安装，是 sdk-real-binary 把刚打包出来的
+      # TypeScript SDK 本地 tarball 离线装进临时目录（--offline --ignore-scripts），
+      # 不解析远程包，也不执行包里的脚本，属于验证本地产物。
+      - gate-check.yml
+  self-repository:
+    ignore:
+      # release.yml 用 ./ 调用本仓库的可复用工作流和本地 action。这是 help 级提示，
+      # 不是安全问题；发布红线文件不改。
+      - release.yml

@@ -745,9 +745,19 @@ async fn token_budget_disables_final_tool_calls_without_changing_the_prefix() {
         stream_fn(model, context, options)
     });
     let (result, events) = run(context, config, stream_fn).await;
-    assert!(!result.unwrap().iter().any(is_reminder));
+    let result = result.unwrap();
+    let reminders: Vec<_> = result
+        .iter()
+        .filter(|message| is_reminder(message))
+        .collect();
+    assert_eq!(reminders.len(), 2);
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
+    for pair in requests.windows(2) {
+        let previous = &pair[0].as_context().messages;
+        let next = &pair[1].as_context().messages;
+        assert_eq!(&next[..previous.len()], previous.as_slice());
+    }
     assert_eq!(
         *choices.lock().unwrap(),
         [None, None, Some(ToolChoice::None)]
@@ -1752,7 +1762,14 @@ async fn dynamic_model_updates_refresh_budget_prices_before_dispatch() {
         Box::pin(async move { Ok(stream_for(answer)) })
     });
     let (result, _) = run(context, config, stream_fn).await;
-    assert!(!result.unwrap().iter().any(is_reminder));
+    assert_eq!(
+        result
+            .unwrap()
+            .iter()
+            .filter(|message| is_reminder(message))
+            .count(),
+        1
+    );
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests

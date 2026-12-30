@@ -23,6 +23,52 @@ pub(super) fn authorize(
     Ok(())
 }
 
+pub(super) fn reduce_new(
+    current: Option<&WorkLedgerV3>,
+    expected: WorkRevision,
+    change: &LedgerChange,
+    seq: JournalSeq,
+) -> Result<WorkLedgerV3, CommitError> {
+    // Journal replay reproduces committed decisions without reading today's checkout.
+    if matches!(
+        change,
+        LedgerChange::UpdateLifecycle {
+            lifecycle: WorkLifecycleV3::UserAcceptedUnverified,
+            ..
+        }
+    ) {
+        return Err(CommitError::InvalidTransition(
+            "Manual review requires an Owner decision".into(),
+        ));
+    }
+    if let LedgerChange::ApplyControl { request, change } = change
+        && change.command == WorkCommand::AcceptanceAcceptUnverified
+        && let Some(work) = current
+    {
+        authorize(request, &work.owner, work.detached)?;
+        if work.revision != expected {
+            return Err(CommitError::RevisionConflict {
+                expected,
+                actual: work.revision,
+            });
+        }
+        let successful_run = work
+            .run_terminal
+            .as_ref()
+            .filter(|terminal| terminal.outcome == RunTerminalOutcome::Success)
+            .map(|terminal| terminal.run_id.0.as_str());
+        work.control.check_manual_review(
+            work.lifecycle,
+            work.active_run.as_ref().map(|run| run.0.as_str()),
+            successful_run,
+            request.work_uid.as_str(),
+            None, // v3 has an immutable owner
+            change,
+        )?;
+    }
+    reduce(current, expected, change, seq)
+}
+
 pub(super) fn reduce(
     current: Option<&WorkLedgerV3>,
     expected: WorkRevision,
@@ -216,4 +262,46 @@ fn record_outcome(
         }
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_manual_acceptance_replays_but_cannot_be_written_again() {
+        let owner = ConversationId("owner".into());
+        let uid = WorkUid("work".into());
+        let submitted = WorkLedgerV3 {
+            work_uid: uid.clone(),
+            owner: owner.clone(),
+            detached: false,
+            revision: WorkRevision(4),
+            lifecycle: WorkLifecycleV3::Submitted,
+            active_run: None,
+            run_terminal: None,
+            journal_cursor: JournalSeq(4),
+            control: Default::default(),
+        };
+        let change = LedgerChange::ApplyControl {
+            request: LedgerRequest {
+                work_uid: uid,
+                caller: owner,
+                expected: submitted.revision,
+            },
+            change: Box::new(WorkControlChange {
+                command: WorkCommand::AcceptanceAcceptUnverified,
+                payload: serde_json::json!({"confirm":true,"reason_code":"historical"}),
+                actor: "user".into(),
+                at_ms: 5,
+                command_id: "old-event".into(),
+                submission: None,
+            }),
+        };
+        let replayed = reduce(Some(&submitted), submitted.revision, &change, JournalSeq(5))
+            .expect("historical decisions must remain readable");
+        assert_eq!(replayed.lifecycle, WorkLifecycleV3::UserAcceptedUnverified);
+        assert!(replayed.control.manual_acceptance_audit.is_none());
+        assert!(reduce_new(Some(&submitted), submitted.revision, &change, JournalSeq(5)).is_err());
+    }
 }

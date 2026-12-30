@@ -858,15 +858,12 @@ const SYSTEM_PROMPT_SECTION_NAME = /^[a-z][a-z0-9_-]*$/;
      ```
      You are an expert coding assistant operating inside kiana, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.
      ```
-   - `visibleTools = declaredTools.filter(n => !!toolSnippets[n])`；
-     `tools = visibleTools.length ? visibleTools.map(n => "- " + n + ": " + toolSnippets[n]).join("\n") : "(none)"`。
+   - `tools = declaredTools.length ? declaredTools.map(n => toolSnippets[n] ? "- " + n + ": " + toolSnippets[n] : "- " + n).join("\n") : "(none)"`。
    - `promptSections.tools` **【逐字】**：
      ```
      ${tools}
-
-     In addition to the tools above, you may have access to other custom tools depending on the project.
      ```
-     （即 `${tools}\n\nIn addition to …project.`）
+     （即 `${tools}`；没有 `promptSnippet` 的已声明工具也以 `- ${n}` 列出，不再追加 “In addition to the tools above…” 说明。）
    - `promptSections.rules = buildRules(declaredTools, toolGuidelines, promptGuidelines)`。
    - `promptSections.docs` **【逐字】**（注意 `${getReadmePath()}` 等为**运行期绝对路径**）：
      ```
@@ -5531,7 +5528,7 @@ Kiana 的 WP10 回归由 `instructions_config`、`instructions_loader` 和 `inst
 7. `test.each([...])` — 工具片段渲染表
 8. `instructs models to resolve kiana docs and examples under absolute base paths`
 9. `includes custom tools in available tools section when promptSnippet is provided`
-10. `omits custom tools from available tools section when promptSnippet is not provided`
+10. `lists custom tools without promptSnippet as bare tool names`
 11. `appends promptGuidelines to default guidelines`
 12. `deduplicates and trims promptGuidelines`
 13. `test.each([...])` — 读者（reader）选择表

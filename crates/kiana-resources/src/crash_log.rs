@@ -182,13 +182,13 @@ pub fn read_crash_log(path: &str) -> Vec<CrashRecord> {
         })
         .collect()
 }
-
 /// 写入崩溃日志：创建父目录，2 空格缩进 + 结尾换行。
 ///
 /// TS: `crash-log.ts#writeCrashLog`。
 ///
 /// 整文件覆盖写（`std::fs::write`，没有临时文件 + rename）。若写到一半失败，磁盘上可能
 /// 留下不完整的 JSON，下一次 [`read_crash_log`] 会解析失败并退回空数组。
+#[expect(clippy::disallowed_methods, reason = "崩溃日志整文件覆盖写")]
 fn write_crash_log(records: &[CrashRecord], path: &str) -> std::io::Result<()> {
     if let Some(parent) = Path::new(path).parent() {
         std::fs::create_dir_all(parent)?;

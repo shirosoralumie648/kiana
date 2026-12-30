@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::FutureExt;
-use kiana_config::{McpGovernance, McpGovernancePaths};
+use kiana_config::McpGovernance;
 use kiana_core::config::get_agent_dir;
 use kiana_core::mcp_servers::{RegisteredMcpServer, mcp_namespace};
 use kiana_ext_api::LocalBoxFuture;
@@ -16,21 +16,16 @@ use kiana_ext_api::events::{
 };
 use kiana_ext_api::tool_types::ReachesToolsResult;
 use kiana_ext_api::types::{ExtensionApi, ExtensionContextApi};
-use kiana_ext_api::ui::NotifyKind;
 use serde_json::Value;
 
-use crate::builtins::mcp::approval::{
-    ApprovalPrompt, ContextApprovalPrompt, ProjectApprovalStatus, run_project_approvals,
-};
+use crate::builtins::mcp::approval::ProjectApprovalStatus;
 use crate::builtins::mcp::config::{
     LoadMcpConfigOptions, LoadedMcpConfig, McpServerEntry, McpServerScope, load_mcp_config,
 };
-use crate::builtins::mcp::write_stderr_line;
 
 use super::connection::{report_problems, start_connection, wait_for_servers};
-use super::manager::approve_project_servers;
 use super::resource_registration::is_resource_tool;
-use super::state_helpers::{emit_change, find_server, take_session_connections, track};
+use super::state_helpers::{emit_change, find_server, take_session_connections};
 use super::tool_catalog::discovery_wait_set;
 use super::tool_registration::{ensure_discovery_active, register_tools};
 use super::{
@@ -38,7 +33,7 @@ use super::{
     policy_block_reason,
 };
 
-/// 首个 prompt 等待 direct 服务器的默认上限（毫秒）。TS: `DEFAULT_STARTUP_WAIT_MS`。
+/// 首个 prompt 等待服务器启动连接的默认上限（毫秒）。TS: `DEFAULT_STARTUP_WAIT_MS`。
 pub(super) const DEFAULT_STARTUP_WAIT_MS: u64 = 10_000;
 
 /// 触达 `reach` 的调用是否需要该服务器：触达全部工具，或某个词包含服务器命名空间。
@@ -77,7 +72,7 @@ where
 ///
 /// 读 `<agentDir>/mcp.json` 与（项目被信任时的）`<cwd>/.kiana/mcp.json`。读取/校验错误
 /// 只进 `LoadedMcpConfig::errors`，不会让事件处理器失败（`load_mcp_config` 不返回 `Result`）。
-fn default_load_config(ctx: &dyn ExtensionContextApi) -> LoadedMcpConfig {
+pub(super) fn default_load_config(ctx: &dyn ExtensionContextApi) -> LoadedMcpConfig {
     load_mcp_config(LoadMcpConfigOptions {
         agent_dir: get_agent_dir(),
         cwd: ctx.cwd().to_path_buf(),
@@ -150,7 +145,7 @@ fn registered_servers(
 ///    `start_is_current` 判定全部失效。
 /// 2. 组装服务器列表：配置文件条目在前、扩展注册的在后；与配置同名的注册被记入
 ///    `overridden` 并丢弃。
-/// 3. 根据项目批准与策略设置连接门禁，再处理待批准条目。交互批准走本地后台任务。
+/// 3. 根据已保存的项目批准与策略设置连接门禁，由本地终端处理交互审批。
 ///    `ensure_discovery_active` 只看可用条目的配置，所以不必等连接。
 /// 4. 没有启用的服务器时报告问题并返回；否则为每台启用服务器构造 `start_connection`
 ///    future（同步登记 `attempt`/`ready`），放进 `local.pending`，再 `spawn_local` 驱动。
@@ -174,6 +169,7 @@ pub(super) async fn session_start(
     {
         let mut guard = lock(state);
         guard.config_errors = loaded.errors.clone();
+        guard.manifest_errors = loaded.errors.clone();
         guard.project_config = loaded.project_config.clone();
         guard.auto_enable_codemode = loaded.auto_enable_codemode.unwrap_or(true);
         guard.warned_unreachable = false;
@@ -182,6 +178,7 @@ pub(super) async fn session_start(
         guard.settings_env = settings_env;
         guard.model_registry = Some(ctx.model_registry().clone());
         guard.reset_request_session(&ctx, options, &local.lifetime);
+        guard.write_receipts.clear();
         guard.configured_entries = loaded.servers.clone();
     }
     let (registered, overridden_notes) = registered_servers(&local.api(), state);
@@ -197,9 +194,11 @@ pub(super) async fn session_start(
     for server in &mut servers {
         server.blocked_by = policy_block_reason(&policy, &server.entry);
         if server.project_approval.is_some() {
-            server.project_approval = Some(ProjectApprovalStatus::from_governance(
+            server.project_approval = Some(ProjectApprovalStatus::evaluate(
                 &server.entry,
                 snapshot,
+                &get_agent_dir(),
+                ctx.cwd(),
             ));
         }
     }
@@ -219,56 +218,20 @@ pub(super) async fn session_start(
     let signal = lock(state).session.clone();
     local.pending.borrow_mut().take();
     emit_change(local);
-    if lock(state)
-        .servers
-        .iter()
-        .any(|server| server.project_approval == Some(ProjectApprovalStatus::Pending))
-    {
-        let mut prompt = ContextApprovalPrompt(Arc::clone(&ctx));
-        if prompt.has_ui() {
-            // The TUI starts pumping terminal input after the startup event returns.
-            let (approval_local, state, options, ctx) = (
-                Rc::clone(local),
-                Arc::clone(state),
-                options.clone(),
-                Arc::clone(&ctx),
-            );
-            let approval_signal = signal.clone();
-            drop(track(
-                local,
-                Box::pin(async move {
-                    if approval_signal.is_cancelled() {
-                        return;
-                    }
-                    if let Err(error) = approve_project_servers(
-                        &approval_local,
-                        &state,
-                        &options,
-                        ctx.as_ref(),
-                        &mut prompt,
-                        None,
-                    )
-                    .await
-                    {
-                        ctx.ui().notify(&error, Some(NotifyKind::Error));
-                    }
-                }),
+    if !ctx.has_ui() {
+        for server in loaded.servers.iter().filter(|entry| {
+            entry.scope == Some(McpServerScope::Project)
+                && ProjectApprovalStatus::evaluate(entry, snapshot, &get_agent_dir(), ctx.cwd())
+                    == ProjectApprovalStatus::Pending
+        }) {
+            crate::builtins::mcp::write_stderr_line(&format!(
+                "mcp: server {:?} pending approval (non-interactive)",
+                server.name
             ));
-        } else if let Ok(Some(governance)) = policy
-            && let Err(error) = run_project_approvals(
-                &mut prompt,
-                ctx.cwd(),
-                &McpGovernancePaths::default(),
-                &mut Arc::unwrap_or_clone(governance),
-                &loaded.servers,
-                write_stderr_line,
-            )
-            .await
-        {
-            lock(state).config_errors.push(error);
         }
     }
-    // Codemode/tool_search 从配置激活：首个 prompt 不等非 direct 服务器。
+    // Codemode/tool_search 从配置激活：TUI/RPC 首个 prompt 不等非 direct 服务器；
+    // Print/Json 由 wait_for_direct_servers 在首个 prompt 等全部可用服务器。
     register_tools(&local.api(), state);
     ensure_discovery_active(local, state, ctx.as_ref());
     let enabled: Vec<String> = lock(state)

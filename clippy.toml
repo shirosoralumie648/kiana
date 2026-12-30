@@ -18,4 +18,11 @@ disallowed-methods = [
     { path = "serde_json::to_vec_pretty", reason = "Use kiana-json for stable JSON serialization (AGENTS.md, rule R01)." },
     { path = "serde_json::to_writer", reason = "Use kiana-json for stable JSON serialization (AGENTS.md, rule R01)." },
     { path = "serde_json::to_writer_pretty", reason = "Use kiana-json for stable JSON serialization (AGENTS.md, rule R01)." },
+    { path = "std::fs::write", reason = "Use kiana_core::atomic_file::write_atomic (or write_atomic_with / replace_atomic_with) for atomic durable writes; if a raw write is truly required, add #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+    { path = "std::process::Command::new", reason = "Use kiana_core::child_process::spawn_process / spawn_process_sync / spawn_process_sync_bytes or kiana_core::exec::exec_command; if a raw Command is required, add #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+    { path = "tokio::process::Command::new", reason = "Use kiana_core::child_process::spawn_process (or sync variants) / kiana_core::exec::exec_command; if a raw Command is required, add #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "Use bounded tokio::sync::mpsc::channel(N); synchronous callbacks use try_send/coalesce/drop; if another bound prevents growth, add #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+    { path = "std::env::set_var", reason = "Only set process environment at the very start before threads/runtime, using existing configure_* / pre-main hooks; otherwise add #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+    { path = "std::env::remove_var", reason = "Only clear process environment at the very start before threads/runtime, using existing pre-main hooks; otherwise add #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+    { path = "std::process::exit", reason = "Return an exit code / ExitCode or use CancellationToken; only standalone CLI or Node process.exit boundary may keep it with #[expect(clippy::disallowed_methods, reason = \"...\")]." },
 ]

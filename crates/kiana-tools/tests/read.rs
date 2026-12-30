@@ -81,6 +81,21 @@ async fn read_matches_the_reference_goldens() {
 
         let result =
             result.unwrap_or_else(|error| panic!("{name}: unexpected error {}", error.message));
+        // These byte sequences are invalid UTF-8 but valid BOM-less UTF-16LE CJK.
+        // The read tool's auto-detection intentionally supports this encoding (#430).
+        let utf16_text = match bytes.as_slice() {
+            [0xf0, 0x80, 0x80, 0x80] => Some("胰肀"),
+            [0xf5, 0x80, 0x80, 0x80] => Some("胵肀"),
+            _ => None,
+        };
+        if let Some(text) = utf16_text {
+            assert_eq!(result.is_error, None, "{name}");
+            let expected = format!("{text}\n\n[Encoding: UTF-16LE，按 UTF-8 显示]");
+            assert_eq!(text_output(&result), expected, "{name}");
+            assert_eq!(result.structured_content, Some(json!(expected)), "{name}");
+            assert_eq!(result.details, JsonValue::Null, "{name}");
+            continue;
+        }
         if name.starts_with("invalid-") {
             assert_eq!(result.is_error, Some(true), "{name}");
             assert_eq!(result.structured_content, Some(JsonValue::Null), "{name}");
@@ -181,25 +196,120 @@ async fn missing_file_reports_a_node_style_enoent_error() {
 }
 
 #[tokio::test]
-async fn reading_a_directory_reports_the_native_file_error() {
+async fn reading_a_directory_lists_its_entries() {
     let temp = TempDir::new().expect("temp");
     let directory = temp.path().join("dir");
     fs::create_dir(&directory).expect("mkdir");
+    fs::write(directory.join("b.txt"), "b").expect("write b");
+    fs::write(directory.join("a.txt"), "a").expect("write a");
+    fs::create_dir(directory.join("sub")).expect("mkdir sub");
     let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
-    let error = execute(
+    let result = execute(
         &definition,
         json!({ "path": directory }),
         &TestContext::new(temp.path()),
     )
     .await
-    .expect_err("directory");
-    let expected = if cfg!(windows) {
-        format!("EACCES: permission denied, open '{}'", directory.display())
-    } else {
-        // FileHandle.read errors omit the path.
-        "EISDIR: illegal operation on a directory, read".to_owned()
-    };
-    assert_eq!(error.message, expected);
+    .expect("directory listing");
+    assert_eq!(result.is_error, None);
+    assert_eq!(text_output(&result), "a.txt\nb.txt\nsub/");
+}
+
+#[tokio::test]
+async fn missing_file_suggests_nearby_paths() {
+    let temp = TempDir::new().expect("temp");
+    fs::create_dir_all(temp.path().join("src/config")).expect("mkdir");
+    fs::write(temp.path().join("src/config/settings.py"), "x").expect("write");
+    let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let error = execute(
+        &definition,
+        json!({ "path": "config/settings.py" }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect_err("missing file");
+    assert!(error.message.starts_with("ENOENT:"), "{}", error.message);
+    assert!(error.message.contains("Did you mean:"), "{}", error.message);
+    assert!(
+        error.message.contains("src/config/settings.py"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn nearby_path_suggestions_are_limited_to_three() {
+    let temp = TempDir::new().expect("temp");
+    for name in ["alpha1.txt", "alpha2.txt", "alpha3.txt", "alpha4.txt"] {
+        fs::write(temp.path().join(name), "x").expect("write");
+    }
+    let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let error = execute(
+        &definition,
+        json!({ "path": "alpha.txt" }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect_err("missing file");
+    let suggestions = error
+        .message
+        .split("Did you mean:\n")
+        .nth(1)
+        .expect("suggestions");
+    let lines: Vec<&str> = suggestions
+        .lines()
+        .filter(|line| line.starts_with("  - "))
+        .collect();
+    assert_eq!(lines.len(), 3, "{}", error.message);
+}
+
+#[tokio::test]
+async fn read_directory_and_suggestions_respect_path_filter() {
+    use kiana_tools::find::PathFilter;
+
+    let temp = TempDir::new().expect("temp");
+    let directory = temp.path().join("dir");
+    fs::create_dir(&directory).expect("mkdir");
+    fs::write(directory.join("public.txt"), "x").expect("write");
+    fs::write(directory.join("secret.txt"), "x").expect("write");
+    let filter: PathFilter = Arc::new(|path: &std::path::Path| {
+        !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("secret"))
+    });
+    let definition = create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            path_filter: Some(Arc::clone(&filter)),
+            ..ReadToolOptions::default()
+        }),
+    );
+    let ctx = TestContext::new(temp.path());
+
+    let listing = execute(&definition, json!({ "path": directory }), &ctx)
+        .await
+        .expect("listing");
+    assert_eq!(text_output(&listing), "public.txt");
+
+    let hidden = execute(&definition, json!({ "path": "dir/secret.tx" }), &ctx)
+        .await
+        .expect_err("missing");
+    assert!(!hidden.message.contains("secret.txt"), "{}", hidden.message);
+    assert!(
+        !hidden.message.contains("Did you mean:"),
+        "{}",
+        hidden.message
+    );
+
+    let visible = execute(&definition, json!({ "path": "dir/public.tx" }), &ctx)
+        .await
+        .expect_err("missing");
+    assert!(
+        visible.message.contains("dir/public.txt"),
+        "{}",
+        visible.message
+    );
 }
 
 #[cfg(unix)]
@@ -258,15 +368,19 @@ async fn fractional_offsets_that_hit_the_first_line_limit_throw_a_type_error() {
 }
 
 #[tokio::test]
-async fn read_uses_the_context_cwd() {
+async fn read_resolves_relative_to_project_root_not_context_cwd() {
     let temp = TempDir::new().expect("temp");
-    fs::write(temp.path().join("ctx-cwd-read.txt"), "hello from ctx.cwd").expect("write");
-    let definition = create_read_tool_definition("/", None);
-    let ctx = TestContext::new(temp.path());
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir");
+    fs::write(project.join("ctx-cwd-read.txt"), "hello from project root").expect("write");
+    fs::write(sub.join("ctx-cwd-read.txt"), "hello from ctx.cwd").expect("write sub");
+    let definition = create_read_tool_definition(project.to_string_lossy(), None);
+    let ctx = TestContext::new(&sub);
     let result = execute(&definition, json!({ "path": "ctx-cwd-read.txt" }), &ctx)
         .await
         .expect("read");
-    assert_eq!(text_output(&result), "hello from ctx.cwd");
+    assert_eq!(text_output(&result), "hello from project root");
 }
 
 #[tokio::test]
@@ -546,15 +660,15 @@ async fn unknown_read_parameters_fail_without_returning_file_content() {
     let cases = [
         (
             json!({ "path": "table.txt", "offset": 21, "lines": 20 }),
-            "Unknown parameter \"lines\" for read; available parameters: path, offset, limit, previewVersion, pages",
+            "Unknown parameter \"lines\" for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages",
         ),
         (
             json!({ "path": "table.txt", "startLine": 21, "limit": 20 }),
-            "Unknown parameter \"startLine\" for read; available parameters: path, offset, limit, previewVersion, pages",
+            "Unknown parameter \"startLine\" for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages",
         ),
         (
             json!({ "path": "table.txt", "startLine": 21, "lineCount": 20 }),
-            "Unknown parameters \"startLine\", \"lineCount\" for read; available parameters: path, offset, limit, previewVersion, pages",
+            "Unknown parameters \"startLine\", \"lineCount\" for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages",
         ),
     ];
     for (params, expected_error) in cases {
@@ -655,4 +769,380 @@ async fn pages_and_preview_version_remain_known_read_parameters() {
         "{text}"
     );
     assert!(!text.contains("Unknown parameter"), "{text}");
+}
+
+fn minimal_docx_bytes() -> Vec<u8> {
+    kiana_core::zip::create_zip_archive(&[kiana_core::zip::ZipEntry {
+        name: "word/document.xml".to_string(),
+        data: r#"<w:document><w:body><w:p><w:r><w:t>Office 段落</w:t></w:r></w:p></w:body></w:document>"#
+            .as_bytes()
+            .to_vec(),
+    }])
+    .expect("zip")
+}
+
+#[tokio::test]
+async fn office_documents_dispatch_by_extension_and_record_non_text_read_state() {
+    let temp = TempDir::new().expect("temp");
+    let path = temp.path().join("REPORT.DOCX");
+    fs::write(&path, minimal_docx_bytes()).expect("write docx");
+    let registry = Arc::new(kiana_tools::read::ReadStateRegistry::new());
+    let definition = create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            read_state: Some(Arc::clone(&registry)),
+            ..Default::default()
+        }),
+    );
+    let ctx = TestContext::new(temp.path());
+
+    let result = execute(&definition, json!({ "path": "REPORT.DOCX" }), &ctx)
+        .await
+        .expect("read docx");
+    assert_eq!(result.is_error, None);
+    assert!(text_output(&result).contains("第 1 段: Office 段落"));
+
+    let snapshots = registry.snapshots(10);
+    assert_eq!(snapshots.len(), 1);
+    assert!(!snapshots[0].text, "office reads are not text baselines");
+
+    let pages = execute(
+        &definition,
+        json!({ "path": "REPORT.DOCX", "pages": "1" }),
+        &ctx,
+    )
+    .await
+    .expect("pages is a known parameter");
+    assert_eq!(pages.is_error, Some(true));
+    assert_eq!(pages.details["code"], json!("invalid_pages"));
+    assert!(text_output(&pages).contains("pages is only supported for PDF files"));
+}
+
+#[tokio::test]
+async fn office_document_size_limit_uses_read_text_settings() {
+    let temp = TempDir::new().expect("temp");
+    let path = temp.path().join("big.docx");
+    fs::write(&path, minimal_docx_bytes()).expect("write docx");
+    let definition = create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            text: ReadTextSettings {
+                max_file_bytes: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    );
+    let ctx = TestContext::new(temp.path());
+    let result = execute(&definition, json!({ "path": "big.docx" }), &ctx)
+        .await
+        .expect("read result");
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(result.details["code"], json!("file_too_large"));
+}
+
+#[tokio::test]
+async fn office_read_continues_from_reported_offset() {
+    let temp = TempDir::new().expect("temp");
+    let paragraphs: String = (1..=2100)
+        .map(|n| format!("<w:p><w:r><w:t>XYZ{n:04}</w:t></w:r></w:p>"))
+        .collect();
+    let xml = format!("<w:document><w:body>{paragraphs}</w:body></w:document>");
+    let bytes = kiana_core::zip::create_zip_archive(&[kiana_core::zip::ZipEntry {
+        name: "word/document.xml".to_string(),
+        data: xml.into_bytes(),
+    }])
+    .expect("zip");
+    fs::write(temp.path().join("long.docx"), &bytes).expect("write");
+    let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+    let first = execute(&definition, json!({"path":"long.docx"}), &ctx)
+        .await
+        .expect("first");
+    let first = text_output(&first);
+    assert!(first.contains("XYZ0001"));
+    assert!(first.contains("offset=2001"), "{first}");
+    let next = execute(
+        &definition,
+        json!({"path":"long.docx", "offset":2001, "limit":100}),
+        &ctx,
+    )
+    .await
+    .expect("next");
+    let next = text_output(&next);
+    assert!(next.contains("XYZ2001"));
+    assert!(next.contains("XYZ2100"));
+    assert!(!next.contains("XYZ0001"));
+    assert_eq!(
+        fs::read(temp.path().join("long.docx")).expect("read original"),
+        bytes
+    );
+}
+
+#[tokio::test]
+async fn office_excel_and_powerpoint_read_all_markers_by_continuation() {
+    let temp = TempDir::new().expect("temp");
+    let rows: String = (1..=2100)
+        .map(|n| {
+            format!(
+                "<row r=\"{n}\"><c r=\"A{n}\" t=\"inlineStr\"><is><t>XYZ{n:04}</t></is></c></row>"
+            )
+        })
+        .collect();
+    let sheet = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+    let shapes: String = (1..=2100)
+        .map(|n| {
+            format!("<p:sp><p:txBody><a:p><a:r><a:t>XYZ{n:04}</a:t></a:r></a:p></p:txBody></p:sp>")
+        })
+        .collect();
+    let slide = format!("<p:sld><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sld>");
+    let fixtures: [(&str, Vec<(&str, &str)>); 2] = [
+        (
+            "long.xlsx",
+            vec![
+                (
+                    "xl/workbook.xml",
+                    r#"<workbook><sheets><sheet name="Q" sheetId="1" r:id="r1"/></sheets></workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<Relationships><Relationship Id="r1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                ),
+                ("xl/worksheets/sheet1.xml", &sheet),
+            ],
+        ),
+        (
+            "long.pptx",
+            vec![
+                (
+                    "ppt/presentation.xml",
+                    r#"<presentation><sldIdLst><sldId r:id="r1"/></sldIdLst></presentation>"#,
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    r#"<Relationships><Relationship Id="r1" Type="slide" Target="slides/slide1.xml"/></Relationships>"#,
+                ),
+                ("ppt/slides/slide1.xml", &slide),
+            ],
+        ),
+    ];
+    let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+    for (path, files) in fixtures {
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(name, data)| kiana_core::zip::ZipEntry {
+                name: (*name).to_string(),
+                data: data.as_bytes().to_vec(),
+            })
+            .collect();
+        let original = kiana_core::zip::create_zip_archive(&entries).expect("zip");
+        fs::write(temp.path().join(path), &original).expect("write");
+        let mut offset = 1;
+        let mut output = String::new();
+        loop {
+            let result = execute(&definition, json!({"path":path, "offset":offset}), &ctx)
+                .await
+                .expect("read");
+            assert_eq!(result.is_error, None);
+            let page = text_output(&result);
+            output.push_str(&page);
+            let Some(note) = page.rsplit_once("offset=").map(|(_, note)| note) else {
+                break;
+            };
+            let next: usize = note.trim_end_matches(']').parse().expect("offset");
+            assert!(next > offset);
+            offset = next;
+        }
+        for n in 1..=2100 {
+            assert_eq!(
+                output.matches(&format!("XYZ{n:04}")).count(),
+                1,
+                "{path} {n}"
+            );
+        }
+        assert_eq!(
+            fs::read(temp.path().join(path)).expect("original"),
+            original
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_office_fragments_keep_remote_read_guards() {
+    use kiana_tools::remote::tool_operations::RemoteToolOperations;
+    let dir = crate::remote_common::TempDir::with_prefix("office-read-remote-");
+    let connection = crate::remote_common::connection();
+    let remote = Arc::new(
+        RemoteToolOperations::connect(connection, Some(dir.path_str().as_str()))
+            .await
+            .expect("connect"),
+    );
+    let xml = format!(
+        "<w:document><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:document>",
+        "汉".repeat(500)
+    );
+    let bytes = kiana_core::zip::create_zip_archive(&[kiana_core::zip::ZipEntry {
+        name: "word/document.xml".to_string(),
+        data: xml.into_bytes(),
+    }])
+    .expect("zip");
+    std::fs::write(std::path::Path::new(dir.path()).join("long.docx"), bytes).expect("write");
+    std::fs::write(std::path::Path::new(dir.path()).join("plain.txt"), "abcdef").expect("write");
+    let definition = create_read_tool_definition(
+        dir.path_str(),
+        Some(ReadToolOptions {
+            operations: Some(remote.clone()),
+            text: ReadTextSettings {
+                max_output_bytes: 160,
+                line_numbers: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    );
+    let ctx = TestContext::new(std::path::Path::new(dir.path()));
+    let mut page = text_output(
+        &execute(&definition, json!({"path":"long.docx"}), &ctx)
+            .await
+            .expect("first"),
+    );
+    let mut reconstructed = String::new();
+    let mut previous = 0;
+    loop {
+        let (body, note) = page.split_once("\n\n[继续：").unwrap_or((&page, ""));
+        reconstructed.push_str(body);
+        if note.is_empty() {
+            break;
+        }
+        let bounds = note.split("byteStart=").nth(1).expect("fragment hint");
+        let (from, end) = bounds
+            .trim_end_matches(']')
+            .split_once(", byteEnd=")
+            .expect("bounds");
+        let from: usize = from.parse().expect("start");
+        let end: usize = end.parse().expect("end");
+        assert!(from > previous);
+        previous = from;
+        let result = execute(
+            &definition,
+            json!({"path":"long.docx", "offset":1, "limit":1, "byteStart":from, "byteEnd":end}),
+            &ctx,
+        )
+        .await
+        .expect("next");
+        assert_eq!(result.is_error, None);
+        page = text_output(&result);
+    }
+    assert_eq!(reconstructed, format!("第 1 段: {}", "汉".repeat(500)));
+    let plain = execute(
+        &definition,
+        json!({"path":"plain.txt", "offset":1, "limit":1, "byteStart":0, "byteEnd":2}),
+        &ctx,
+    )
+    .await
+    .expect("plain");
+    assert_eq!(plain.is_error, Some(true));
+    assert_eq!(plain.details["code"], json!("invalid_byte_range"));
+    remote.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_office_byte_range_respects_daemon_read_denial() {
+    use kiana_tools::remote::{Connection, tool_operations::RemoteToolOperations};
+    let dir = crate::remote_common::TempDir::with_prefix("office-denied-");
+    let config = crate::remote_common::FakeDaemonConfig {
+        deny_open: true,
+        ..Default::default()
+    };
+    let config_path = crate::remote_common::write_fake_daemon_config(&dir, &config);
+    let connection = Arc::new(Connection::new(crate::remote_common::fake_daemon_command(
+        &config_path,
+    )));
+    let remote = Arc::new(
+        RemoteToolOperations::connect(connection, Some("/work"))
+            .await
+            .expect("connect"),
+    );
+    let definition = create_read_tool_definition(
+        "/work",
+        Some(ReadToolOptions {
+            operations: Some(remote.clone()),
+            ..Default::default()
+        }),
+    );
+    let result = execute(
+        &definition,
+        json!({"path":"/work/secret.docx", "offset":1, "limit":1, "byteStart":0, "byteEnd":2}),
+        &TestContext::new(std::path::Path::new("/work")),
+    )
+    .await;
+    match result {
+        Err(error) => assert!(
+            error.message.contains("permission denied"),
+            "{}",
+            error.message
+        ),
+        Ok(result) => {
+            assert_eq!(result.is_error, Some(true));
+            assert!(text_output(&result).contains("permission denied"));
+        }
+    }
+    remote.shutdown().await;
+}
+
+#[tokio::test]
+async fn office_read_keeps_nested_word_cells_and_slide_table_order() {
+    let temp = TempDir::new().expect("temp");
+    let docx = r#"<w:document><w:body><w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>100</w:t></w:r></w:p></w:tc><w:tc><w:p><w:del w:author="Reviewer"><w:r><w:delText>100</w:delText></w:r></w:del><w:ins w:author="Reviewer"><w:r><w:t>200</w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl></w:body></w:document>"#;
+    let slide = r#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Title91</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Income91</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>120.45</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame><p:sp><p:txBody><a:p><a:r><a:t>End91</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+    let fixtures: [(&str, Vec<(&str, &str)>); 2] = [
+        ("nested.docx", vec![("word/document.xml", docx)]),
+        (
+            "table.pptx",
+            vec![
+                (
+                    "ppt/presentation.xml",
+                    r#"<presentation><sldIdLst><sldId r:id="r1"/></sldIdLst></presentation>"#,
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    r#"<Relationships><Relationship Id="r1" Type="slide" Target="slides/slide1.xml"/></Relationships>"#,
+                ),
+                ("ppt/slides/slide1.xml", slide),
+            ],
+        ),
+    ];
+    let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let ctx = TestContext::new(temp.path());
+    for (path, files) in fixtures {
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(name, data)| kiana_core::zip::ZipEntry {
+                name: (*name).to_string(),
+                data: data.as_bytes().to_vec(),
+            })
+            .collect();
+        let bytes = kiana_core::zip::create_zip_archive(&entries).expect("zip");
+        fs::write(temp.path().join(path), &bytes).expect("write");
+        let result = execute(&definition, json!({"path":path}), &ctx)
+            .await
+            .expect("read");
+        assert_eq!(result.is_error, None);
+        let text = text_output(&result);
+        if path.ends_with("docx") {
+            assert!(text.contains("Table 1 R1C1 Table 1 R1C1: 100"), "{text}");
+            assert!(text.contains("Table 1 R1C1 Table 1 R1C2: 〔修订·删除 Reviewer：100〕〔修订·插入 Reviewer：200〕"), "{text}");
+            assert!(!text.contains("100200"));
+        } else {
+            let title = text.find("Title91").expect("title");
+            let table = text.find("Income91").expect("table");
+            let end = text.find("End91").expect("end");
+            assert!(title < table && table < end, "{text}");
+            assert!(text.contains("行 1 列 2: \"120.45\""), "{text}");
+        }
+        assert_eq!(fs::read(temp.path().join(path)).expect("original"), bytes);
+    }
 }

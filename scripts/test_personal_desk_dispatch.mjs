@@ -120,7 +120,10 @@ test('a v5 failure is reported once, read access preserves the file, retry links
   const path = join(env.KIANA_CODING_AGENT_DIR,'http-daemon','personal-pm','portfolio.json');
   const legacy = JSON.parse(await readFile(path,'utf8'));
   // Model the pre-v7 ledger after an early failure without a Run or receipt.
-  assert.equal(legacy.version,5);
+  assert.equal(legacy.version,8);
+  legacy.version = 5;
+  delete legacy.activity;
+  for (const ticket of legacy.tickets) delete ticket.origin;
   const original = legacy.tickets[0];
   original.state = 'failed';
   const bytes = JSON.stringify(legacy);
@@ -147,8 +150,14 @@ test('a v5 failure is reported once, read access preserves the file, retry links
   assert.equal((await web.post('dispatch',{action:'read',id,state:'failed'})).status,200);
   assert.equal((await web.read()).progress.action,0);
   const migrated = JSON.parse(await readFile(path,'utf8'));
-  assert.equal(migrated.version,7);
   assert.deepEqual(migrated.tickets[0],original);
+  const retry = migrated.tickets.find(ticket=>ticket.id!==id);
+  assert.equal(retry.origin[0].text,'复查后再交付');
+  assert.ok(retry.receiptHistory.length > 0);
+  // History alone needs v10. Execution evidence on either receipt raises it to v11.
+  const receipts = [retry.receipt,...retry.receiptHistory.map(entry=>entry.receipt)];
+  assert.ok(receipts.some(receipt=>receipt?.progress?.execution != null));
+  assert.equal(migrated.version,11);
   assert.deepEqual(migrated.activity[id].reports,[{...row.activity.reports[0],read:true}]);
 });
 

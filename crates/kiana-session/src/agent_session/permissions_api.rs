@@ -38,6 +38,46 @@ impl AgentSession {
         self.core.auto_approve_ask.store(enabled, Ordering::SeqCst);
     }
 
+    /// 标记本会话是否为无人值守运行（print/headless）。
+    ///
+    /// 无人值守时不给模型提供会等待用户回答的工具，系统提示也会说明信息不全时按最合理
+    /// 理解继续；权限被拒时给模型的说明改用非交互文案。默认关闭，交互界面、RPC、ACP
+    /// 以及测试夹具不受影响。
+    pub fn set_unattended(&self, enabled: bool) {
+        self.core.unattended.store(enabled, Ordering::SeqCst);
+        self.core.refresh_tool_registry(None, false);
+        if self.core.runner().is_none() {
+            let active = self.core.get_active_tool_names();
+            self.core.set_active_tools_by_name(&active);
+        }
+        if let Some(options) = self
+            .core
+            .rebuild_system_prompt(&self.core.get_active_tool_names())
+        {
+            *lock(&self.core.run_system_prompt_options) = Some(options);
+        }
+    }
+
+    /// 当前会话是否为无人值守运行。
+    pub fn is_unattended(&self) -> bool {
+        self.core.is_unattended()
+    }
+
+    /// 设置会话级「拒绝后继续」开关。
+    ///
+    /// 默认关闭：用户拒绝且没写理由时停本轮、跳过同批后续非只读调用。开启后拒绝不跳过、
+    /// 不停本轮，只把拒绝和理由交回模型。只影响当前会话，不写入设置文件。
+    pub fn set_continue_after_reject(&self, enabled: bool) {
+        self.core
+            .continue_after_reject
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// 当前会话是否开启「拒绝后继续」。
+    pub fn continue_after_reject(&self) -> bool {
+        self.core.continue_after_reject.load(Ordering::SeqCst)
+    }
+
     /// 运行期切换权限模式。
     ///
     /// 模式在下一个工具调用立即生效；切换会清空本会话的「总是允许」记录。引擎尚未启用
@@ -485,6 +525,28 @@ impl AgentSession {
 }
 
 impl Core {
+    /// 无人值守运行的系统提示段。不写死“所有权限都没人批准”：规则、`--yes` 或外部
+    /// 审批处理器仍可能放行部分操作。
+    const UNATTENDED_MODE_PROMPT: &'static str = "\
+This run is non-interactive: no interactive user is available to answer questions. The AskUserQuestion tool is not available.
+- Do not ask the user questions or wait for an answer. When noncritical information is missing, proceed with the most reasonable default, chosen conservatively. If a critical decision is missing, deliver the verified partial work, identify what is missing and how to resume. At the end of your final response, list every decision you made on your own under the heading `我替你决定了什么`, one per line: what you decided and the default you chose, what it affects, and how the user can change it if they disagree.
+- Never take a dangerous action on your own: deleting data, spending money, or anything else that cannot be undone. Stop and list it in your final response instead.
+- Approval rules, `--yes`, or an external approval handler may still allow some actions, but when an action is denied because no one can approve it, do not retry the same command or tool call or try the same action with different arguments. Use an approach that does not require approval, or skip it and list in your final response what was not done and why, including any `--allow` parameter suggested by the denial.";
+
+    pub(super) fn is_unattended(&self) -> bool {
+        self.unattended.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn update_unattended_section(&self, sections: &mut IndexMap<String, String>) {
+        sections.shift_remove("unattended_mode");
+        if self.is_unattended() {
+            sections.insert(
+                "unattended_mode".to_string(),
+                Self::UNATTENDED_MODE_PROMPT.to_string(),
+            );
+        }
+    }
+
     pub(super) fn history_destination(&self) -> String {
         self.with_session(|manager| {
             format!(

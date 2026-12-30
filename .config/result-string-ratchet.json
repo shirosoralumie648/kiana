@@ -1,0 +1,19 @@
+{
+  "kiana-agent-core": 1,
+  "kiana-ai": 6,
+  "kiana-codemode": 7,
+  "kiana-coding-agent": 38,
+  "kiana-config": 1,
+  "kiana-core": 3,
+  "kiana-evals": 9,
+  "kiana-extensions": 12,
+  "kiana-mcp": 2,
+  "kiana-memory": 3,
+  "kiana-pm-core": 2,
+  "kiana-policy": 1,
+  "kiana-resources": 6,
+  "kiana-sdk": 1,
+  "kiana-server": 15,
+  "kiana-session": 165,
+  "kiana-tools": 6
+}

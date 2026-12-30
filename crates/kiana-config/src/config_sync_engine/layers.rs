@@ -149,7 +149,7 @@ fn allowed_field(key: &str, value: &Value) -> bool {
             .is_some_and(|n| (0.0..=MAX_SAFE as f64).contains(&n)),
         "defaultThinkingLevel" | "thinkingLevel" => is_thinking_level(value),
         "modelThinkingLevels" => safe_mapping(value, is_thinking_level),
-        "enabledModels" | "fallbackModels" => safe_text_array(value),
+        "enabledModels" | "fallbackDisabled" | "fallbackModels" => safe_text_array(value),
         "keybindings" | "shortcuts" | "keyboardShortcuts" => {
             safe_mapping(value, |v| safe_string(v) || safe_text_array(v))
         }

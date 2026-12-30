@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case": "azure_responses_text_basic",
+  "provider": "azure",
+  "model": "gpt-5-nano",
+  "api": "azure-openai-responses",
+  "recorded_at": "2026-12-27",
+  "source": "offline-fixture",
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "body": "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_azure\"}}\n\ndata: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_azure\",\"status\":\"completed\"}}\n\ndata: [DONE]\n\n"
+  },
+  "expect": {
+    "stop_reason": "stop",
+    "response_id": "resp_azure"
+  },
+  "env": {
+    "AZURE_OPENAI_BASE_URL": "https://replay.openai.azure.com"
+  }
+}

@@ -559,7 +559,7 @@ interface ToolLoadout {
 | `name` | `string` | LLM 工具调用名 |
 | `label` | `string` | UI 人类可读标签 |
 | `description` | `string` | 给 LLM |
-| `promptSnippet?` | `string` | 默认系统提示 “Available tools” 段的一行摘要；不提供则自定义工具从该段省略 |
+| `promptSnippet?` | `string` | 默认系统提示工具段的一行摘要；不提供时该已声明工具只以 `- name` 列出 |
 | `promptGuidelines?` | `string[]` | 工具 active 时追加到默认系统提示 Guidelines 段 |
 | `parameters` | `TParams` | TypeBox schema；**必须是 object schema**（否则注册抛错，见 §2.2.3） |
 | `constrainedSampling?` | `false \| ConstrainedSamplingConfig` | provider 侧受限采样；`false` 等价 undefined |

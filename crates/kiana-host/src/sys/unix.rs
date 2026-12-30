@@ -348,6 +348,10 @@ fn list_processes(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "非 Linux/macOS 平台用 /bin/ps 枚举进程组成员，需保留 ps 参数与输出解析"
+)]
 fn members(leader: libc::pid_t, include_group: bool) -> Vec<libc::pid_t> {
     use std::process::{Command, Stdio};
 

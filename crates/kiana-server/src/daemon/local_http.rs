@@ -29,7 +29,7 @@ use crate::v3_control::traits::SystemClock;
 
 use super::{
     Transport,
-    ide::{Ide, fleet_api, lsp_bridge::LspBridge, models_api, relations_api},
+    ide::{Ide, fleet_api, lsp_bridge::LspBridge, models_api, record, relations_api},
     is_websocket_upgrade,
     terminal::Terminals,
 };
@@ -52,6 +52,7 @@ pub(in crate::daemon) struct LocalHttp {
     lsp: Option<LspBridge>,
     models: models_api::ModelsApi,
     diagnostics: diagnostics_http::Diagnostics,
+    agent_dir: PathBuf,
     pub(in crate::daemon) ui: Arc<UiBridge>,
 }
 
@@ -133,10 +134,11 @@ impl DaemonServer {
             lsp,
             models: models_api::ModelsApi::new(session.model_runtime().clone()),
             diagnostics: diagnostics_http::Diagnostics::new(
-                agent_dir,
+                agent_dir.clone(),
                 cwd.to_owned(),
                 token.clone(),
             ),
+            agent_dir,
             ui: Arc::new(UiBridge::default()),
         });
         let options = DaemonControlOptions {
@@ -394,6 +396,20 @@ impl DaemonServer {
                 &endpoint,
                 query.as_deref(),
                 &self.feed,
+                &cancel,
+            )
+            .await;
+        }
+        if !space.is_empty() && collection == Some("record") && item.is_none() && tail.is_none() {
+            if request.method() != Method::GET {
+                return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            }
+            let query = request.uri().query().map(str::to_owned);
+            return record::route(
+                &local.ide,
+                space,
+                &local.agent_dir,
+                query.as_deref(),
                 &cancel,
             )
             .await;

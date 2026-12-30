@@ -1,3 +1,4 @@
+use kiana_ai::http::ModelDispatch;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -92,16 +93,247 @@ fn sample_receipt(
 }
 
 #[tokio::test]
+async fn old_task_grant_stays_closed_when_next_turn_starts() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (manager, _) = test_manager(&temp);
+    assert!(
+        manager
+            .apply_closeout(
+                "session",
+                CloseoutChoice::new(CloseoutPolicy::Continue).with_remaining_budget_usd(5.0)
+            )
+            .await
+            .is_err()
+    );
+    let old = manager
+        .register_grant(
+            "old",
+            "session",
+            "turn-1",
+            ChargeSource::WorkBudget,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(old.submit(&mut || {}).is_ok());
+    manager
+        .begin_closeout(CloseoutScope::Session {
+            parent_session_id: "session".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        old.submit(&mut || panic!("denied attempt submitted"))
+            .is_err()
+    );
+    manager
+        .apply_closeout(
+            "session",
+            CloseoutChoice::new(CloseoutPolicy::FinishStarted),
+        )
+        .await
+        .unwrap();
+    manager.clear_closeout("session");
+    let new = manager
+        .register_grant(
+            "new",
+            "session",
+            "turn-2",
+            ChargeSource::WorkBudget,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(
+        old.submit(&mut || panic!("denied attempt submitted"))
+            .is_err()
+    );
+    assert!(new.submit(&mut || {}).is_ok());
+    manager
+        .begin_closeout(CloseoutScope::Session {
+            parent_session_id: "session".into(),
+        })
+        .await
+        .unwrap();
+    manager
+        .apply_closeout(
+            "session",
+            CloseoutChoice::new(CloseoutPolicy::Continue)
+                .with_expires_at_ms(now_millis().saturating_add(60_000)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        old.submit(&mut || panic!("denied attempt submitted"))
+            .is_err()
+    );
+    assert!(new.submit(&mut || {}).is_ok());
+    assert!(
+        manager
+            .continue_task("other-session", "old", now_millis() + 60_000)
+            .is_err()
+    );
+    manager
+        .continue_task("session", "old", now_millis() + 60_000)
+        .unwrap();
+    assert!(old.submit(&mut || {}).is_ok());
+}
+
+#[tokio::test]
+async fn receipt_tracks_one_started_attempt_across_closeout_and_finish() {
+    for source in [ChargeSource::WorkBudget, ChargeSource::MeteredChannel] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (manager, _) = test_manager(&temp);
+        let prepared = manager
+            .prepare(
+                BackgroundTaskSpec::new("session", "turn-1", "agent")
+                    .with_work_backed(source == ChargeSource::WorkBudget),
+                None,
+                false,
+                BackgroundTaskStatus::Running,
+            )
+            .await
+            .unwrap();
+        let scope = CloseoutScope::Session {
+            parent_session_id: "session".into(),
+        };
+        let receipt = prepared.grant.submit(&mut || {}).unwrap();
+        let closing = manager.begin_closeout(scope.clone()).await.unwrap();
+        assert!(closing.notice.contains("尚在等待响应"));
+        assert_eq!(closing.notice.matches("受管请求 ").count(), 1);
+        assert!(
+            prepared
+                .grant
+                .submit(&mut || panic!("denied dispatch"))
+                .is_err()
+        );
+        drop(receipt);
+        let ended = manager.closeout_summary(scope).await.unwrap();
+        assert!(!ended.notice.contains("尚在等待响应"));
+        assert_eq!(ended.notice.matches("受管请求 ").count(), 1);
+        assert!(ended.notice.contains("费用未知（仍可能产生费用）"));
+        assert!(
+            ended
+                .notice
+                .contains(&format!("任务扣费来源类别 {}", source.label()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn queued_task_does_not_start_after_closeout() {
+    for cancelled in [false, true] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (manager, _) = test_manager(&temp);
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = permits.clone().acquire_owned().await.unwrap();
+        let prepared = manager
+            .prepare(
+                BackgroundTaskSpec::new("queued-session", "turn-1", "agent")
+                    .with_charge_source(ChargeSource::WorkBudget),
+                None,
+                true,
+                BackgroundTaskStatus::Queued,
+            )
+            .await
+            .unwrap();
+        let crate::background::PreparedTask {
+            task_id,
+            context,
+            live_guard,
+            grant_guard,
+            grant,
+            ..
+        } = prepared;
+        let cancel = context.cancel.clone();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let count = executions.clone();
+        let worker = manager.clone();
+        let worker_id = task_id.clone();
+        let worker_permits = permits.clone();
+        let join = tokio::spawn(async move {
+            let _guards = (live_guard, grant_guard);
+            worker
+                .run_task(
+                    &worker_id,
+                    context,
+                    move |_| async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        TaskOutcome::completed("unexpected")
+                    },
+                    None,
+                    worker_permits,
+                    crate::background::TaskLaunch {
+                        grant,
+                        kind: crate::background::LaunchKind::Ordinary,
+                    },
+                )
+                .await;
+        });
+        manager
+            .begin_closeout(CloseoutScope::Session {
+                parent_session_id: "queued-session".into(),
+            })
+            .await
+            .unwrap();
+        if cancelled {
+            cancel.cancel();
+        }
+        drop(held);
+        join.await.unwrap();
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+        let record = manager.task(&task_id).await.unwrap().unwrap();
+        assert_eq!(
+            record.status,
+            if cancelled {
+                BackgroundTaskStatus::Cancelled
+            } else {
+                BackgroundTaskStatus::Failed
+            }
+        );
+    }
+}
+
+fn assert_mixed_queue(running: BackgroundTaskRecord) {
+    assert_eq!(running.status, BackgroundTaskStatus::Running);
+    let mut queued = running.clone();
+    queued.task_id = "queued".to_owned();
+    queued.status = BackgroundTaskStatus::Queued;
+    let summary = super::build_closeout_summary(
+        &CloseoutScope::Session {
+            parent_session_id: running.parent_session_id.clone(),
+        },
+        &[running.clone(), queued.clone()],
+        &[
+            (queued.task_id.clone(), ChargeSource::LocalOnly),
+            (running.task_id.clone(), ChargeSource::MeteredChannel),
+        ]
+        .into(),
+        None,
+        &Default::default(),
+        now_millis(),
+    );
+    assert!(
+        summary
+            .notice
+            .contains("仍在运行：1 个任务，其中 0 个已确认只在本地运行。排队中：1 个任务。")
+    );
+    assert_eq!(summary.stop_entry.task_ids.len(), 2);
+    assert!(summary.stop_entry.task_ids.contains(&running.task_id));
+    assert!(summary.stop_entry.task_ids.contains(&queued.task_id));
+}
+
+#[tokio::test]
 async fn finish_started_blocks_second_batch_and_keeps_first_batch_result() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (manager, notifier) = test_manager(&temp);
     let (release_first, first_gate) = oneshot::channel::<()>();
+    let (started_first, first_started) = oneshot::channel();
     let first = manager
         .start(
             BackgroundTaskSpec::new("session-1", "turn-main", "bash")
                 .with_description("fake-model batch one")
                 .with_charge_source(ChargeSource::MeteredChannel),
             move |_context| async move {
+                started_first.send(()).expect("signal first start");
                 let _ = first_gate.await;
                 TaskOutcome::completed("batch one output\n").with_usage(TaskUsage {
                     input_tokens: 10,
@@ -112,7 +344,9 @@ async fn finish_started_blocks_second_batch_and_keeps_first_batch_result() {
         )
         .await
         .expect("first batch starts before closeout");
+    first_started.await.expect("first actually started");
     let first_id = first.task_id.clone();
+    assert_mixed_queue(manager.task(&first_id).await.unwrap().unwrap());
 
     // 主轮结束前：第一批已在运行，计入「已开始的调用在收尾」。
     let before = manager
@@ -139,9 +373,17 @@ async fn finish_started_blocks_second_batch_and_keeps_first_batch_result() {
     assert!(!awaiting.can_start_new_paid_calls);
     assert_eq!(awaiting.wrapping_up.len(), 1);
     assert_eq!(awaiting.stop_entry.task_ids, vec![first_id.clone()]);
-    assert!(awaiting.notice.contains("仍在运行"));
+    assert!(
+        awaiting
+            .notice
+            .contains("仍在运行：1 个任务，其中 0 个已确认只在本地运行")
+    );
     assert!(awaiting.notice.contains("已开始的调用在收尾"));
-    assert!(awaiting.notice.contains("还允许启动新的付费调用：否"));
+    assert!(
+        awaiting
+            .notice
+            .contains("当前会话新任务允许启动受管付费调用：否")
+    );
     assert!(awaiting.notice.contains("剩余额度：未知"));
     assert!(awaiting.notice.contains("停止入口"));
     assert!(
@@ -362,12 +604,15 @@ async fn bash_tool_shows_external_caveat_and_blocks_second_batch() {
 async fn stop_policy_keeps_local_preview_service_running() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (manager, _notifier) = test_manager(&temp);
+    let (local_started_tx, local_started_rx) = oneshot::channel();
+    let (external_started_tx, external_started_rx) = oneshot::channel();
     let local = manager
         .start(
             BackgroundTaskSpec::new("session-local", "turn-1", "bash")
                 .with_description("npm run dev")
                 .with_charge_source(classify_command("npm run dev")),
-            |context| async move {
+            move |context| async move {
+                local_started_tx.send(()).expect("preview started");
                 context.cancel.cancelled().await;
                 TaskOutcome::cancelled()
             },
@@ -379,13 +624,16 @@ async fn stop_policy_keeps_local_preview_service_running() {
             BackgroundTaskSpec::new("session-local", "turn-1", "bash")
                 .with_description("claude -p analyze")
                 .with_charge_source(classify_command("claude -p analyze")),
-            |context| async move {
+            move |context| async move {
+                external_started_tx.send(()).expect("external started");
                 context.cancel.cancelled().await;
                 TaskOutcome::cancelled()
             },
         )
         .await
         .expect("external paid command starts");
+    local_started_rx.await.expect("preview running");
+    external_started_rx.await.expect("external running");
     let local_id = local.task_id.clone();
     let external_id = external.task_id.clone();
 
@@ -395,17 +643,20 @@ async fn stop_policy_keeps_local_preview_service_running() {
         })
         .await
         .expect("begin closeout");
-    assert_eq!(awaiting.still_running.len(), 1);
-    assert_eq!(awaiting.still_running[0].task_id, local_id);
-    assert_eq!(
-        awaiting.still_running[0].charge_source,
-        ChargeSource::LocalOnly
+    assert!(awaiting.still_running.is_empty());
+    assert_eq!(awaiting.wrapping_up.len(), 2);
+    assert!(
+        awaiting
+            .wrapping_up
+            .iter()
+            .any(|task| task.task_id == local_id && task.charge_source == ChargeSource::Unknown)
     );
-    assert_eq!(awaiting.wrapping_up.len(), 1);
-    assert_eq!(awaiting.wrapping_up[0].task_id, external_id);
-    assert_eq!(
-        awaiting.wrapping_up[0].charge_source,
-        ChargeSource::ExternalCredentials
+    assert!(
+        awaiting
+            .wrapping_up
+            .iter()
+            .any(|task| task.task_id == external_id
+                && task.charge_source == ChargeSource::ExternalCredentials)
     );
     assert_eq!(awaiting.stop_entry.task_ids.len(), 2);
     assert!(awaiting.external_caveats.iter().any(|caveat| {
@@ -447,9 +698,9 @@ async fn stop_policy_keeps_local_preview_service_running() {
         !local_record.is_terminal(),
         "local preview service must not be killed by closeout stop"
     );
-    assert_eq!(stopped.still_running.len(), 1);
-    assert_eq!(stopped.still_running[0].task_id, local_id);
-    assert!(stopped.wrapping_up.is_empty());
+    assert!(stopped.still_running.is_empty());
+    assert_eq!(stopped.wrapping_up.len(), 1);
+    assert_eq!(stopped.wrapping_up[0].task_id, local_id);
     assert_eq!(stopped.stop_entry.task_ids, vec![local_id.clone()]);
 
     assert!(manager.cancel(&local_id).await.expect("explicit cancel"));
@@ -568,12 +819,12 @@ fn unknown_cost_never_reads_as_zero_or_billing_stopped() {
 
 #[test]
 fn command_classification_covers_preview_external_and_unknown() {
-    assert_eq!(classify_command("npm run dev"), ChargeSource::LocalOnly);
+    assert_eq!(classify_command("npm run dev"), ChargeSource::Unknown);
     for local in [
         "npm run dev > dev.log 2>&1 &",
         "npm run dev & python3 -m http.server 8000",
     ] {
-        assert_eq!(classify_command(local), ChargeSource::LocalOnly, "{local}");
+        assert_eq!(classify_command(local), ChargeSource::Unknown, "{local}");
     }
     for external in [
         "npm run dev & codex exec 'review this'",
@@ -591,15 +842,12 @@ fn command_classification_covers_preview_external_and_unknown() {
     );
     assert_eq!(
         classify_command("python3 -m http.server 8000"),
-        ChargeSource::LocalOnly
+        ChargeSource::Unknown
     );
-    assert_eq!(
-        classify_command("vite --port 5173"),
-        ChargeSource::LocalOnly
-    );
+    assert_eq!(classify_command("vite --port 5173"), ChargeSource::Unknown);
     assert_eq!(
         classify_command("bundle exec rails server"),
-        ChargeSource::LocalOnly
+        ChargeSource::Unknown
     );
 
     assert_eq!(
@@ -650,4 +898,55 @@ fn permission_window_and_remaining_budget_gate_launch() {
     assert!(closeout_blocks_launch(Some(&awaiting), ChargeSource::MeteredChannel, 10).is_some());
     assert!(closeout_blocks_launch(Some(&awaiting), ChargeSource::LocalOnly, 10).is_none());
     assert!(closeout_blocks_launch(None, ChargeSource::WorkBudget, 10).is_none());
+}
+
+#[tokio::test]
+async fn cancelled_work_cleanup_keeps_the_revoked_dispatch_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, notifier) = test_manager(&temp);
+    let host = CancellationToken::new();
+    let prepared = manager
+        .prepare(
+            BackgroundTaskSpec::new("session", "turn", "agent").with_work_backed(true),
+            Some(host.clone()),
+            false,
+            BackgroundTaskStatus::Queued,
+        )
+        .await
+        .unwrap();
+    let task_id = prepared.task_id;
+    let (cleaned, observed) = oneshot::channel();
+    manager
+        .begin_closeout(CloseoutScope::Session {
+            parent_session_id: "session".into(),
+        })
+        .await
+        .unwrap();
+    host.cancel();
+    manager
+        .run_task(
+            &task_id,
+            prepared.context,
+            move |context| async move {
+                assert!(context.is_cancelled());
+                let grant = super::current_task_grant().expect("cleanup still has its grant");
+                assert!(grant.admit().is_err());
+                assert!(grant.submit(&mut || panic!("cancelled dispatch")).is_err());
+                cleaned.send(()).unwrap();
+                TaskOutcome::cancelled()
+            },
+            None,
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            crate::background::TaskLaunch {
+                grant: prepared.grant,
+                kind: crate::background::LaunchKind::Work,
+            },
+        )
+        .await;
+    observed.await.expect("work cleanup");
+    assert_eq!(notifier.len(), 1);
+    assert_eq!(
+        manager.task(&task_id).await.unwrap().unwrap().status,
+        BackgroundTaskStatus::Cancelled
+    );
 }

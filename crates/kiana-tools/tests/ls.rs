@@ -1,7 +1,7 @@
 //! `ls.ts` 的移植测试。
 //!
 //! 主体是 `tests/fixtures/file-tools/read_ls.golden.json` 里的 ls 黄金用例（由 TS 参考实现
-//! 生成）：排序 / 目录后缀 / 隐藏文件、`(empty directory)`、条目数限制、`Path not found`、
+//! 生成）：排序 / 目录后缀 / 隐藏文件、`(empty directory: 目录)`、条目数限制、`Path not found`、
 //! `Not a directory`、500 条上限。另覆盖 50KB 字节截断、分数 limit 的 JS 数值语义、
 //! 自定义操作、中途中止与定义形状。
 
@@ -207,7 +207,7 @@ async fn empty_directory_text_is_verbatim() {
     )
     .await
     .expect("ls");
-    assert_eq!(text_output(&result), "(empty directory)");
+    assert_eq!(text_output(&result), "(empty directory: empty)");
     assert_eq!(result.details, JsonValue::Null);
 }
 
@@ -245,7 +245,7 @@ async fn negative_and_zero_limits_produce_the_empty_directory_text() {
         )
         .await
         .expect("ls");
-        assert_eq!(text_output(&result), "(empty directory)");
+        assert_eq!(text_output(&result), "(empty directory: .)");
         assert_eq!(result.details, JsonValue::Null);
     }
 }
@@ -355,14 +355,18 @@ async fn abbreviates_the_home_directory_shorthand() {
 }
 
 #[tokio::test]
-async fn ls_uses_the_context_cwd() {
+async fn ls_resolves_relative_to_project_root_not_context_cwd() {
     let temp = TempDir::new().expect("temp");
-    fs::write(temp.path().join("ctx-cwd-ls.txt"), "list me").expect("write");
-    let definition = create_ls_tool_definition("/", None);
-    let result = execute(&definition, json!({}), &TestContext::new(temp.path()))
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir");
+    fs::write(project.join("root-only.txt"), "list me").expect("write");
+    fs::write(sub.join("sub-only.txt"), "list me").expect("write sub");
+    let definition = create_ls_tool_definition(project.to_string_lossy(), None);
+    let result = execute(&definition, json!({}), &TestContext::new(&sub))
         .await
         .expect("ls");
-    assert_eq!(text_output(&result), "ctx-cwd-ls.txt");
+    assert_eq!(text_output(&result), "root-only.txt\nsub/");
 }
 
 /// 可编排的目录枚举操作。
@@ -563,7 +567,7 @@ fn parameters_schema_is_verbatim() {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Directory to list (default: current directory)" },
+                "path": { "type": "string", "description": "Directory to list (default: project root)" },
                 "limit": { "type": "number", "description": "Maximum number of entries to return (default: 500)" }
             }
         })

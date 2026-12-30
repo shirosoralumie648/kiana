@@ -72,6 +72,7 @@ use kiana_ext_api::ui::WidgetPlacement;
 use kiana_session_core::compaction::{CompactionPreparation, CompactionResult};
 use kiana_session_core::messages::CustomMessage;
 use kiana_session_core::session_manager::{BranchSummaryEntry, CompactionEntry, SessionEntry};
+use pretty_assertions::assert_eq;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
@@ -659,6 +660,7 @@ fn tool_input_and_details_serde() {
     let input = BashToolInput {
         command: "ls".into(),
         timeout: Some(1.5),
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_string(&input).unwrap(),
@@ -670,6 +672,7 @@ fn tool_input_and_details_serde() {
         path: "/f".into(),
         offset: Some(2.0),
         limit: None,
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_string(&read).unwrap(),
@@ -681,7 +684,9 @@ fn tool_input_and_details_serde() {
         edits: vec![ReplaceEdit {
             old_text: "a".into(),
             new_text: "b".into(),
+            ..Default::default()
         }],
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_string(&edit).unwrap(),
@@ -691,6 +696,7 @@ fn tool_input_and_details_serde() {
     let write = WriteToolInput {
         path: "/f".into(),
         content: "c".into(),
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_string(&write).unwrap(),
@@ -1338,6 +1344,7 @@ fn all_events() -> Vec<ExtensionEvent> {
             input: BashToolInput {
                 command: "ls".into(),
                 timeout: None,
+                ..Default::default()
             },
         },
     )));
@@ -1350,6 +1357,7 @@ fn all_events() -> Vec<ExtensionEvent> {
             input: PowerShellToolInput {
                 command: "Get-ChildItem".into(),
                 timeout: Some(2.0),
+                ..Default::default()
             },
         },
     )));
@@ -1363,6 +1371,7 @@ fn all_events() -> Vec<ExtensionEvent> {
                 path: "/f".into(),
                 offset: None,
                 limit: Some(5.0),
+                ..Default::default()
             },
         },
     )));
@@ -1377,7 +1386,9 @@ fn all_events() -> Vec<ExtensionEvent> {
                 edits: vec![ReplaceEdit {
                     old_text: "a".into(),
                     new_text: "b".into(),
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
         },
     )));
@@ -1390,6 +1401,7 @@ fn all_events() -> Vec<ExtensionEvent> {
             input: WriteToolInput {
                 path: "/f".into(),
                 content: "c".into(),
+                ..Default::default()
             },
         },
     )));
@@ -1664,6 +1676,7 @@ fn bash_tool_call_exact_shape() {
         input: BashToolInput {
             command: "ls".into(),
             timeout: None,
+            ..Default::default()
         },
     }));
     assert_eq!(

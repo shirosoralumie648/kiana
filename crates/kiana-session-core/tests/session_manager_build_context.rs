@@ -393,3 +393,208 @@ fn context_settings_read_non_string_thinking_level_and_model_change() {
         })
     );
 }
+
+#[test]
+fn current_branch_custom_entries_borrow_only_selected_markers_in_order() {
+    use kiana_session_core::session_manager::SessionManager;
+
+    fn check(manager: &SessionManager, expected: &[&str]) {
+        let markers = manager.current_branch_custom_entries().collect::<Vec<_>>();
+        assert_eq!(
+            markers.iter().map(|entry| entry.id()).collect::<Vec<_>>(),
+            expected
+        );
+        for marker in markers {
+            assert!(std::ptr::eq(
+                marker,
+                manager.get_entry(marker.id()).unwrap()
+            ));
+        }
+        let reverse = manager
+            .current_branch_custom_entries()
+            .rev()
+            .map(SessionEntry::id);
+        assert!(reverse.eq(expected.iter().rev().copied()));
+    }
+
+    let mut manager = SessionManager::in_memory("/tmp", None, None).unwrap();
+    check(&manager, &[]);
+    let first = manager.append_custom_entry("first", None).unwrap();
+    let fork = manager.append_message(user_message("hello", 1)).unwrap();
+    check(&manager, &[&first]);
+    let last = manager.append_custom_entry("last", None).unwrap();
+    check(&manager, &[&first, &last]);
+    manager.branch(&fork).unwrap();
+    check(&manager, &[&first]);
+    let sibling = manager.append_custom_entry("sibling", None).unwrap();
+    check(&manager, &[&first, &sibling]);
+    let mut other = manager.clone();
+    other.branch(&last).unwrap();
+    check(&other, &[&first, &last]);
+    manager.reset_leaf();
+    check(&manager, &[]);
+    check(&other, &[&first, &last]);
+}
+
+/// 投影缓存：正常 append 与结构变化（branch/reset/replace/clone）后都必须返回
+/// 与自由函数重建一致的内容，且共享接口返回同一个 Arc。
+#[test]
+fn session_projection_cache_tracks_mutations_and_clone() {
+    use kiana_session_core::session_manager::{ReadonlySessionManager, SessionManager};
+    use std::sync::Arc;
+
+    let mut manager = SessionManager::in_memory("/tmp/kiana-projection-cache", None, None)
+        .expect("in-memory session");
+    let initial = manager.build_session_projection_shared();
+    let initial_branch = manager.current_branch_shared();
+    assert!(Arc::ptr_eq(
+        &initial_branch,
+        &manager.current_branch_shared()
+    ));
+    assert!(Arc::ptr_eq(
+        &initial,
+        &manager.build_session_projection_shared()
+    ));
+    let first_id = manager.append_message(user_message("hello", 1)).unwrap();
+    let after_first = manager.build_session_projection_shared();
+    assert!(!Arc::ptr_eq(&initial, &after_first));
+    assert_eq!(after_first.messages.len(), 1);
+    assert_eq!(user_text(&after_first.messages[0]), "hello");
+
+    let second_id = manager
+        .append_message(assistant_message_full("hi", 2))
+        .unwrap();
+    let after_second = manager.build_session_projection_shared();
+    assert_eq!(after_second.messages.len(), 2);
+    assert_eq!(assistant_text(&after_second.messages[1]), "hi");
+    let full_branch = manager.current_branch_shared();
+    assert_eq!(full_branch.as_ref(), manager.get_branch(None).as_slice());
+
+    manager.branch(&first_id).unwrap();
+    let after_branch = manager.build_session_projection_shared();
+    assert_eq!(after_branch.messages.len(), 1);
+    assert!(!Arc::ptr_eq(&after_second, &after_branch));
+    assert_eq!(manager.current_branch_shared().len(), 1);
+    assert!(!Arc::ptr_eq(&full_branch, &manager.current_branch_shared()));
+
+    manager.branch(&second_id).unwrap();
+    let before_replace = manager.build_session_projection_shared();
+    manager
+        .replace_message(&second_id, assistant_message_full("changed", 3))
+        .unwrap();
+    let after_replace = manager.build_session_projection_shared();
+    assert!(!Arc::ptr_eq(&before_replace, &after_replace));
+    assert_eq!(assistant_text(&after_replace.messages[1]), "changed");
+    assert_eq!(
+        manager.current_branch_shared().as_ref(),
+        manager.get_branch(None).as_slice()
+    );
+
+    manager.reset_leaf();
+    assert!(manager.current_branch_shared().is_empty());
+    assert!(
+        manager
+            .build_session_projection_shared()
+            .messages
+            .is_empty()
+    );
+
+    manager.branch(&second_id).unwrap();
+    // 克隆共享已经构建的缓存；空缓存仍按需构建，避免 clone 增加投影计算。
+    let before_clone = manager.build_session_projection_shared();
+    let mut cloned = manager.clone();
+    assert!(Arc::ptr_eq(
+        &cloned.build_session_projection_shared(),
+        &before_clone
+    ));
+    assert!(Arc::ptr_eq(
+        &manager.build_session_projection_shared(),
+        &before_clone
+    ));
+    cloned.append_message(user_message("branch", 4)).unwrap();
+    assert_ne!(
+        cloned.build_session_projection_shared().messages.len(),
+        manager.build_session_projection_shared().messages.len()
+    );
+    assert_eq!(manager.build_session_projection_shared().messages.len(), 2);
+    assert_eq!(cloned.current_branch_shared().len(), 3);
+    assert_eq!(manager.current_branch_shared().len(), 2);
+
+    let readonly: &dyn ReadonlySessionManager = &manager;
+    let shared = readonly.build_session_projection_shared();
+    assert_eq!(*shared, readonly.build_session_projection());
+}
+
+#[test]
+fn prompt_note_keeps_model_message_and_is_not_a_user_entry() {
+    use kiana_session_core::session_manager::SessionManager;
+
+    let mut manager =
+        SessionManager::in_memory("/tmp/kiana-prompt-note", None, None).expect("in-memory session");
+    let original = user_message("Session context changed: user text", 123);
+    let content = serde_json::json!("Session context changed: user text");
+    manager.append_message(original.clone()).unwrap();
+    manager
+        .append_custom_message_entry(
+            "kiana.prompt.note.v1",
+            content,
+            false,
+            Some(serde_json::json!({"schemaVersion": 1, "message": original})),
+        )
+        .unwrap();
+    let branch = manager.get_branch(None);
+    assert!(matches!(&branch[0], SessionEntry::Message(_)));
+    assert!(matches!(&branch[1], SessionEntry::CustomMessage(entry) if !entry.display));
+    let projected = manager.build_session_context();
+    assert_eq!(projected.messages, vec![original.clone(), original]);
+}
+
+#[test]
+fn prompt_note_survives_file_reopen_without_changing_model_message() {
+    use kiana_session_core::session_manager::SessionManager;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut manager = SessionManager::create(path, Some(path), None).unwrap();
+    let original = user_message("changed context", 456);
+    manager
+        .append_message(user_message("real user", 123))
+        .unwrap();
+    manager
+        .append_custom_message_entry(
+            "kiana.prompt.note.v1",
+            serde_json::json!("changed context"),
+            false,
+            Some(serde_json::json!({"schemaVersion": 1, "message": original})),
+        )
+        .unwrap();
+    let file = manager.get_session_file().unwrap().to_owned();
+    drop(manager);
+    let reopened = SessionManager::open(&file, Some(path), None).unwrap();
+    assert_eq!(
+        reopened.build_session_context().messages,
+        vec![user_message("real user", 123), original]
+    );
+    assert!(
+        matches!(&reopened.get_branch(None)[1], SessionEntry::CustomMessage(note) if !note.display)
+    );
+}
+
+#[test]
+fn old_custom_message_conversion_keeps_prompt_note_text() {
+    use kiana_session_core::messages::{convert_to_llm, create_custom_message};
+
+    let note = create_custom_message(
+        "kiana.prompt.note.v1",
+        serde_json::json!([{"type": "text", "text": "changed context"}]),
+        false,
+        None,
+        "2026-12-29T00:00:00.000Z",
+    )
+    .to_agent_message();
+    let converted = convert_to_llm(&[note]);
+    assert!(
+        matches!(&converted[..], [Message::User(user)] if matches!(&user.content,
+        UserContent::Blocks(blocks) if matches!(&blocks[..], [kiana_ai::types::UserContentBlock::Text(text)] if text.text == "changed context")))
+    );
+}

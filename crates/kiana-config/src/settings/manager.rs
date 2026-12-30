@@ -43,6 +43,13 @@ impl std::fmt::Debug for SettingsManager {
     }
 }
 
+#[derive(Default)]
+struct ManagerContext {
+    audit_actor: Option<&'static str>,
+    watch_source: Option<SettingsWatchSource>,
+    isolated_cwd: Option<PathBuf>,
+}
+
 impl SettingsManager {
     // -- 构造 ---------------------------------------------------------------
 
@@ -108,8 +115,11 @@ impl SettingsManager {
             paths,
             policy,
             resolved_agent_dir.into(),
-            Some(ACTOR_CLI),
-            Some(watch_source),
+            ManagerContext {
+                audit_actor: Some(ACTOR_CLI),
+                watch_source: Some(watch_source),
+                isolated_cwd: None,
+            },
         )
     }
 
@@ -190,8 +200,11 @@ impl SettingsManager {
             settings_paths,
             policy,
             resolved_agent_dir.into(),
-            Some(ACTOR_CLI),
-            Some(watch_source),
+            ManagerContext {
+                audit_actor: Some(ACTOR_CLI),
+                watch_source: Some(watch_source),
+                isolated_cwd: None,
+            },
         )
     }
 
@@ -214,8 +227,7 @@ impl SettingsManager {
             SettingsPaths::default(),
             SettingsLoadPolicy::default(),
             kiana_core::config::get_agent_dir(),
-            None,
-            None,
+            ManagerContext::default(),
         )
     }
 
@@ -226,9 +238,13 @@ impl SettingsManager {
         settings_paths: SettingsPaths,
         policy: SettingsLoadPolicy,
         agent_dir: PathBuf,
-        audit_actor: Option<&'static str>,
-        watch_source: Option<SettingsWatchSource>,
+        context: ManagerContext,
     ) -> Self {
+        let ManagerContext {
+            audit_actor,
+            watch_source,
+            isolated_cwd,
+        } = context;
         let project_trusted = options.project_trusted.unwrap_or(false);
         let global = GlobalLayersLoad::read(&*storage, &settings_paths, policy);
         let project = ProjectLayersLoad::read(
@@ -240,16 +256,24 @@ impl SettingsManager {
         let empty = ConfigLayers::new()
             .resolve()
             .expect("an empty layer stack has no invalid policy files");
-        let cwd = watch_source.as_ref().map_or_else(
-            || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            |source| source.cwd.clone(),
-        );
+        let isolated = isolated_cwd.is_some();
+        let cwd = isolated_cwd.unwrap_or_else(|| {
+            watch_source.as_ref().map_or_else(
+                || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                |source| source.cwd.clone(),
+            )
+        });
+        let snapshot = if isolated {
+            EnvSnapshot::default()
+        } else {
+            EnvSnapshot::from_process()
+        };
         let layers = ConfigLayers::for_settings_manager(cwd, agent_dir.clone())
             .with_layer(ConfigLayer::new(
                 ConfigLayerSource::Builtin,
                 SETTINGS_DEFAULTS.builtin_value(),
             ))
-            .with_env_defaults(&EnvSnapshot::from_process());
+            .with_env_defaults(&snapshot);
         let mut state = ManagerState {
             global_settings: ScopeSnapshot::default(),
             project_settings: ScopeSnapshot::default(),
@@ -312,6 +336,25 @@ impl SettingsManager {
         )
     }
 
+    /// Empty in-memory settings with explicit absolute roots and no inherited environment.
+    /// Intended for isolated evaluation sessions; it does not read host settings files.
+    pub fn in_memory_isolated(cwd: PathBuf, agent_dir: PathBuf) -> Option<Self> {
+        if !cwd.is_absolute() || !agent_dir.is_absolute() {
+            return None;
+        }
+        Some(Self::from_storage_with_paths(
+            Arc::new(InMemorySettingsStorage::new()),
+            SettingsManagerCreateOptions::default(),
+            SettingsPaths::default(),
+            SettingsLoadPolicy::default(),
+            agent_dir,
+            ManagerContext {
+                isolated_cwd: Some(cwd),
+                ..ManagerContext::default()
+            },
+        ))
+    }
+
     /// 设置管理器自己的 agent dir（配置审计与 watcher 心跳所在目录）。
     pub fn agent_dir(&self) -> PathBuf {
         self.shared.agent_dir.clone()
@@ -347,12 +390,12 @@ impl SettingsManager {
 
     /// `getGlobalSettings()`。
     pub fn get_global_settings(&self) -> Settings {
-        self.read_state().global_settings.typed.clone()
+        self.read_state().global_settings.typed.as_ref().clone()
     }
 
     /// `getProjectSettings()`。
     pub fn get_project_settings(&self) -> Settings {
-        self.read_state().project_settings.typed.clone()
+        self.read_state().project_settings.typed.as_ref().clone()
     }
 
     /// 最近一次成功解析的有效配置。克隆句柄后可在读锁外查值、来源和指纹。

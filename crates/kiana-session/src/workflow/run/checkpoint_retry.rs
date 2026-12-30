@@ -48,7 +48,15 @@ impl WorkflowRun {
 
     /// Invalidate checkpoints for a replay, yielding while the manifest is locked.
     pub async fn replay_node_async(&self, node_id: &str) -> Result<(), WorkflowError> {
-        retry_operation(Some(self), || self.apply_replay(node_id)).await
+        self.replay_node_at_pause_async(node_id, None).await
+    }
+
+    pub async fn replay_node_at_pause_async(
+        &self,
+        node_id: &str,
+        expected_pause: Option<&str>,
+    ) -> Result<(), WorkflowError> {
+        retry_operation(Some(self), || self.apply_replay(node_id, expected_pause)).await
     }
 }
 

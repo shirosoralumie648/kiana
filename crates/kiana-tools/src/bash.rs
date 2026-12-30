@@ -30,7 +30,8 @@
 //!
 //! # 一次执行的阶段
 //!
-//! 1. `ShellExecute::execute` 解析参数、拼接 `command_prefix`、用 `effective_cwd` 决定 cwd，
+//! 1. `ShellExecute::execute` 解析参数、拼接 `command_prefix`，由 `cwd::resolve` 决定 cwd
+//!    （优先一次性 `workdir`，否则沿用持久 shell cwd 或上下文目录），
 //!    并由 `resolve_spawn_context` 生成 spawn hook 可见的 `{command, cwd, env}`；
 //! 2. 创建 [`OutputAccumulator`]（临时文件前缀来自 [`ShellToolConfig::temp_file_prefix`]）；
 //!    若存在 `on_update` 回调，先发出一个**空内容**的初始更新；
@@ -90,20 +91,26 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
+use crate::bash_timeout as bt;
+pub use crate::bash_timeout::{with_managed_timeout, with_raw_output};
 use crate::definition::wrap_tool_definition;
 use crate::output_accumulator::{
     OutputAccumulator, OutputAccumulatorError, OutputAccumulatorOptions, OutputSnapshot,
 };
 use crate::output_clean::{clean_command_output, format_elapsed_note, timeout_hint};
-use crate::read::effective_cwd;
 #[cfg(feature = "tui")]
 use crate::renderers::bash::create_shell_renderers;
 use crate::shell_snapshot::ShellSnapshot;
 use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size};
 
+mod cwd;
 mod network_guard;
+mod output;
+use output::format_output;
+mod read_changes;
 pub(crate) mod security;
 
+pub use security::with_background_task;
 use security::{
     ChildCleanupGuard, RunningChild, SHELL_INVOCATION, ShellInvocation, ShellStartup,
     prepare_shell_startup, scrub_process_env, shell_invocation,
@@ -158,6 +165,7 @@ pub fn bash_tool_system_prompt_contribution() -> BashToolSystemPromptContributio
         snippet: "Execute bash commands (builds, tests, git, etc.)",
         guidelines: &[
             "You can inspect KIANA_* environment variables for current model and session details.",
+            "Use the workdir parameter to run a command in another directory instead of cd; the shell's current directory persists between commands.",
         ],
     }
 }
@@ -292,7 +300,7 @@ pub fn resolve_timeout_ms_with_policy(
 /// `NaN` 与 `±Infinity` 在这里单独写成 JS 的 `String()` 文本；其余值交给
 /// `kiana_json::js_num::format_js_number`——它写的是 JS `JSON.stringify` 的数字文本，
 /// 与 Rust `Display` 的排版不同（大数与指数形式）。
-fn js_number_text(value: f64) -> String {
+pub(crate) fn js_number_text(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_string();
     }
@@ -355,6 +363,8 @@ pub type BashEnvironmentHook =
 pub struct BashToolOptions {
     /// 自定义执行操作。默认本地 shell。
     pub operations: Option<Arc<dyn BashOperations>>,
+    /// Local read scope and current non-interactive read authorization.
+    pub read_changes: Option<(Arc<crate::read::ReadStateRegistry>, crate::find::PathFilter)>,
     /// 每条命令前追加的命令前缀（例如 shell 初始化语句）。
     pub command_prefix: Option<String>,
     /// 设置里的显式 shell 路径。
@@ -393,6 +403,7 @@ impl Default for BashToolOptions {
     fn default() -> Self {
         Self {
             operations: None,
+            read_changes: None,
             command_prefix: None,
             shell_path: None,
             expose_session_environment: true,
@@ -544,6 +555,10 @@ fn bash_parameters_schema(policy: &TimeoutPolicy) -> JsonValue {
                     timeout_seconds_text(policy.default_ms),
                     timeout_seconds_text(policy.max_ms)
                 )
+            },
+            "workdir": {
+                "type": "string",
+                "description": "Directory to run this command in (relative to the project root or absolute). Applies to this call only; the shell's current directory for later commands does not change."
             }
         }
     })
@@ -828,6 +843,7 @@ impl BashOperations for LocalShellOperations {
                         extglob_guard: self.shell_name == "bash",
                     },
                 );
+                let script = security::guard_parent_death(&script, sandbox.is_some());
                 args.push(network_guard::with_pipefail(
                     &shell_config.shell,
                     &script,
@@ -837,6 +853,7 @@ impl BashOperations for LocalShellOperations {
 
             // Unix 上 detached 让子进程成为新进程组的组长，kill_process_tree 的 -pid 才能
             // 覆盖整棵进程树；Windows 用 taskkill /T，不依赖这个标志，但仍隐藏窗口。
+            security::apply_relay_parent(&mut env, sandbox.as_deref());
             let spawn_options = SpawnOptions {
                 cwd: Some(std::path::PathBuf::from(cwd)),
                 stdin: if command_from_stdin {
@@ -880,7 +897,6 @@ impl BashOperations for LocalShellOperations {
                 )
             };
             let mut cleanup = ChildCleanupGuard::new(child);
-            let _pid = cleanup.child_mut().id();
 
             if command_from_stdin && let Some(mut stdin) = cleanup.child_mut().stdin.take() {
                 let command =
@@ -1105,6 +1121,16 @@ pub fn create_local_bash_operations_from_env(
     }
 }
 
+/// 取原始参数里的 `workdir`；缺失、空字符串或非字符串返回 `None`。
+fn input_workdir(params: &JsonValue) -> Option<String> {
+    params
+        .as_object()
+        .and_then(|object| object.get("workdir"))
+        .and_then(JsonValue::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 /// 取原始参数里的 `timeout`：只有 JSON 数字能通过 `Number.isFinite`。
 ///
 /// 缺失返回 `None`，由工具层选用策略默认值。`null`、字符串、布尔值和对象返回 `Some(NaN)`，
@@ -1124,12 +1150,12 @@ fn input_timeout(params: &JsonValue) -> Option<f64> {
 fn parse_tool_input(params: &JsonValue) -> BashToolInput {
     BashToolInput {
         command: params
-            .as_object()
-            .and_then(|object| object.get("command"))
+            .get("command")
             .and_then(JsonValue::as_str)
             .unwrap_or_default()
             .to_string(),
         timeout: input_timeout(params),
+        ..BashToolInput::default()
     }
 }
 
@@ -1430,58 +1456,6 @@ fn text_block(text: String) -> UserContentBlock {
 ///
 /// `last_line_bytes` 来自 [`OutputAccumulator::get_last_line_bytes`]，是当前未结束行的
 /// 字节数；只有 `last_line_partial` 分支会用到它。
-fn format_output(
-    snapshot: &OutputSnapshot,
-    last_line_bytes: usize,
-    empty_text: &str,
-) -> (String, Option<BashToolDetails>) {
-    let truncation = &snapshot.truncation;
-    let mut text = if snapshot.content.is_empty() {
-        empty_text.to_string()
-    } else {
-        let cleaned = clean_command_output(
-            &snapshot.content,
-            usize::try_from(truncation.total_bytes).unwrap_or(usize::MAX),
-            snapshot.full_output_path.as_deref(),
-        );
-        if cleaned.is_empty() {
-            empty_text.to_string()
-        } else {
-            cleaned
-        }
-    };
-    let mut details: Option<BashToolDetails> = None;
-    if truncation.truncated {
-        details = Some(BashToolDetails {
-            truncation: Some(truncation.clone()),
-            full_output_path: snapshot.full_output_path.clone(),
-            shell_diagnostics: Vec::new(),
-        });
-        let start_line = truncation.total_lines - truncation.output_lines + 1;
-        let end_line = truncation.total_lines;
-        let full_output_path = snapshot.full_output_path.as_deref().unwrap_or("undefined");
-        if truncation.last_line_partial {
-            let last_line_size = format_size(last_line_bytes as u64);
-            text.push_str(&format!(
-                "\n\n[Showing last {} of line {end_line} (line is {last_line_size}). Full output: {full_output_path}]",
-                format_size(truncation.output_bytes)
-            ));
-        } else if truncation.truncated_by == Some(kiana_ext_api::tool_types::TruncatedBy::Lines) {
-            text.push_str(&format!(
-                "\n\n[Showing lines {start_line}-{end_line} of {}. Full output: {full_output_path}]",
-                truncation.total_lines
-            ));
-        } else {
-            text.push_str(&format!(
-                "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit). Full output: {full_output_path}]",
-                truncation.total_lines,
-                format_size(DEFAULT_MAX_BYTES as u64)
-            ));
-        }
-    }
-    (text, details)
-}
-
 /// `appendStatus(text, status)`。
 fn append_status(text: &str, status: &str) -> String {
     if text.is_empty() {
@@ -1497,6 +1471,53 @@ fn with_elapsed_note(text: String, started_at: Instant) -> String {
         Some(note) => append_status(&text, &note),
         None => text,
     }
+}
+
+fn with_timeout_notice(text: String, notice: Option<&str>) -> String {
+    notice
+        .map(|notice| append_status(&text, notice))
+        .unwrap_or(text)
+}
+
+/// exec 失败时收尾输出并按协议文本生成错误。
+async fn exec_failure_error(
+    message: String,
+    output: &Arc<Mutex<SharedOutput>>,
+    on_update: Option<&AgentToolUpdateCallback>,
+    timeout_notice: Option<&str>,
+) -> AgentToolError {
+    let (snapshot, accumulator) = match finish_output(output, on_update).await {
+        Ok(value) => value,
+        Err(error) => return accumulator_tool_error(error),
+    };
+    let (text, _) = format_output(&snapshot, accumulator.get_last_line_bytes(), "");
+    // 只识别本地实现的两种协议文本；自定义 operations 的其他消息原样透传。
+    // `|unconfirmed` 表示命令启动后被 kill：沿用旧文案，但追加不要自动重试的安全提示。
+    if message == "aborted" || message.starts_with("aborted|") {
+        let mut text = append_status(&text, "Command aborted");
+        if message.contains("|unconfirmed") {
+            text = append_status(&text, UNCONFIRMED_COMMAND_NOTE);
+        }
+        return tool_error(with_timeout_notice(text, timeout_notice));
+    }
+    if let Some(rest) = message.strip_prefix("timeout:") {
+        let (timeout_secs, suffix) = rest.split_once('|').unwrap_or((rest, ""));
+        let mut text = append_status(
+            &text,
+            &format!("Command timed out after {timeout_secs} seconds"),
+        );
+        text = with_timeout_notice(text, timeout_notice);
+        text = append_status(&text, timeout_hint());
+        if suffix.contains("unconfirmed") {
+            text = append_status(&text, UNCONFIRMED_COMMAND_NOTE);
+        }
+        return tool_error(text);
+    }
+    let message = match timeout_notice {
+        Some(notice) => format!("{message}\n\n{notice}"),
+        None => message,
+    };
+    tool_error(message)
 }
 
 /// 详情 → `AgentToolResult.details`。
@@ -1611,10 +1632,13 @@ impl Drop for CwdCapture {
 
 /// shell 工具的 `execute` 实现（bash 与 powershell 共用）。
 ///
-/// `cwd` 是构造时的缺省目录，实际执行目录由上下文和会话 cwd 共同决定。输出累加器、
-/// 流式更新状态与 cwd 采集文件均按单次调用创建。
+/// `cwd` 是构造时的缺省目录（项目根）。bash 在未指定 `workdir` 时优先跟随上下文与
+/// 会话 cwd，powershell 固定使用构造时的目录。输出累加器、流式更新状态与 cwd 采集文件
+/// 均按单次调用创建。
 struct ShellExecute {
     cwd: String,
+    follow_context_cwd: bool,
+    read_changes: Option<(Arc<crate::read::ReadStateRegistry>, crate::find::PathFilter)>,
     operations: Arc<dyn BashOperations>,
     sandbox: Arc<SandboxSource>,
     command_prefix: Option<String>,
@@ -1684,31 +1708,17 @@ impl ToolDefinitionExecute for ShellExecute {
             // 阶段 1：参数与 spawn 上下文。命令前缀、cwd 覆盖与 KIANA_* 注入在这里完成，
             // 然后调用 hook，最后追加 cwd 采集收尾。
             let input = parse_tool_input(&params);
+            let workdir = input_workdir(&params);
             // `commandPrefix ? ... : command`：空字符串在 TS 里是假值，视为未配置。
             let resolved_command = match &self.command_prefix {
                 Some(prefix) if !prefix.is_empty() => format!("{prefix}\n{}", input.command),
                 _ => input.command.clone(),
             };
-            let base_cwd = effective_cwd(&ctx, &self.cwd);
-            // 接受会话静态 cwd 与 runner 传入的当前会话 cwd。子代理的独立 cwd 继续按
-            // 上下文执行，跳过会话 cwd 的写回和采集收尾。
-            let active_shell_cwd = self.shell_cwd.as_ref().filter(|state| {
-                !self
-                    .shell_cwd_is_scoped
-                    .is_some_and(|is_scoped| is_scoped())
-                    && (base_cwd == self.cwd
-                        || base_cwd == state.current().to_string_lossy().as_ref())
-            });
-            let mut reset_notice = None;
-            let cwd = match active_shell_cwd {
-                Some(state) => {
-                    // 目录可能已被上一条命令或外部进程删除。
-                    let (cwd, was_reset) = state.current_or_reset(&self.workspace_roots);
-                    reset_notice = was_reset.then(|| cwd.clone());
-                    cwd.to_string_lossy().into_owned()
-                }
-                None => base_cwd,
-            };
+            let plan = cwd::resolve(self, &ctx, workdir.as_deref());
+            let cwd = plan.cwd;
+            let active_shell_cwd = plan.active;
+            let mut reset_notice = plan.reset_notice;
+            let previous_cwd = plan.previous;
             let mut spawn_context = self.spawn_context(resolved_command, cwd, &ctx);
             if self.operations.uses_local_environment()
                 && ctx.is_project_trusted()
@@ -1774,7 +1784,7 @@ impl ToolDefinitionExecute for ShellExecute {
             let handle_data = {
                 let output = Arc::clone(&output);
                 let notify = Arc::clone(&notify);
-                let on_update = on_update.clone();
+                let (on_update, raw_output) = (on_update.clone(), bt::raw_output_callback());
                 move |data: &[u8]| {
                     // TS 的 `scheduleOutputUpdate`：`delay = 100 - (Date.now() - lastUpdateAt)`，
                     // 而 `lastUpdateAt` 初始为 0，所以第一个数据块在 `handleData` 内同步发出
@@ -1782,7 +1792,7 @@ impl ToolDefinitionExecute for ShellExecute {
                     // `drive_with_updates` 的 100ms 计时器合并。
                     let snapshot = {
                         let mut state = lock_output(&output);
-                        if !state.accepting {
+                        if !bt::capture_if_accepting(&raw_output, data, state.accepting) {
                             return;
                         }
                         if state.error.is_none() {
@@ -1836,12 +1846,13 @@ impl ToolDefinitionExecute for ShellExecute {
             }
 
             let started_at = Instant::now();
-            // 工具层在启动进程前补齐默认超时，并按配置的上限校验显式值。
-            let timeout = Some(
-                resolve_timeout_ms_with_policy(input.timeout, &self.timeout_policy)
-                    .map_err(|error| tool_error(error.message))?
-                    / 1000.0,
-            );
+            // 工具层在启动进程前补齐默认超时；显式值超过配置上限时按上限执行并说明。
+            let (timeout_ms, notice) =
+                bt::resolve_timeout_ms_clamped(input.timeout, &self.timeout_policy)
+                    .map_err(|error| tool_error(error.message))?;
+            let use_tool_timeout = !bt::timeout_is_managed();
+            let timeout = use_tool_timeout.then_some(timeout_ms / 1000.0);
+            let timeout_notice = use_tool_timeout.then_some(notice).flatten();
             // 第 9 周：把当前（agent run/turn）trace context 注入子进程环境。
             // `TRACEPARENT`/`TRACESTATE` 在 env 替换之后仍是最终值，直接与 KIANA_* 同列。
             let mut exec_env = spawn_context.env.clone();
@@ -1858,6 +1869,7 @@ impl ToolDefinitionExecute for ShellExecute {
                     }
                 }
             }
+            let before = read_changes::begin(&self.read_changes, ctx.as_ref(), signal).await;
             let exec = self.exec_with_startup_policy(
                 ctx.is_project_trusted(),
                 &spawn_context.command,
@@ -1886,42 +1898,24 @@ impl ToolDefinitionExecute for ShellExecute {
                 None => exec.await,
             };
 
+            let changes = if exec_result.is_ok() {
+                read_changes::finish(before, &self.read_changes, signal).await
+            } else {
+                String::new()
+            };
+
             let result = match exec_result {
                 Ok(result) => result,
                 // 阶段 4a：exec 失败。先收尾输出（把已产生的部分内容放进错误文本），
                 // 再按 TS 的字符串协议区分 aborted / timeout / 其他错误。
                 Err(error) => {
-                    let message = error.to_string();
-                    let (snapshot, accumulator) =
-                        match finish_output(&output, on_update.as_ref()).await {
-                            Ok(value) => value,
-                            // TS：catch 里的 `await finishOutput()` 若抛错，会取代原始错误。
-                            Err(error) => return Err(accumulator_tool_error(error)),
-                        };
-                    let (text, _) = format_output(&snapshot, accumulator.get_last_line_bytes(), "");
-                    // 只识别本地实现的两种协议文本；自定义 operations 的其他消息原样透传。
-                    // `|unconfirmed` 后缀表示 relay 在命令启动后被 kill：文案仍沿用旧格式，
-                    // 但必须追加「可能已经执行、不要自动重试」的安全提示。
-                    if message == "aborted" || message.starts_with("aborted|") {
-                        let mut text = append_status(&text, "Command aborted");
-                        if message.contains("|unconfirmed") {
-                            text = append_status(&text, UNCONFIRMED_COMMAND_NOTE);
-                        }
-                        return Err(tool_error(text));
-                    }
-                    if let Some(rest) = message.strip_prefix("timeout:") {
-                        let (timeout_secs, suffix) = rest.split_once('|').unwrap_or((rest, ""));
-                        let mut text = append_status(
-                            &text,
-                            &format!("Command timed out after {timeout_secs} seconds"),
-                        );
-                        text = append_status(&text, timeout_hint());
-                        if suffix.contains("unconfirmed") {
-                            text = append_status(&text, UNCONFIRMED_COMMAND_NOTE);
-                        }
-                        return Err(tool_error(text));
-                    }
-                    return Err(tool_error(message));
+                    return Err(exec_failure_error(
+                        error.to_string(),
+                        &output,
+                        on_update.as_ref(),
+                        timeout_notice.as_deref(),
+                    )
+                    .await);
                 }
             };
 
@@ -1932,11 +1926,15 @@ impl ToolDefinitionExecute for ShellExecute {
             let (mut output_text, mut details) =
                 format_output(&snapshot, accumulator.get_last_line_bytes(), "(no output)");
             let Some(exit_code) = result.exit_code else {
-                let text = append_status(&output_text, "Command terminated without an exit code");
+                let text = with_timeout_notice(
+                    append_status(&output_text, "Command terminated without an exit code"),
+                    timeout_notice.as_deref(),
+                );
                 return Err(tool_error(text));
             };
+            let mut cwd_changed = false;
             if let Some(capture) = &cwd_capture
-                && let Some(state) = active_shell_cwd
+                && let Some(state) = active_shell_cwd.as_ref()
                 && !matches!(
                     result.execution_status,
                     Some(BashExecutionStatus::Unsandboxed {
@@ -1950,6 +1948,11 @@ impl ToolDefinitionExecute for ShellExecute {
                 reset_notice = state
                     .set_or_reset(&captured, &self.workspace_roots)
                     .or(reset_notice);
+                if reset_notice.is_none() {
+                    cwd_changed = previous_cwd
+                        .as_deref()
+                        .is_none_or(|previous| !cwd::same_directory(previous, &state.current()));
+                }
             }
             let shell_diagnostics: Vec<_> = result
                 .diagnostics
@@ -1965,24 +1968,8 @@ impl ToolDefinitionExecute for ShellExecute {
 
             // 阶段 5：structuredContent。`read_full_output` 最多读 1 MiB，超出时保留首尾；
             // `full_output_path` 只在真的截断时暴露（即使临时文件存在，未截断也不给出）。
-            let wall_time_seconds =
-                (((started_at.elapsed().as_millis() as f64) / 100.0).round()) / 10.0;
-            let full_output = accumulator
-                .read_full_output(STRUCTURED_OUTPUT_MAX_BYTES)
-                .await
-                .map_err(|error| tool_error(error.to_string()))?;
-            let structured_content = BashToolOutput {
-                output: full_output.content,
-                truncated: full_output.truncated,
-                full_output_path: if full_output.truncated {
-                    snapshot.full_output_path.clone()
-                } else {
-                    None
-                },
-                exit_code,
-                wall_time_seconds,
-            }
-            .to_json_value();
+            let structured_content =
+                output::structured(&accumulator, &snapshot, exit_code, started_at).await?;
 
             // 非零退出码不是 `Err`：返回 `is_error: Some(true)` 的结果，同时保留
             // structuredContent 与截断 details，让上层既能重试/展示又能读取机器可读输出。
@@ -1994,7 +1981,11 @@ impl ToolDefinitionExecute for ShellExecute {
             }
             if let Some(reset_to) = reset_notice {
                 output_text.push_str(&format!("\nShell cwd was reset to {}", reset_to.display()));
+            } else if cwd_changed && let Some(state) = active_shell_cwd.as_ref() {
+                output_text.push_str(&format!("\nShell cwd is now {}", state.current().display()));
             }
+            output_text = read_changes::append(output_text, &changes);
+            output_text = with_timeout_notice(output_text, timeout_notice.as_deref());
             output_text = with_elapsed_note(output_text, started_at);
             Ok(AgentToolResult {
                 content: vec![text_block(output_text)],
@@ -2059,6 +2050,7 @@ pub fn create_shell_tool_definition(
         )
     });
     let expose_session_environment = options.expose_session_environment;
+    let follow_context_cwd = config.name == "bash";
     let prompt_guidelines = if expose_session_environment {
         config.prompt_guidelines.clone()
     } else {
@@ -2067,16 +2059,26 @@ pub fn create_shell_tool_definition(
     #[cfg(feature = "tui")]
     let renderers = create_shell_renderers(&config.prompt);
     let timeout_policy = options.timeout_policy.unwrap_or_default();
-    ToolDefinition {
-        name: config.name.clone(),
-        label: config.label.clone(),
-        description: format!(
-            "Execute a {} command in the current working directory. Returns stdout and stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default {}, maximum {}).",
+    let description = if config.name == "bash" {
+        format!(
+            "Execute a bash command. Commands run in the shell's current directory, which starts at the project root; if a command changes it, the new directory is reported. Use workdir to run one command in another directory without changing the shell's current directory; prefer workdir over cd. Returns stdout and stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default {}, maximum {}).",
+            DEFAULT_MAX_BYTES / 1024,
+            timeout_seconds_text(timeout_policy.default_ms),
+            timeout_seconds_text(timeout_policy.max_ms)
+        )
+    } else {
+        format!(
+            "Execute a {} command in the project root. Use workdir to run one command in another directory. Returns stdout and stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default {}, maximum {}).",
             config.shell_name,
             DEFAULT_MAX_BYTES / 1024,
             timeout_seconds_text(timeout_policy.default_ms),
             timeout_seconds_text(timeout_policy.max_ms)
-        ),
+        )
+    };
+    ToolDefinition {
+        name: config.name.clone(),
+        label: config.label.clone(),
+        description,
         prompt_snippet: Some(config.prompt_snippet.clone()),
         prompt_guidelines,
         parameters: bash_parameters_schema(&timeout_policy),
@@ -2094,6 +2096,8 @@ pub fn create_shell_tool_definition(
         execution_mode: None,
         execute: Arc::new(ShellExecute {
             cwd,
+            follow_context_cwd,
+            read_changes: options.read_changes,
             operations,
             sandbox,
             command_prefix: options.command_prefix,
@@ -2156,7 +2160,6 @@ pub fn create_bash_tool_definition(
 pub fn create_bash_tool(cwd: impl Into<String>, options: Option<BashToolOptions>) -> AgentTool {
     wrap_tool_definition(create_bash_tool_definition(cwd, options), None)
 }
-
 #[cfg(test)]
 mod environment_tests;
 

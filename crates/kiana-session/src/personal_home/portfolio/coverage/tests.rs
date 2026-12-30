@@ -30,6 +30,7 @@ fn independently_labelled_requirements() {
             .collect::<Vec<_>>();
         let table = compare(
             &c.objective,
+            &[],
             &c.criteria,
             None,
             None,
@@ -82,6 +83,7 @@ fn a_passed_leaf_from_another_family_or_an_unaccepted_run_is_not_proof() {
         }];
         let table = compare(
             objective,
+            &[],
             &criteria,
             None,
             None,
@@ -105,6 +107,7 @@ fn matching_is_conservative_about_names_negation_and_evidence_order() {
     ];
     let table = preview(
         "生成 manifest.json，ready 必须为 true。",
+        &[],
         &criteria,
         None,
         None,
@@ -119,7 +122,7 @@ fn matching_is_conservative_about_names_negation_and_evidence_order() {
         "修改前复现、修改后复测",
     ] {
         assert!(
-            preview(text, &criteria, None, None)
+            preview(text, &[], &criteria, None, None)
                 .iter()
                 .all(|row| row.status == Status::Uncovered),
             "{text}"
@@ -127,6 +130,7 @@ fn matching_is_conservative_about_names_negation_and_evidence_order() {
     }
     let other = preview(
         "生成 manifest.json。生成 second.json。ready 必须为 true。",
+        &[],
         &criteria,
         None,
         None,
@@ -150,6 +154,7 @@ fn evaluator_result_and_delivery_table_do_not_modify_the_frozen_checks() {
         let leaves = super::super::checks::summarize(&report, &checks);
         let rows = compare(
             "生成 manifest.json。ready 必须为 true。",
+            &[],
             &checks,
             None,
             None,
@@ -181,4 +186,86 @@ fn evaluator_result_and_delivery_table_do_not_modify_the_frozen_checks() {
         inspect(exact),
         (AcceptanceStatus::Passed, Status::Verified, Status::Verified)
     );
+}
+
+#[test]
+fn origin_sentences_are_checked_against_matching_criteria() {
+    let criteria = vec![
+        "file:manifest.json exists".to_string(),
+        r#"file:manifest.json json-exact:{"ready":true}"#.to_string(),
+    ];
+    let quote = Quote {
+        at_ms: 1,
+        source: "entry".into(),
+        text: "ready 必须为 true。顺便检查 README".into(),
+        excerpt: None,
+    };
+    let rows = preview("整理 manifest.json 配置", &[quote], &criteria, None, None);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].requirement, "整理 manifest.json 配置");
+    assert_eq!(rows[0].check_number, None);
+    assert_eq!(rows[0].status, Status::Uncovered);
+    assert_eq!(rows[1].requirement, "ready 必须为 true");
+    assert_eq!(rows[1].check_number, Some(2));
+    assert_eq!(rows[1].status, Status::Pending);
+    assert_eq!(rows[2].requirement, "顺便检查 README");
+    assert_eq!(rows[2].check_number, None);
+    assert_eq!(rows[2].status, Status::Uncovered);
+
+    let implicit = Quote {
+        at_ms: 2,
+        source: "entry-2".into(),
+        text: "manifest.json 中 ready 必须为 true。".into(),
+        excerpt: None,
+    };
+    let rows = preview("整理配置", &[implicit], &criteria, None, None);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].requirement, "整理配置");
+    assert_eq!(rows[0].check_number, None);
+    assert_eq!(rows[0].status, Status::Uncovered);
+    assert_eq!(rows[1].requirement, "manifest.json 中 ready 必须为 true");
+    assert_eq!(rows[1].check_number, Some(2));
+    assert_eq!(rows[1].status, Status::Pending);
+}
+
+#[test]
+fn for_ticket_compares_origin_sentences_after_queueing() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    super::super::link(root, project.path(), "photos").unwrap();
+    let quote = Quote {
+        at_ms: 7,
+        source: "entry".into(),
+        text: "ready 必须为 true。顺便检查 README".into(),
+        excerpt: None,
+    };
+    let id = super::super::queue::queue_request(
+        root,
+        super::super::queue::Request {
+            delivery: None,
+            device: None,
+            alias: "photos",
+            objective: "整理 manifest.json 配置",
+            checks: vec![
+                "file:manifest.json exists".into(),
+                r#"file:manifest.json json-exact:{"ready":true}"#.into(),
+            ],
+            incoming: None,
+            after: vec![],
+            view: None,
+            team: None,
+            origin: vec![quote],
+        },
+    )
+    .unwrap();
+    let state = super::super::projection::snapshot(root).unwrap();
+    let ticket = state.tickets.iter().find(|t| t.id == id).unwrap();
+    let rows = for_ticket(&state, ticket);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].requirement, "ready 必须为 true");
+    assert_eq!(rows[1].check_number, Some(2));
+    assert_eq!(rows[1].status, Status::Pending);
+    assert_eq!(rows[2].requirement, "顺便检查 README");
+    assert_eq!(rows[2].status, Status::Uncovered);
 }

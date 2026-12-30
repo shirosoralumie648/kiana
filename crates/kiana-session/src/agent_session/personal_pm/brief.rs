@@ -22,7 +22,7 @@ pub(in crate::agent_session) struct Draft {
 }
 
 enum Release {
-    Desk(DeskView),
+    Desk(DeskView, portfolio::ProposalItems),
     Local {
         view: DeskView,
         query: Arc<str>,
@@ -33,14 +33,22 @@ enum Release {
 
 impl Core {
     fn local_proposal(&self, args: Value) -> Result<Proposal, String> {
-        let request = {
-            let recall = lock(&self.pm_recall);
-            let user = recall
-                .as_ref()
-                .and_then(|turn| turn.query.as_deref())
-                .unwrap_or_default();
-            Proposal::parse(args, user)?
-        };
+        let recall = lock(&self.pm_recall).clone();
+        let user = recall
+            .as_ref()
+            .and_then(|turn| turn.query.as_deref())
+            .unwrap_or_default();
+        let mut request = Proposal::parse(args, user)?;
+        if let Some(turn) = recall.as_ref().filter(|turn| turn.query.is_some()) {
+            let message =
+                self.with_session(|manager| super::history::current_message(manager, turn));
+            let (id, timestamp) =
+                message.ok_or("The original user message is unavailable. Do not dispatch.")?;
+            let task = portfolio::task_text(&request.objective, &request.acceptance_criteria);
+            let quote = portfolio::capture(portfolio::message_time(&timestamp), &id, user, &task)
+                .ok_or("The original user message is unavailable. Do not dispatch.")?;
+            request.origin.push(quote);
+        }
         // A single local dispatch cannot resolve account routing or select a
         // different device. The user-selected channel remains authoritative.
         if !request.candidate_projects.is_empty() || request.device.is_some() {
@@ -171,7 +179,7 @@ impl Core {
         };
         let release = match (turn.device, turn.query, turn.attachment) {
             (None, Some(_), None) if !turn.view.facts && turn.view.topic.is_none() => {
-                Release::Desk(turn.view)
+                Release::Desk(turn.view, portfolio::ProposalItems::new(&proposal))
             }
             (Some(device), Some(_), None) => Release::Device(device),
             (None, Some(query), Some(attachment)) if turn.view.facts => Release::Local {
@@ -204,7 +212,7 @@ impl AgentSession {
         self.has_brief()
             && lock(&self.core.pm_brief)
                 .as_ref()
-                .is_some_and(|d| matches!(d.release, Release::Desk(_)))
+                .is_some_and(|d| matches!(d.release, Release::Desk(..)))
     }
 
     fn has_brief(&self) -> bool {
@@ -261,7 +269,7 @@ impl AgentSession {
                 Release::Local {
                     query, selection, ..
                 } => memory::with_selection(&root, query, selection, || action(draft, &root)),
-                Release::Desk(_) | Release::Device(_) => action(draft, &root),
+                Release::Desk(..) | Release::Device(_) => action(draft, &root),
             }
         } else {
             Err(STALE.into())
@@ -274,11 +282,11 @@ impl AgentSession {
 
     pub fn dispatch_card(&self) -> Result<portfolio::DispatchCard, String> {
         self.access_brief(None, |d, root| {
-            let Release::Desk(view) = &d.release else {
+            let Release::Desk(view, items) = &d.release else {
                 return Err(STALE.into());
             };
             let p = &d.proposal;
-            let mut card = portfolio::DispatchCard::proposal(root, p, &d.key, view)?;
+            let mut card = portfolio::DispatchCard::review_proposal(root, p, &d.key, view, items)?;
             card.suggestion = p.reason.clone();
             if let Some(access) = p.access {
                 let label = match access {
@@ -316,7 +324,7 @@ impl AgentSession {
     ) -> Result<Option<portfolio::ConfirmedDispatch>, String> {
         if let Some(key) = card.draft.clone() {
             return self.access_brief(Some(&key), |d, root| {
-                let Release::Desk(view) = &d.release else {
+                let Release::Desk(view, _) = &d.release else {
                     return Err(STALE.into());
                 };
                 start
@@ -332,10 +340,10 @@ impl AgentSession {
     pub fn preview_private_brief(&self) -> Result<Value, String> {
         self.access_brief(None, |d, root| {
             let p = &d.proposal;
-            let mut data = json!({"key":d.key,"project":p.project,"objective":p.objective,"delivery":p.delivery,
+            let mut data = json!({"key":d.key,"project":p.project,"objective":p.objective,"origin":p.origin,"delivery":p.delivery,
                 "checks":p.acceptance_criteria,"after":p.after,"reason":p.reason,"access":p.access,"network":p.network});
             match &d.release {
-                Release::Desk(_) => return Err(STALE.into()),
+                Release::Desk(..) => return Err(STALE.into()),
                 Release::Local { view, .. } => {
                     portfolio::preview_dispatch(root, &p.project, &p.after, view)?
                 }

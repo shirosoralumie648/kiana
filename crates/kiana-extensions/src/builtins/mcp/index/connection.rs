@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kiana_ext_api::LocalBoxFuture;
-use kiana_ext_api::types::ExtensionContextApi;
+use kiana_ext_api::types::{ExtensionContextApi, ExtensionMode};
 use kiana_ext_api::ui::NotifyKind;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::builtins::mcp::approval::ProjectApprovalStatus;
 use crate::builtins::mcp::runtime::{
     McpServerConnection, McpServerConnectionOptions, ProviderTokenFn, ServerState,
     create_default_transport_with_settings_env,
@@ -20,7 +21,8 @@ use super::connection_auth::{apply_connection_change, drop_tokens_at_sign_in};
 use super::server_section::has_direct_tools;
 use super::server_status::describe_state;
 use super::state_helpers::{
-    credentials_for, emit_change, new_ready, server_log_for, start_is_current, wait_ready,
+    credentials_for, emit_change, find_server, new_ready, server_log_for, start_is_current,
+    wait_ready,
 };
 use super::tool_catalog::sort_servers;
 use super::tool_registration::{register_tools, register_tools_if_ready};
@@ -62,6 +64,12 @@ fn create_connection(
         .entry
         .clone();
     let connection = prepare(local, state, options, entry, attempt);
+    if connection.entry.scope == Some(super::McpServerScope::Project) {
+        let cwd = lock(state).session_cwd.clone();
+        connection
+            .protect_project_requests(&kiana_core::config::get_agent_dir(), &cwd)
+            .ok()?;
+    }
     let mut guard = lock(state);
     let server = guard
         .servers
@@ -115,16 +123,25 @@ pub(super) fn prepare(
     });
     let log = (*server_log_for(state)).clone();
     let sender_tools = local.sender.clone();
+    let queued_tools = Arc::clone(&local.queued_tools);
+    let wake_tools = Arc::clone(&local.wake);
     let server_tools = server_name.to_string();
     let on_tools: crate::builtins::mcp::runtime::McpConnectionCallback =
         Arc::new(move |connection: &McpServerConnection| {
-            let _ = sender_tools.send(ConnectionEvent::Tools {
-                connection: Box::new(connection.clone()),
-                attempt,
-                server: server_tools.clone(),
-            });
+            super::send_connection_event(
+                &sender_tools,
+                &queued_tools,
+                &wake_tools,
+                ConnectionEvent::Tools {
+                    connection: Box::new(connection.clone()),
+                    attempt,
+                    server: server_tools.clone(),
+                },
+            );
         });
     let sender_change = local.sender.clone();
+    let queued_change = Arc::clone(&local.queued_tools);
+    let wake_change = Arc::clone(&local.wake);
     let server_change = server_name.to_string();
     let state_for_change = Arc::downgrade(state);
     let on_change: crate::builtins::mcp::runtime::McpConnectionCallback =
@@ -135,7 +152,12 @@ pub(super) fn prepare(
             // 与 TS 的 `isCurrent()` 一样：仅当前连接写入快照并重绘，迟到的变化只清理快照。
             if start_is_current(&state_for_change, &server_change, attempt) {
                 apply_connection_change(&state_for_change, connection, attempt);
-                let _ = sender_change.send(ConnectionEvent::Change);
+                super::send_connection_event(
+                    &sender_change,
+                    &queued_change,
+                    &wake_change,
+                    ConnectionEvent::Change,
+                );
             } else {
                 drop_tokens_at_sign_in(&state_for_change, attempt);
             }
@@ -207,6 +229,39 @@ pub(super) fn start_connection(
                 return;
             }
             let policy = current_policy(&state);
+            let Some(candidate) = find_server(&state, &server_name) else {
+                return;
+            };
+            let approval = candidate.project_approval.as_ref().map(|_| {
+                let cwd = lock(&state).session_cwd.clone();
+                let agent_dir = kiana_core::config::get_agent_dir();
+                let status = ProjectApprovalStatus::evaluate(
+                    &candidate.entry,
+                    policy.as_ref().ok().and_then(|p| p.as_deref()),
+                    &agent_dir,
+                    &cwd,
+                );
+                if status != ProjectApprovalStatus::Approved || options.load_config.is_some() {
+                    return status;
+                }
+                let fresh = crate::builtins::mcp::config::load_mcp_config(
+                    crate::builtins::mcp::config::LoadMcpConfigOptions {
+                        agent_dir,
+                        cwd,
+                        project_trusted: true,
+                    },
+                );
+                if fresh.servers.iter().any(|entry| {
+                    entry.scope == candidate.entry.scope
+                        && entry.name == candidate.entry.name
+                        && crate::builtins::mcp::approval::fingerprint(entry)
+                            == crate::builtins::mcp::approval::fingerprint(&candidate.entry)
+                }) {
+                    status
+                } else {
+                    ProjectApprovalStatus::Pending
+                }
+            });
             let blocked = {
                 let mut guard = lock(&state);
                 guard.servers.iter_mut().any(|server| {
@@ -214,7 +269,8 @@ pub(super) fn start_connection(
                         return false;
                     }
                     server.blocked_by = policy_block_reason(&policy, &server.entry);
-                    server.blocked_by.is_some()
+                    server.project_approval = approval.clone();
+                    !server.is_available()
                 })
             };
             if blocked {
@@ -238,17 +294,23 @@ pub(super) fn start_connection(
     })
 }
 
-/// Wait once for the ready prefix through the last direct server, bounded by the startup timeout.
+/// 首个 prompt 等待服务器启动连接，返回是否超时。
+///
+/// `-p`（`Print`）与 `Json` 没有界面让用户继续等待，所以等全部可用服务器，避免第一次模型
+/// 请求看不到它们的工具和 instructions；`Tui`/`Rpc` 仍只等最后一个 direct 服务器之前的
+/// 前缀（非 direct 服务器由 codemode/tool_search 在需要时等待）。两种等待都受
+/// `startup_wait_ms` 限制，超时后把尚未连上的服务器状态告诉模型。
 pub(super) async fn wait_for_direct_servers(
     local: &Rc<LocalOnly>,
     state: &SharedState,
     ctx: &dyn ExtensionContextApi,
     startup_wait_ms: u64,
-) {
+) -> bool {
+    let wait_for_all = matches!(ctx.mode(), ExtensionMode::Print | ExtensionMode::Json);
     let (ready, signal) = {
         let mut guard = lock(state);
         if guard.waited_for_startup || guard.session.is_cancelled() {
-            return;
+            return false;
         }
         guard.waited_for_startup = true;
         let mut available: Vec<_> = guard
@@ -258,21 +320,29 @@ pub(super) async fn wait_for_direct_servers(
             .cloned()
             .collect();
         sort_servers(&mut available);
-        let Some(last_direct) = available
-            .iter()
-            .rposition(|server| has_direct_tools(&server.entry))
-        else {
-            return;
-        };
-        let ready: Vec<_> = available
-            .into_iter()
-            .take(last_direct + 1)
-            .filter_map(|server| server.ready.map(|(_, receiver)| receiver))
-            .collect();
-        (ready, guard.session.clone())
+        if wait_for_all {
+            let ready: Vec<_> = available
+                .into_iter()
+                .filter_map(|server| server.ready.map(|(_, receiver)| receiver))
+                .collect();
+            (ready, guard.session.clone())
+        } else {
+            let Some(last_direct) = available
+                .iter()
+                .rposition(|server| has_direct_tools(&server.entry))
+            else {
+                return false;
+            };
+            let ready: Vec<_> = available
+                .into_iter()
+                .take(last_direct + 1)
+                .filter_map(|server| server.ready.map(|(_, receiver)| receiver))
+                .collect();
+            (ready, guard.session.clone())
+        }
     };
     if ready.is_empty() {
-        return;
+        return false;
     }
     let waits = futures::future::join_all(
         ready
@@ -282,7 +352,7 @@ pub(super) async fn wait_for_direct_servers(
     let wait = tokio::time::timeout(std::time::Duration::from_millis(startup_wait_ms), waits);
     let timed_out = tokio::select! {
         biased;
-        () = signal.cancelled() => return,
+        () = signal.cancelled() => return false,
         result = wait => result.is_err(),
     };
     if timed_out {
@@ -294,6 +364,7 @@ pub(super) async fn wait_for_direct_servers(
     if let Some(api) = local.live_api() {
         register_tools(&api, state);
     }
+    timed_out
 }
 
 /// 等待最新连接尝试（包括等待期间被替换的），或取消。

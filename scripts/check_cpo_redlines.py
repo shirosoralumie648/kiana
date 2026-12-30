@@ -12,19 +12,10 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 
+from rust_lex import lex_rust as rust_tokens
+
 
 BASELINE_PATH = ".config/cpo-redline-baseline.json"
-RUST_LITERAL_OR_COMMENT = re.compile(
-    r"(?P<line>//[^\n]*)|(?P<block>/\*)"
-    r'|(?<!\w)(?:br|cr|r)(?P<hashes>\#*)"'
-    r'|(?P<string>(?:(?<!\w)[bc])?")'
-    r"|(?P<char>(?:(?<!\w)b)?'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|[^\n])|[^\\'\n])')"
-)
-BLOCK_DELIMITER = re.compile(r"/\*|\*/")
-STRING_DELIMITER = re.compile(r'"|\\[\s\S]')
-RUST_ESCAPE = re.compile(r"\\(u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|\n[ \t\n\r]*|[\s\S])")
-ESCAPED_CHAR = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", '"': '"', "'": "'", "\\": "\\"}
-NON_NEWLINES = re.compile(r"[^\n]")
 DELIMITER = re.compile(r"[(){}\[\]]")
 ITEM_END = re.compile(r"->|[(){}\[\];,<>]")
 CLOSING = {"(": ")", "[": "]", "{": "}"}
@@ -86,61 +77,13 @@ class Finding:
         return {"path": self.path, "line": self.line, "rule": self.rule, "message": self.message}
 
 
-def decode_escape(match: re.Match[str]) -> str:
-    escape = match[1]
-    if escape.startswith(("u{", "x")):
-        digits = escape[2:-1] if escape.startswith("u{") else escape[1:]
-        return chr(int(digits.replace("_", ""), 16))
-    if escape.startswith("\n"):
-        return ""
-    return ESCAPED_CHAR.get(escape, escape)
-
-
-def block_comment_end(source: str, start: int) -> int:
-    depth = 1
-    for token in BLOCK_DELIMITER.finditer(source, start):
-        depth += 1 if token[0] == "/*" else -1
-        if not depth:
-            return token.end()
-    return len(source)
-
-
 def lex_rust(source: str) -> tuple[str, list[Literal], list[int]]:
     """Mask comments and literals with spaces while retaining source offsets."""
-    parts = []
-    literals = []
-    allowances = []
-    position = 0
-    while match := RUST_LITERAL_OR_COMMENT.search(source, position):
-        start, end = match.span()
-        if match["line"]:
-            if ALLOW.match(match[0]):
-                allowances.append(start)
-        elif match["block"]:
-            end = block_comment_end(source, end)
-        elif match["char"]:
-            literals.append(Literal(start, end, match[0], is_char=True))
-        else:
-            content_start = end
-            hashes = match["hashes"]
-            if hashes is not None:
-                closing = source.find('"' + hashes, content_start)
-                content_end = len(source) if closing < 0 else closing
-                end = min(content_end + len(hashes) + 1, len(source))
-                value = source[content_start:content_end]
-            else:
-                content_end = next(
-                    (token.start() for token in STRING_DELIMITER.finditer(source, content_start)
-                     if token[0] == '"'),
-                    len(source),
-                )
-                end = min(content_end + 1, len(source))
-                value = RUST_ESCAPE.sub(decode_escape, source[content_start:content_end])
-            literals.append(Literal(start, end, value))
-        parts.extend((source[position:start], NON_NEWLINES.sub(" ", source[start:end])))
-        position = end
-    parts.append(source[position:])
-    return "".join(parts), literals, allowances
+    code, tokens = rust_tokens(source)
+    literals = [Literal(t.start, t.end, t.value, is_char=t.kind == "char")
+                for t in tokens if t.kind in {"char", "string", "raw"}]
+    allowances = [t.start for t in tokens if t.kind == "line" and ALLOW.match(t.text)]
+    return code, literals, allowances
 
 
 def group_end(code: str, start: int) -> int:

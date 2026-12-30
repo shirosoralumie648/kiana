@@ -2,10 +2,14 @@
 //! 会话运行和恢复入口通过这些方法同步消息、运行状态与遥测。
 
 use super::*;
+use kiana_agent_core::agent::sync_terminal_metadata;
+use kiana_agent_core::agent_loop::QueuedMessageDelivery;
 use session_thread::log_bridge_error;
 
 mod context_bridge;
+mod subscription;
 mod telemetry;
+mod terminal;
 
 impl Core {
     // -- 安装 Agent 钩子 ----------------------------------------------------
@@ -66,6 +70,7 @@ impl Core {
                                     }
                                 })
                                 .collect();
+                            core.note_plan_turn_results(&effective_tool_results);
                             lock(&core.boundary_dispatched_messages).insert(message_key(
                                 &AgentMessage::Standard(Message::Assistant(
                                     effective_assistant.clone(),
@@ -90,6 +95,18 @@ impl Core {
                                 || previous_decision
                                     == Some(kiana_agent_core::types::AgentTurnDecision::Continue)
                             {
+                                return Some(kiana_agent_core::types::AgentTurnDecision::Continue);
+                            }
+                            let stopped_without_tools = effective_assistant.stop_reason
+                                == kiana_ai::types::StopReason::Stop
+                                && effective_tool_results.is_empty()
+                                && !effective_assistant.content.iter().any(|block| {
+                                    matches!(
+                                        block,
+                                        kiana_ai::types::AssistantContentBlock::ToolCall(_)
+                                    )
+                                });
+                            if stopped_without_tools && core.request_plan_wrap_up() {
                                 return Some(kiana_agent_core::types::AgentTurnDecision::Continue);
                             }
                             None
@@ -171,42 +188,12 @@ impl Core {
 
         self.install_context_hooks(session_id, bridge.clone());
 
-        // 订阅 agent 事件。
-        let listener: AgentListener = Arc::new(move |event, _signal| {
-            let bridge = bridge.clone();
-            Box::pin(async move {
-                if let Err(error) = bridge
-                    .dispatch_detached(move || async move {
-                        if let Some(core) = lookup_core(session_id) {
-                            core.handle_agent_event(event).await;
-                        }
-                    })
-                    .await
-                {
-                    log_bridge_error("session event dispatch failed", error);
-                }
-            })
-        });
-        let subscription = self.agent.subscribe(listener);
-        *lock(&self.subscription) = Some(subscription);
+        self.subscribe_agent_events(session_id, bridge);
     }
 
     /// 记录运行指标和用量。遥测错误不影响会话。
     async fn observe_run_telemetry(&self, event: &AgentEvent) {
         self.observe_run_telemetry_impl(event).await;
-    }
-
-    async fn observe_original_event(&self, event: &AgentEvent) {
-        if let AgentEvent::MessageEnd { message } = event {
-            // Only the original response is evidence. Extensions may replace the public message.
-            if let Some(assistant) = message.as_assistant()
-                && let Some(model) = self.model_for_message(assistant)
-            {
-                self.model_runtime.observe_model_response(&model, assistant);
-            }
-        } else {
-            self.observe_run_telemetry(event).await;
-        }
     }
 
     fn apply_nested_tool_call_replacements(&self, event: &mut AgentEvent) {
@@ -248,7 +235,7 @@ impl Core {
         }
     }
 
-    async fn handle_agent_event(&self, event: AgentEvent) {
+    async fn handle_agent_event(&self, event: AgentEvent, delivery: Option<QueuedMessageDelivery>) {
         // TS 里 `message_end` 的替换是原地改对象，因此 `agent_end.messages` 也看到替换后的
         // 消息；Rust 的消息是值，这里用一张 run 内映射把替换应用到 agent_end 的快照。
         let mut event = match event {
@@ -282,20 +269,32 @@ impl Core {
             }
             other => other,
         };
+        if !self.confirm_prompt_note_before_event(&event) {
+            return;
+        }
         self.observe_original_event(&event).await;
         match &event {
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
                 tool_name,
                 args,
-            } if tool_name == "read" => self.remember_instruction_read(tool_call_id, args),
+            } if tool_name == "read" => {
+                self.remember_instruction_read(tool_call_id, args);
+                self.remember_rule_read(tool_call_id, args);
+            }
             AgentEvent::ToolExecutionEnd {
                 tool_call_id,
                 tool_name,
                 is_error,
                 ..
-            } if tool_name == "read" => self.finish_instruction_read(tool_call_id, *is_error),
-            AgentEvent::AgentEnd { .. } => self.clear_instruction_reads(),
+            } if tool_name == "read" => {
+                self.finish_instruction_read(tool_call_id, *is_error);
+                self.finish_rule_read(tool_call_id, *is_error);
+            }
+            AgentEvent::AgentEnd { .. } => {
+                self.clear_instruction_reads();
+                self.clear_rule_reads();
+            }
             _ => {}
         }
         // run 启动期间请求的 abort 在这里生效（before_agent_start 期间）。
@@ -411,15 +410,52 @@ impl Core {
         // 会话持久化。
         if let AgentEvent::MessageEnd { message } = &event {
             let final_message = replaced_message.clone().unwrap_or_else(|| message.clone());
-            let mut entry_id: Option<String> = None;
-            // 召回注入的 `<memory-context>` 只参与当前请求，不写会话文件。
-            if !self.is_pending_memory_context(&final_message) {
+            if self
+                .persist_message_end(message, &final_message, delivery)
+                .is_none()
+            {
+                return;
+            }
+            self.record_assistant_end(&final_message);
+        }
+
+        // turn 结束后冲刷上下文型自定义消息。
+        if let AgentEvent::TurnEnd { message, .. } = &event {
+            self.sync_terminal_assistant_message(message);
+            self.flush_pending_custom_messages();
+        }
+    }
+
+    /// 把 `message_end` 的最终消息写入会话并登记消息键；持久化失败时记录错误并中止当前 run。
+    fn persist_message_end(
+        &self,
+        message: &AgentMessage,
+        final_message: &AgentMessage,
+        delivery: Option<QueuedMessageDelivery>,
+    ) -> Option<()> {
+        let mut entry_id: Option<String> = None;
+        // 召回注入的 `<memory-context>` 只参与当前请求，不写会话文件。
+        // 失败的 assistant 尝试先延迟落盘：重试/切换时丢弃，最终失败或 run 结束时再冲刷，
+        // 避免断线重试在屏幕和会话文件里留下两份半截回答。
+        let delayed_error = !self.is_pending_memory_context(final_message)
+            && as_assistant(final_message)
+                .is_some_and(|assistant| assistant.stop_reason == StopReason::Error);
+        if !self.is_pending_memory_context(final_message) {
+            if delayed_error {
+                *lock(&self.pending_failed_assistant) = Some(post_run::PendingFailedAssistant {
+                    original_key: message_key(message),
+                    message: final_message.clone(),
+                });
+            } else {
+                if !self.flush_pending_failed_assistant() {
+                    return None;
+                }
                 // InterruptedPrompt 的重放：原 user 消息已经是一条 canonical entry，这里
                 // 只建立消息键到原 entry id 的映射，绝不 append 新 user entry。
                 let replay = if final_message.role() == "user" {
                     // seed 记录的是扩展替换**之前**的 canonical user 消息键；替换后的
                     // `message_end` 值可能已经不同，因此两个键都要接受。
-                    let key = message_key(&final_message);
+                    let key = message_key(final_message);
                     let original_key = message_key(message);
                     let seed = lock(&self.replay_seed);
                     seed.as_ref()
@@ -432,8 +468,8 @@ impl Core {
                     // 扩展替换后的 user 消息不能只存在于 agent state：追加一条
                     // `context_edit` 让会话投影、刷新与恢复都使用替换值（分支里仍然只有
                     // 一条 user entry，不会产生重复 prompt）。
-                    if seed_message != final_message
-                        && let Some(content) = Self::editable_message_content(&final_message)
+                    if seed_message != *final_message
+                        && let Some(content) = Self::editable_message_content(final_message)
                     {
                         let result = self.with_session_mut(|manager| {
                             manager.append_context_edit(
@@ -444,13 +480,13 @@ impl Core {
                         if let Err(error) = result {
                             self.record_persistence_error(&error);
                             self.agent.abort();
-                            return;
+                            return None;
                         }
                     }
                     lock(&self.replay_seed).take();
                     entry_id = Some(replay_entry_id);
                 } else if final_message.role() == "custom" {
-                    if let Some(custom) = CustomMessage::from_agent_message(&final_message) {
+                    if let Some(custom) = CustomMessage::from_agent_message(final_message) {
                         match self.with_session_mut(|manager| {
                             manager.append_custom_message_entry(
                                 &custom.custom_type,
@@ -470,7 +506,7 @@ impl Core {
                                 // 见 `Core::persistence_error`），后续 message_end 逻辑不再执行。
                                 self.record_persistence_error(&error);
                                 self.agent.abort();
-                                return;
+                                return None;
                             }
                         }
                     }
@@ -478,79 +514,79 @@ impl Core {
                     final_message.role(),
                     "system" | "user" | "assistant" | "toolResult"
                 ) {
-                    match self
-                        .with_session_mut(|manager| manager.append_message(final_message.clone()))
-                    {
+                    let reminder = delivery
+                        .as_ref()
+                        .is_some_and(QueuedMessageDelivery::is_loop_reminder);
+                    match self.with_session_mut(|manager| {
+                        subscription::append_standard_message(manager, final_message, reminder)
+                    }) {
                         Ok(id) => entry_id = Some(id),
                         Err(error) => {
                             self.record_persistence_error(&error);
                             self.agent.abort();
-                            return;
+                            return None;
                         }
                     }
                 }
             }
-            self.note_message_persisted(entry_id.as_deref(), &final_message);
-            if let Some(entry_id) = entry_id {
+        }
+        self.note_message_persisted(entry_id.as_deref(), final_message);
+        if let Some(entry_id) = entry_id {
+            {
                 let mut ids = lock(&self.entry_ids_by_message);
                 ids.insert(message_key(message), entry_id.clone());
-                ids.insert(message_key(&final_message), entry_id);
+                ids.insert(message_key(final_message), entry_id);
             }
-            if let Some(assistant) = as_assistant(&final_message) {
-                lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
-                *lock(&self.last_assistant_message) = Some(assistant.clone());
-                if assistant.stop_reason != StopReason::Error
-                    && assistant.stop_reason != StopReason::Length
-                {
-                    self.overflow_recovery_attempted
-                        .store(false, Ordering::SeqCst);
-                }
-                let retry_attempt = self.retry_attempt.load(Ordering::SeqCst);
-                if assistant.stop_reason != StopReason::Error && retry_attempt > 0 {
-                    self.emit(AgentSessionEvent::AutoRetryEnd {
-                        success: true,
-                        attempt: retry_attempt,
-                        final_error: None,
-                    });
-                    self.retry_attempt.store(0, Ordering::SeqCst);
-                }
+            if let Some(delivery) = delivery {
+                delivery.confirm(message);
             }
         }
-
-        // turn 结束后冲刷上下文型自定义消息。
-        if let AgentEvent::TurnEnd { message, .. } = &event {
-            self.sync_terminal_assistant_message(message);
-            self.flush_pending_custom_messages();
-        }
+        Some(())
     }
 
-    /// 防死循环硬停发生在工具执行后，`message_end` 落盘的 assistant 还是 `toolUse`；
-    /// 这里把终态字段原位回填到已落盘条目，并同步会话层的 `last_stop_reason`。
-    fn sync_terminal_assistant_message(&self, message: &AgentMessage) {
-        let Some(assistant) = as_assistant(message) else {
-            return;
-        };
-        if assistant.raw_stop_reason.as_deref() != Some("loopDetected") {
-            return;
+    /// 记录 assistant 终态，并在重试成功后结束自动重试计数。
+    fn record_assistant_end(&self, final_message: &AgentMessage) {
+        if let Some(assistant) = as_assistant(final_message) {
+            {
+                let mut invocation = lock(&self.invocation);
+                invocation.last_stop_reason = Some(assistant.stop_reason);
+                invocation.last_assistant = Some(assistant.clone());
+            }
+            *lock(&self.last_assistant_message) = Some(assistant.clone());
+            if assistant.stop_reason != StopReason::Error
+                && assistant.stop_reason != StopReason::Length
+            {
+                self.overflow_recovery_attempted
+                    .store(false, Ordering::SeqCst);
+            }
+            let retry_attempt = self.retry_attempt.load(Ordering::SeqCst);
+            let content_retry_attempt = self.content_retry_attempt.load(Ordering::SeqCst);
+            // 空回答/纯思考/文字工具调用的 Stop 不是重试成功：不能把计数归零，
+            // 否则第二次内容重试会被当成第一次（#415）。
+            let empty_reply = kiana_core::content_retry::classify_empty_reply(assistant);
+            let succeeded = assistant.stop_reason != StopReason::Error
+                && !assistant.is_model_refusal()
+                && empty_reply.is_none();
+            let error_retry_succeeded = succeeded && retry_attempt > 0;
+            let content_retry_succeeded = succeeded
+                && assistant.stop_reason != StopReason::Aborted
+                && content_retry_attempt > 0;
+            if error_retry_succeeded || content_retry_succeeded {
+                let attempt = if error_retry_succeeded {
+                    retry_attempt
+                } else {
+                    content_retry_attempt
+                };
+                self.emit(AgentSessionEvent::AutoRetryEnd {
+                    success: true,
+                    attempt,
+                    final_error: None,
+                });
+                self.retry_attempt.store(0, Ordering::SeqCst);
+                self.content_retry_attempt.store(0, Ordering::SeqCst);
+                lock(&self.pending_content_retry_reminder).take();
+            }
         }
-        let entry_id = self.find_persisted_message_entry_id(message).or_else(|| {
-            self.branch().iter().rev().find_map(|entry| match entry {
-                SessionEntry::Message(item)
-                    if item.message.timestamp() == Some(assistant.timestamp) =>
-                {
-                    Some(entry.id().to_string())
-                }
-                _ => None,
-            })
-        });
-        if let Some(entry_id) = entry_id {
-            self.with_session_mut(|manager| {
-                let _ = manager.replace_message(&entry_id, message.clone());
-            });
-            lock(&self.entry_ids_by_message).insert(message_key(message), entry_id);
-        }
-        lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
-        *lock(&self.last_assistant_message) = Some(assistant.clone());
     }
 
     /// 把 run 内记录的消息替换应用到一组快照消息（对应 TS 原地替换后的可见性）。
@@ -576,12 +612,27 @@ impl Core {
             return message.clone();
         }
         let key = message_key(message);
+        let loop_stop = message
+            .as_assistant()
+            .is_some_and(|a| a.raw_stop_reason.as_deref() == Some("loopDetected"));
         let mut prepared = None;
         let mut current = message;
         if !replacements.contains_key(&key)
             && let Some(entry) = replacements.values().rev().find(|entry| {
-                entry.replacement != *message
-                    && Self::same_assistant_tool_calls(&entry.original, message)
+                if entry.replacement == *message {
+                    return false;
+                }
+                if Self::same_assistant_tool_calls(&entry.original, message) {
+                    return true;
+                }
+                // Text-only loop stops have no call IDs. Match the complete
+                // original response with only the late terminal fields applied.
+                if loop_stop && entry.original.as_assistant().is_some() {
+                    let mut original = entry.original.clone();
+                    sync_terminal_metadata(std::slice::from_mut(&mut original), message);
+                    return original == *message;
+                }
+                false
             })
         {
             let mut replacement = entry.replacement.clone();
@@ -595,7 +646,11 @@ impl Core {
             }
             current = &entry.replacement;
         }
-        current.clone()
+        let mut effective = current.clone();
+        if loop_stop {
+            sync_terminal_metadata(std::slice::from_mut(&mut effective), message);
+        }
+        effective
     }
 
     /// 用替换消息更新 agent 状态（对应 TS 的 `_replaceMessageInPlace`）。
@@ -625,11 +680,11 @@ impl Core {
                 None
             }
             AgentEvent::AgentEnd { messages } => {
-                let _ = runner
-                    .emit(ExtensionEvent::AgentEnd(AgentEndEvent {
+                let _ = self
+                    .with_boundary_inputs(runner.emit(ExtensionEvent::AgentEnd(AgentEndEvent {
                         event_type: AgentEndEventType::AgentEnd,
                         messages: messages.clone(),
-                    }))
+                    })))
                     .await;
                 None
             }
@@ -765,23 +820,6 @@ impl Core {
         }
     }
 
-    fn will_retry_after_agent_end(&self, messages: &[AgentMessage]) -> bool {
-        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
-            return false;
-        }
-        let settings = self.settings_manager.get_retry_settings();
-        let retry_attempt = self.retry_attempt.load(Ordering::SeqCst);
-        if !settings.enabled || retry_attempt as f64 >= settings.max_retries {
-            return false;
-        }
-        for message in messages.iter().rev() {
-            if let Some(assistant) = as_assistant(message) {
-                return self.is_retryable_error(assistant);
-            }
-        }
-        false
-    }
-
     // -- 消息身份 -----------------------------------------------------------
 
     /// 找到一条消息对应的持久化条目 id（边界事件需要）。三级查找：先查
@@ -914,6 +952,29 @@ impl Core {
         self.refresh_finalized_context_inner(false);
     }
 
+    /// 树回退截断历史后，清掉当前请求视图里的思考块和回放签名。
+    ///
+    /// 回退后的前缀会被重新发送；旧签名在截断处之后不再有保证，这里显式
+    /// 剥离，不依赖适配器收到 400 后再重试。
+    pub(super) fn strip_replay_signatures_from_finalized(&self) -> usize {
+        let mut messages = self.agent.messages();
+        let boundary = self
+            .projection()
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                AgentMessage::Standard(Message::Assistant(_)) => Some(message_key(message)),
+                _ => None,
+            });
+        let removed = super::fallback_models::strip_replay_signatures(&mut messages);
+        if removed > 0 {
+            self.agent.set_messages(messages);
+        }
+        *lock(&self.rewind_replay_strip_key) = boundary;
+        removed
+    }
+
     /// 会话打开时的恢复刷新：在重建消息视图的同时只修请求视图。
     ///
     /// 孤儿/重复 tool result 从本次请求的 messages 中移除，但 canonical transcript
@@ -1002,19 +1063,23 @@ impl Core {
         message: kiana_agent_core::AgentMessage,
         entry_id: String,
     ) -> Result<(), AgentSessionError> {
+        let _follower_activity = self.follower_activity();
+        self.prepare_run_owner().await?;
         let text = agent_message_text(&message);
         let key = message_key(&message);
-        *lock(&self.replay_seed) = Some(RecoveryReplaySeed {
-            entry_id,
-            message_key: key,
-            message,
-        });
-        self.start_run(
+        self.start_run_with_input(
             BeforeAgentStartTrigger::User {
                 prompt: text,
                 images: None,
             },
             None,
+            None,
+            None,
+            Some(RecoveryReplaySeed {
+                entry_id,
+                message_key: key,
+                message,
+            }),
         )
         .await
     }

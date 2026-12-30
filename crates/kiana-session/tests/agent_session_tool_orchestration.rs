@@ -324,7 +324,7 @@ async fn supports_tools_that_call_other_tools_through_the_extension_api() {
             .expect("tool result");
         assert_eq!(
             tool_text(&result),
-            "helped | echo: hi | Tool 'run_tools' not found."
+            "helped | echo: hi | Tool 'run_tools' not found. Available tools: echo, helper"
         );
         let parent = match &result {
             AgentMessage::Standard(Message::ToolResult(result)) => result.tool_call_id.clone(),

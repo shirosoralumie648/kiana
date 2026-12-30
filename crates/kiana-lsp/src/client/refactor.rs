@@ -16,12 +16,18 @@ use super::LspClient;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum PrepareRenameResult {
+    /// 服务器给出可重命名的范围和占位符。
     RangeWithPlaceholder {
+        /// 可重命名的范围，替换时以它为准。
         range: Range,
+        /// 服务器建议在重命名输入框里预填的占位符。
         placeholder: String,
     },
+    /// 服务器只给出可重命名的范围。
     Range(Range),
+    /// 服务器要求使用默认的重命名行为。
     DefaultBehavior {
+        /// 服务器是否只接受默认的重命名行为；`true` 时没有可选范围。
         #[serde(rename = "defaultBehavior")]
         default_behavior: bool,
     },

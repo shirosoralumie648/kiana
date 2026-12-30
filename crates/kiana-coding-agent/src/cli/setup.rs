@@ -489,6 +489,10 @@ pub struct FatalStartupError {
 /// 前已经写出。
 ///
 /// 调用点：`setup_cli`、`kiana-rpc` 入口，以及本文件与 `startup_ui` 的子进程测试。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "panic hook 不展开、catch_unwind 捕获不到，只对 FatalStartupError 直接 exit(1) 复刻 Node 未捕获异常的退出码"
+)]
 pub fn install_fatal_startup_panic_hook() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
@@ -523,6 +527,10 @@ pub fn setup_cli() {
 /// 注意：`src/bin/kiana-rpc.rs` 有一份同样的本地实现（标题为 `kiana-rpc`），修改这里不会
 /// 影响它。
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Linux 的 /proc/self/comm 是 procfs 伪文件，不能用同目录临时文件加 rename 原子替换"
+)]
 fn set_process_title(title: &str) {
     let _ = std::fs::write("/proc/self/comm", title);
 }

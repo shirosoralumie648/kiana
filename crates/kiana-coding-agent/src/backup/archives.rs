@@ -326,8 +326,28 @@ pub(super) fn restore(
     cwd: &Path,
     body: &[u8],
 ) -> Result<()> {
+    restore_with_source(path, session, created, cwd, body, None)
+}
+
+pub(super) fn restore_with_source(
+    path: &Path,
+    session: &str,
+    created: &str,
+    cwd: &Path,
+    body: &[u8],
+    source: Option<(&str, &str)>,
+) -> Result<()> {
     let mut chunks = body.split(|b| *b == SEPARATOR);
-    let bytes = snapshot::restore_session(session, created, cwd, chunks.next().ok_or(INVALID)?)?;
+    let mut bytes =
+        snapshot::restore_session(session, created, cwd, chunks.next().ok_or(INVALID)?)?;
+    if let Some((project, stream)) = source {
+        let entry = serde_json::json!({"type":"custom", "customType":"kiana.backup.source.v1",
+            "data":{"project":project,"stream":stream}, "id":kiana_session_core::session_manager::create_session_id(),
+            "parentId":null,"timestamp":created});
+        let row = kiana_json::js_object::stringify(&entry);
+        let pos = bytes.iter().position(|&b| b == b'\n').ok_or(INVALID)? + 1;
+        bytes.splice(pos..pos, row.bytes().chain(std::iter::once(b'\n')));
+    }
     let folder = path.parent().ok_or(INVALID)?;
     if !files::safe_name(session) || folder.join(session).symlink_metadata().is_ok() {
         return Err(INVALID.into());
@@ -366,12 +386,15 @@ pub(super) fn restore(
     )
     .map_err(|_| INVALID)?;
     let dest = folder.join(session);
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
     builder.create(&dest).map_err(|_| INVALID)?;
     let mut published = Vec::new();
     let mut install = || -> Result<()> {

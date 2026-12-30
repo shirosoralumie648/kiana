@@ -6,6 +6,8 @@ use kiana_resources::system_prompt::{self as prompts, CacheTier, LayeredSystemPr
 use super::plan_tools::plan_prompt;
 use super::*;
 
+pub(super) mod prefix;
+
 impl Core {
     // -- 工具注册表 ---------------------------------------------------------
 
@@ -62,6 +64,9 @@ impl Core {
     }
 
     pub(super) fn is_allowed_tool(&self, name: &str) -> bool {
+        if self.is_unattended() && name == "AskUserQuestion" {
+            return false;
+        }
         if self.is_host_only_tool(name) {
             return false;
         }
@@ -194,6 +199,7 @@ impl Core {
             let tool = lock(&self.tool_registry).get(&name).cloned();
             if let Some(tool) = tool
                 && !self.is_host_only_tool(&name)
+                && self.is_allowed_tool(&name)
                 && self.tool_exposure(&name) != ToolExposure::Hidden
                 && self.is_activatable(&name)
             {
@@ -301,6 +307,9 @@ impl Core {
                 .collect();
         }
         *lock(&self.hidden_declarations) = hidden;
+        for tool in &mut declared {
+            self.apply_dynamic_tool_parameters(tool);
+        }
         self.agent.set_tools(declared.clone());
         declared
     }
@@ -327,18 +336,15 @@ impl Core {
     }
 
     /// 第 10 周：把当前模型接进记忆 side query，并在 `auto_extract=true` 时启动后台抽取。
-    ///
-    /// 必须在 `Arc<Core>` 建立后调用（模型 getter 通过 `Weak<Core>` 读取会话当前模型）。
     pub(super) fn initialize_memory_runtime(self: &Arc<Self>) {
         let Some(memory) = self.active_memory() else {
             return;
         };
-        let weak = Arc::downgrade(self);
-        let model: Arc<dyn Fn() -> Option<kiana_ai::types::Model> + Send + Sync> =
-            Arc::new(move || weak.upgrade().map(|core| core.agent.model()));
-        let bridge: Arc<dyn MemoryModelBridge> =
-            Arc::new(ProviderMemoryModel::new(self.model_runtime.clone(), model));
-        memory.set_model_bridge(bridge);
+        if let Some(background) = self.background_model_service() {
+            let bridge: Arc<dyn MemoryModelBridge> =
+                Arc::new(ProviderMemoryModel::new(background, memory.stop_token()));
+            memory.set_model_bridge(bridge);
+        }
         let current_session_id = lock(&self.session_manager).get_session_id().to_string();
         memory.spawn_background_extraction(Some(current_session_id));
     }
@@ -474,14 +480,8 @@ impl Core {
         let sections = input.sections.get_or_insert_with(IndexMap::new);
         sections.retain(|name, _| CacheTier::for_section(name) == Some(CacheTier::Dynamic));
         self.update_output_language_section(sections);
-        // A session tool without a prompt snippet is callable but omitted from the prompt.
-        input.hidden_tools.get_or_insert_with(Vec::new).extend(
-            options
-                .selected_tools
-                .iter()
-                .filter(|name| !options.tool_snippets.contains_key(*name))
-                .cloned(),
-        );
+        self.update_unattended_section(sections);
+        self.update_environment_section(sections);
         if self.is_pm() && self.in_personal_workspace() {
             return prompts::build_personal_desk_system_prompt(&input, !self.on_pm_home()).ok();
         }
@@ -495,11 +495,11 @@ impl Core {
         messages: &[AgentMessage],
     ) -> Option<SystemMessage> {
         let mut options = options.clone();
-        options.selected_tools = self
-            .apply_tool_loadout(&options.selected_tools)
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect();
+        self.ensure_prompt_snapshot_loaded();
+        let declared = self.apply_tool_loadout(&options.selected_tools);
+        let declared = self.order_tools_with_prompt_snapshot(declared);
+        self.agent.set_tools(declared.clone());
+        options.selected_tools = declared.into_iter().map(|tool| tool.name).collect();
         options.hidden_tools = self.prompt_hidden_tools();
         self.update_planning_section(&mut options);
         // 每一轮都按当前已触达路径重建技能索引：`paths` 技能在第一次 read 之后的
@@ -513,20 +513,15 @@ impl Core {
                 options.sections.insert("skills".to_string(), text);
             }
         }
-        let llm: Vec<Message> = convert_to_llm(messages);
-        let previous = get_current_system_message(&llm)
-            .and_then(|message| message.sections)
-            .unwrap_or_default();
         let current = self.compile_main_system_prompt(&options)?;
-        let sections = diff_system_prompt_sections(&previous, &current.sections)?;
-        Some(SystemMessage {
-            role: SystemRole::System,
-            content: SystemContent::Text(String::new()),
-            sections: Some(sections),
-            tools_added: None,
-            tools_removed: None,
-            timestamp: now_ms(),
-        })
+        let has_prefix = prefix::has_prefix(messages);
+        if self.prompt_snapshot_frozen() && has_prefix {
+            self.apply_frozen_prompt_snapshot(&options, &current);
+            return None;
+        }
+        let message = prefix::prompt_message(&current, has_prefix.then_some(messages));
+        self.save_prompt_snapshot(&options, &current);
+        message
     }
 
     pub(super) fn normalize_build_options(

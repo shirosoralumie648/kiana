@@ -48,7 +48,7 @@
 //!    图片，命中后交给 `process_image`；文本在文件大小上限内读取，再按 BOM 或配置的编码解码。
 //! 4. 文本分支按 offset/limit 的 JS 语义选行，可加行号，检查选中内容的 token 预算后截断。
 //! 5. 组装 [`AgentToolResult`]：`content` 给模型；`structuredContent` 由
-//!    [`to_read_output`] 从 content 投影；`details` 只在发生截断时携带
+//!    [`to_read_output`] 从 content 投影；`details` 在发生截断或 PDF 资料记录时携带
 //!    [`ReadToolDetails`]。
 //!
 //! # 注意事项
@@ -59,7 +59,7 @@
 //! - 取消通过 `tokio::select!` 丢弃 `run` 的 future 实现，后端方法拿不到取消令牌。
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,7 +67,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::Encoding;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
 use kiana_ai::types::{
     ConstrainedSampling, ImageContent, ImageKind, JsonValue, Model, ModelImageResizeOptions,
@@ -83,23 +83,29 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::{is_missing_tool_context, wrap_tool_definition};
+use crate::encoding::DetectedEncoding;
+use crate::find::PathFilter;
 use crate::path_utils::resolve_read_path_async;
-use crate::pdf::{PdfReadSettings, read_pdf_pages};
+use crate::pdf::{PdfReadSettings, read_pdf_pages_detailed};
 #[cfg(feature = "tui")]
 use crate::renderers::read::read_renderers;
-use crate::truncate::{
-    DEFAULT_MAX_BYTES, TruncatedBy, TruncationOptions, format_size, truncate_head,
-    truncate_head_with_partial_first_line,
-};
+use crate::truncate::{DEFAULT_MAX_BYTES, TruncatedBy, truncate_head_with_partial_first_line};
 
 mod digest;
+mod directory;
+mod fragment;
 mod page;
+pub(crate) mod pdf_assembly;
+mod pdf_outcome;
+pub(crate) mod pdf_records;
+mod pdf_summary;
 mod registry;
+mod restricted_pdf;
 mod state;
 mod text;
 
-pub use digest::fingerprint_bytes;
 use digest::fingerprint_file;
+pub use digest::{fingerprint_bytes, fingerprint_file_digest};
 pub use registry::{ReadStateRegistry, with_read_scope};
 pub use state::ReadScope;
 use state::ReadSelection;
@@ -129,7 +135,7 @@ pub fn read_tool_system_prompt_contribution() -> ReadToolSystemPromptContributio
 }
 
 /// 无行号且使用标准输出上限时的兼容描述。
-pub const READ_TOOL_DESCRIPTION: &str = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
+pub const READ_TOOL_DESCRIPTION: &str = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. Word (.docx), Excel (.xlsx) and PowerPoint (.pptx) files are read as structured text with position markers. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
 
 /// `[Current model does not support images. The image will be omitted from this request.]`
 pub const NON_VISION_IMAGE_NOTE: &str =
@@ -595,8 +601,8 @@ pub(crate) fn read_range_not_seen_error(path: &Path, start: u64, end: u64) -> Ag
 pub(crate) fn read_not_text_error(path: &Path) -> AgentToolError {
     AgentToolError {
         message: format!(
-            "READ_NOT_TEXT: {} was read as a non-text payload, so the edit/write tools cannot \
-             safely modify it as text. Use a different mechanism if you need to change it.",
+            "READ_NOT_TEXT: {} was read as binary data or an image, not text, so edit/write \
+             cannot safely change it. Use a different tool if you need to change it.",
             path.display()
         ),
         name: Some("ReadNotText".to_string()),
@@ -694,6 +700,16 @@ fn invalid_input_error(error: impl std::fmt::Display) -> AgentToolError {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait ReadOperations: Send + Sync {
+    /// Whether this backend permits the read tool to list directories.
+    fn allow_directory_listing(&self) -> bool {
+        true
+    }
+
+    /// Whether PDF rendering may open the path directly outside this backend.
+    fn allow_direct_pdf_read(&self) -> bool {
+        true
+    }
+
     /// Workspace backend when the operation resolves paths on a remote daemon.
     fn remote(&self) -> Option<&crate::remote::tool_operations::RemoteToolOperations> {
         None
@@ -856,7 +872,7 @@ const DEFAULT_MAX_FILE_BYTES: u64 = 256 * 1024;
 const DEFAULT_MAX_OUTPUT_TOKENS: usize = 25_000;
 const MAX_OUTPUT_TOKENS_ENV: &str = "KIANA_FILE_READ_MAX_OUTPUT_TOKENS";
 
-/// 文本编码。自动模式仅识别 BOM，并在没有 BOM 时使用 UTF-8。
+/// 文本编码。`Auto` 逐个文件识别 BOM、UTF-8、UTF-16 与 GBK/GB18030；显式编码只作为当前文件的提示。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReadEncoding {
     #[default]
@@ -881,42 +897,27 @@ impl ReadEncoding {
             .insert(label.to_ascii_lowercase());
         if first {
             report(format!(
-                "Unknown tools.read.encoding {label:?}; falling back to UTF-8."
+                "Unknown tools.read.encoding {label:?}; falling back to auto detection."
             ));
         }
-        Self::Explicit(UTF_8)
+        Self::Auto
     }
 
-    fn decode(self, bytes: &[u8]) -> Result<(Cow<'_, str>, &'static Encoding), ToolOperationError> {
-        let encoding = match self {
-            Self::Auto => Encoding::for_bom(bytes).map_or(UTF_8, |(encoding, _)| encoding),
-            Self::Explicit(encoding) => encoding,
-        };
-        if encoding != UTF_16LE
-            && encoding != UTF_16BE
-            && bytes.contains(&0)
-            && std::str::from_utf8(bytes).is_err()
-        {
-            return Err(ToolOperationError::with_code(
-                "binary",
-                "binary: Cannot read a binary file as text.",
-            ));
+    fn hint(self) -> Option<&'static Encoding> {
+        match self {
+            Self::Auto => None,
+            Self::Explicit(encoding) => Some(encoding),
         }
-        crate::edit_diff::decode_text_strict(bytes, encoding)
-            .map(|decoded| (decoded, encoding))
-            .ok_or_else(|| {
-                if encoding == UTF_8 {
-                    ToolOperationError::with_code(
-                        "invalid_utf8",
-                        "invalid_utf8: File content is not valid UTF-8. Set tools.read.encoding to the file's encoding.",
-                    )
-                } else {
-                    ToolOperationError::with_code(
-                        "invalid_encoding",
-                        "invalid_encoding: File content is invalid for the selected encoding. Check tools.read.encoding.",
-                    )
-                }
-            })
+    }
+
+    fn decode(
+        self,
+        bytes: &[u8],
+    ) -> Result<(Cow<'_, str>, crate::encoding::DetectedEncoding), ToolOperationError> {
+        crate::encoding::decode(bytes, self.hint()).map_err(|error| {
+            let (code, message) = crate::encoding::detect_error(error);
+            ToolOperationError::with_code(code, message)
+        })
     }
 }
 
@@ -1015,6 +1016,8 @@ pub struct ReadToolOptions {
     ///
     /// read 在每次成功读取后写入记录；write/edit 用同一张表判断是否允许修改。
     pub read_state: Option<Arc<ReadStateRegistry>>,
+    /// 检查目录条目与相近路径候选是否允许读取。`None` 时不做额外过滤。
+    pub path_filter: Option<PathFilter>,
 }
 
 impl Default for ReadToolOptions {
@@ -1026,6 +1029,7 @@ impl Default for ReadToolOptions {
             resize_options: None,
             operations: None,
             read_state: None,
+            path_filter: None,
         }
     }
 }
@@ -1040,6 +1044,7 @@ impl std::fmt::Debug for ReadToolOptions {
             .field("resize_options", &self.resize_options)
             .field("operations", &self.operations.is_some())
             .field("read_state", &self.read_state.is_some())
+            .field("path_filter", &self.path_filter.is_some())
             .finish()
     }
 }
@@ -1142,10 +1147,12 @@ pub fn read_parameters_schema() -> JsonValue {
         "type": "object",
         "required": ["path"],
         "properties": {
-            "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
+            "path": { "type": "string", "description": "Path to the file to read (relative to the project root or absolute)" },
             "offset": { "type": "number", "description": "Line number to start reading from (1-indexed)" },
             "limit": { "type": "number", "description": "Maximum number of lines to read" },
             "previewVersion": { "type": "string", "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit." },
+            "byteStart": { "type": "number", "description": "Start byte offset within the selected line (0-based, inclusive). Requires offset, limit=1, and byteEnd." },
+            "byteEnd": { "type": "number", "description": "End byte offset within the selected line (0-based, exclusive). Requires offset, limit=1, and byteStart." },
             "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." }
         }
     })
@@ -1187,8 +1194,8 @@ fn json_schema_prefer() -> ConstrainedSampling {
 /// `ctx?.cwd || cwd`：占位上下文（TS 的 `ctx === undefined`）与空 cwd 都回落到工具 cwd。
 ///
 /// 必须先按指针识别占位实例（[`is_missing_tool_context`]）：它的 `cwd` 是**进程当前目录**
-/// 而不是空串，只看 `is_empty()` 会把“没有上下文”误判成“有上下文”。该函数被
-/// `read`/`bash`/`edit`/`find`/`grep`/`ls`/`write` 共用。
+/// 而不是空串，只看 `is_empty()` 会把“没有上下文”误判成“有上下文”。文件工具固定使用
+/// 构造时的项目根，只有 `bash` 仍通过该函数跟随会话 shell cwd。
 pub(crate) fn effective_cwd(ctx: &Arc<dyn ExtensionToolContextApi>, fallback: &str) -> String {
     if is_missing_tool_context(ctx) {
         return fallback.to_string();
@@ -1205,14 +1212,15 @@ pub(crate) fn effective_cwd(ctx: &Arc<dyn ExtensionToolContextApi>, fallback: &s
 ///
 /// 字段在构造时冻结（cwd、缩放开关、回退缩放档、后端），执行期间不共享可变状态；
 /// 后端 trait 本身要求 `Send + Sync`。
-struct ReadExecute {
+pub(crate) struct ReadExecute {
     cwd: String,
-    text: ReadTextSettings,
+    pub(crate) text: ReadTextSettings,
     pdf: PdfReadSettings,
     auto_resize_images: bool,
     resize_options: Option<ModelImageResizeOptions>,
-    operations: Arc<dyn ReadOperations>,
+    pub(crate) operations: Arc<dyn ReadOperations>,
     read_state: Arc<ReadStateRegistry>,
+    path_filter: Option<PathFilter>,
     tool_id: u64,
 }
 
@@ -1227,7 +1235,14 @@ pub(crate) fn file_size_error(size: u64, limit: u64) -> ToolOperationError {
     )
 }
 
-fn read_failure(error: ToolOperationError) -> AgentToolResult<JsonValue> {
+/// 清除会话的 PDF 资料记录：`file` 为 `Some` 时只清该文件，`None` 清空整个会话。
+///
+/// 只重写会话旁的资料记录文件，不删除或修改原 PDF。
+pub fn clear_pdf_records(session_file: &Path, file: Option<&Path>) -> std::io::Result<()> {
+    pdf_records::clear(session_file, file)
+}
+
+pub(crate) fn read_failure(error: ToolOperationError) -> AgentToolResult<JsonValue> {
     AgentToolResult {
         content: vec![UserContentBlock::Text(TextContent {
             kind_text: TextKind::Text,
@@ -1242,7 +1257,7 @@ fn read_failure(error: ToolOperationError) -> AgentToolResult<JsonValue> {
     }
 }
 
-fn read_success(
+pub(crate) fn read_success(
     content: Vec<UserContentBlock>,
     details: Option<ReadToolDetails>,
 ) -> AgentToolResult<JsonValue> {
@@ -1296,7 +1311,13 @@ impl ToolDefinitionExecute for ReadExecute {
                         .filter(|key| {
                             !matches!(
                                 *key,
-                                "path" | "offset" | "limit" | "previewVersion" | "pages"
+                                "path"
+                                    | "offset"
+                                    | "limit"
+                                    | "previewVersion"
+                                    | "byteStart"
+                                    | "byteEnd"
+                                    | "pages"
                             )
                         })
                         .collect()
@@ -1314,7 +1335,7 @@ impl ToolDefinitionExecute for ReadExecute {
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(invalid_input_error(format!(
-                    "Unknown {label} {names} for read; available parameters: path, offset, limit, previewVersion, pages"
+                    "Unknown {label} {names} for read; available parameters: path, offset, limit, previewVersion, byteStart, byteEnd, pages"
                 )));
             }
             let input = match serde_json::from_value::<ReadToolInput>(params) {
@@ -1338,14 +1359,14 @@ impl ToolDefinitionExecute for ReadExecute {
 
 /// `offset` 的 JS 语义：`Option<f64>` + 显式 null 区分。
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum JsOptionalNumber {
+pub(crate) enum JsOptionalNumber {
     Undefined,
     Null,
     Number(f64),
 }
 
 impl JsOptionalNumber {
-    fn from_json(value: Option<&JsonValue>) -> Self {
+    pub(crate) fn from_json(value: Option<&JsonValue>) -> Self {
         match value {
             None => JsOptionalNumber::Undefined,
             Some(JsonValue::Null) => JsOptionalNumber::Null,
@@ -1361,12 +1382,12 @@ impl JsOptionalNumber {
     ///
     /// 因此显式 `"limit": null` 与缺省不同：它按 0 行处理，随后仍可能追加
     /// “more lines” 脚注；缺省 limit（或显式 limit 足够大覆盖到末尾）才会读到文件末尾。
-    fn is_defined(self) -> bool {
+    pub(crate) fn is_defined(self) -> bool {
         !matches!(self, JsOptionalNumber::Undefined)
     }
 
     /// 参与算术运算时的数值（null → 0）。
-    fn as_number(self) -> f64 {
+    pub(crate) fn as_number(self) -> f64 {
         match self {
             JsOptionalNumber::Undefined | JsOptionalNumber::Null => 0.0,
             JsOptionalNumber::Number(number) => number,
@@ -1397,6 +1418,421 @@ fn to_integer_or_infinity(value: f64) -> f64 {
         value
     } else {
         value.trunc()
+    }
+}
+
+/// `read` 读取目录时最多列出的条目数。
+const DIRECTORY_LISTING_LIMIT: usize = 500;
+/// 查找相近路径时最多扫描的目录条目数。
+const NEARBY_SCAN_ENTRY_LIMIT: usize = 5_000;
+/// 查找相近路径时最多进入的目录深度。
+const NEARBY_SCAN_MAX_DEPTH: usize = 8;
+/// 相近路径最多提示的条数。
+const NEARBY_SUGGESTION_LIMIT: usize = 3;
+
+/// 从给定目录向上找到第一个真实存在的目录。
+async fn nearest_existing_directory(start: Option<&Path>) -> Option<PathBuf> {
+    let mut current = start.map(Path::to_path_buf)?;
+    loop {
+        if tokio::fs::metadata(&current)
+            .await
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            return Some(current);
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
+}
+
+/// 两个字符串的 Levenshtein 编辑距离（按字符）。
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0; right.len() + 1];
+    for (i, left_char) in left.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, right_char) in right.iter().enumerate() {
+            let substitution = previous[j] + usize::from(left_char != right_char);
+            current[j + 1] = (previous[j + 1] + 1).min(current[j] + 1).min(substitution);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
+/// 在 `search_root` 下广度优先查找名字相近的文件，返回 `(分数, 展示路径)`。
+async fn scan_nearby_paths(
+    search_root: &Path,
+    cwd_path: &Path,
+    wanted_name: &str,
+    requested_relative: &str,
+    path_filter: Option<&PathFilter>,
+) -> Vec<(usize, String)> {
+    let mut queue = VecDeque::new();
+    queue.push_back((search_root.to_path_buf(), 0usize));
+    let mut visited = 0usize;
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+    while let Some((directory, depth)) = queue.pop_front() {
+        if visited >= NEARBY_SCAN_ENTRY_LIMIT {
+            break;
+        }
+        if depth > 0 && path_filter.is_some_and(|filter| !filter(&directory)) {
+            continue;
+        }
+        let mut reader = match tokio::fs::read_dir(&directory).await {
+            Ok(reader) => reader,
+            Err(_) => continue,
+        };
+        let mut children = Vec::new();
+        while let Ok(Some(entry)) = reader.next_entry().await {
+            visited += 1;
+            if visited > NEARBY_SCAN_ENTRY_LIMIT {
+                break;
+            }
+            children.push(entry);
+        }
+        children.sort_by_key(|entry| entry.file_name());
+        for entry in children {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let path = entry.path();
+            if path_filter.is_some_and(|filter| !filter(&path)) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type().await else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if depth < NEARBY_SCAN_MAX_DEPTH
+                    && !matches!(
+                        name.as_str(),
+                        ".git" | "node_modules" | "target" | ".venv" | "dist" | "build"
+                    )
+                {
+                    queue.push_back((path, depth + 1));
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            if let Some(candidate) = score_nearby_candidate(
+                &path,
+                &name,
+                search_root,
+                cwd_path,
+                wanted_name,
+                requested_relative,
+            ) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates
+}
+
+/// 判断单个文件是否与请求路径相近，并给出排序分数和展示路径。
+fn score_nearby_candidate(
+    path: &Path,
+    name: &str,
+    search_root: &Path,
+    cwd_path: &Path,
+    wanted_name: &str,
+    requested_relative: &str,
+) -> Option<(usize, String)> {
+    let name_lower = name.to_lowercase();
+    let relative = path.strip_prefix(search_root).unwrap_or(path);
+    let relative_lower = relative.to_string_lossy().replace('\\', "/").to_lowercase();
+    let filename_exact = name_lower == wanted_name;
+    let suffix_match = !requested_relative.is_empty()
+        && (relative_lower == requested_relative
+            || relative_lower.ends_with(&format!("/{requested_relative}")));
+    let name_distance = edit_distance(&name_lower, wanted_name);
+    let close_name = name_distance <= 2 && name_lower.len().abs_diff(wanted_name.len()) <= 2;
+    if !(filename_exact || suffix_match || close_name) {
+        return None;
+    }
+    let path_distance = edit_distance(&relative_lower, requested_relative);
+    let score = if suffix_match {
+        path_distance
+    } else if filename_exact {
+        path_distance + 1_000
+    } else {
+        path_distance + 2_000 + name_distance * 10
+    };
+    let display = path
+        .strip_prefix(cwd_path)
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
+    Some((score, display))
+}
+
+impl ReadExecute {
+    /// 路径不存在时，在 cwd（或最近的已存在目录）里找最多三个相近路径。
+    async fn nearby_path_suggestions(
+        &self,
+        requested: &str,
+        absolute_path: &Path,
+        cwd: &str,
+    ) -> Vec<String> {
+        let cwd_path = Path::new(cwd);
+        let search_root = if cwd_path.is_dir() {
+            cwd_path.to_path_buf()
+        } else {
+            match nearest_existing_directory(absolute_path.parent()).await {
+                Some(root) => root,
+                None => return Vec::new(),
+            }
+        };
+        if self
+            .path_filter
+            .as_ref()
+            .is_some_and(|filter| !filter(&search_root))
+        {
+            return Vec::new();
+        }
+        let Some(wanted_name) = absolute_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_lowercase)
+        else {
+            return Vec::new();
+        };
+        let requested_path = Path::new(requested);
+        let requested_relative = requested_path
+            .strip_prefix(cwd_path)
+            .unwrap_or(requested_path);
+        let requested_relative = requested_relative
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        let mut candidates = scan_nearby_paths(
+            &search_root,
+            cwd_path,
+            &wanted_name,
+            &requested_relative,
+            self.path_filter.as_ref(),
+        )
+        .await;
+        candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        candidates.dedup_by(|left, right| left.1 == right.1);
+        candidates.truncate(NEARBY_SUGGESTION_LIMIT);
+        candidates.into_iter().map(|(_, path)| path).collect()
+    }
+}
+
+async fn record_pdf_failure(
+    session_file: Option<&str>,
+    session_id: &str,
+    file: &str,
+    version: Option<&pdf_records::PdfVersion>,
+    settings: pdf_records::PdfRecordSettings,
+    failure: &pdf_records::PdfReadFailure,
+) {
+    let (Some(session_file), Some(version)) = (session_file, version) else {
+        return;
+    };
+    let session_file = PathBuf::from(session_file);
+    let session_id = session_id.to_string();
+    let file = file.to_string();
+    let version = version.clone();
+    let total = failure.total;
+    let outcomes = failure.pages.clone();
+    let message = failure.message.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        pdf_records::record_failure(pdf_records::FailureRecord {
+            session_file: &session_file,
+            session_id: &session_id,
+            file: &file,
+            version: &version,
+            settings,
+            total,
+            outcomes: &outcomes,
+            message: &message,
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => warn_pdf_record("failure", &error),
+        Err(error) => warn_pdf_record("failure", &error),
+    }
+}
+
+fn pdf_record_result<T>(
+    stage: &str,
+    result: Result<std::io::Result<T>, tokio::task::JoinError>,
+) -> Option<T> {
+    match result {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(error)) => {
+            warn_pdf_record(stage, &error);
+            None
+        }
+        Err(error) => {
+            warn_pdf_record(stage, &error);
+            None
+        }
+    }
+}
+
+fn warn_pdf_record(stage: &str, error: &impl std::fmt::Display) {
+    kiana_core::tracing::warn!(
+        target: "pdf_records",
+        "failed to {stage} PDF record: {error}"
+    );
+}
+
+async fn prepare_pdf_record(
+    file: &str,
+    absolute_path: &Path,
+    session_file: Option<&str>,
+) -> Option<pdf_records::PreparedRead> {
+    let session_file = PathBuf::from(session_file?);
+    let file = file.to_string();
+    let path = absolute_path.to_path_buf();
+    pdf_record_result(
+        "prepare",
+        tokio::task::spawn_blocking(move || pdf_records::prepare_read(&session_file, &file, &path))
+            .await,
+    )
+}
+
+async fn attach_pdf_record(
+    outcome: pdf_records::PdfReadOutcome,
+    session_file: Option<&str>,
+    session_id: &str,
+    file: &str,
+    prepared: Option<&pdf_records::PreparedRead>,
+    version: Option<&pdf_records::PdfVersion>,
+    settings: pdf_records::PdfRecordSettings,
+) -> (Vec<UserContentBlock>, Option<ReadToolDetails>) {
+    let mut content = outcome.content;
+    let mut details = None;
+    let (Some(session_file), Some(prepared), Some(version)) = (session_file, prepared, version)
+    else {
+        return (content, details);
+    };
+    let session_file = PathBuf::from(session_file);
+    let session_id = session_id.to_string();
+    let file = file.to_string();
+    let version = version.clone();
+    let total = outcome.total;
+    let outcomes = outcome.pages;
+    let result = tokio::task::spawn_blocking(move || {
+        pdf_records::record_read(
+            &session_file,
+            &session_id,
+            &file,
+            &version,
+            settings,
+            total,
+            &outcomes,
+        )
+    })
+    .await;
+    if let Some(record) = pdf_record_result("record", result) {
+        let summary =
+            pdf_summary::summary_text(&record, prepared.existing.as_ref(), prepared.stale_previous);
+        content.push(UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: summary,
+            text_signature: None,
+        }));
+        details = Some(ReadToolDetails {
+            truncation: None,
+            pdf: Some(pdf_summary::summary_json(&record, prepared.stale_previous)),
+        });
+    }
+    (content, details)
+}
+
+impl ReadExecute {
+    async fn read_pdf_file(
+        &self,
+        ctx: &Arc<dyn ExtensionToolContextApi>,
+        absolute_path: &Path,
+        pages: Option<&str>,
+        signal: Option<&CancellationToken>,
+        remote: bool,
+    ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
+        if remote {
+            return Ok(read_failure(ToolOperationError::with_code(
+                "pdf_read_failed",
+                "PDF page rendering is unavailable for remote workspace files.",
+            )));
+        }
+        if !self.operations.allow_direct_pdf_read() {
+            return self
+                .read_restricted_pdf_file(absolute_path, pages, signal)
+                .await;
+        }
+        let read_state = self.read_state.for_context(ctx.as_ref());
+        let file = absolute_path.to_string_lossy().to_string();
+        let session_file = ctx.session_manager().get_session_file().map(str::to_owned);
+        let session_id = ctx.session_manager().get_session_id().to_owned();
+        let settings = pdf_records::PdfRecordSettings::from(self.pdf);
+        let prepared = prepare_pdf_record(&file, absolute_path, session_file.as_deref()).await;
+        let outcome =
+            match read_pdf_pages_detailed(absolute_path, pages, &self.pdf, signal, None).await {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    record_pdf_failure(
+                        session_file.as_deref(),
+                        &session_id,
+                        &file,
+                        prepared.as_ref().map(|prepared| &prepared.version),
+                        settings,
+                        &failure,
+                    )
+                    .await;
+                    return Ok(read_failure(ToolOperationError::with_code(
+                        "pdf_read_failed",
+                        failure.message,
+                    )));
+                }
+            };
+        let version = match prepared.as_ref() {
+            Some(prepared) => Some(prepared.version.clone()),
+            None if session_file.is_some() => {
+                let path = absolute_path.to_path_buf();
+                pdf_record_result(
+                    "version",
+                    tokio::task::spawn_blocking(move || pdf_records::file_version(&path)).await,
+                )
+            }
+            None => None,
+        };
+        let digest = version
+            .as_ref()
+            .and_then(|version| u64::from_str_radix(&version.hash, 16).ok());
+        if let Some(hash) = digest {
+            read_state.store_digest(absolute_path, hash, 0, Vec::new(), false, None);
+        } else {
+            let digest_path = absolute_path.to_path_buf();
+            if let Some(digest) = pdf_record_result(
+                "digest",
+                tokio::task::spawn_blocking(move || fingerprint_file(&digest_path)).await,
+            ) {
+                read_state.store_digest(absolute_path, digest.hash, 0, Vec::new(), false, None);
+            }
+        }
+        let (content, details) = attach_pdf_record(
+            outcome,
+            session_file.as_deref(),
+            &session_id,
+            &file,
+            prepared.as_ref(),
+            version.as_ref(),
+            settings,
+        )
+        .await;
+        Ok(read_success(content, details))
     }
 }
 
@@ -1446,7 +1882,7 @@ impl ReadExecute {
         ctx: &Arc<dyn ExtensionToolContextApi>,
         signal: Option<&CancellationToken>,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-        let cwd = effective_cwd(ctx, &self.cwd);
+        let cwd = self.cwd.clone();
         let read_state = self.read_state.for_context(ctx.as_ref());
         let path = input.path.as_str();
 
@@ -1465,37 +1901,27 @@ impl ReadExecute {
         if blocked_device_path(&absolute_path) {
             return Ok(read_failure(blocked_device_error(&absolute_path)));
         }
-        let local_ranges = remote.is_none()
-            && absolute_path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
-        let preview_version = match raw_params.get("previewVersion") {
-            None => None,
-            Some(value) => {
-                let version = value
-                    .as_str()
-                    .filter(|version| version.len() == 16)
-                    .and_then(|version| u64::from_str_radix(version, 16).ok());
-                if !local_ranges
-                    || version.is_none()
-                    || !["offset", "limit"].iter().all(|key| {
-                        raw_params
-                            .get(key)
-                            .and_then(JsonValue::as_u64)
-                            .is_some_and(|n| n > 0)
-                    })
-                {
-                    return Ok(read_failure(ToolOperationError::with_code(
-                        "invalid_preview_range",
-                        "Use a local Rust preview version with positive integer offset and limit.",
-                    )));
-                }
-                version
-            }
+        // 本地目录直接列出内容；远程后端保持原有的文件读取路径。
+        if remote.is_none()
+            && self.operations.allow_directory_listing()
+            && tokio::fs::metadata(&absolute_path)
+                .await
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false)
+        {
+            return Ok(self.read_directory(&absolute_path).await);
+        }
+        let ext = absolute_path.extension();
+        let local_ranges = remote.is_none() && ext.is_some_and(|e| e.eq_ignore_ascii_case("rs"));
+        let remote_range = remote.is_some() && !crate::office::is_office(&absolute_path);
+        let fragment::PreviewRequest {
+            preview_version,
+            byte_range,
+        } = match fragment::parse_preview_request(&raw_params, remote_range, local_ranges) {
+            Ok(request) => request,
+            Err(error) => return Ok(read_failure(error)),
         };
-        let pdf = absolute_path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"));
+        let pdf = ext.is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         let pages = match raw_params.get("pages") {
             None => None,
             Some(_) if !pdf => {
@@ -1514,45 +1940,47 @@ impl ReadExecute {
                 }
             },
         };
-        // 阶段 2：可读性预检。默认实现是 access(2)（R_OK），对目录会成功；目录要到魔数
-        // 嗅探的 FileHandle.read 才以 EISDIR 失败（测试
-        // `reading_a_directory_reports_the_file_handle_read_error_without_a_path` 锁定该文案）。
-        self.operations
-            .access(&absolute_path)
-            .await
-            .map_err(operation_error)?;
+        // 阶段 2：可读性预检。默认实现是 access(2)（R_OK）；目录已在上面直接列出。
+        if let Err(error) = self.operations.access(&absolute_path).await {
+            if remote.is_none()
+                && self.operations.allow_directory_listing()
+                && (error.code.as_deref() == Some("ENOENT") || error.message.starts_with("ENOENT:"))
+            {
+                let suggestions = self
+                    .nearby_path_suggestions(path, &absolute_path, &cwd)
+                    .await;
+                if !suggestions.is_empty() {
+                    let message = format!(
+                        "{}\n\nDid you mean:\n{}",
+                        error.message,
+                        suggestions
+                            .iter()
+                            .map(|suggestion| format!("  - {suggestion}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    return Err(operation_error(ToolOperationError {
+                        message,
+                        code: error.code,
+                    }));
+                }
+            }
+            return Err(operation_error(error));
+        }
 
         if pdf {
-            if remote.is_some() {
-                return Ok(read_failure(ToolOperationError::with_code(
-                    "pdf_read_failed",
-                    "PDF page rendering is unavailable for remote workspace files.",
-                )));
-            }
-            let content = match read_pdf_pages(&absolute_path, pages, &self.pdf, signal, None).await
-            {
-                Ok(content) => content,
-                Err(error) => {
-                    return Ok(read_failure(ToolOperationError::with_code(
-                        "pdf_read_failed",
-                        error,
-                    )));
-                }
-            };
-            // PDF pages are image attachments. Record a streaming digest with no editable lines.
-            let digest_path = absolute_path.clone();
-            if let Ok(Ok(digest)) =
-                tokio::task::spawn_blocking(move || fingerprint_file(&digest_path)).await
-            {
-                read_state.store_digest(&absolute_path, digest.hash, 0, Vec::new(), false, None);
-            }
-            return Ok(read_success(content, None));
+            return self
+                .read_pdf_file(ctx, &absolute_path, pages, signal, remote.is_some())
+                .await;
+        }
+
+        let office = crate::office::try_read(self, &absolute_path, &read_state, &raw_params).await;
+        if let Some(result) = office {
+            return Ok(result);
         }
 
         // Notebook 按扩展名分流，其余文件用魔数区分图片与文本。
-        let notebook = absolute_path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("ipynb"));
+        let notebook = ext.is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
         let mime_type = if notebook {
             None
         } else {
@@ -1663,6 +2091,7 @@ impl ReadExecute {
                 limit,
                 selection,
                 preview_version,
+                byte_range,
                 local_ranges,
                 read_state: &read_state,
             };
@@ -1680,7 +2109,15 @@ impl ReadExecute {
                                 .is_err_and(|e| e.code.as_deref() == Some("file_too_large"))) =>
                 {
                     match self.operations.open_text_stream(&absolute_path).await {
-                        Ok(Some(file)) => return page::read_paged(&request, file).await,
+                        Ok(Some(file)) => {
+                            if request.byte_range.is_some() {
+                                return Ok(read_failure(ToolOperationError::with_code(
+                                    "invalid_byte_range",
+                                    "byteStart and byteEnd are not supported when the file is too large to buffer.",
+                                )));
+                            }
+                            return page::read_paged(&request, file).await;
+                        }
                         Ok(None) => {
                             let error = match result {
                                 Ok(buffer) => {
@@ -1810,7 +2247,7 @@ fn js_array_get<'a>(items: &'a [&'a str], index: f64) -> Option<&'a str> {
 /// `{ type: "json_schema", strict: "prefer" }`。渲染器来自
 /// `crate::renderers::read::read_renderers`。
 ///
-/// `cwd` 只在上下文缺失或为空时作为回退（`effective_cwd`）；`options` 为 `None`
+/// `cwd` 是项目根，`read` 始终相对它解析路径；`options` 为 `None`
 /// 时保留旧版无行号输出。
 pub fn create_read_tool_definition(
     cwd: impl Into<String>,
@@ -1861,6 +2298,7 @@ pub fn create_read_tool_definition(
                 .operations
                 .unwrap_or_else(|| Arc::new(LocalReadOperations)),
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
+            path_filter: options.path_filter,
             tool_id: NEXT_READ_TOOL_ID.fetch_add(1, Ordering::Relaxed),
         }),
         #[cfg(feature = "tui")]
@@ -1881,78 +2319,7 @@ pub fn create_read_tool(cwd: impl Into<String>, options: Option<ReadToolOptions>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn js_slice_matches_array_prototype_slice() {
-        let items = ["a", "b", "c", "d"];
-        assert_eq!(js_slice(&items, 0.0, None), vec!["a", "b", "c", "d"]);
-        assert_eq!(js_slice(&items, 1.5, Some(4.5)), vec!["b", "c", "d"]);
-        assert_eq!(js_slice(&items, 0.0, Some(-2.0)), vec!["a", "b"]);
-        assert_eq!(js_slice(&items, -2.0, None), vec!["c", "d"]);
-        assert_eq!(
-            js_slice(&items, -100.0, Some(100.0)),
-            vec!["a", "b", "c", "d"]
-        );
-        assert_eq!(js_slice(&items, 2.0, Some(1.0)), Vec::<&str>::new());
-        assert_eq!(js_slice(&items, -2.0, Some(-1.0)), vec!["c"]);
-    }
-
-    #[test]
-    fn offset_truthiness_follows_js() {
-        assert!(!js_truthy(0.0));
-        assert!(!js_truthy(-0.0));
-        assert!(!js_truthy(f64::NAN));
-        assert!(js_truthy(-1.0));
-        assert!(js_truthy(0.5));
-    }
-
-    #[test]
-    fn nan_limit_propagates_through_math_min_like_js() {
-        // TS: `Math.min(startLine + limit, allLines.length)` 在 limit 为 NaN 时得 NaN，
-        // `slice(startLine, NaN)` 为空数组，`userLimitedLines` 也是 NaN（不输出 more lines）。
-        let items = ["a", "b", "c"];
-        let start_line = 0.0;
-        let end_line = js_math_min(start_line + f64::NAN, items.len() as f64);
-        assert!(end_line.is_nan());
-        let user_limited_lines = end_line - start_line;
-        assert!(user_limited_lines.is_nan());
-        assert!(js_slice(&items, start_line, Some(end_line)).is_empty());
-        let within_file = start_line + user_limited_lines < items.len() as f64;
-        assert!(!within_file);
-        // Rust 的 `f64::min` 会错误地返回另一侧（这里不是 JS 语义）。
-        assert_eq!((f64::NAN).min(3.0), 3.0);
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod file_safety_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn oversized_image_is_rejected_before_loading() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        file.as_file().set_len(MAX_IMAGE_BYTES + 1).unwrap();
-        assert!(
-            LocalReadOperations
-                .read_file(file.path())
-                .await
-                .unwrap_err()
-                .message
-                .contains("exceeds maximum")
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn final_symlink_is_never_truncated() {
-        let dir = tempfile::tempdir().unwrap();
-        let original = dir.path().join("original");
-        let alias = dir.path().join("alias");
-        std::fs::write(&original, "old").unwrap();
-        std::os::unix::fs::symlink(&original, &alias).unwrap();
-        assert!(write_file_bytes(&alias, b"new").await.is_err());
-        assert_eq!(std::fs::read(original).unwrap(), b"old");
-    }
-}
+mod file_safety_tests;

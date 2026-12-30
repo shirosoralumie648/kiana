@@ -456,6 +456,7 @@
           const entry = flatNode.node.entry;
           const label = flatNode.node.label;
           const isCurrentLeaf = entry.id === currentLeafId;
+          if (entry.type === 'custom_message' && entry.customType === 'kiana.prompt.note.v1') return false;
 
           // Always show current leaf
           if (isCurrentLeaf) return true;
@@ -1553,6 +1554,7 @@
         }
 
         if (entry.type === 'custom_message') {
+          if (entry.customType === 'kiana.prompt.note.v1') return '';
           const hidden = entry.display === false;
           return `<div class="hook-message${hidden ? ' hook-message-hidden' : ''}" id="${entryDomId}">${tsHtml}
             <div class="hook-type">[${escapeHtml(entry.customType)}]${hidden ? ' · Hidden in terminal' : ''}</div>

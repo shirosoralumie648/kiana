@@ -64,9 +64,6 @@
 //! `SessionManager` 的构造/追加/投影/树遍历 → 会话发现（`list*`）。
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::AtomicUsize;
-
-#[cfg(not(target_arch = "wasm32"))]
 mod discovery;
 #[cfg(not(target_arch = "wasm32"))]
 mod doctor;
@@ -126,11 +123,15 @@ pub use jsonl::{load_entries_from_file, parse_session_entries};
 #[cfg(not(target_arch = "wasm32"))]
 pub use listing::SessionListProgress;
 #[cfg(not(target_arch = "wasm32"))]
-pub use listing_info::SessionInfo;
+pub(super) use listing_info::SessionFileSnapshot;
+#[cfg(not(target_arch = "wasm32"))]
+pub use listing_info::{SessionInfo, SessionSelection};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use manager::{AppendTransactionMarker, LeafPointer};
 #[cfg(not(target_arch = "wasm32"))]
-pub use manager::{ReadonlySessionManager, SessionManager};
+pub use manager::{
+    BoundTakeoverPlan, PreparedBoundTakeover, ReadonlySessionManager, SessionManager,
+};
 pub use migration::migrate_session_entries;
 pub(crate) use projection::json_field_string;
 pub use projection::{
@@ -143,11 +144,12 @@ pub use projection_messages::session_entry_to_context_messages;
 /// 当前会话文件版本。
 ///
 /// 版本史：v1 没有 id/parentId 树结构；v2 补齐 id/parentId 并把 `firstKeptEntryIndex`
-/// 换成 id；v3 把 `hookMessage` role 改名为 `custom`。`header.version >= 3` 的文件不再
+/// 换成 id；v3 把 `hookMessage` role 改名为 `custom`；v4 增加可选缓存读取证据。
+/// 旧记录缺少证据时保持未知，不从零值推断。`header.version >= 4` 的文件不再
 /// 迁移（见 `migrate_stored_to_current_version`）。
 ///
 /// TS: `session-manager.ts#CURRENT_SESSION_VERSION`
-pub const CURRENT_SESSION_VERSION: f64 = 3.0;
+pub const CURRENT_SESSION_VERSION: f64 = 4.0;
 
 /// `SessionEntryBase.type` 的取值集合（TS 是 string；Rust 侧保留开放字符串语义）。
 ///
@@ -183,9 +185,6 @@ const MAX_CONCURRENT_SESSION_DISCOVERY_LOADS: usize = 64;
 /// 迁移备份保留数量：新建备份后只保留最近这么多个 `.bak-*` 文件，更旧的删除。
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_SESSION_FILE_BACKUPS: usize = 5;
-/// 原子写盘用的临时文件序号（同一进程内避免并发创建同名临时文件）。
-#[cfg(not(target_arch = "wasm32"))]
-static NEXT_SESSION_TEMP_FILE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(not(target_arch = "wasm32"))]
 const CURRENT_SESSION_LIST_PUBLISH_INTERVAL: u64 = 10;
 #[cfg(not(target_arch = "wasm32"))]

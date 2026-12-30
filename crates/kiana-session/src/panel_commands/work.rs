@@ -2,23 +2,26 @@
 //! Mutating handlers require an explicit command in a write-capable session.
 
 use super::*;
+mod batch_review;
+mod manual_review;
 mod run_log;
 use crate::work_engine::WorkEngine;
+use batch_review::batch_review_command;
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
 pub const WORK_COMMAND_USAGE: &str = concat!(
     "Usage: /work [home | team [history [export | clear confirm]|list|show|--json|templates|skills|flat|brief|advise|evidence-preview|evidence|evidence-recheck|new|delivery|export|import|run|apply]",
     " | share <note> | offer <device> <project> <goal> --accept <criterion> | incoming | outbox | receive <id> | share-result <id>",
     " | personal [set <topic> <text> | until <days> <topic> <text> | forget <topic>]",
-    " | watch <ticket> | unwatch <ticket> | watches | paired <freeze|verify|show> <work> [JSON] | observe <mark|import|show> <work> <run> [JSON] | agenda [add <date> <text> | change <id> <date> <text> | done <id> | reopen <id> | remove <id> | remind <id> <YYYY-MM-DD HH:MM|off>]",
+    " | watch <ticket> | unwatch <ticket> | watches | pr-watch <owner/repo> <number> | pr-unwatch <owner/repo> <number> | pr-watches | pr-notices | pr-open <event> | pr-dismiss <event> | paired <freeze|verify|show> <work> [JSON] | observe <mark|import|show> <work> <run> [JSON] | agenda [add <date> <text> | change <id> <date> <text> | done <id> | reopen <id> | remove <id> | remind <id> <YYYY-MM-DD HH:MM|off>]",
     " | brief [send <key> | share <key> | discard <key>]",
     " | portfolio [<project-or-handoff>] | take <id> | reconcile <id> | result <id> | decision <id> [--reply <key> <answer>]",
     " | profile [report brief|balanced|detailed | inbox 1..24 | report-prompt on|off | reset | share | shared | apply <id> <local-revision>]",
-    " | set-budget <id> <turns> <tokens> | skills [audit [id] | diff|eval|together|approve|rollback|review <id>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
+    " | set-budget <id> <turns> <tokens> | skills [audit [id] | cases|diff|eval|replan|together|approve|rollback|review <id> | protect <id> <rounds> <case[,case]>] | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
     " | create <objective> [--accept <criterion>]... [--protect <path>] [--must-not <rule>] | unprotect <id> <clause> <intent> confirm | focus [id] | use <id>",
     " | status [id] | runs <id> | run-log <work> [revision] | run-original <work> <run> <sequence> | run-compare <work> <JSON> | run-annotate <work> <revision> <JSON> | rework-brief <work> | submit <id> | verify <id>",
-    " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
-    " | batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N] | batch run <batch-id> [--only-failed] [--role <role>] | batch status <batch-id> | batch export <batch-id> [path] | batch pause|resume <batch-id> | batch recheck <batch-id> <manifest>",
+    " | review-delivery <id> | accept-reviewed <id> <revision> <reason> | rework <id> [reason] | close <id> | archive <id> | fork <id>",
+    " | batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N] | batch run <batch-id> [--only-failed [--index N]] [--role <role>] | batch status <batch-id> | batch export <batch-id> [path] | batch pause|resume <batch-id> | batch recheck <batch-id> <manifest> | batch review <batch-id> <index> <receipt-id> <null|missing> confirm | batch manual-review <batch-id> <index> <attempt> <receipt-id> <null|missing> confirm | batch settle <batch-id> <index> <attempt> <agent-id> <cost-usd> <tokens> <source> stopped confirm | batch source-review <batch-id> <index> <receipt-id> retry confirm",
     " | approvals [--all] | approve <approvalId>",
     " | deny <approvalId> [--reason <text>] | legacy on|off | clear]",
 );
@@ -43,6 +46,7 @@ pub(super) async fn execute_desk_command(
         ["personal", rest @ ..] => session.personal_facts(rest),
         ["agenda", rest @ ..] => session.personal_agenda(rest),
         ["watch" | "unwatch" | "watches", ..] => session.ticket_watch_command(parts),
+        ["pr-watch" | "pr-unwatch" | "pr-watches", ..] => session.pr_watch_command(parts),
         ["observe", ..] => observe(session, args).await,
         ["paired", ..] => paired(session, args).await,
         ["brief", rest @ ..] => session.private_brief_command(rest).await,
@@ -62,6 +66,9 @@ pub(super) async fn execute_desk_command(
             )),
         ["decision", id, rest @ ..] => {
             crate::personal_home::portfolio::decision(session, id, rest).await
+        }
+        [operation @ ("review-delivery" | "accept-reviewed"), id, rest @ ..] => {
+            manual_review::execute(&session.work_engine(), operation, id, rest).await
         }
         ["batch", rest @ ..] => batch_command(session, rest).await,
         _ => return None,
@@ -101,18 +108,20 @@ async fn batch_command(session: &AgentSession, parts: &[&str]) -> Result<String,
         }
         ["run", batch_id, rest @ ..] => {
             let options = parse_run_options(rest)?;
+            let claim = store
+                .claim(batch_id)
+                .ok_or_else(|| format!("Batch {batch_id} 正在后台运行。"))?;
             let spec = store
                 .load_spec(batch_id)
                 .map_err(|error| error.to_string())?;
             let worker = FleetBatchWorker::for_session(session, &options.role)?;
-            let mode = if options.only_failed {
+            let mode = if let Some(index) = options.index {
+                RunMode::FailedIndex(index)
+            } else if options.only_failed {
                 RunMode::FailedOnly
             } else {
                 RunMode::Pending
             };
-            let claim = store
-                .claim(batch_id)
-                .ok_or_else(|| format!("Batch {batch_id} 正在后台运行。"))?;
             let control = BatchControl::bound_to(session.lifetime());
             let run = BatchRun::new(store, spec, Rc::new(worker), control);
             session.run_beside_conversation("work_batch", async move {
@@ -153,10 +162,10 @@ async fn batch_command(session: &AgentSession, parts: &[&str]) -> Result<String,
                 .map_err(|error| error.to_string())?;
             Ok(format!("Batch {batch_id} 已恢复。"))
         }
-        ["recheck", batch_id, _] if store.is_running(batch_id) => Err(format!(
-            "Batch {batch_id} 正在后台运行。先 /work batch pause {batch_id}，等已派出的做完再复核。"
-        )),
         ["recheck", batch_id, manifest] => {
+            let _claim = store
+                .claim(batch_id)
+                .ok_or_else(|| format!("Batch {batch_id} 正在运行或复核。"))?;
             let spec = store
                 .load_spec(batch_id)
                 .map_err(|error| error.to_string())?;
@@ -165,7 +174,7 @@ async fn batch_command(session: &AgentSession, parts: &[&str]) -> Result<String,
                 .map_err(|error| error.to_string())?;
             Ok(format_recheck(&result))
         }
-        _ => Err(WORK_COMMAND_USAGE.to_string()),
+        _ => batch_review_command(&store, parts),
     }
 }
 
@@ -197,7 +206,9 @@ pub(super) async fn execute_log_json(
     args: &str,
     parts: &[&str],
 ) -> Result<String, String> {
-    run_log::with_json(session, args, parts).await
+    // Both Work routers await this wrapper. Keep run-report state behind
+    // the selected command so unrelated Work commands carry a small future.
+    Box::pin(run_log::with_json(session, args, parts)).await
 }
 
 pub(super) async fn execute_work_read(
@@ -225,7 +236,7 @@ pub(super) async fn execute_work_read(
                 None => "当前会话未连接持久化 Personal PM 档案。".into(),
             },
         ),
-        ["list"] => format_work_list(session).await,
+        ["list"] => Box::pin(format_work_list(session)).await,
         ["bench"] => engine.pm_workbench().await.map(|(_, text)| text),
         ["timeline"] => {
             let timeline = session.pm_timeline().await;

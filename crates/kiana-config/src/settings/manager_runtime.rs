@@ -16,7 +16,7 @@ use super::raw_values::boolean_setting;
 use super::sandbox::{SandboxSettings, parse_sandbox_value};
 use super::schema::{
     DefaultProjectTrust, QuietStartup, SessionRetentionSettings, SteeringMode,
-    UpdatesSettingsInput, WarningSettings,
+    UpdatesSettingsInput, WarningSettings, WebSearchSettings,
 };
 use super::work_engagement::{WorkEngagementSettings, parse_work_engagement_settings};
 
@@ -96,6 +96,13 @@ impl SettingsManager {
     /// 读取已应用默认值的 IDE 设置。
     pub fn get_ide_settings(&self) -> IdeSettings {
         self.with_settings(|settings| settings.ide.clone().unwrap_or_default().into())
+    }
+
+    /// Read the effective Web search overrides without materializing all typed settings.
+    pub fn get_web_search_settings(&self) -> Option<WebSearchSettings> {
+        let resolved = self.resolved();
+        let search = resolved.value().pointer("/web/search")?;
+        serde_json::from_value(search.clone()).ok()
     }
 
     /// 读取已应用默认值的 Git 设置。

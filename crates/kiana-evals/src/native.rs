@@ -1578,9 +1578,12 @@ fn write_results(path: &Path, results: &NativeSuiteResults) -> Result<(), Native
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, crate::stringify_pretty(results)?)?;
-    std::fs::rename(temporary, path)?;
+    let text = crate::stringify_pretty(results)?;
+    kiana_core::atomic_file::write_atomic(
+        path,
+        text.as_bytes(),
+        kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+    )?;
     Ok(())
 }
 
@@ -1603,9 +1606,12 @@ fn write_task_results(
             .cloned()
             .collect(),
     };
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, crate::stringify_pretty(&task_results)?)?;
-    std::fs::rename(temporary, path)?;
+    let text = crate::stringify_pretty(&task_results)?;
+    kiana_core::atomic_file::write_atomic(
+        path,
+        text.as_bytes(),
+        kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+    )?;
     Ok(())
 }
 

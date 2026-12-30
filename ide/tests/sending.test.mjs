@@ -6,7 +6,7 @@ import Module, { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { waitFor } from './fixture.mjs';
+import { startHostStream, waitFor } from './fixture.mjs';
 
 // The real extension code with a scripted Host. Only the editor's own API and
 // the native bridge are stand-ins, so every assertion is about what the panel
@@ -85,6 +85,9 @@ async function open(t) {
     'session.planning.get': () => null,
     'config.get': () => ({ values: { editor: [] }, version: 1 }),
     'sessions.messages': () => ({ items: host.history }),
+    'sessions.list': () => ({ items: [] }),
+    get_session_stats: () => ({}),
+    'session.model.get': () => ({ model: null, visionModels: [] }),
     'detail.read': () => ({ view: { data: approval } }),
     'session.prompt': ({ text }) => {
       host.prompts.push(text);
@@ -108,8 +111,7 @@ async function open(t) {
     for await (const part of request) raw += part;
     const url = new URL(request.url, 'http://local');
     if (url.searchParams.get('stream')) {
-      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      response.write('data: {"kind":"reply"}\n\n');
+      startHostStream(response, host.seq);
       stream = response;
       return;
     }

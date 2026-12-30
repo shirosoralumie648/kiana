@@ -125,6 +125,7 @@ impl<'a> CapabilityCheckedExtensionApi<'a> {
         ))
     }
 
+    /// 需要 `ProviderRegister` 能力，检查通过后把 provider 注册转交给底层 API。
     pub fn register_provider(
         &self,
         registration: ProviderRegistration,
@@ -134,6 +135,7 @@ impl<'a> CapabilityCheckedExtensionApi<'a> {
         Ok(())
     }
 
+    /// 需要 `ProviderRegister` 能力，检查通过后注销同名 provider。
     pub fn unregister_provider(&self, name: &str) -> Result<(), ExtensionApiError> {
         self.check(ExtensionCapability::ProviderRegister)?;
         self.api.unregister_provider(name);
@@ -154,12 +156,14 @@ impl<'a> CapabilityCheckedExtensionApi<'a> {
         Ok(())
     }
 
+    /// 需要 `McpRegister` 能力，检查通过后注销同名 MCP 服务器。
     pub fn unregister_mcp_server(&self, name: &str) -> Result<(), ExtensionApiError> {
         self.check(ExtensionCapability::McpRegister)?;
         self.api.unregister_mcp_server(name);
         Ok(())
     }
 
+    /// 需要 `TerminalRawInput` 能力，且必须绑定上下文（未绑定时返回 `ExtensionApiError::NotInitialized`）；返回退订句柄。
     pub fn on_terminal_input(
         &self,
         handler: TerminalInputHandler,
@@ -169,18 +173,21 @@ impl<'a> CapabilityCheckedExtensionApi<'a> {
         Ok(context.ui().on_terminal_input(handler))
     }
 
+    /// 需要 `EnvRead` 能力，且必须绑定上下文（未绑定时返回 `ExtensionApiError::NotInitialized`）；返回上下文里的 MCP 设置环境变量。
     pub fn read_environment(&self) -> Result<Arc<IndexMap<String, String>>, ExtensionApiError> {
         self.check(ExtensionCapability::EnvRead)?;
         let context = self.context.ok_or(ExtensionApiError::NotInitialized)?;
         Ok(context.mcp_settings_env())
     }
 
+    /// 需要 `SessionMutate` 能力，检查通过后透传给底层 API。
     pub fn send_message(&self, options: SendMessageOptions) -> Result<(), ExtensionApiError> {
         self.check(ExtensionCapability::SessionMutate)?;
         self.api.send_message(options);
         Ok(())
     }
 
+    /// 需要 `SessionMutate` 能力，检查通过后透传给底层 API。
     pub fn send_user_message(
         &self,
         content: UserContent,
@@ -191,6 +198,7 @@ impl<'a> CapabilityCheckedExtensionApi<'a> {
         Ok(())
     }
 
+    /// 需要 `SessionMutate` 能力，检查通过后透传给底层 API。
     pub fn append_entry(
         &self,
         custom_type: &str,
@@ -201,29 +209,34 @@ impl<'a> CapabilityCheckedExtensionApi<'a> {
         Ok(())
     }
 
+    /// 需要 `SessionMutate` 能力，检查通过后透传给底层 API。
     pub fn set_session_name(&self, name: &str) -> Result<(), ExtensionApiError> {
         self.check(ExtensionCapability::SessionMutate)?;
         self.api.set_session_name(name);
         Ok(())
     }
 
+    /// 需要 `SessionMutate` 能力，检查通过后透传给底层 API。
     pub fn set_label(&self, entry_id: &str, label: Option<&str>) -> Result<(), ExtensionApiError> {
         self.check(ExtensionCapability::SessionMutate)?;
         self.api.set_label(entry_id, label);
         Ok(())
     }
 
+    /// 需要 `SessionMutate` 能力，检查通过后透传给底层 API。
     pub fn set_active_tools(&self, tool_names: Vec<String>) -> Result<(), ExtensionApiError> {
         self.check(ExtensionCapability::SessionMutate)?;
         self.api.set_active_tools(tool_names);
         Ok(())
     }
 
+    /// 需要 `SessionMutate` 能力，检查通过后透传给底层 API 并返回其结果。
     pub async fn set_model(&self, model: Model) -> Result<bool, ExtensionApiError> {
         self.check(ExtensionCapability::SessionMutate)?;
         Ok(self.api.set_model(model).await)
     }
 
+    /// 需要 `SessionMutate` 能力，检查通过后透传给底层 API。
     pub fn set_thinking_level(&self, level: ThinkingLevel) -> Result<(), ExtensionApiError> {
         self.check(ExtensionCapability::SessionMutate)?;
         self.api.set_thinking_level(level);

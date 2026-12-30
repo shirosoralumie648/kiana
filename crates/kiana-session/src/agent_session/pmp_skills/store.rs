@@ -18,6 +18,10 @@ pub(super) struct Repository {
 }
 
 impl Repository {
+    pub(super) fn identity(&self) -> PathBuf {
+        self.file.clone()
+    }
+
     pub fn for_core(core: &Core) -> Self {
         let workspace =
             std::fs::canonicalize(&core.cwd).unwrap_or_else(|_| PathBuf::from(&core.cwd));
@@ -49,11 +53,25 @@ impl Repository {
         check_private(&self.dir, true)?;
         check_private(&self.file, false)?;
         let bytes = fs::read(&self.file).map_err(|_| INVALID)?;
-        let board: Board = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-        if board.versions.len() > crate::work_pm_v2::skill_card::MAX_REPO_SKILL_CARDS
+        let mut board: Board = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        if !matches!(board.schema, None | Some(1))
+            || (board.schema.is_none()
+                && board.versions.iter().any(|v| {
+                    v.trial_started || v.retention.is_some() || !v.retention_runs.is_empty()
+                }))
+            || board.versions.len() > crate::work_pm_v2::skill_card::MAX_REPO_SKILL_CARDS
             || board.observations.len() > 200
         {
             return Err(INVALID.into());
+        }
+        for version in &mut board.versions {
+            if version.retention.is_some()
+                && version.status == Status::Approved
+                && !super::attestation::verified(self, version)
+            {
+                version.status = Status::Review;
+                version.review = Some("保留项证据不足：本进程无法核验原批次，请重建评测。".into());
+            }
         }
         Ok(board)
     }
@@ -70,6 +88,15 @@ impl Repository {
         .map_err(|_| "技能记录正由另一个客户端更新。")?;
         let mut board = self.read()?;
         let result = change(&mut board)?;
+        // Migrate the legacy board when an evaluation starts or a retention batch is introduced.
+        // Older binaries reject the new format instead of ignoring its gate.
+        if board
+            .versions
+            .iter()
+            .any(|v| v.trial_started || v.retention.is_some() || !v.retention_runs.is_empty())
+        {
+            board.schema = Some(1);
+        }
         let encoded =
             kiana_json::stringify_native(&serde_json::to_value(&board).map_err(|_| INVALID)?);
         if encoded.len() as u64 > CAP {
@@ -119,7 +146,9 @@ impl Repository {
     pub(super) fn begin_journal(&self) -> Result<Journal, String> {
         self.check()?;
         let parent = self.file.with_extension("trials");
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let mut builder = builder;
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

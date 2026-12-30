@@ -111,22 +111,36 @@ impl Ui {
                 let last = latest
                     .map(format_latest_run)
                     .unwrap_or_else(|| "最近：尚未运行".to_owned());
-                rows.push(Choice::new(
-                    "hooks:info",
-                    event.as_str(),
-                    &format!(
-                        "{} · {} · {reason} · {} · {last}",
-                        entry.source.as_str(),
-                        entry.handler_type,
-                        entry.display_text,
-                    ),
-                ));
+                let source = entry
+                    .skill
+                    .as_ref()
+                    .map(|skill| format!("技能 {skill}"))
+                    .unwrap_or_else(|| entry.source.as_str().to_string());
+                // 待同意的钩子（含技能附带 hooks）在行里展示脚本内容，Enter 按哈希同意。
+                let mut hint = format!(
+                    "{source} · {} · {reason} · {} · {last}",
+                    entry.handler_type, entry.display_text,
+                );
+                if let Some(payload) = entry.payload.as_deref() {
+                    hint.push_str(&format!(" · 脚本：{payload}"));
+                }
+                let id = entry
+                    .pending_approval_hash()
+                    .map(|hash| format!("hooks:approve:{hash}"))
+                    .unwrap_or_else(|| "hooks:info".to_string());
+                rows.push(Choice::new(id, event.as_str(), &hint));
             }
         }
         rows
     }
 
     pub(super) async fn toggle_hook(&mut self, id: &str) -> Result<String, String> {
+        if let Some(hash) = id.strip_prefix("hooks:approve:") {
+            self.session
+                .approve_hook_hash(hash)
+                .map_err(|e| e.to_string())?;
+            return Ok("已同意该钩子；技能执行期间会运行。".into());
+        }
         if id != "hooks:toggle" {
             return Err("单个 hook 不支持开关；管理员 hook 不可修改。".into());
         }
@@ -279,6 +293,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod skill_tests;
 
 fn format_duration(duration: std::time::Duration) -> String {
     let ms = duration.as_millis();

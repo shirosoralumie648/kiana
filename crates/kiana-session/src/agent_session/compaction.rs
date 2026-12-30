@@ -3,169 +3,14 @@
 
 use super::*;
 
+mod auth;
+mod content_retry;
+
 impl Core {
     // -- 压缩 ---------------------------------------------------------------
 
     pub(super) fn estimate_messages_tokens(&self) -> u64 {
         estimate_messages_tokens(&self.scoped_request_projection().1.messages)
-    }
-
-    pub(super) async fn summarization_request_auth(
-        &self,
-        selected_model: Model,
-        signal: Option<CancellationToken>,
-    ) -> Result<SummarizationAuth, AgentSessionError> {
-        // 虚拟模型先路由：摘要的输入/输出按实际模型计算。
-        let (model, thinking_level) = if is_virtual_model(&selected_model) {
-            let route = self
-                .model_runtime
-                .resolve_model(
-                    &selected_model,
-                    &convert_to_llm(&self.agent.messages()),
-                    ResolveModelOptions {
-                        reason: ModelRouteReason::Direct,
-                        thinking_level: self.agent.thinking_level(),
-                        signal: signal.as_ref().map(abort_scope_from_token),
-                        failed: None,
-                        state: None,
-                    },
-                )
-                .await
-                .map_err(|error| AgentSessionError::other(error.message()))?;
-            (route.model, route.thinking_level)
-        } else {
-            (selected_model, self.agent.thinking_level())
-        };
-        // TS：只有 agent 的 streamFunction 是内建 `streamSimple` 时才强制认证；自定义
-        // 流函数自行处理认证，`getAuth` 缺失或失败（且未 abort）时用裸模型继续。
-        let current_stream = self.agent.stream_function();
-        let replacement_builtin = *lock(&self.stream_replacement_builtin);
-        let builtin_stream = if Arc::ptr_eq(&current_stream, &self.standard_stream_function) {
-            // 宿主没有替换流函数：按构造时的原始函数判断。
-            self.builtin_stream_function
-        } else if let Some(builtin) = replacement_builtin {
-            // 守卫记录了宿主替换进来的原始函数是否为规范 `streamSimple`。
-            builtin
-        } else {
-            // 没有守卫记录（例如旧路径）：TS 的 `streamFunction === streamSimple`
-            // 此时看的是新函数本身。
-            Arc::ptr_eq(&current_stream, &stream_simple_stream_fn())
-        };
-        let auth = if builtin_stream {
-            self.required_request_auth(&model, signal.clone()).await?
-        } else {
-            match self
-                .model_runtime
-                .get_auth_for_model(
-                    &model,
-                    ModelRuntimeAuthOverrides {
-                        signal: signal.as_ref().map(abort_scope_from_token),
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
-                Ok(Some(result)) => {
-                    let request_model = match &result.auth.base_url {
-                        Some(base_url) => {
-                            let mut request_model = model.clone();
-                            request_model.base_url = base_url.clone();
-                            request_model
-                        }
-                        None => model.clone(),
-                    };
-                    Some(RequestAuth {
-                        model: request_model,
-                        api_key: result.auth.api_key,
-                        headers: without_deleted_headers(result.auth.headers),
-                        env: result.env,
-                    })
-                }
-                Ok(None) => None,
-                Err(error) => {
-                    if signal.as_ref().is_some_and(|token| token.is_cancelled()) {
-                        return Err(AgentSessionError::other(error.message.clone()));
-                    }
-                    None
-                }
-            }
-        };
-        match auth {
-            Some(auth) => Ok(SummarizationAuth {
-                model: auth.model,
-                api_key: auth.api_key,
-                headers: auth.headers,
-                env: auth.env,
-                thinking_level,
-            }),
-            None => Ok(SummarizationAuth {
-                model,
-                api_key: None,
-                headers: None,
-                env: None,
-                thinking_level,
-            }),
-        }
-    }
-
-    async fn required_request_auth(
-        &self,
-        model: &Model,
-        signal: Option<CancellationToken>,
-    ) -> Result<Option<RequestAuth>, AgentSessionError> {
-        let result = match self
-            .model_runtime
-            .get_auth_for_model(
-                model,
-                ModelRuntimeAuthOverrides {
-                    signal: signal.as_ref().map(abort_scope_from_token),
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                // TS `_getRequiredRequestAuth` 的 catch：`error.cause.message` 是
-                // `authHeader requires a resolved API key` 时改抛
-                // `formatNoApiKeyFoundMessage(provider)`（含登录帮助）。
-                if let Some(details) = &error.details
-                    && let Some(cause) = &details.cause
-                    && cause.message == "authHeader requires a resolved API key"
-                {
-                    return Err(AgentSessionError::NoApiKey {
-                        provider: model.provider.clone(),
-                    });
-                }
-                return Err(AgentSessionError::other(error.message.clone()));
-            }
-        };
-        if let Some(result) = result
-            && (result.auth.api_key.is_some() || result.auth.headers.is_some())
-        {
-            let request_model = match &result.auth.base_url {
-                Some(base_url) => {
-                    let mut request_model = model.clone();
-                    request_model.base_url = base_url.clone();
-                    request_model
-                }
-                None => model.clone(),
-            };
-            return Ok(Some(RequestAuth {
-                model: request_model,
-                api_key: result.auth.api_key,
-                headers: without_deleted_headers(result.auth.headers),
-                env: result.env,
-            }));
-        }
-        if self.model_runtime.is_using_oauth(&model.provider) {
-            return Err(AgentSessionError::AuthenticationFailed {
-                provider: model.provider.clone(),
-            });
-        }
-        Err(AgentSessionError::NoApiKey {
-            provider: model.provider.clone(),
-        })
     }
 
     pub(super) fn summarization_retry_callbacks(
@@ -290,6 +135,11 @@ impl Core {
         assistant_message: &AssistantMessage,
         skip_aborted_check: bool,
     ) -> Result<bool, AgentSessionError> {
+        if assistant_message.error_message.as_deref()
+            == Some(super::request::FIXED_CONTEXT_TOO_LARGE)
+        {
+            return Ok(false);
+        }
         let message_model = self.model_for_message(assistant_message);
         let fallback_model = self.current_model();
         let settings = self.compaction_settings(message_model.as_ref().or(fallback_model.as_ref()));
@@ -426,7 +276,7 @@ impl Core {
             }
             self.overflow_recovery_attempted
                 .store(true, Ordering::SeqCst);
-            self.omit_recovery_attempt(assistant_message)?;
+            self.discard_failed_attempt(assistant_message)?;
             let retry = self
                 .run_auto_compaction(CompactionReason::Overflow, will_retry)
                 .await;
@@ -500,7 +350,7 @@ impl Core {
     // The router may have selected a different window for the next turn.
     // Its retention budget applies to preparation, even if the summary
     // itself will be routed separately by summarization_request_auth.
-    pub(super) async fn run_auto_compaction_for(
+    pub(super) async fn run_auto_compaction_for_inner(
         &self,
         reason: CompactionReason,
         will_retry: bool,
@@ -780,16 +630,11 @@ impl Core {
             // 快照恢复可能要对大文件做流式指纹校验，放到 blocking 线程，避免阻塞会话。
             let read_state = Arc::clone(&self.read_state);
             let snapshots = read_snapshots.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for snapshot in &snapshots {
-                    let _ = read_state.restore_snapshot(snapshot);
-                }
-            })
-            .await;
-            // 恢复文件/技能/plan/增量作为 hidden context 注入下一次请求；不是 tool result。
+            let scoped = include_ids.is_some();
+            let validated_snapshots = tokio::task::spawn_blocking(move || read_state.restore_snapshots(snapshots, scoped)).await.unwrap_or_default();
             let attachment = build_recovery_attachment(
                 &RecoveryInput {
-                    files: read_snapshots.clone(),
+                    files: validated_snapshots,
                     skills: collect_called_skills(&recovery_entries, 20),
                     plan: recovery_plan,
                     deltas: collect_context_deltas(&recovery_entries),
@@ -925,7 +770,10 @@ impl Core {
     /// 中省略（追加 `target_id → null` 的 context_edit 条目）。消息仍在 agent state 里
     /// 但找不到来源条目时返回 [`AgentSessionError::RecoveryOmissionUnresolved`]
     /// （TS 同名异常）。
-    fn omit_recovery_attempt(&self, message: &AssistantMessage) -> Result<(), AgentSessionError> {
+    pub(super) fn omit_recovery_attempt(
+        &self,
+        message: &AssistantMessage,
+    ) -> Result<(), AgentSessionError> {
         let tool_call_ids: HashSet<String> = message
             .content
             .iter()
@@ -994,23 +842,10 @@ impl Core {
         Ok(())
     }
 
-    // -- 自动重试 -----------------------------------------------------------
-    pub(super) fn finish_cancelled_retry(&self) {
-        let attempt = self.reset_retry_budget();
-        if attempt == 0 {
-            return;
-        }
-        self.emit(AgentSessionEvent::AutoRetryEnd {
-            success: false,
-            attempt,
-            final_error: Some("Retry cancelled".to_string()),
-        });
-    }
     pub(super) fn reset_retry_budget(&self) -> u64 {
         self.retry_attempt.swap(0, Ordering::SeqCst)
     }
-    /// 自动重试的前置：检查设置与上限，按指数退避算出延迟并发出 `auto_retry_start`；
-    /// 退避期间可被 `abort_retry` 取消（取消时发 `auto_retry_end(success=false)`）。
+    /// 按退避和限流提示等待，期间允许取消。
     pub(super) async fn prepare_retry(
         &self,
         message: &AssistantMessage,
@@ -1029,6 +864,8 @@ impl Core {
             Some(settings.max_agent_delay_ms),
             attempt as f64,
         ) as u64;
+        let delay_ms = kiana_ai::utils::provider_retry::RateLimitRetry::from_message(message)
+            .map_or(delay_ms, |hint| delay_ms.max(hint.remaining_ms()));
         let error_message = message.error_message.clone().filter(|m| !m.is_empty());
         let error_message = error_message.unwrap_or_else(|| "Unknown error".to_string());
         self.telemetry
@@ -1045,16 +882,16 @@ impl Core {
             delay_ms,
             error_message,
         });
-        // TS 不捕获：无法持久化恢复省略时错误直接冒泡出 prompt()，且不发出取消事件。
-        self.omit_recovery_attempt(message)?;
+        self.discard_failed_attempt(message)?;
         let token = CancellationToken::new();
         *lock(&self.retry_abort) = Some(token.clone());
         if self.agent_run_abort_requested.load(Ordering::SeqCst) {
             token.cancel();
         }
         let cancelled = tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
+            biased;
             _ = token.cancelled() => true,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
         };
         *lock(&self.retry_abort) = None;
         if cancelled {

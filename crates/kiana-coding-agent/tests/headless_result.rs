@@ -295,13 +295,16 @@ async fn mode_json_appends_result_after_legacy_event_frames() {
     project.model(&server);
     mount(&server, vec![text_reply("legacy answer"); 2]).await;
     let session = project.root().join("legacy.jsonl");
-    let header = kiana_json::stringify(&json!({
+    let mut header = json!({
         "type":"session","version":3,"id":"legacy-stream",
         "timestamp":"2026-01-01T00:00:00.000Z","cwd":project.root().join("project")
-    }));
+    });
+    let legacy_header = kiana_json::stringify(&header);
+    header["version"] = json!(4);
+    let migrated_header = kiana_json::stringify(&header);
     let mut prefixes = Vec::new();
     for flags in [["--mode", "json"], ["--output-format", "stream-json"]] {
-        fs::write(&session, format!("{header}\n")).unwrap();
+        fs::write(&session, format!("{legacy_header}\n")).unwrap();
         let args = [
             &flags[..],
             &["--session", session.to_str().unwrap(), "hello"],
@@ -310,7 +313,7 @@ async fn mode_json_appends_result_after_legacy_event_frames() {
         let output = project.run(&args).await;
         assert_exit(&output, 0);
         let raw = std::str::from_utf8(&output.stdout).unwrap();
-        assert_eq!(raw.lines().next(), Some(header.as_str()));
+        assert_eq!(raw.lines().next(), Some(migrated_header.as_str()));
         assert!(raw.ends_with('\n'));
         assert!(!raw.contains("\n\n"));
         assert!(raw.lines().any(|line| line == r#"{"type":"agent_start"}"#));
@@ -554,10 +557,16 @@ async fn result_without_assistant_text() {
             "write",
         ])
         .await;
-    assert_exit(&output, 0);
+    assert_exit(&output, 1);
     let result = result(&output);
-    assert_result(&result, "success", "stop");
-    assert_eq!(result["result"], "");
+    assert_result(&result, "error_during_execution", "stop");
+    assert!(
+        result["result"]
+            .as_str()
+            .unwrap()
+            .contains("模型没有给出回答")
+    );
+    assert_eq!(requests(&server).await.len(), 2);
     assert_eq!(
         fs::read(project.root().join("project/out.txt")).unwrap(),
         b"tool output"

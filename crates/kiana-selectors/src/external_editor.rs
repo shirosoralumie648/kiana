@@ -104,6 +104,10 @@ pub async fn edit_in_external_editor(
 }
 
 /// 返回编辑后的原始字节，并报告子进程失败原因。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "外部编辑器在 0700 临时目录内原地修改文件，编辑器持有同一 inode，不能临时文件加 rename"
+)]
 pub async fn edit_in_external_editor_with_reason(
     options: ExternalEditorOptions,
 ) -> std::io::Result<ExternalEditorOutcome> {
@@ -207,6 +211,10 @@ fn push_windows_backslashes(word: &mut String, chars: &mut Peekable<Chars<'_>>) 
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "外部编辑器需保留用户配置的命令与参数解析语义"
+)]
 fn editor_process(editor: &str, args: &[String], file_path: &Path) -> Command {
     let mut cmd = Command::new(editor);
     // Regular arguments let the Windows standard library select its batch-file quoting only

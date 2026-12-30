@@ -12,20 +12,8 @@ pub fn sort_tools_deterministically(tools: &mut [Tool]) {
     tools.sort_by(|left, right| left.name.cmp(&right.name));
 }
 
-pub(crate) fn sort_transcript_tools(messages: &mut [Message]) {
-    for message in messages {
-        if let Message::System(system) = message
-            && let Some(tools) = &mut system.tools_added
-        {
-            sort_tools_deterministically(tools);
-        }
-    }
-}
-
 pub(crate) fn tools_for_request(messages: &[Message]) -> Vec<Tool> {
-    let mut tools = crate::utils::transcript::get_current_tools(messages);
-    sort_tools_deterministically(&mut tools);
-    tools
+    crate::utils::transcript::get_current_tools(messages)
 }
 
 pub(crate) fn same_reasoning_model(assistant: &AssistantMessage, model: &Model) -> bool {
@@ -70,6 +58,7 @@ pub fn normalize_reasoning_for_model_switch(messages: &mut [Message], model: &Mo
                 }
                 true
             }
+            _ => true,
         });
     }
 }
@@ -144,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn sorts_the_combined_tool_list_after_replaying_batches() {
+    fn preserves_the_combined_tool_list_order_after_replaying_batches() {
         let system = |name: &str| {
             Message::System(SystemMessage {
                 role: Default::default(),
@@ -167,7 +156,7 @@ mod tests {
             .iter()
             .map(|tool| tool.name.as_str())
             .collect();
-        assert_eq!(names, ["alpha", "zeta"]);
+        assert_eq!(names, ["zeta", "alpha"]);
         assert_eq!(request_tools.folded_system_messages, 2);
     }
 

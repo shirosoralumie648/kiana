@@ -1,7 +1,8 @@
 //! 构造 AgentSession，并装配运行时、扩展核心和工具状态。
 //! 会话构造入口与扩展绑定、重载流程使用这里的装配方法。
 
-mod tool_permission;
+pub(super) mod tool_permission;
+mod wiring;
 
 use super::*;
 use crate::subagent::task_tool::{TASK_TOOL_FAMILY, TASK_TOOL_NAME, is_delegation_tool_name};
@@ -16,15 +17,6 @@ use nested_host::{
 use provider_config::provider_config_to_input;
 use tool_bridge::SessionTaskDelegator;
 
-fn bind_tool_output_schema_lookup(
-    runner: &kiana_extensions::runner::ExtensionRunner,
-    session_id: usize,
-) {
-    runner.set_tool_output_schema_lookup(Arc::new(move |name| {
-        lookup_core(session_id).and_then(|core| core.get_tool_output_schema(&name))
-    }));
-}
-
 impl AgentSession {
     /// `new AgentSession(config)`。
     ///
@@ -35,7 +27,8 @@ impl AgentSession {
         if let Some(schema) = &config.structured_output_schema {
             validate_structured_output_schema(schema).unwrap_or_else(|error| panic!("{error}"));
         }
-        Self::new_with_env(config, None, false, None, false)
+        let init = Self::new_with_env(config, None, false, None, false, (true, true));
+        Box::pin(init)
             .now_or_never()
             .expect("synchronous session initialization")
             .unwrap_or_else(|error| panic!("{error}"))
@@ -47,6 +40,7 @@ impl AgentSession {
         warn_prebuilt_runtime: bool,
         remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
         background_probe: bool,
+        takeover_overrides: (bool, bool),
     ) -> Result<Self, String> {
         let thread_bridge = SessionThreadBridge::bind();
         if let Some(excluded) = &mut config.excluded_tool_names
@@ -54,24 +48,21 @@ impl AgentSession {
         {
             excluded.extend(TASK_TOOL_FAMILY[1..].iter().map(ToString::to_string));
         }
-        let core = Arc::new(
-            Core::new(
-                config,
-                effective_env,
-                warn_prebuilt_runtime,
-                remote_tools,
-                background_probe,
-            )
-            .await?,
-        );
-        let resource_loader_id = core.resource_loader_id.expect("registered resource loader");
+        let core = Box::pin(Core::create_shared(
+            config,
+            effective_env,
+            warn_prebuilt_runtime,
+            remote_tools,
+            background_probe,
+        ))
+        .await?;
+        let resource_loader_id = wiring::configure_core(&core, takeover_overrides);
         core.install_structured_output_finish_turn();
         core.install_agent_hooks();
         core.bind_prompt_executor();
+        core.initialize_background_model_runtime();
         core.initialize_memory_runtime();
-        // 子代理工作区回收统一延迟到 `recover_work` 之后由 sdk 带着完整 keep-set
-        // 扫描（`AgentSession::sweep_subagent_workspaces`）。没有 Work 账本时不能用
-        // 空 keep-set 扫描共享目录：别的会话里崩溃遗留的可恢复 worktree 会被误删。
+        // 子代理工作区回收延后到 `recover_work` 之后按完整 keep-set 扫描（`sweep_subagent_workspaces`）；无 Work 账本不能空 keep-set 扫共享目录。
         let session = AgentSession {
             core: Arc::clone(&core),
             resource_loader_id,
@@ -166,6 +157,7 @@ impl AgentSession {
             self.core.snapshot.clone(),
             model_registry,
         ));
+        let initial_build = flag_values.is_none();
         if let Some(flag_values) = flag_values {
             for (name, value) in flag_values {
                 runner.set_flag_value(&name, value);
@@ -188,7 +180,10 @@ impl AgentSession {
                 .map(|name| name.to_string())
                 .collect(),
         };
-        let base_active = active_tool_names.unwrap_or(default_active_tool_names);
+        let mut base_active = active_tool_names.unwrap_or(default_active_tool_names);
+        if initial_build {
+            self.core.maybe_auto_activate_codemode(&mut base_active);
+        }
         self.core
             .refresh_tool_registry(Some(base_active), include_all_extension_tools);
     }
@@ -231,23 +226,7 @@ impl AgentSession {
                 details: options.message.details,
                 timestamp: now_ms() as f64,
             };
-            // TS: `this.sendCustomMessage(...).catch(err => runner.emitError(...))`：不阻塞
-            // 调用方，但失败必须走扩展错误通道。
-            let error_runner = core.runner();
-            spawn_local_dispatch(async move {
-                if let Err(error) = core
-                    .send_custom_message(message, options.trigger_turn, options.deliver_as)
-                    .await
-                    && let Some(runner) = error_runner
-                {
-                    runner.emit_error(ExtensionError {
-                        extension_path: "<runtime>".to_string(),
-                        event: "send_message".to_string(),
-                        error: error.to_string(),
-                        stack: None,
-                    });
-                }
-            });
+            core.send_extension_message(message, options.trigger_turn, options.deliver_as);
         });
         let send_user_id = session_id;
         let send_user_message: kiana_ext_api::types::SendUserMessageHandler =
@@ -255,19 +234,7 @@ impl AgentSession {
                 let Some(core) = lookup_core(send_user_id) else {
                     return;
                 };
-                let error_runner = core.runner();
-                spawn_local_dispatch(async move {
-                    if let Err(error) = core.send_user_message(content, options).await
-                        && let Some(runner) = error_runner
-                    {
-                        runner.emit_error(ExtensionError {
-                            extension_path: "<runtime>".to_string(),
-                            event: "send_user_message".to_string(),
-                            error: error.to_string(),
-                            stack: None,
-                        });
-                    }
-                });
+                core.send_extension_user_message(content, options);
             });
         let append_id = session_id;
         let append_entry: kiana_ext_api::types::AppendEntryHandler =
@@ -402,15 +369,7 @@ impl AgentSession {
                     .map(|core| core.agent.thinking_level())
                     .unwrap_or(ModelThinkingLevel::Off)
             });
-        let set_thinking_id = session_id;
-        let set_thinking_level: kiana_ext_api::types::SetThinkingLevelHandler =
-            Arc::new(move |level| {
-                if let Some(core) = lookup_core(set_thinking_id) {
-                    // TS 的 setThinkingLevel 在 appendThinkingLevelChange 失败时同步抛出；
-                    // `kiana-ext-api` 的这个动作签名没有错误通道（冻结契约），因此只能忽略。
-                    let _ = core.set_thinking_level_impl(level, ModelMutationOptions::default());
-                }
-            });
+        let set_thinking_level = wiring::set_thinking_handler(session_id);
 
         let actions = kiana_ext_api::types::ExtensionActions {
             send_message,
@@ -687,7 +646,7 @@ impl AgentSession {
             register_virtual_model,
             unregister_virtual_model,
         };
-        bind_tool_output_schema_lookup(runner, session_id);
+        wiring::bind_tool_output_schema_lookup(runner, session_id);
         runner.set_mcp_settings_env(self.core.effective_env.child_env());
         runner.bind_core(actions, context_actions, Some(provider_actions));
     }

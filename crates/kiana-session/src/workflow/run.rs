@@ -7,7 +7,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use kiana_core::storage::workflow_checkpoint::{WorkflowCheckpoint, WorkflowCheckpointStore};
+use kiana_core::storage::workflow_checkpoint::{
+    ExecutionJournal, ExecutionRecord, ExecutionState, WorkflowCheckpoint, WorkflowCheckpointStore,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
@@ -50,6 +52,7 @@ pub struct WorkflowSnapshot {
     pub completed: Vec<String>,
     pub reviews: Vec<super::FleetReview>,
     pub gate_target: Option<GateTarget>,
+    pub pause_id: Option<String>,
 }
 
 /// Approve a human gate, return to a previous node, or edit the graph and approve.
@@ -165,12 +168,14 @@ struct Runtime {
     host: Rc<dyn WorkflowHost>,
     cancel: CancellationToken,
     state: RefCell<State>,
+    pending: RefCell<Option<ExecutionRecord>>,
     lease: RefCell<Option<WorkLease>>,
     events: broadcast::Sender<WorkflowEvent>,
     event_sinks: RefCell<Vec<WorkflowEventSink>>,
 }
 
 mod execution;
+mod recovery;
 
 mod editing;
 
@@ -226,11 +231,14 @@ impl WorkflowRun {
             definition = persisted;
             graph_revision = saved_graph.graph_revision;
         }
+        let replay_id = store.replay_id(&run_id)?;
         let saved = store.load_run(&run_id)?;
         let input_identity = patch::digest(&json!({
             "workflow_id": definition.id(), "inputs": inputs, "allowed_scope": allowed_scope,
         }));
         let mut state = State::restore(definition, graph_revision, &input_identity, saved)?;
+        state.replay_id = replay_id;
+        state.paused = store.pause_id(&run_id)?.is_some();
         if let Some(failure) = store.load_failure(&run_id)? {
             if failure.input_identity != input_identity {
                 return Err(state_error("failed workflow input identity changed"));
@@ -238,6 +246,9 @@ impl WorkflowRun {
             if state.destination == Destination::Node(failure.node_id.clone()) {
                 state.failure = Some((failure.node_id, failure.message));
             }
+        }
+        if let Some(record) = store.load_execution(&run_id, &state.replay_id)? {
+            recovery::project_execution(&mut state, &input_identity, &record)?;
         }
         Ok(Self(Rc::new(Runtime {
             run_id,
@@ -248,6 +259,7 @@ impl WorkflowRun {
             host,
             cancel: CancellationToken::new(),
             state: RefCell::new(state),
+            pending: RefCell::new(None),
             lease: RefCell::new(None),
             events: broadcast::channel(WORKFLOW_EVENT_CHANNEL_CAPACITY).0,
             event_sinks: RefCell::new(Vec::new()),
@@ -291,8 +303,10 @@ impl WorkflowRun {
     /// Restore the current human gate, when possible, without dispatching a node.
     pub(crate) fn inspect_status(&self) -> Result<WorkflowStatus, WorkflowError> {
         let mut state = self.0.state.borrow_mut();
-        if state.status() == WorkflowStatus::Ready
-            && let Destination::Node(id) = &state.destination
+        if matches!(
+            state.status(),
+            WorkflowStatus::Ready | WorkflowStatus::Paused
+        ) && let Destination::Node(id) = &state.destination
             && matches!(
                 find_node(&state.definition.document.nodes, id)?.kind,
                 NodeKind::HumanGate { .. }
@@ -300,14 +314,15 @@ impl WorkflowRun {
         {
             self.prepare_step(&mut state)?;
         }
-        Ok(state.status())
+        drop(state);
+        Ok(self.status_and_pause()?.0)
     }
 
     pub(crate) fn snapshot(&self) -> Result<WorkflowSnapshot, WorkflowError> {
         // A live run owns its own advancement. Reading its snapshot must not enter
         // a new gate before the driver has emitted the corresponding event.
+        let (status, pause_id) = self.status_and_pause()?;
         let state = self.0.state.borrow();
-        let status = state.status();
         Ok(WorkflowSnapshot {
             definition: state.definition.clone(),
             graph_revision: state.revision,
@@ -317,6 +332,7 @@ impl WorkflowRun {
                 WorkflowStatus::AwaitingHuman(_) => Some(self.gate_target(&state)?),
                 _ => None,
             },
+            pause_id,
             status,
         })
     }
@@ -374,7 +390,29 @@ impl WorkflowRun {
 
     /// Returns the workflow state without running any nodes.
     pub fn status(&self) -> WorkflowStatus {
-        self.0.state.borrow().status()
+        self.status_and_pause()
+            .map(|(status, _)| status)
+            .unwrap_or_else(|error| WorkflowStatus::Failed {
+                node_id: self.id().to_owned(),
+                message: error.to_string(),
+            })
+    }
+
+    /// Read the durable pause and effective status from the same observation.
+    pub fn status_and_pause(&self) -> Result<(WorkflowStatus, Option<String>), WorkflowError> {
+        let pause_id = self.0.store.pause_id(self.id())?;
+        let status = self.0.state.borrow().status();
+        let status = match status {
+            WorkflowStatus::Ready | WorkflowStatus::Paused => {
+                if pause_id.is_some() {
+                    WorkflowStatus::Paused
+                } else {
+                    WorkflowStatus::Ready
+                }
+            }
+            status => status,
+        };
+        Ok((status, pause_id))
     }
 
     /// Loads the saved checkpoint for one node in this run.
@@ -382,8 +420,19 @@ impl WorkflowRun {
         Ok(self.0.store.load(&self.0.run_id, node_id)?)
     }
 
-    /// Prevents downstream execution at the next scheduling boundary.
+    /// Compatibility entry point. Prefer [`Self::try_pause_downstream`] to
+    /// report storage errors and obtain the pause identity.
     pub fn pause_downstream(&self) {
+        if let Err(error) = self.try_pause_downstream() {
+            kiana_core::tracing::error!(%error, "workflow pause could not be saved; cancelling the run");
+            self.0.state.borrow_mut().failure = Some((self.id().into(), error.to_string()));
+            self.0.cancel.cancel();
+        }
+    }
+
+    /// Persist a pause before returning its identity.
+    pub fn try_pause_downstream(&self) -> Result<String, WorkflowError> {
+        let pause_id = self.0.store.pause(self.id())?;
         let rev = {
             let mut state = self.0.state.borrow_mut();
             state.paused = true;
@@ -393,10 +442,20 @@ impl WorkflowRun {
             run_id: self.0.run_id.clone(),
             graph_revision: rev,
         });
+        Ok(pause_id)
     }
 
-    /// Allows downstream execution to continue after a pause.
+    /// Compatibility entry point. It cannot release a durable user pause;
+    /// callers must confirm the observed identity using [`Self::resume_downstream_at`].
     pub fn resume_downstream(&self) {
+        if let Err(error) = self.resume_downstream_at(None) {
+            kiana_core::tracing::warn!(%error, "workflow resume requires a current pause confirmation");
+        }
+    }
+
+    /// Allows downstream execution only for the pause the user confirmed.
+    pub fn resume_downstream_at(&self, expected: Option<&str>) -> Result<(), WorkflowError> {
+        self.0.store.resume(self.id(), expected)?;
         let rev = {
             let mut state = self.0.state.borrow_mut();
             state.paused = false;
@@ -406,6 +465,12 @@ impl WorkflowRun {
             run_id: self.0.run_id.clone(),
             graph_revision: rev,
         });
+        Ok(())
+    }
+
+    /// Return the durable pause identity for a confirmation request.
+    pub fn pause_id(&self) -> Result<Option<String>, WorkflowError> {
+        Ok(self.0.store.pause_id(self.id())?)
     }
 
     /// Cancels this workflow run and any in-flight node execution.
@@ -430,7 +495,12 @@ impl WorkflowRun {
         Ok(())
     }
 
-    fn replay(&self, state: &mut State, node_id: &str) -> Result<(), WorkflowError> {
+    fn replay(
+        &self,
+        state: &mut State,
+        node_id: &str,
+        expected_pause: Option<&str>,
+    ) -> Result<(), WorkflowError> {
         if state.active.is_some() {
             return Err(state_error(
                 "pause downstream and wait for the active node before replaying",
@@ -440,7 +510,22 @@ impl WorkflowRun {
         if position.is_none() && state.destination != Destination::Node(node_id.to_owned()) {
             return Err(state_error("replay target has not been reached"));
         }
+        let journal = self.0.store.lock_execution(self.id())?;
+        journal.check_replay(&state.replay_id)?;
+        self.check_graph_revision(state.revision)?;
         let ids = descendants(&state.definition.document.nodes, node_id)?;
+        let mut pending_result = self.0.pending.borrow().is_some();
+        if let Some(record) = self.0.store.load_execution(self.id(), &state.replay_id)?
+            && ids.contains(&record.node_id)
+            && matches!(record.state, ExecutionState::Completed { .. })
+        {
+            pending_result |= self.checkpoint(&record.node_id)?.is_none();
+        }
+        if pending_result {
+            return Err(state_error(
+                "resume to save the original node result before replaying",
+            ));
+        }
         let keep = position.unwrap_or(state.trail.len());
         let saved = self.0.store.load_run(&self.0.run_id)?;
         let mut passed = BTreeMap::new();
@@ -457,11 +542,12 @@ impl WorkflowRun {
                     .history
                     .get(id)
                     .and_then(|previous| previous.previous.as_deref()),
-                checkpoint,
+                (checkpoint.graph_revision, &checkpoint.artifact),
             )?;
             passed.insert(id.clone(), artifact);
         }
-        self.0.store.invalidate(&self.0.run_id, &ids)?;
+        state.replay_id =
+            journal.invalidate_for_pause(&ids, Some(&state.replay_id), expected_pause)?;
         state.trail.truncate(keep);
         state.history = passed;
         state.destination = Destination::Node(node_id.to_owned());
@@ -469,50 +555,6 @@ impl WorkflowRun {
         state.gate = None;
         state.feedback = None;
         Ok(())
-    }
-
-    fn validate_patch(
-        &self,
-        state: &State,
-        edits: &[GraphEdit],
-    ) -> Result<(WorkflowDefinition, u64, Destination), WorkflowError> {
-        let mut protected = state
-            .trail
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        protected.extend(state.active.as_deref());
-        protected.extend(state.gate.as_ref().map(|gate| gate.node_id.as_str()));
-        let candidate = patch::apply(&state.definition, edits, &self.0.allowed_scope, &protected)?;
-        if state
-            .trail
-            .first()
-            .is_some_and(|id| id != &candidate.document.entry)
-        {
-            return Err(state_error("patch changes the entry after it has run"));
-        }
-        for edge in state.trail.windows(2) {
-            let passed = find_node(&candidate.document.nodes, &edge[0])?;
-            if state.history[&edge[0]].choice.destination(passed)?
-                != Destination::Node(edge[1].clone())
-            {
-                return Err(state_error("patch reroutes an edge that has already run"));
-            }
-        }
-        let destination = state.successor(&candidate)?;
-        if let Some(active) = state
-            .active
-            .as_ref()
-            .or_else(|| state.gate.as_ref().map(|gate| &gate.node_id))
-            && destination != Destination::Node(active.clone())
-        {
-            return Err(state_error("patch reroutes the running or waiting node"));
-        }
-        let revision = state
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| state_error("graph_revision overflow"))?;
-        Ok((candidate, revision, destination))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -526,20 +568,9 @@ impl WorkflowRun {
         evaluation: Evaluation,
         save_graph: bool,
     ) -> Result<PassedStep, WorkflowError> {
-        let node = find_node(&definition.document.nodes, node_id)?;
-        let destination = evaluation.choice.destination(node)?;
-        let artifact = Artifact {
-            config_identity: patch::execution_digest(definition, node_id)?,
-            input_identity: self.0.input_identity.clone(),
-            previous: state.trail.last().cloned(),
-            inputs,
-            output: evaluation.output,
-            reviews: evaluation.reviews,
-            checks: evaluation.checks,
-            choice: evaluation.choice,
-        };
-        let payload =
-            serde_json::to_value(&artifact).map_err(|error| state_error(error.to_string()))?;
+        let passed = self.passed_step(state, definition, node_id, inputs, evaluation)?;
+        let payload = serde_json::to_value(&passed.artifact)
+            .map_err(|error| state_error(error.to_string()))?;
         if save_graph {
             self.0.store.save_with_graph(
                 &self.0.run_id,
@@ -553,11 +584,7 @@ impl WorkflowRun {
                 .store
                 .save(&self.0.run_id, node_id, revision, &payload)?;
         }
-        Ok(PassedStep {
-            node_id: node_id.to_owned(),
-            destination,
-            artifact,
-        })
+        Ok(passed)
     }
 }
 

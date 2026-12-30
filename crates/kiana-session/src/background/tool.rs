@@ -4,12 +4,14 @@
 //! [`BackgroundTaskManager`]。本模块在会话注册内建工具时
 //! 包一层 [`AgentToolExecute`]：
 //!
-//! - `background` 不是 `true`：原样调用底层 bash 工具，行为完全不变；
+//! - `background` 不是 `true`：continuity/background 启用时前台执行；到达工具超时后
+//!   不杀进程，改为转后台继续跑（promotion）并返回 task id、输出文件与已有输出；
+//!   continuity/background 关闭时原样透传底层 bash 的超时行为；
 //! - `background: true` 且 continuity 启用：用同一个工具参数启动后台任务，立即把 task id
 //!   返回给模型；任务在 manager 拥有的 tokio task 里继续，父 turn 结束不取消；
 //! - `background: true` 但 continuity 关闭：返回可操作错误，绝不静默改成前台执行。
 //!
-//! 后台执行的输出走 [`BackgroundTaskContext::output`]（硬上限 + `O_NOFOLLOW`），最终
+//! 后台执行的输出走 [`crate::background::BackgroundTaskContext::output`]（硬上限 + `O_NOFOLLOW`），最终
 //! 文本由 manager 的 `finish` 写入；terminal 通知由 durable journal 投递回父会话
 //! （见 `agent_session::take_background_notification_messages`）。
 
@@ -24,9 +26,8 @@ use kiana_ai::types::JsonValue;
 use tokio_util::sync::CancellationToken;
 
 use super::closeout::{self, ChargeSource};
-use super::{
-    BackgroundTaskContext, BackgroundTaskManager, BackgroundTaskSpec, TaskOutcome, TaskUsage,
-};
+use super::{BackgroundTaskManager, BackgroundTaskSpec};
+use promotion::{run_background_bash, run_foreground_or_promote};
 
 /// 后台工具调用时捕获父会话的当前 Work 焦点 `(work_id, work_uid)`。
 pub type BackgroundScopeProvider = Arc<dyn Fn() -> (Option<i64>, Option<String>) + Send + Sync>;
@@ -50,6 +51,41 @@ pub fn wrap_bash_background_scoped(
     parent_session_id: String,
     scope_provider: Option<BackgroundScopeProvider>,
 ) -> AgentTool {
+    wrap_bash_background_scoped_with_timeout_policy(
+        tool,
+        manager,
+        parent_session_id,
+        scope_provider,
+        kiana_tools::bash::TimeoutPolicy::builtin(),
+    )
+}
+
+/// 带 `shell` 超时策略的包装版本：前台超时转后台的计时与底层 bash 使用同一份策略。
+pub fn wrap_bash_background_scoped_with_timeout_policy(
+    tool: AgentTool,
+    manager: Option<Arc<BackgroundTaskManager>>,
+    parent_session_id: String,
+    scope_provider: Option<BackgroundScopeProvider>,
+    timeout_policy: kiana_tools::bash::TimeoutPolicy,
+) -> AgentTool {
+    wrap_bash_with_turn(
+        tool,
+        manager,
+        parent_session_id,
+        scope_provider,
+        timeout_policy,
+        None,
+    )
+}
+
+pub(crate) fn wrap_bash_with_turn(
+    tool: AgentTool,
+    manager: Option<Arc<BackgroundTaskManager>>,
+    parent_session_id: String,
+    scope_provider: Option<BackgroundScopeProvider>,
+    timeout_policy: kiana_tools::bash::TimeoutPolicy,
+    turn_provider: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+) -> AgentTool {
     let inner = Arc::clone(&tool.execute);
     // 只在会话拥有后台任务管理器时声明 `background`，让工具 schema 反映可用能力。
     let parameters = if manager.is_some() {
@@ -63,6 +99,8 @@ pub fn wrap_bash_background_scoped(
             manager,
             parent_session_id,
             scope_provider,
+            timeout_policy,
+            turn_provider,
         }),
         parameters,
         ..tool
@@ -95,10 +133,15 @@ struct BashBackgroundExecute {
     manager: Option<Arc<BackgroundTaskManager>>,
     parent_session_id: String,
     scope_provider: Option<BackgroundScopeProvider>,
+    timeout_policy: kiana_tools::bash::TimeoutPolicy,
+    turn_provider: Option<Arc<dyn Fn() -> String + Send + Sync>>,
 }
 
 impl AgentToolExecute for BashBackgroundExecute {
     fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        if params.get("background").and_then(JsonValue::as_bool) == Some(true) {
+            return Some(ConcurrencySafety::Exclusive);
+        }
         self.inner.concurrency_safety(params)
     }
 
@@ -114,7 +157,29 @@ impl AgentToolExecute for BashBackgroundExecute {
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
         if !background {
-            return self.inner.execute(tool_call_id, params, signal, on_update);
+            // continuity/background 关闭时保持旧行为：底层 bash 到点杀进程。
+            let Some(manager) = self.manager.clone() else {
+                return self.inner.execute(tool_call_id, params, signal, on_update);
+            };
+            let charge_source = closeout::classify_command(
+                params
+                    .get("command")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default(),
+            );
+            let spec = self.task_spec(tool_call_id, &params, charge_source);
+            return Box::pin(run_foreground_or_promote(
+                Arc::clone(&self.inner),
+                manager,
+                self.parent_session_id.clone(),
+                self.timeout_policy,
+                tool_call_id.to_string(),
+                params,
+                charge_source,
+                spec,
+                signal.cloned(),
+                on_update,
+            ));
         }
         Box::pin(async move {
             let Some(manager) = self.manager.clone() else {
@@ -155,6 +220,10 @@ impl AgentToolExecute for BashBackgroundExecute {
             let worker = super::worker::WorkerTools::current();
             let handle = manager
                 .start(spec, move |context| async move {
+                    // 尚未启动的命令没有进程要清理。不能因协作收尾而启动外部命令。
+                    if context.is_cancelled() {
+                        return super::TaskOutcome::cancelled();
+                    }
                     let work =
                         run_background_bash(executor, call_id, params, context, initial_update);
                     match cwd_override {
@@ -233,7 +302,10 @@ impl BashBackgroundExecute {
             .unwrap_or((None, None));
         BackgroundTaskSpec::new(
             self.parent_session_id.clone(),
-            format!("tool:{tool_call_id}"),
+            self.turn_provider
+                .as_ref()
+                .map(|provider| provider())
+                .unwrap_or_else(|| format!("tool:{tool_call_id}")),
             "bash",
         )
         .with_description(description)
@@ -242,239 +314,9 @@ impl BashBackgroundExecute {
     }
 }
 
-async fn run_background_bash(
-    executor: Arc<dyn AgentToolExecute>,
-    tool_call_id: String,
-    params: JsonValue,
-    context: BackgroundTaskContext,
-    on_update: Option<AgentToolUpdateCallback>,
-) -> TaskOutcome {
-    // 工具更新是**累积快照**（输出超过上限后是滚动保留的尾部），只把相对上一份快照
-    // 新增的尾巴写进输出文件，避免重复或错位。
-    let streamed = Arc::new(std::sync::Mutex::new(String::new()));
-    let output = context.output.clone();
-    let progress: AgentToolUpdateCallback = {
-        let streamed = Arc::clone(&streamed);
-        let output = output.clone();
-        Arc::new(move |result: AgentToolResult<JsonValue>| {
-            let text = crate::continuity::tool_result_text(&result.content);
-            let mut previous = streamed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            stream_snapshot(&output, &mut previous, &text);
-        })
-    };
-    // 把宿主的 on_update 也接上（如果存在），两者都收到同样的部分结果。
-    let combined: AgentToolUpdateCallback = {
-        let host = on_update;
-        let progress = Arc::clone(&progress);
-        Arc::new(move |result: AgentToolResult<JsonValue>| {
-            progress(result.clone());
-            if let Some(host) = &host {
-                host(result);
-            }
-        })
-    };
-    // 后台任务的生命周期只由显式取消驱动（父 turn 结束不取消），因此把 manager 的
-    // cancel token 交给底层工具：`cancel_background_task` 才能真正终止子进程。
-    let signal = context.cancel.clone();
-    let result = executor
-        .execute(&tool_call_id, params, Some(&signal), Some(combined))
-        .await;
-    // 后台任务没有逐工具执行记录（receipts 只有 hash）；文件类 criterion 仍可判定，
-    // 依赖输出内容/tests_passed 的 criterion 会明确成为 `Unverified`，不会被静默通过。
-    let acceptance = crate::acceptance::evaluate_acceptance(
-        &context.acceptance_criteria,
-        &crate::acceptance::AcceptanceContext::new(&context.workdir, &[]),
-    );
-    let acceptance = Some(acceptance);
-    match result {
-        Ok(result) => {
-            let text = crate::continuity::tool_result_text(&result.content);
-            let usage = result.usage.as_ref().map(|usage| TaskUsage {
-                input_tokens: usage.input,
-                output_tokens: usage.output,
-                total_tokens: usage.total_tokens,
-            });
-            // 流式更新已经把大部分文本写进输出文件；这里用同一套重叠逻辑补齐尚未流出
-            // 的尾部，避免同一段结果在文件里出现两次。
-            {
-                let mut previous = streamed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                stream_snapshot(&output, &mut previous, &text);
-            }
-            if result.is_error == Some(true) {
-                // 非零退出时 `content` 是完整输出：不要再把它塞进 `terminal.reason`
-                // （journal 只需要一句可读摘要）。退出码优先取 structuredContent。
-                let exit_code = result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|value| value.get("exit_code"))
-                    .and_then(JsonValue::as_i64)
-                    .map(|code| code as i32);
-                let reason = match exit_code {
-                    Some(code) => format!("Command exited with code {code}"),
-                    None => "background command failed".to_string(),
-                };
-                return TaskOutcome {
-                    status: crate::background::journal::BackgroundTaskStatus::Failed,
-                    reason: Some(reason),
-                    exit_code,
-                    output: String::new(),
-                    usage: usage.unwrap_or_default(),
-                    verification: None,
-                    acceptance,
-                };
-            }
-            TaskOutcome::completed(String::new())
-                .with_usage(usage.unwrap_or_default())
-                .with_acceptance(acceptance)
-        }
-        Err(error) => TaskOutcome::failed(error.message).with_acceptance(acceptance),
-    }
-}
-
-mod stream;
-use stream::stream_snapshot;
-#[cfg(test)]
-use stream::{stream_snapshot_with, suffix_prefix_overlap};
+mod promotion;
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
-mod execution_tests {
-    use super::*;
-    use crate::background::journal::BackgroundTaskStatus;
-    use crate::background::{BackgroundTaskContext, BackgroundTaskOutput, TaskOutputHandle};
-    use kiana_agent_core::types::{AgentToolError, AgentToolResult, AgentToolUpdateCallback};
-    use kiana_ai::types::{TextContent, TextKind, UserContentBlock};
-    use serde_json::json;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    fn text_result(text: &str) -> AgentToolResult<JsonValue> {
-        AgentToolResult {
-            content: vec![UserContentBlock::Text(TextContent {
-                kind_text: TextKind::Text,
-                text: text.to_string(),
-                text_signature: None,
-            })],
-            details: JsonValue::Null,
-            structured_content: None,
-            usage: None,
-            is_error: None,
-            terminate: None,
-        }
-    }
-
-    struct NonZeroExit;
-
-    impl AgentToolExecute for NonZeroExit {
-        fn execute<'a>(
-            &'a self,
-            _tool_call_id: &'a str,
-            _params: JsonValue,
-            _signal: Option<&'a CancellationToken>,
-            on_update: Option<AgentToolUpdateCallback>,
-        ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
-            Box::pin(async move {
-                if let Some(on_update) = on_update {
-                    on_update(text_result("partial\n"));
-                }
-                let mut result = text_result("partial\nboom\n");
-                result.structured_content = Some(json!({"exit_code": 3}));
-                result.is_error = Some(true);
-                Ok(result)
-            })
-        }
-    }
-
-    struct WaitForCancel;
-
-    impl AgentToolExecute for WaitForCancel {
-        fn execute<'a>(
-            &'a self,
-            _tool_call_id: &'a str,
-            _params: JsonValue,
-            signal: Option<&'a CancellationToken>,
-            _on_update: Option<AgentToolUpdateCallback>,
-        ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
-            Box::pin(async move {
-                let token = signal
-                    .expect("background runs always pass a signal")
-                    .clone();
-                token.cancelled().await;
-                Err(AgentToolError {
-                    message: "aborted".to_string(),
-                    name: None,
-                    stack: None,
-                })
-            })
-        }
-    }
-
-    fn context(
-        dir: &std::path::Path,
-        cancel: CancellationToken,
-    ) -> (BackgroundTaskContext, std::path::PathBuf) {
-        let path = dir.join("task.output");
-        let output = BackgroundTaskOutput::open(&path, 1024 * 1024).expect("open output");
-        (
-            BackgroundTaskContext {
-                task_id: "task".to_string(),
-                cancel,
-                output: TaskOutputHandle::from_output(output),
-                acceptance_criteria: Vec::new(),
-                workdir: dir.to_path_buf(),
-            },
-            path,
-        )
-    }
-
-    #[tokio::test]
-    async fn nonzero_exit_uses_a_short_reason_and_keeps_output_in_the_file() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let (context, path) = context(temp.path(), CancellationToken::new());
-        let outcome = run_background_bash(
-            Arc::new(NonZeroExit),
-            "call".to_string(),
-            JsonValue::Null,
-            context,
-            None,
-        )
-        .await;
-
-        assert_eq!(outcome.status, BackgroundTaskStatus::Failed);
-        assert_eq!(
-            outcome.reason.as_deref(),
-            Some("Command exited with code 3"),
-            "reason must not be the whole command output"
-        );
-        assert_eq!(outcome.exit_code, Some(3));
-        let written = std::fs::read_to_string(&path).expect("read output");
-        assert!(written.contains("boom"), "{written:?}");
-    }
-
-    #[tokio::test]
-    async fn cancellation_reaches_the_underlying_tool() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let cancel = CancellationToken::new();
-        let (context, _path) = context(temp.path(), cancel.clone());
-        let run = tokio::spawn(run_background_bash(
-            Arc::new(WaitForCancel),
-            "call".to_string(),
-            JsonValue::Null,
-            context,
-            None,
-        ));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        cancel.cancel();
-        let outcome = tokio::time::timeout(Duration::from_secs(2), run)
-            .await
-            .expect("cancel must unblock the tool")
-            .expect("join");
-        assert_eq!(outcome.status, BackgroundTaskStatus::Failed);
-        assert_eq!(outcome.reason.as_deref(), Some("aborted"));
-    }
-}
+mod execution_tests;

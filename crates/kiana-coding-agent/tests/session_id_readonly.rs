@@ -174,6 +174,8 @@ async fn creates_missing_ids_and_reopens_existing_ids_in_process() {
         create_output.captured_stderr()
     );
 
+    let created_path = created.get_session_file().map(str::to_owned);
+    drop(created);
     let reopen_output = Output::capture();
     let reopened = create_session_manager(
         &args_with(|args| args.session_id = Some("persisted-id".to_string())),
@@ -184,7 +186,7 @@ async fn creates_missing_ids_and_reopens_existing_ids_in_process() {
     )
     .await
     .expect("reopened manager");
-    assert_eq!(reopened.get_session_file(), created.get_session_file());
+    assert_eq!(reopened.get_session_file(), created_path.as_deref());
     assert_eq!(reopen_output.captured_stderr(), "");
 }
 
@@ -222,6 +224,11 @@ async fn looks_up_exact_ids_without_building_full_session_listings() {
     .expect("exact session");
     persist_session(&mut exact, "exact transcript");
 
+    let exact_path = exact.get_session_file().map(str::to_owned);
+    let longer_path = longer.get_session_file().map(str::to_owned);
+    drop(exact);
+    drop(longer);
+
     // 目录里的两个会话都匹配 `prefix-id` 前缀；只有精确查找能选中 `prefix-id` 本身。
     let output = Output::capture();
     let probe_before = kiana_session_core::session_manager::listing_call_probe::counts();
@@ -242,11 +249,11 @@ async fn looks_up_exact_ids_without_building_full_session_listings() {
     assert_eq!(created.get_session_id(), "prefix-id");
     assert_eq!(
         created.get_session_file().map(Path::new),
-        exact.get_session_file().map(Path::new)
+        exact_path.as_deref().map(Path::new)
     );
     assert_ne!(
         created.get_session_file().map(Path::new),
-        longer.get_session_file().map(Path::new)
+        longer_path.as_deref().map(Path::new)
     );
     assert_eq!(output.captured_stderr(), "");
 }

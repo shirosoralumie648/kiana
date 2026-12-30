@@ -9,18 +9,18 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("model info", "查看当前模型能力与请求记录"),
     ("model refresh", "刷新渠道列表与本地模型配置"),
     ("plan", "先做计划  ·  /plan off 退出"),
+    ("goal", "长期目标  ·  /goal 目标"),
     ("plan edit", "编辑计划正文"),
     ("plan approve", "提交当前计划审批"),
     ("status", "查看当前会话"),
+    ("flow", "运行项目里的流程  ·  预览、人工确认、继续"),
     ("init", "分析项目并预览 AGENTS.md 草稿"),
     ("trust", "更改信任并重载项目资源"),
     ("login", "登录模型渠道  ·  API 密钥"),
     ("logout", "退出模型渠道"),
     ("compact", "压缩当前对话，可附加保留要求"),
-    (
-        "undo",
-        "撤销上一轮的代码和对话（刚撤销完再按一次可撤回本次撤销）",
-    ),
+    ("undo", "撤销上一轮的代码和对话，可逐轮撤销"),
+    ("redo", "撤回最近一次撤销"),
     ("rewind", "选择回退点和范围  ·  双按 Esc"),
     ("effort", "调整推理强度"),
     ("skills", "选择、安装和管理技能"),
@@ -40,6 +40,7 @@ pub(crate) const AGENT: &[(&str, &str)] = &[
     ("attach", "添加图片  ·  /attach 路径"),
     ("detach", "移除待发送的图片"),
     ("copy", "复制最近一次回复"),
+    ("phone", "在手机上继续"),
     (
         "recover",
         "核对中断状态 · continue 继续 / restart 取回草稿 / discard 不用了",
@@ -138,6 +139,7 @@ pub(crate) fn agent_command(name: &str) -> bool {
     !common(name)
         && !contains(WORK, name)
         && name != "history"
+        && name != "goal"
         && (contains(AGENT, name) || matches!(name, "resume" | "fork" | "diff"))
 }
 pub(crate) fn add(items: &mut Vec<Choice>, view: Tab, connected: bool) {

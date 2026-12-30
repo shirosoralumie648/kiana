@@ -328,8 +328,21 @@ impl AuditScan {
     }
 }
 
-fn sanitize_audit(value: &mut Value) {
-    let secrets: Vec<String> = std::env::vars_os()
+static SENSITIVE_KEY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)authorization|cookie|passw(?:or)?d|secret|api[-_]?key|access[-_]?token|client[-_]?secret|token|credential",
+    )
+    .expect("valid redaction pattern")
+});
+static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b(?:sk-[a-z0-9_-]{4,}|gh[pousr]_[a-z0-9_-]+|github_pat_[a-z0-9_-]+|AKIA[A-Z0-9]{16})\b|\bbearer\s+[\w.+/=-]+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)|\b(?:authorization|cookie|passw(?:or)?d|secret|api[-_]?key|access[-_]?token|client[-_]?secret|token|credential)\s*[=:]\s*\S+",
+    )
+    .expect("valid credential pattern")
+});
+
+fn env_secrets() -> Vec<String> {
+    std::env::vars_os()
         .filter_map(|(key, val)| {
             let key = key.to_string_lossy().to_ascii_uppercase();
             (key.ends_with("_KEY")
@@ -339,14 +352,35 @@ fn sanitize_audit(value: &mut Value) {
             .then(|| val.into_string().ok())
             .flatten()
         })
-        .collect();
-    let secret_refs: Vec<&str> = secrets
+        .collect()
+}
+
+fn secret_refs(secrets: &[String]) -> Vec<&str> {
+    secrets
         .iter()
         .map(String::as_str)
         .filter(|val| val.len() >= 8)
-        .collect();
+        .collect()
+}
+
+fn sanitize_audit(value: &mut Value) {
+    let secrets = env_secrets();
+    let secret_refs = secret_refs(&secrets);
     sanitize_display(value, &secret_refs);
     scrub_audit(value);
+}
+
+/// 脱敏一次运行回执：保留 schema 键（例如 `totalTokens`），只替换值里的密钥、
+/// 凭据样式文本、绝对路径和本机用户名。
+pub(crate) fn sanitize_run_receipt(value: &mut Value) {
+    let secrets = env_secrets();
+    let secret_refs = secret_refs(&secrets);
+    sanitize_display(value, &secret_refs);
+    scrub_receipt_values(value);
+    let terms = identity_terms();
+    if !terms.is_empty() {
+        scrub_identity(value, &terms);
+    }
 }
 
 fn is_windows_drive_path(text: &str) -> bool {
@@ -357,35 +391,100 @@ fn is_windows_drive_path(text: &str) -> bool {
 }
 
 fn scrub_audit(value: &mut Value) {
-    static SENSITIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?i)authorization|cookie|passw(?:or)?d|secret|api[-_]?key|access[-_]?token|client[-_]?secret|token|credential",
-        )
-        .expect("valid redaction pattern")
-    });
-    static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?i)\b(?:sk-[a-z0-9_-]{4,}|gh[pousr]_[a-z0-9_-]+|github_pat_[a-z0-9_-]+|AKIA[A-Z0-9]{16})\b|\bbearer\s+[\w.+/=-]+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)|\b(?:authorization|cookie|passw(?:or)?d|secret|api[-_]?key|access[-_]?token|client[-_]?secret|token|credential)\s*[=:]\s*\S+",
-        )
-        .expect("valid credential pattern")
-    });
     match value {
-        Value::String(text) => {
-            if Path::new(text.as_str()).is_absolute() || is_windows_drive_path(text) {
-                *text = "[path]".to_owned();
-            } else if let std::borrow::Cow::Owned(redacted) =
-                CREDENTIAL.replace_all(text, "[redacted]")
-            {
-                *text = redacted;
-            }
-        }
+        Value::String(text) => *text = scrub_audit_text(text),
         Value::Array(values) => values.iter_mut().for_each(scrub_audit),
         Value::Object(values) => {
-            values.retain(|key, _| !SENSITIVE.is_match(key) && !CREDENTIAL.is_match(key));
+            values.retain(|key, _| !SENSITIVE_KEY.is_match(key) && !CREDENTIAL.is_match(key));
             values.values_mut().for_each(scrub_audit);
         }
         _ => {}
     }
+}
+
+fn scrub_audit_text(text: &str) -> String {
+    if Path::new(text).is_absolute() || is_windows_drive_path(text) {
+        "[path]".to_owned()
+    } else {
+        CREDENTIAL.replace_all(text, "[redacted]").into_owned()
+    }
+}
+
+fn scrub_receipt_values(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = scrub_receipt_text(text),
+        Value::Array(items) => items.iter_mut().for_each(scrub_receipt_values),
+        Value::Object(values) => values.values_mut().for_each(scrub_receipt_values),
+        _ => {}
+    }
+}
+
+fn scrub_receipt_text(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("artifact:") {
+        let scrubbed = scrub_audit_text(rest);
+        return format!("artifact:{scrubbed}");
+    }
+    scrub_audit_text(text)
+}
+
+fn identity_terms() -> Vec<String> {
+    let mut terms = Vec::new();
+    for key in ["USER", "USERNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            push_identity_term(&mut terms, &value);
+        }
+    }
+    for key in ["HOME", "USERPROFILE"] {
+        let Ok(value) = std::env::var(key) else {
+            continue;
+        };
+        let Some(name) = Path::new(&value).file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        push_identity_term(&mut terms, name);
+    }
+    terms.sort();
+    terms.dedup();
+    terms.sort_by_key(|term| std::cmp::Reverse(term.chars().count()));
+    terms
+}
+
+fn push_identity_term(terms: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if value.chars().count() >= 2 {
+        terms.push(value.to_owned());
+    }
+}
+
+fn scrub_identity(value: &mut Value, terms: &[String]) {
+    match value {
+        Value::String(text) => *text = replace_identity_terms(text, terms),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| scrub_identity(item, terms)),
+        Value::Object(values) => values
+            .values_mut()
+            .for_each(|item| scrub_identity(item, terms)),
+        _ => {}
+    }
+}
+
+fn replace_identity_terms(text: &str, terms: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'outer: while !rest.is_empty() {
+        for term in terms {
+            if rest.starts_with(term.as_str()) {
+                out.push_str("[user]");
+                rest = &rest[term.len()..];
+                continue 'outer;
+            }
+        }
+        let ch = rest.chars().next().expect("nonempty text");
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
 }
 
 /// 按 WP24 纯字典序（UTF-8 / Unicode 码位序，不做 JS 数组索引重排）序列化 JSON，

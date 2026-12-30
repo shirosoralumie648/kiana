@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Rust/JavaScript/Python 检查、集成场景、真实渠道证据和发布验收界限 |
 | 负责维护者 | 变更所属 crate 维护者；门禁由 `scripts/` 与 `.github/workflows/` 维护者负责 |
-| 最后核对 | 2026-12-23，核对终端回归入口和当前账号服务 |
+| 最后核对 | 2026-12-27，核对终端回归入口和当前账号服务 |
 | 权威性 | 测试结果需绑定当前代码树和运行证据；不以旧报告替代当前结果 |
 
 查看 [v0.1.0 发布核验](13-release-and-compatibility.md#首版发布记录)可找到标签与测试结果。要复查新构建的通过数和重试数，见[门禁记录](#gate-记录当前快照)。
@@ -31,6 +31,8 @@ python3 -B scripts/check_settings_lists.py
 ```
 
 `check_dev_rules.py` 核对 `AGENTS.md` 的长度、教训的证据、例子、检查里写的脚本路径是否存在和适用路径，以及[规则表](maintainer/rules.md)里的每个检查是否存在并且会跑；检查写成 `` `测试文件路径::测试函数名` `` 时还会核对文件里确实有该测试函数（Python 找 `def 名字(`，Rust 找 `fn 名字`），测试改名会让规则表报错指出哪条规则没人守。只有最近提交的浅克隆不核对提交号，会明确说出来。`check_settings_lists.py` 核对 `KIANA_` 变量登记、`kiana doctor --env` 快照和两份配置格式文件，权威测试仍是 `kiana-config::env_registry`、`config_env_e2e` 和 `config_settings_cli`。
+
+仓库根 `pyproject.toml` 配置 Python 检查：`ruff` 管格式和常见错误（先覆盖 `scripts/`），`pyright` 以 basic 档检查 `scripts/check_*.py`、发布脚本和 `scripts/rust_lex.py`；固定版本在 `scripts/requirements-dev.txt`。`scripts/precheck.json` 的快档已接入 `ruff check`、`ruff format --check` 和 `pyright`，机器没装工具时显示跳过，不阻断其他检查；`gate-check` 的 `gate-contract` 会装上固定版本，再跑 `ruff check` 和 `pyright`。格式检查沿用原配置，匹配不到脚本，不能证明格式通过；一次排版并接通检查留给 #831。常见错误检查通过命令指定脚本范围。`sdks/python/` 和 `evals/` 的 Python 文件后续分批接入；#514/#519 合入后再删除编译器已能检查的脚本项并同步更新 R01。
 
 ## 检查未使用的依赖和公开函数
 
@@ -247,7 +249,7 @@ Linux x86_64，Rust 1.99.1、Node.js 26.12.1、Python 3.10.12。在 `integration
 | 启动、设置、CLI 与终端桥接 | 489 | 4 |
 | **合计** | **2,587** | **22** |
 
-18 个 RPC 用例需要真实 Anthropic 凭据，4 个旧终端选择器用例需要人工操作。它们保留原有的忽略标记。终端组件的 73 项在无色、16 色、256 色和真彩色下均通过，表中只计一次。原来的 8 项失败源于用真彩色样本逐字节比较无色输出。现在按终端色深转换预期值，仍逐字节检查实际输出。绕过权限时的加粗警示在无色模式下也必须出现。
+表中的 18 个 RPC 用例是改动前跳过的数量；现在它们接本机假模型，默认运行，不再需要 Anthropic 凭据，新的通过数待下次完整执行后更新。4 个旧终端选择器用例需要人工操作，保留原有的忽略标记。另 4 条需要编译好的 `kiana` 二进制的信号用例和 2 条输出整洁用例也保留 `#[ignore]`，由 CI 的 `sdk-real-binary` 任务设置 `KIANA_BIN` 运行。终端组件的 73 项在无色、16 色、256 色和真彩色下均通过，表中只计一次。原来的 8 项失败源于用真彩色样本逐字节比较无色输出。现在按终端色深转换预期值，仍逐字节检查实际输出。绕过权限时的加粗警示在无色模式下也必须出现。
 
 - 十个 Work 端到端脚本合计 **58 项通过**，未跳过浏览器场景。其中工作台 11 项、账号交接 5 项、个人话题、安排及首次配置 7 项、执行与集成 15 项、执行者答复 4 项、指令、接口和工具适配 5 项、现场核对 4 项、现场决策 3 项、恢复 3 项、上下文 1 项。另用临时 SSH 服务和 OpenSSH 端口转发单独核对两个 Chrome 窗口。一个直连，另一个经转发访问同一会话。同一条输入只产生一次模型请求。断开转发后直连页面仍能读到该回合。这个单独试验未计入仓库脚本。
 - 另用新的临时 HOME，只设置离线和关闭遥测的运行选项。没有指定包资源、个人档案和会话目录，也没有配置模型。用真实 CLI 登记临时项目、添加待办并启动个人设置网页，确认匿名请求被拒、持有本次链接能查到项目和待办。服务收到中断后退出码为零，重新启动 CLI 仍能读到同一待办。
@@ -398,6 +400,7 @@ KIANA_TEST_BIN=/path/to/legacy-kiana KIANA_CLOUD_DIR=/path/to/legacy-checkout \
 
 - 调整 Wiki 或 README 后运行 `python3 scripts/check_architecture.py --check-docs`。它离线核对本地链接、Markdown 标题和显式锚点，跳过代码块和外部网址。链接到同名小节时，第二个标题使用 `-1` 后缀。改名后也要核对其他页面的入口。
 - 只改注释时，先按[注释规范](maintainer/comment-standards.md)保存原文件，再用 `scripts/check_comment_only_diff.py` 比较代码。文档链接还需用 `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps` 检查。
+- 8 个 crate（kiana-json、kiana-sdk、kiana-lsp、kiana-codemode、kiana-host、kiana-desktop-core、kiana-protocol、kiana-ext-api）的 `src/lib.rs` 开了 `#![deny(missing_docs)]`：公开项缺说明会在 `cargo check` / `cargo clippy` 阶段直接报错。
 - 升级 Wasmtime 后，核对 [Cargo.lock](../../Cargo.lock) 中的 `cranelift-codegen` 与[本机代码缓存指纹](../../crates/kiana-codemode/src/wasm/disk_cache.rs)。即使输入的 Wasm 字节未变，编译器补丁也可能改变生成的原生代码。Linux 上运行 `cargo test --locked -p kiana-codemode --lib wasm::disk_cache` 验证。
 - 变更版本、安装脚本或发布流水线后，按[候选构建、验证和发布](13-release-and-compatibility.md)的顺序操作。候选包可以先下载验收，标签只指向通过检查的提交。
 
@@ -416,6 +419,8 @@ python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入
 - 测试要重新启动自己时，用 `test_name!("测试名")` 取全名。写旧名字会匹配不到任何测试，而程序照样返回成功。
 - CI 用 `cargo nextest`，每条测试一个进程。普通 `cargo test` 里它们共用主题、模型接口登记表这些整个进程只有一份的东西，同时跑会互相影响。跑 `kiana-session`、`kiana-tui`、`kiana-extensions` 时加 `-- --test-threads=1`。
 - 会改掉整个进程的状态、又不还原的测试单独编成程序，要单独跑的也是。名单和原因在 [check_tests_wired.py](../../scripts/check_tests_wired.py) 的 `ALONE`，跑它们用 `--test 文件名`。
+- 大结构、长文本断言用 `pretty_assertions::assert_eq`（不要全量替换）：在所在模块顶部写 `use pretty_assertions::assert_eq;`（嵌套 `mod` 内要各自 `use` 或 `use super::assert_eq;`），对应 crate 的 `[dev-dependencies]` 写 `pretty_assertions = { workspace = true }`，失败时能直接看出两边差异。
+- 单个测试文件（`crates/*/tests/**/*.rs`、`crates/*/src/**/tests.rs`）不超过 2000 行；已超的旧文件列在 `.config/test-length-ratchet.json` 里，只许变短。`python3 -B scripts/check_architecture.py --check-test-length` 检查。
 
 脚本测试也由它核对。`scripts/`、`evals/`、`cloud/`、`ide/`、`desktop/` 和 SDK 里的每个测试文件，都要对应工作流里一条真的存在的命令。CI 跑不了的写在 `BY_HAND`，并说明原因。
 
@@ -464,6 +469,134 @@ python3 -B evals/tools/wiretap_proxy.py serve \
 
 很多测试遇到缺少的工具会打印 `skipping` 然后返回，结果算通过。Linux 的 `verify` 装好 `fd`、`ripgrep`、`bubblewrap`、Poppler 和 `sshd`，再用 [check_quiet_skips.py](../../scripts/check_quiet_skips.py) 从通过的测试的输出里找这类情况。没有写进 [quiet_skips.txt](../../scripts/quiet_skips.txt) 的会让任务变红。
 
+## 长任务评测档（short / task）
+
+[`evals/adapters/harbor/kiana_agent.py`](../../evals/adapters/harbor/kiana_agent.py) 和 [`evals/tools/run_differential_harbor.py`](../../evals/tools/run_differential_harbor.py) 用 `eval_tier` 区分两档，`--eval-tier short|task`（默认 `short`）：
+
+| 档位 | 轮数上限 | 总时间上限 | 循环保护 | 用途 |
+| --- | --- | --- | --- | --- |
+| `short` | 60（`KIANA_MAX_TURNS` 可改） | 720000ms（12 分钟，`KIANA_MAX_WALL_CLOCK_MS` 可改） | 命中阈值即停（`--loop-guard-stop`） | 短任务回归，保持原行为 |
+| `task` | 不设上限（不传 `--max-turns`） | 题目自带 `[agent] timeout_sec` 减 120 秒（至少留 2 分钟收尾），由 `KIANA_TASK_TIMEOUT_SEC` 传入 | 只提醒不停（`settings.json` 的 `loopGuard.stopOnDetection=false`，所有阈值 `stopAt=4294967295`、`softToolCallsPerTurn=4294967295`） | 按题目时限跑长任务 |
+
+- **题目时限来源**：runner 用 `tomllib` 读 `dataset/<task>/task.toml` 的 `[agent] timeout_sec`，写进 manifest 的 `task_timeouts` 并传给适配器；`task` 档遇到没有该字段的题直接拒绝开跑（`--dry-run` 也报错）。适配器拿到小于等于 120 秒的值同样拒绝启动。
+- **花费上限**：用 runner 的 `--max-cost-usd`（必须为正数），通过 `KIANA_MAX_COST_USD` 传给适配器并加到 `--max-cost-usd`；到达上限时 Kiana 自己停，工作区保留，判分程序照常运行。
+- **思考强度**：适配器不再默认 `low`，必须由 `KIANA_THINKING` 显式给出（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`），缺失或非法时在启动前拒绝并说明写法。runner 通过 `--reasoning-effort`（默认 `low`）设置该变量。
+- **终止原因**：适配器把结果归一成 `做完`、`时间`、`花费`、`循环`、`报错` 五类，写进 metadata/diagnostics 的 `termination_reason`，同时保留 `raw_termination_reason`、`stop_reason`、`budget_kind`；`harbor_receipts.terminal_status` 把它们映射为 `completed`、`budget_exhausted`、`product_error`。到达时间或花费上限属于正常收尾，不抛异常。
+- **循环提醒次数**：`task` 档的提醒只注入发给模型的临时请求，不进会话 JSONL；适配器从 wiretap 的 `turn-*.req.json`/`turn-*.req.raw` 统计 `<loop-guard` 次数写入 `loop_guard_reminders`，没有 wiretap 录制时回退统计 JSONL user 消息。
+- **成绩分档**：`eval_tier` 写入适配器 metadata/diagnostics、runner 的 manifest/trial_plan/attempts/receipt，以及 [`triage_engine.py`](../../evals/tools/triage_engine.py) 的 `TrialOutcome`。`build_triage` 按 `eval_tier` 分组，`render_markdown` 每个档单独输出一张 Agent Head-to-Head 表和分节；`short` 与 `task` 的成绩不放在同一张表里比较。
+- **已知问题影响**：长任务报告需要注明是否受 #426（循环保护误停被记成成功，`task` 档已改为只提醒，`short` 档仍可能受影响，终止原因按真实 raw 信号区分）、#399（长命令到时间被杀）、#433（上下文快满时发无效请求）影响。
+
+### Harbor 轨迹格式（ATIF， #485）
+
+（#485，最后核对 2026-12-27）
+
+适配器写出的 `agent/trajectory.json` 是 Harbor 通用 ATIF 格式（`schema_version: "ATIF-v1.8"`），`KianaAgent.capabilities.atif = True`；原来的自家 `trajectory.json` 原样改名成 `agent/kiana-trajectory.json`，旧格式字段和读取脚本不用变。转换逻辑在 [`evals/adapters/harbor/kiana_atif.py`](../../evals/adapters/harbor/kiana_atif.py)，适配器在每步结束后调用它，用 Harbor 的 `harbor.models.trajectories.Trajectory.model_validate` 校验通过后再写盘；没有安装 Harbor 的环境退回内置的同规则严格校验。Harbor 的 `harbor.utils.trajectory_utils.load_model_usage_from_trajectory` 能直接读出 token 和花费。
+
+- **步骤**：用户消息、助手消息、压缩摘要各成一步，`step_id` 从 1 连续；工具调用放在助手 step 的 `tool_calls`，结果放在同一步 `observation.results`（`source_call_id` 对应 `tool_call_id`），孤立工具结果单独成一步并带 `extra.kiana_orphan_tool_result`。
+- **压缩**：持久化会话里的 `compaction` 条目或 CLI 的 `compaction_end` 转成 `source="system"` step，`message` 是摘要，`extra.context_management` 标 `{"type": "compaction", "boundary": "replace"}`；从 `firstKeptEntryId`（以及 `details.keptUserEntryIds`）起的已保留步骤标 `is_copied_context=True`，压缩前步骤不丢。找不到 `firstKeptEntryId` 对应步骤时在 `extra.kiana.compactions` 里标 `copied_context_resolved=false` 和原因。
+- **多步题**：续会话的多次运行合并成同一条轨迹，每次运行的起点步骤带 `extra.kiana_run_start=true`、`kiana_run_index`、`kiana_run_jsonl`、`kiana_resumed`；根 `extra.kiana.runs` 记录每步的 `start_step_id` 和是否续会话。
+- **Work 执行者**：每个子会话写成 `agent/subagents/<session_id>.trajectory.json`，同时嵌入根轨迹的 `subagent_trajectories`（带唯一 `trajectory_id`）。管家派工 step 的 `observation.results[].subagent_trajectory_ref` 指向子轨迹的相对路径，子轨迹的 `extra.kiana_parent` 指回父 `session_id`/`trajectory_id`/`trajectory_path`/`step_id`/`tool_call_id`，`extra.kiana_work` 记录 `workId`、`runId`、`sessionFile` 等派工信息。适配器把子轨迹一并上传到容器 `agent/subagents/`，Harbor 下载日志时一起带回。
+- **用量与坏尾行**：根 `final_metrics` 优先取 `diagnostics.json`（与 `diagnostics.json` 的 token 和花费一致），没有 diagnostics 时从步内 usage 推导并在 `extra.kiana.diagnostics` 标注 `provided=false` 或 `metrics_source="default_zero"`；子轨迹用量汇总放在 `final_metrics.extra.kiana_subagent_totals`。JSONL 最后一行截断或损坏时跳过坏行，前面的步骤照常导出，并在 `extra.incomplete=true`、`extra.bad_json_lines` 和 `notes` 里标出不完整。
+- **补转已有结果**：`python3 -B evals/tools/convert_trajectory.py --session logs/agent/kiana.jsonl --diagnostics logs/agent/diagnostics.json --output logs/agent/trajectory.json` 可转换单次 CLI JSONL；给 `--session-state logs/agent/session.json` 时按步骤找各次运行和宿主目录里的 `sessions/`、`continuity/` 子会话，自动发现同目录的 `diagnostics.json`，并写出根轨迹与 `subagents/*.trajectory.json`。没有 diagnostics 时用量从会话推导，缺省为 0 并标注。
+- **查看器**：Harbor 查看器 `/api/jobs/{job}/trials/{trial}/trajectory` 直接读 `<trial>/agent/trajectory.json`，输出字段（`steps`、`step_id`、`timestamp`、`source`、`message`、`tool_calls`、`observation.results`、`final_metrics.total_cost_usd`）保持兼容。假模型验收测试见 [`evals/tools/test_kiana_atif.py`](../../evals/tools/test_kiana_atif.py)。
+
+## 真模型测试与回放
+
+仓库里有一百多条 `#[ignore]` 的真模型测试（`crates/kiana-ai/tests/abort.rs` 42 处、`context_overflow.rs` 36 处，其余分散在各 provider 的 e2e 测试文件），需要真实密钥、真实网络和真模型返回。平时 CI 不跑它们，也不在每晚自动跑；只在维护者手动触发、确认预计花费后运行。
+
+### 手动工作流
+
+[`.github/workflows/live-models.yml`](../../.github/workflows/live-models.yml) 只支持 `workflow_dispatch`，绑定受保护的 GitHub environment `live-models`（维护者配置 required reviewers 和部署分支限制，PR 拿不到其中的 secrets）。触发参数：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `provider` | `anthropic` | 渠道 id，或 `all` 跑目录里所有渠道 |
+| `model` | 空 | 只对单渠道生效；留空用目录里最便宜的 chat 模型；`all` 时必须留空 |
+| `include_context_overflow` | `false` | 单独开关，额外跑上下文溢出真模型测试（约 35 条，较贵） |
+| `max_usd` | `5` | 预计花费上限，超过则不运行 |
+| `record` | `true` | 是否录制真实返回、脱敏并上传 artifact |
+
+工作流步骤：校验仓库回放样例 → 生成预算与型号计划（超预算直接失败，不跑真模型）→ 逐渠道运行 `live_provider_smoke` → 可选上下文溢出 → 脱敏并检查录制 → 只上传脱敏后的 `live-model-recordings` artifact → 汇总通过数与花费。secrets 只经环境变量映射，任何步骤不打印密钥值、请求头或响应体原文。
+
+### 预计花费与型号
+
+[`scripts/live_models.py`](../../scripts/live_models.py) 的 `plan` 从 `crates/kiana-ai/data/` 目录选每个渠道最便宜的 chat 模型（正价最小，全 0 回退目录顺序；`typesafe` 没有 chat 模型显示“没测（没有 chat 模型）”），按输入/输出单价估算两条冒烟请求的费用，默认总预算 5 美元。`--include-context-overflow` 额外把 `context_overflow.rs` 的用例计入估算，不勾选时不计。
+
+写死型号的测试（`abort.rs`、`context_overflow.rs` 的 `model()` 等）支持用 `KIANA_TEST_LIVE_MODEL` 覆盖，`KIANA_TEST_LIVE_PROVIDER` 门控 `live_provider_smoke`。本机未配置密钥时，`plan` 只显示“没测（缺密钥）”并退出 0，不算预算超限，也不是实际花费：
+
+```text
+$ python3 -B scripts/live_models.py plan --provider anthropic
+| 渠道 | 型号 | 预计 USD | 凭据/状态 |
+| --- | --- | --- | --- |
+| anthropic | claude-haiku-5-5 | 0.0003 | 没测（缺密钥）；缺少 ANTHROPIC_API_KEY |
+
+总预计 USD：0.0000（上限 5.00）
+```
+
+有密钥时按可运行渠道累加预计费用；超过 `--max-usd` 返回非零且 `runnable` 为空，工作流停在计划步骤。缺少密钥的渠道显示“没测”，不算通过；`summarize --fail-if-none-passed` 让没有任何通过渠道的工作流失败，`--fail-if-failed` 让有失败渠道时失败。输出用中文“没测/未配置”，不打印英文 `skip`。
+
+### 录制、脱敏与回放
+
+- **录制**：`live_provider_smoke` 在设置 `KIANA_TEST_LIVE_RECORD_DIR` 时通过 `StreamOptions.fetch` 注入 `RecordingClient`，只保存 status、`content-type` 和响应 body，不保存 URL、请求头或认证信息；不支持自定义 fetch 的渠道（Google、Vertex、Bedrock 等）本次不录制。
+- **脱敏**：`sanitize --input raw --output sanitized [--results results]` 递归删除敏感键（authorization、api key、cookie、邮箱、请求编号等），headers 只保留 `content-type`，字符串值里的密钥、`Bearer` token、私钥块、邮箱和 URL 敏感 query 参数替换成 `[已脱敏]`，保留解析必需的 `id`/`responseId`/`message.id`/`response.id`；raw 原目录不改，工作流检查后删除，只上传脱敏目录。
+- **样例检查**：`check-fixtures [--dir ...] [--min-cases N]` 校验 schema、`source`（`live` 或 `offline-fixture`）、`recorded_at`、headers 只含 `content-type`、env 非敏感、无敏感键/模式、env 值不出现在 body 中；CI 的 `gate-check.yml` 固定运行 `python3 -B scripts/live_models.py check-fixtures --min-cases 20`。
+- **离线播种**：`crates/kiana-ai/tests/fixtures/live-recordings/` 现有 26 条离线样例（全部 `source: "offline-fixture"`，覆盖 Anthropic/OpenAI Completions/OpenAI Responses/Azure/Mistral/Kiana Messages 的文本、工具调用和错误返回）。真实录制成功后标 `source: "live"` 再提交，不提交 raw。
+- **回放**：`live_replay` 测试用 `StreamOptions.fetch` 注入 `ReplayClient`，通过 `compat::complete` 走真实解析器并核对 stop_reason、文本、工具调用、response_id、raw_stop_reason、错误片段和 usage。`corrupted_field_fails_replay` 把 `anthropic_text_basic` 的 `text_delta` 字段改坏后断言回放返回错误，证明改坏字段会失败。
+- **覆盖限制**：Google/Vertex 拒绝自定义 fetch，Bedrock 回放需要凭据链，暂不覆盖，列为遗留项。
+
+### 90 天重录与发版前渠道通过表
+
+`check-fixtures` 对 `recorded_at` 超过 90 天的样例给出“需要重录”提醒（只警告不失败）；发版前运行 `python3 -B scripts/live_models.py release-checklist` 生成渠道通过表，核对每个渠道最后一次通过日期。`offline-fixture` 不算通过；没有 `live` 记录显示“没测”，超过 90 天显示“需要重录”。目前还没有真实密钥运行记录，下表全部“没测”（`typesafe` 没有 chat 模型）：
+
+| 渠道 | 最后通过日期 | 模型 | 花费 USD | 状态/备注 |
+| --- | --- | --- | --- | --- |
+| amazon-bedrock | — | amazon.nova-micro-v1:0 | 0.0000 | 没测 |
+| ant-ling | — | Ling-2.6-flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| anthropic | — | claude-haiku-5-5 | 0.0000 | 没测；仅有离线样例 3 条 |
+| azure | — | gpt-5-nano | 0.0000 | 没测；仅有离线样例 1 条 |
+| baseten | — | openai/gpt-oss-120b | 0.0000 | 没测；仅有离线样例 1 条 |
+| cerebras | — | gpt-oss-120b | 0.0000 | 没测；仅有离线样例 1 条 |
+| cloudflare-ai-gateway | — | workers-ai/@cf/ibm-granite/granite-4.0-h-micro | 0.0000 | 没测 |
+| cloudflare-workers-ai | — | @cf/ibm-granite/granite-4.0-h-micro | 0.0000 | 没测 |
+| deepseek | — | deepseek-flash | 0.0000 | 没测；仅有离线样例 2 条 |
+| fireworks | — | accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b | 0.0000 | 没测；仅有离线样例 1 条 |
+| github-copilot | — | claude-haiku-5.5 | 0.0000 | 没测 |
+| google | — | gemini-2.5-flash-lite | 0.0000 | 没测 |
+| google-vertex | — | gemini-2.5-flash-lite | 0.0000 | 没测 |
+| groq | — | llama-3.1-8b-instant | 0.0000 | 没测；仅有离线样例 1 条 |
+| huggingface | — | google/gemma-3-4b-it | 0.0000 | 没测；仅有离线样例 1 条 |
+| kimi-coding | — | kimi-for-coding | 0.0000 | 没测；仅有离线样例 1 条 |
+| meta | — | muse-spark-1.2-contributor | 0.0000 | 没测 |
+| minimax | — | MiniMax-M3.1-Flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| minimax-cn | — | MiniMax-M3.1-Flash | 0.0000 | 没测 |
+| mistral | — | ministral-3b-2512 | 0.0000 | 没测；仅有离线样例 2 条 |
+| moonshotai | — | kimi-k2.6 | 0.0000 | 没测；仅有离线样例 1 条 |
+| moonshotai-cn | — | kimi-k2.6 | 0.0000 | 没测 |
+| nvidia | — | deepseek-ai/deepseek-v4.1-flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| openai | — | gpt-5-nano | 0.0000 | 没测；仅有离线样例 1 条 |
+| openai-codex | — | gpt-6-luna | 0.0000 | 没测 |
+| openrouter | — | openai/gpt-oss-20b | 0.0000 | 没测；仅有离线样例 1 条 |
+| qwen-token-plan | — | MiniMax-M2.5 | 0.0000 | 没测；仅有离线样例 1 条 |
+| qwen-token-plan-cn | — | MiniMax-M2.5 | 0.0000 | 没测 |
+| qwen-token-plan-individual | — | deepseek-v4-flash-0731 | 0.0000 | 没测 |
+| radius | — | claude-haiku-5-5 | 0.0000 | 没测；仅有离线样例 1 条 |
+| together | — | nvidia/NVIDIA-Nemotron-3.5-Super-VL | 0.0000 | 没测；仅有离线样例 1 条 |
+| typesafe | — | — | 0.0000 | 没测（没有 chat 模型）；目录里没有 chat 模型 |
+| vercel-ai-gateway | — | inclusionai/ling-3.0-flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| xai | — | grok-4.3 | 0.0000 | 没测 |
+| xiaomi | — | mimo-v2.6-flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| xiaomi-token-plan-ams | — | mimo-v2.6-flash | 0.0000 | 没测 |
+| xiaomi-token-plan-cn | — | mimo-v2.6-flash | 0.0000 | 没测 |
+| xiaomi-token-plan-sgp | — | mimo-v2.6-flash | 0.0000 | 没测 |
+| zai | — | glm-5.3-flash | 0.0000 | 没测；仅有离线样例 1 条 |
+| zai-coding-cn | — | glm-5.3-flash | 0.0000 | 没测 |
+
+### 当前实现状态
+
+已交付：`scripts/live_models.py` 与 15 个单测、`.github/workflows/live-models.yml`、回放/录制 Rust 支持与测试（`live.rs`、`live_replay.rs`、`live_models.rs`）、26 条离线样例、`gate-check.yml` 的样例检查、本文档和发版前检查入口。
+
+未验证（留给维护者和 CI）：真实渠道调用与真实录制（本机没有密钥，未跑）、受保护 environment 与 secrets 配置、上下文溢出 35 条实跑、Rust 编译与回放测试（本机无 cargo，由 PR CI 编译、后续 dev CI 跑）、90 天提醒实跑、其余 `#[ignore]` 测试接入、Google/Vertex/Bedrock 录制限制。不要把这些写成已实测通过。
+
 ## 按改动选择验证层
 
 | 改动类型 | 至少核对 |
@@ -496,7 +629,26 @@ python3 scripts/check_desktop_isolation.py
 python3 scripts/check_i18n_catalog.py
 ```
 
-[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib` 和覆盖 29 个 crate 的 `--tests`。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
+`scripts/check_architecture.py --check-ratchet` 同时按 crate 数公开的 `Result<_, String>` 函数：上限存在 `.config/result-string-ratchet.json`，未登记的 crate 上限是 0，只许变少；超限时报出 crate、`path:line 函数名`、当前值和上限，`--json` 报告带按 crate 的 `result_string_counts` 和 `result_string_limits`。`--update-ratchet` 会在两个检查都无错时把 `.config/arch-ratchet.json` 和这份上限一起收紧。
+
+[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib`（30 个 crate）和 `--tests`（29 个 crate，`kiana-test-support` 没有 `tests/` 目标）。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
+
+## 性能基准
+
+两个 Criterion-free 的 bench 用 `harness = false`，`cargo bench` 会直接运行（加 `-- --smoke` 是 PR 冒烟用的快速档）。本机命令：
+
+```bash
+cargo bench -p kiana-tui --bench alt_screen_bench
+cargo bench -p kiana-tui --bench render_churn_bench
+cargo test --release -p kiana-coding-agent --test suite_terminal -- u3_terminal::compiled_binary_startup_latency --ignored --nocapture
+cargo test --release -p kiana-tui --test suite_screen -- alt_screen_large_transcript_bench:: --ignored --nocapture
+```
+
+PR 入口是 [`gate-check.yml`](../../.github/workflows/gate-check.yml) 的 `perf-smoke` 任务（只跑两个 bench 的 `--smoke`，只看退出码）；每晚入口是 [`perf.yml`](../../.github/workflows/perf.yml)（用正式版编译设置在固定 `ubuntu-24.04` 上量四个数，写进 `perf-trend` 的 30 天表）。汇总、趋势和回退判定在 [`scripts/perf_report.py`](../../scripts/perf_report.py)，单测命令：
+
+```bash
+python3 -B scripts/test_check_perf_report.py
+```
 
 ## 验证 wasm 核心库
 
@@ -578,9 +730,19 @@ opencode-go/glm-5.3 或任何真实账单渠道已经完成验收。新增的自
 
 ## 固定故障与前置工具
 
-`cargo test -p kiana-agent-core --tests -- agent::startup_diagnosis --nocapture` 让同一套脚本响应策略走实际的 Agent 循环。关闭和开启循环保护各跑一次工具链缺失，再各跑一次不同的断言失败。按同一轮本地记录，两组都能在检查环境后恢复，首次诊断前的无效调用由 5 次减至 3 次，断言组均未误报。两组各跑完一对样例分别耗时约 11 和 17 毫秒。时间只用于复查该次模拟开销。提醒只发给下一次请求，用户改变目标、执行成功或错误原因改变会重新计数。
+`cargo test -p kiana-agent-core --tests -- agent::startup_diagnosis --nocapture` 让同一套脚本响应策略走实际的 Agent 循环。关闭和开启循环保护各跑一次工具链缺失，再各跑一次不同的断言失败。按同一轮本地记录，两组都能在检查环境后恢复，首次诊断前的无效调用由 5 次减至 3 次，断言组均未误报。两组各跑完一对样例分别耗时约 11 和 17 毫秒。时间只用于复查该次模拟开销。提醒会写入会话历史并在后续请求中作为前缀保留，用户改变目标、执行成功或错误原因改变会重新计数。
 
 `cargo test -p kiana-extensions --tests -- tool_search::same_query --nocapture` 固定只给一个候选位，分别记录正确工具入选、实际调用、任务通过、轮次、估计输入费用。缺少 `run_id` 时，原排序在测试策略下三项都失败，2 轮后退出。宿主提供可信的字段约定后，脚本先列构建，再取回日志，三项通过，用了 4 轮。给定 ID 时两组均 2 轮通过。以模拟价格每百万输入 token 1 美元计，这三种路径分别估算为 0.000025、0.000076 和 0.000031 美元。该实验检验模拟目录和真实加载路径。未提供可信约定的宿主继续沿用原排序，工具描述不能提供权限或字段证明。`tool_search::unrelated_label_cycle_does_not_evict_build_list_producer` 覆盖目录里另有一对无关 `label ↔ owner` 成环工具时，限 1 项仍选 `build_list`（`run_id` 已知时仍选 `build_log`），且首名目标自身依赖链成环仍回退原 BM25 排序。
+
+## 系统提示词对照套件
+
+2026-12-27 新增 [系统提示词行为套件](../../evals/suites/system-prompt/README.md)：12 类共 24 个离线小任务，覆盖修问题、加功能、只提问、用户改了一半、不提交/要求提交、原本失败的测试、断网、夹带指令、含糊删除、压缩后续接和派助手查位置。`evals/tools/system_prompt_ab.py` 用同一模型和至少 3 次重复比较两个提示词版本，输出通过数、改动文件数、token、耗时和费用；假模型模式可复现，真实模型模式先打印预计花费、确认后开始并支持 `--max-cost-usd` 上限。`evals/tools/system_prompt_snapshot.py --check` 核对静态默认提示词快照是否落后于源文件；改提示词未更新快照会失败。假模型脚本只验证任务和 runner，不代表真实模型成绩，真实基准和删规则对照需要密钥与当前构建的二进制。
+
+```bash
+python3 -B evals/tools/system_prompt_snapshot.py --check
+python3 -B evals/tools/system_prompt_ab.py --list
+python3 -B -m unittest discover -s evals/tools -p 'test_system_prompt_*.py'
+```
 
 ## 离线核算换模费用
 

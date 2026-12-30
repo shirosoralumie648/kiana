@@ -266,13 +266,13 @@ fn cancelled_run(started: Instant) -> CommandRun {
 
 async fn wait_for_hook(
     child: &mut Child,
-    guard: &mut ProcessGroupGuard,
+    _guard: &mut ProcessGroupGuard,
 ) -> std::io::Result<ExitStatus> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut exits = signal(SignalKind::child())?;
-        let pid = guard
+        let pid = _guard
             .pid
             .ok_or_else(|| std::io::Error::other("missing child pid"))?;
         loop {
@@ -294,14 +294,14 @@ async fn wait_for_hook(
                         continue;
                     }
                     if error.raw_os_error() == Some(libc::ECHILD) {
-                        guard.disarm();
+                        _guard.disarm();
                     }
                     return Err(error);
                 }
                 // SAFETY: waitid left either child status or the zeroed sentinel.
                 if unsafe { info.si_pid() } != 0 {
                     kill_process_group(pid);
-                    guard.disarm();
+                    _guard.disarm();
                     break;
                 }
             }
@@ -320,6 +320,10 @@ async fn kill_and_reap(child: &mut Child, guard: &mut ProcessGroupGuard) -> Opti
     child.wait().await.ok()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "按平台用 cmd 或 /bin/sh -c 执行 hook 命令，需保留 shell 参数与错误语义"
+)]
 fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {

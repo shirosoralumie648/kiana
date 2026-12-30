@@ -157,7 +157,11 @@ async fn read_local<T: serde::de::DeserializeOwned>(
     mut command: tokio::process::Command,
     limit: usize,
 ) -> Option<T> {
-    let mut child = command.stdout(Stdio::piped()).spawn().ok()?;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
     let mut bytes = Vec::new();
     child
         .stdout
@@ -191,7 +195,17 @@ impl DeskExecutor for BrowserProjects {
         card::preview(&path, &self.agent, self.no_config)
     }
 
-    fn launch_dispatch(&self, id: &str, key: &str, policy: &DispatchPolicy) -> bool {
+    fn supports_model_dispatch(&self) -> bool {
+        true
+    }
+
+    fn launch_dispatch_with_model(
+        &self,
+        id: &str,
+        key: &str,
+        policy: &DispatchPolicy,
+        model: &kiana_server::daemon::DispatchModel,
+    ) -> bool {
         let ids = [id.to_owned()];
         let Some(jobs) = self.plan(&ids) else {
             return false;
@@ -211,6 +225,7 @@ impl DeskExecutor for BrowserProjects {
             self.custom.as_deref(),
             self.no_config,
             policy,
+            model,
         )
         .is_some()
     }
@@ -264,6 +279,8 @@ impl DeskExecutor for BrowserProjects {
         let Ok(mut child) = command
             .args(["--reply-stdin", key])
             .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
         else {
             return false;
@@ -304,6 +321,7 @@ impl DeskExecutor for BrowserProjects {
             self.no_config,
             false,
             true,
+            &self.root,
         )
         .await
         else {

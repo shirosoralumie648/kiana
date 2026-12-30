@@ -59,6 +59,38 @@ fn conflicting_flags_fail() {
 }
 
 #[test]
+fn check_text_reports_versions_and_update_command() {
+    let w = Workspace::new();
+    install_old(w.root(), "1.0.0");
+    let manifest = fixture("dist/manifest.json");
+    let output = run(update_command(&w, w.root(), manifest.to_str().unwrap()).args(["--check"]));
+    code(&output, 10);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Kiana 1.0.1 is available (installed 1.0.0)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Update with: kiana update --self"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn check_text_reports_latest_version_when_up_to_date() {
+    let w = Workspace::new();
+    install_old(w.root(), "1.0.1");
+    let manifest = fixture("dist/manifest.json");
+    let output = run(update_command(&w, w.root(), manifest.to_str().unwrap()).args(["--check"]));
+    code(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Kiana 1.0.1 is up to date (latest 1.0.1)"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn newest_installed_is_up_to_date() {
     let w = Workspace::new();
     install_old(w.root(), "1.0.1");

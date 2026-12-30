@@ -31,7 +31,7 @@
 //! 1. A：解析 cwd / agentDir，组装 SettingsManager / SessionManager / DefaultResourceLoader，
 //!    然后计算会话环境并创建 ModelRuntime（外部提供 loader 时不 reload、不打点）；
 //! 2. B：从会话 branch 恢复上次的模型与 thinking level；恢复不了或没有历史会话时走
-//!    `find_initial_model_with_settings`，差异写进 `model_fallback_message`；
+//!    `find_initial_model_for_session`，差异写进 `model_fallback_message`；
 //! 3. C-D：确定 thinking level 与工具名单（允许 / 排除 / `+name`-`-name` 修饰符）；
 //! 4. E-F：包装 convertToLlm（图片屏蔽）、创建 CacheWarmer 与各钩子闭包；
 //! 5. H：构造 `Agent`（`initial_state.tools` 恒为空、`system_prompt` 恒为 `""`，
@@ -83,7 +83,7 @@ use kiana_config::cache::warmer::{
 };
 use kiana_config::client_identity::get_client_identity;
 use kiana_config::logging::{LogLevel, log};
-use kiana_config::models::resolver::{FindInitialModelOptions, find_initial_model_with_settings};
+use kiana_config::models::resolver::{FindInitialModelOptions, find_initial_model_for_session};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::env::EffectiveEnv;
 use kiana_config::settings::schema::{SteeringMode, TransportSetting};
@@ -91,7 +91,8 @@ use kiana_config::settings::tools::{
     DEFAULT_TOOL_NAMES, apply_tool_modifiers, get_tool_list_error, is_tool_modifier,
 };
 use kiana_config::settings::{
-    ConfigLayersError, Settings, SettingsManager, effective_default_thinking_level,
+    CacheWarmingMode, ConfigLayersError, Settings, SettingsManager,
+    effective_default_thinking_level,
 };
 use kiana_core::mcp_servers::create_tool_name_matcher;
 use kiana_core::timings::{TimingLabel, time};
@@ -100,7 +101,6 @@ use kiana_extensions::runner::ExtensionRunner;
 use kiana_resources::loader::{
     DefaultResourceLoader, DefaultResourceLoaderOptions, ResourceLoader,
 };
-use kiana_session_core::messages::convert_to_llm;
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use kiana_session_core::virtual_models::get_branch_selection;
 use serde_json::Value;
@@ -113,6 +113,9 @@ use crate::agent_session::{
 use crate::continuity::{CheckpointRetentionSettings, ContinuityOptions};
 
 mod extension_bridge;
+mod initial_overrides;
+mod request_stream;
+mod search;
 use extension_bridge::SdkExtensionBridge;
 
 // ============================================================================
@@ -204,8 +207,12 @@ pub struct CreateAgentSessionOptions {
     pub agent_dir: Option<String>,
     /// 模型/认证运行时。默认使用 `agentDir/auth.json` 与 `models.json`。
     pub model_runtime: Option<ModelRuntime>,
+    /// Account binding selected by the host for this Agent session.
+    pub account_binding: Option<kiana_config::auth::account_bindings::SessionAccountBinding>,
     /// 模型。默认来自设置或第一个可用模型。
     pub model: Option<Model>,
+    /// 为真时不按设置/恢复记录/偏好模型自动发现模型，留给宿主在界面里让用户选。
+    pub skip_default_model_discovery: bool,
     /// thinking level。默认来自设置（clamp 到模型能力）。
     pub thinking_level: Option<ModelThinkingLevel>,
     /// 可循环的模型（交互模式 Ctrl+P）。
@@ -331,12 +338,22 @@ pub async fn create_agent_session(
     options: CreateAgentSessionOptions,
 ) -> Result<CreateAgentSessionResult, CreateAgentSessionError> {
     // Keep the session assembly future off the caller's stack.
-    Box::pin(create_agent_session_with_env(options, None)).await
+    Box::pin(create_agent_session_with_env(options, None, None)).await
+}
+
+fn append_model_notice(message: &mut Option<String>, notice: String) {
+    if let Some(existing) = message {
+        existing.push_str(". ");
+        existing.push_str(&notice);
+    } else {
+        *message = Some(notice);
+    }
 }
 
 pub(crate) async fn create_agent_session_with_env(
     options: CreateAgentSessionOptions,
     services_env: Option<Arc<EffectiveEnv>>,
+    takeover_source: Option<(bool, bool)>,
 ) -> Result<CreateAgentSessionResult, CreateAgentSessionError> {
     ensure_default_stream_fn();
 
@@ -347,7 +364,9 @@ pub(crate) async fn create_agent_session_with_env(
         cwd: cwd_option,
         agent_dir: agent_dir_option,
         model_runtime: model_runtime_option,
+        account_binding,
         model: explicit_model,
+        skip_default_model_discovery,
         thinking_level: explicit_thinking_level,
         scoped_models,
         no_tools,
@@ -427,10 +446,8 @@ pub(crate) async fn create_agent_session_with_env(
     let resource_loader: Arc<dyn ResourceLoader> = match resource_loader_option {
         Some(resource_loader) => resource_loader,
         None => {
-            // `ResourceLoader` 与 TS 一样在单线程上运行（trait 不带 Send/Sync）。
-            #[allow(clippy::arc_with_non_send_sync)]
-            let loader: Arc<dyn ResourceLoader> =
-                Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
+            let loader: Box<dyn ResourceLoader> =
+                Box::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
                     cwd: cwd.clone(),
                     agent_dir: agent_dir.clone(),
                     settings_manager: Some(settings_manager.clone()),
@@ -445,7 +462,7 @@ pub(crate) async fn create_agent_session_with_env(
                 return Err(CreateAgentSessionError::Other(error.to_string()));
             }
             time("resourceLoader.reload", TimingLabel::Main);
-            loader
+            crate::share_resource_loader(loader)
         }
     };
     let continuity_setting = settings_manager.get_settings().raw("continuity");
@@ -467,6 +484,20 @@ pub(crate) async fn create_agent_session_with_env(
         }
     };
 
+    let account_bound = account_binding.is_some();
+    request_stream::validate_account_session(request_stream::AccountSessionCheck {
+        binding: account_binding.as_ref(),
+        agent_dir: &agent_dir,
+        session_id: session_manager.get_session_id(),
+        no_tools,
+        model: explicit_model.as_ref(),
+        runtime: &model_runtime,
+        continuity: continuity.as_ref(),
+        continuity_default: continuity_default.as_ref(),
+        continuity_setting: continuity_setting.as_ref(),
+    })
+    .await?;
+
     // B8-B11：会话恢复。顺序敏感：先试"上次会话用的模型"（还要有配置好的认证），
     // 再按 settings 发现默认模型；两段失败都只产生提示，不中断创建。
     let existing_session = session_manager.build_session_context();
@@ -481,6 +512,8 @@ pub(crate) async fn create_agent_session_with_env(
         settings.model_thinking_levels = Some(settings_manager.get_all_model_thinking_levels());
     }
 
+    let takeover_overrides =
+        takeover_source.unwrap_or((explicit_model.is_some(), explicit_thinking_level.is_some()));
     let mut model = explicit_model;
     let mut model_fallback_message: Option<String> = None;
     let mut discovered_thinking = None;
@@ -490,7 +523,8 @@ pub(crate) async fn create_agent_session_with_env(
         model_runtime.get_model(provider, model_id)
     });
 
-    if model.is_none()
+    if !skip_default_model_discovery
+        && model.is_none()
         && has_existing_session
         && let Some(session_model) = &session_model
     {
@@ -509,10 +543,10 @@ pub(crate) async fn create_agent_session_with_env(
         }
     }
 
-    if model.is_none() {
+    if model.is_none() && !skip_default_model_discovery {
         // 默认发现只在"没有可恢复模型"时兜底；scoped_models 传空是因为
         // 交互模式的 Ctrl+P 循环列表不应影响首模型选择（spec 阶段 B11）。
-        let result = find_initial_model_with_settings(
+        let (result, selection_notice) = find_initial_model_for_session(
             &FindInitialModelOptions {
                 scoped_models: &[],
                 is_continuing: has_existing_session,
@@ -522,18 +556,21 @@ pub(crate) async fn create_agent_session_with_env(
                 model_thinking_levels: None,
                 model_runtime: &model_runtime,
             },
-            &settings,
-        )
-        .await;
+            Some(&settings),
+        );
         model = result.model;
-        discovered_thinking = Some((result.thinking_level, result.fallback_message));
-        match &model {
-            None => model_fallback_message = Some(format_no_models_available_message()),
-            Some(found) => {
-                if let Some(existing) = &mut model_fallback_message {
-                    existing.push_str(&format!(". Using {}/{}", found.provider, found.id));
-                }
+        if let Some(found) = &model {
+            discovered_thinking = Some((result.thinking_level, result.fallback_message));
+            if let Some(existing) = &mut model_fallback_message {
+                existing.push_str(&format!(". Using {}/{}", found.provider, found.id));
             }
+            if let Some(notice) = selection_notice {
+                append_model_notice(&mut model_fallback_message, notice);
+            }
+        } else {
+            model_fallback_message = selection_notice
+                .or(result.fallback_message)
+                .or_else(|| Some(format_no_models_available_message()));
         }
     }
 
@@ -575,12 +612,7 @@ pub(crate) async fn create_agent_session_with_env(
                 (level, warning)
             };
             if let Some(warning) = warning {
-                if let Some(message) = &mut model_fallback_message {
-                    message.push_str(". ");
-                    message.push_str(&warning);
-                } else {
-                    model_fallback_message = Some(warning);
-                }
+                append_model_notice(&mut model_fallback_message, warning);
             }
             clamp_thinking_level(found, level)
         }
@@ -651,7 +683,7 @@ pub(crate) async fn create_agent_session_with_env(
     // 都动态读 get_block_images()，因此会话中改设置立即生效（spec 阶段 E）。
     let settings_for_convert = settings_manager.clone();
     let convert_to_llm_with_block_images = Arc::new(move |messages: Vec<AgentMessage>| {
-        let converted = convert_to_llm(&messages);
+        let converted = request_stream::convert_owned_messages(messages);
         if !settings_for_convert.get_block_images() {
             return converted;
         }
@@ -710,60 +742,16 @@ pub(crate) async fn create_agent_session_with_env(
     //    判定语义见 cache_context_is_current；
     // 2. 无论是否预热，最终都交给 model_runtime.stream_simple（TS 的 streamSimple）。
     let session_id = session_manager.get_session_id().to_string();
-    let stream_extensions = extensions;
-    let stream_settings = settings_manager.clone();
-    let stream_model_runtime = model_runtime.clone();
-    let stream_cache_warmer = cache_warmer.clone();
-    let stream_agent_ref = Arc::clone(&agent_ref);
-    let stream_session_id = session_id.clone();
-    let stream_fn: StreamFn = Arc::new(move |model, context, options| {
-        let request_session_id = options
-            .as_ref()
-            .and_then(|options| options.base.session_id.as_deref());
-        let session_matches = request_session_id == Some(stream_session_id.as_str());
-        let extensions = stream_extensions.clone();
-        let settings_manager = stream_settings.clone();
-        let model_runtime = stream_model_runtime.clone();
-        let cache_warmer = stream_cache_warmer.clone();
-        let agent_ref = Arc::clone(&stream_agent_ref);
-        Box::pin(async move {
-            let request_options =
-                build_request_options(&settings_manager, &extensions, &model, options)?;
-            if session_matches {
-                let agent = agent_ref
-                    .get()
-                    .cloned()
-                    .expect("Agent is set before its stream function runs");
-                let messages = agent.state().messages;
-                let request_model = model.clone();
-                let is_current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                    // 在 state 锁内做前缀比较，避免每次查询都深拷贝整条 transcript
-                    // （`agent.state()` 还会重算 system prompt）。
-                    agent.with_state(|state| {
-                        cache_context_is_current(
-                            &request_model,
-                            &messages,
-                            state.model.as_ref(),
-                            &state.messages,
-                        )
-                    })
-                });
-                let mut warm_options = request_options.duplicate();
-                if let Ok(fetch) = ORIGINAL_FAST_MODE_FETCH.try_with(Clone::clone) {
-                    warm_options.base.base.fetch = fetch;
-                }
-                cache_warmer.start(
-                    CacheWarmRequest {
-                        model: model.clone(),
-                        context: context.as_context().clone(),
-                        options: warm_options,
-                    },
-                    is_current,
-                );
-            }
-            Ok(model_runtime.stream_simple(&model, context.as_context(), request_options))
-        })
-    });
+    let stream_fn = request_stream::SessionStream {
+        extensions,
+        settings: settings_manager.clone(),
+        runtime: model_runtime.clone(),
+        cache_warmer: cache_warmer.clone(),
+        agent: Arc::clone(&agent_ref),
+        session_id: session_id.clone(),
+        account: account_binding,
+    }
+    .into_stream_fn();
 
     // H32：Agent 构造。initial_state.tools 恒为空、system_prompt 恒为 ""（spec 阶段 H
     // 的显式注意项）：工具由 AgentSession 在初始化时按名单注入，实际系统提示词来自
@@ -821,7 +809,8 @@ pub(crate) async fn create_agent_session_with_env(
         resource_loader: Arc::clone(&resource_loader),
         custom_tools,
         model_runtime,
-        cache_warmer: Some(cache_warmer),
+        account_bound,
+        cache_warmer: (!account_bound).then_some(cache_warmer),
         initial_active_tool_names: Some(initial_active_tool_names),
         uses_default_tools: Some(
             (tools.is_none() || tool_modifiers.is_some()) && no_tools.is_none(),
@@ -849,39 +838,23 @@ pub(crate) async fn create_agent_session_with_env(
         warn_prebuilt_runtime,
         remote_tools,
         true,
+        takeover_overrides,
     )
     .await
     .map_err(CreateAgentSessionError::Other)?;
-    if !cli_agent_definitions.is_empty() {
-        session.set_cli_agent_definitions(cli_agent_definitions);
-    }
-    if ide_runtime.is_some() {
-        session.set_ide_runtime(ide_runtime);
-    }
-    if git_status_snapshot.is_some() {
-        session.set_git_status_snapshot(git_status_snapshot);
-    }
+    initial_overrides::apply(
+        &session,
+        cli_agent_definitions,
+        ide_runtime,
+        git_status_snapshot,
+    );
 
-    // I02：会话元数据落盘后移到 AgentSession 构造之后。AgentSession::new 先取 writer
-    // lease + execution claim；元数据写入不能在 claim 之前发生，否则被拒绝的进程仍会改
-    // 别人的会话文件。冷打开已有会话不补 thinking 条目（推迟到第一次真正 run 开始前），
-    // 全新会话先记 model 再记 thinking level。写入失败仍使创建失败。
-    if session.execution_refusal().is_none() {
-        let thinking_level_name = thinking_level_name(thinking_level);
-        let metadata_result: Result<(), kiana_session_core::session_manager::SessionManagerError> =
-            session.with_session_manager_mut(|manager| {
-                if has_existing_session {
-                    Ok(())
-                } else {
-                    if let Some(found) = &model {
-                        manager.append_model_change(&found.provider, &found.id)?;
-                    }
-                    manager.append_thinking_level_change(thinking_level_name)?;
-                    Ok(())
-                }
-            });
-        metadata_result?;
-    }
+    initial_overrides::persist_new_session_metadata(
+        &session,
+        has_existing_session,
+        model.as_ref(),
+        thinking_level,
+    )?;
 
     // 第 11 周后半：连续性启用时在启动阶段 sweep 后台任务（默认关闭时是 no-op）。
     // Phase 1a：接管本会话崩溃遗留的 Work Running 记录（默认 Fail 落定为 interrupted）。
@@ -928,8 +901,10 @@ pub(crate) async fn create_agent_session_with_env(
         }
     }
     // CacheWarmer 的会话写入口在 AgentSession 构造后注入（见 CacheWarmerSessionSlot）。
-    lock(&warmer_session_slot).set_session(session.clone());
-    register_cache_warmer_session(&session_id, Arc::clone(&warmer_session_slot));
+    if !account_bound {
+        lock(&warmer_session_slot).set_session(session.clone());
+        register_cache_warmer_session(&session_id, Arc::clone(&warmer_session_slot));
+    }
 
     // J36：返回。
     let extensions_result = resource_loader.get_extensions();
@@ -1278,6 +1253,31 @@ fn build_request_options(
             "textVerbosity".into(),
             Value::String(verbosity.as_str().into()),
         );
+    }
+    // 模型自带的联网搜索：只对官方 Anthropic Messages / OpenAI Responses 开启。
+    // 用户已经配置了 Kiana 本地搜索引擎的 key 时不启用，避免同一请求出现两个搜索工具；
+    // 适配器还会检查上下文中是否已挂载本地 `web_search` 工具。请求里显式给出的
+    // `webSearch` / `webSearchMaxUses` 优先于设置。
+    if !base.base.extra.contains_key("webSearch")
+        && matches!(model.provider.as_str(), "anthropic" | "openai")
+        && search::allow_auto_search(model, settings_manager)
+    {
+        base.base
+            .extra
+            .insert("webSearch".into(), Value::Bool(true));
+    }
+    if base.base.extra.get("webSearch") == Some(&Value::Bool(true))
+        && !base.base.extra.contains_key("webSearchMaxUses")
+        && let Some(max_uses) = settings_manager
+            .get_settings()
+            .web
+            .and_then(|web| web.search)
+            .and_then(|search| search.max_uses)
+            .filter(|limit| *limit > 0)
+    {
+        base.base
+            .extra
+            .insert("webSearchMaxUses".into(), Value::Number(max_uses.into()));
     }
     base.base.identity = Some(get_client_identity(settings_manager));
     Ok(kiana_ai::models::ModelsSimpleStreamOptions {

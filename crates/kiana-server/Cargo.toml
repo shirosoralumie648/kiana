@@ -57,6 +57,7 @@ kiana-tools = { workspace = true, default-features = false }
 rustix = { workspace = true, features = ["event", "fs", "net", "process", "pty", "termios"] }
 
 [dev-dependencies]
+kiana-test-support = { workspace = true }
 tempfile = { workspace = true }
 
 [[test]]

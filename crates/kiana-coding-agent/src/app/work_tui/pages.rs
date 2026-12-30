@@ -241,6 +241,7 @@ impl Ui {
                             phase(s.phase),
                         ));
                     }
+                    items.extend(self.source_items(id));
                 }
             }
             Page::Files => {

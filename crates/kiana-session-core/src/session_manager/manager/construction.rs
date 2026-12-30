@@ -3,18 +3,22 @@
 use std::io::Write;
 use std::path::Path;
 
+use crate::session_writer_lease::SessionWriterLease;
 use indexmap::IndexMap;
 
-use super::super::discovery::{read_session_header, resolve_session_dir};
+use super::super::discovery::{
+    find_most_recent_session, read_session_header, resolve_session_dir, session_cwd_matches,
+};
 use super::super::js::now_iso_string;
 use super::super::jsonl::load_stored_entries_from_file;
+use super::super::listing::sort_session_selections;
+use super::super::listing_info::build_session_info_inner;
 use super::super::migration::{migrate_stored_to_current_version, stored_session_version};
 use super::super::paths::{current_dir_string, path_dirname, path_join, resolve_path_default};
 use super::super::stored_entry::StoredFileEntry;
 use super::super::{
     CURRENT_SESSION_VERSION, FileEntry, NewSessionOptions, SessionHeader, SessionManagerError,
-    SessionTypeMarker, assert_valid_session_id, create_session_id, find_most_recent_session,
-    node_fs_error,
+    SessionTypeMarker, assert_valid_session_id, create_session_id, node_fs_error,
 };
 use super::persistence::{SessionFileIdentity, stat_session_file, sync_parent_dir};
 use super::{LeafPointer, SessionManager};
@@ -37,9 +41,37 @@ impl SessionManager {
         new_session_options: Option<NewSessionOptions>,
         preloaded_file_entries: Option<Vec<StoredFileEntry>>,
     ) -> Result<Self, SessionManagerError> {
+        Self::new_with_access(
+            cwd,
+            session_dir,
+            session_file,
+            persist,
+            new_session_options,
+            preloaded_file_entries,
+            false,
+            false,
+            None,
+        )
+    }
+
+    /// 构造入口；`read_only` 为真时不创建目录、不取 lease、不重写文件。
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_access(
+        cwd: &str,
+        session_dir: &str,
+        session_file: Option<&str>,
+        persist: bool,
+        new_session_options: Option<NewSessionOptions>,
+        preloaded_file_entries: Option<Vec<StoredFileEntry>>,
+        read_only: bool,
+        require_existing: bool,
+        writer_lease: Option<SessionWriterLease>,
+    ) -> Result<Self, SessionManagerError> {
         let mut manager = SessionManager {
             session_id: String::new(),
-            session_file: None,
+            session_file: writer_lease
+                .as_ref()
+                .and_then(|_| session_file.map(resolve_path_default)),
             session_dir: kiana_core::paths::normalize_path(session_dir, &Default::default()),
             cwd: resolve_path_default(cwd),
             persist,
@@ -52,10 +84,18 @@ impl SessionManager {
             label_timestamps_by_id: IndexMap::new(),
             leaf_id: LeafPointer::Null,
             leaf_selected: false,
-            writer_lease: None,
+            writer_lease,
             file_identity: None,
+            selected_snapshot: None,
+            selected_digest: None,
+            read_only,
+            startup_bound_takeover: false,
+            needs_migration: false,
+            projection_cache: std::sync::Mutex::new(None),
+            active_branch_cache: std::sync::Mutex::new(None),
         };
         if manager.persist
+            && !read_only
             && !manager.session_dir.is_empty()
             && !Path::new(&manager.session_dir).exists()
         {
@@ -63,7 +103,11 @@ impl SessionManager {
                 .map_err(|error| node_fs_error(error, "mkdir", &manager.session_dir))?;
         }
         if let Some(session_file) = session_file {
-            manager.set_session_file_internal(session_file, preloaded_file_entries)?;
+            manager.set_session_file_internal(
+                session_file,
+                preloaded_file_entries,
+                require_existing,
+            )?;
         } else if preloaded_file_entries
             .as_ref()
             .is_some_and(|entries| !entries.is_empty())
@@ -112,6 +156,37 @@ impl SessionManager {
         session_dir: Option<&str>,
         cwd_override: Option<&str>,
     ) -> Result<Self, SessionManagerError> {
+        Self::open_with_access(path, session_dir, cwd_override, false, false, None)
+    }
+
+    /// 只读跟随打开：不取 writer lease，不迁移/重写文件。
+    ///
+    /// 旧版本会话在内存中迁移以便展示，`needs_migration()` 为真，提示接手后再落盘升级。
+    pub fn open_read_only(
+        path: &str,
+        session_dir: Option<&str>,
+        cwd_override: Option<&str>,
+    ) -> Result<Self, SessionManagerError> {
+        Self::open_with_access(path, session_dir, cwd_override, true, true, None)
+    }
+
+    /// 打开已存在的会话；选择后被移走或清空时返回错误，不创建新会话。
+    pub fn open_existing(
+        path: &str,
+        session_dir: Option<&str>,
+        cwd_override: Option<&str>,
+    ) -> Result<Self, SessionManagerError> {
+        Self::open_with_access(path, session_dir, cwd_override, false, true, None)
+    }
+
+    pub(super) fn open_with_access(
+        path: &str,
+        session_dir: Option<&str>,
+        cwd_override: Option<&str>,
+        read_only: bool,
+        require_existing: bool,
+        writer_lease: Option<SessionWriterLease>,
+    ) -> Result<Self, SessionManagerError> {
         let resolved_path = resolve_path_default(path);
         let mut header: Option<SessionHeader> = None;
         let mut preloaded_file_entries: Option<Vec<StoredFileEntry>> = None;
@@ -143,13 +218,16 @@ impl SessionManager {
             }
             _ => path_dirname(&resolved_path),
         };
-        Self::new(
+        Self::new_with_access(
             &cwd,
             &dir,
             Some(&resolved_path),
             true,
             None,
             preloaded_file_entries,
+            read_only,
+            require_existing,
+            writer_lease,
         )
     }
 
@@ -161,8 +239,38 @@ impl SessionManager {
         session_dir: Option<&str>,
     ) -> Result<Self, SessionManagerError> {
         let dir = resolve_session_dir(cwd, session_dir)?;
-        let most_recent = find_most_recent_session(&dir, Some(cwd));
-        Self::new(cwd, &dir, most_recent.as_deref(), true, None, None)
+        let resolved_cwd = resolve_path_default(cwd);
+        let sessions = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "jsonl") {
+                    return None;
+                }
+                let path = path.to_string_lossy();
+                build_session_info_inner(&path, None, None).ok().flatten()
+            })
+            .filter(|info| session_cwd_matches(Some(&info.cwd), &resolved_cwd))
+            .collect();
+        let most_recent = sort_session_selections(sessions).into_iter().next();
+        match most_recent {
+            Some(info) => Self::open_selected(&info, Some(&dir), false),
+            None => Self::new(cwd, &dir, None, true, None, None),
+        }
+    }
+
+    /// 继续最近会话，打开及迁移前独占写租约；无会话时照常新建。
+    pub fn continue_recent_exclusive(
+        cwd: &str,
+        session_dir: Option<&str>,
+    ) -> Result<Self, SessionManagerError> {
+        let dir = resolve_session_dir(cwd, session_dir)?;
+        match find_most_recent_session(&dir, Some(cwd)) {
+            Some(path) => Self::open_exclusive(&path, Some(&dir), Some(cwd)),
+            None => Self::new(cwd, &dir, None, true, None, None),
+        }
     }
 
     /// `SessionManager.inMemory(cwd?, options?, entries?)`。
@@ -197,7 +305,7 @@ impl SessionManager {
     ) -> Result<Self, SessionManagerError> {
         let resolved_source_path = resolve_path_default(source_path);
         let resolved_target_cwd = resolve_path_default(target_cwd);
-        let mut source_entries = load_stored_entries_from_file(&resolved_source_path)?;
+        let source_entries = load_stored_entries_from_file(&resolved_source_path)?;
         if source_entries.is_empty() {
             return Err(SessionManagerError::ForkEmptyOrInvalid {
                 path: resolved_source_path,
@@ -208,6 +316,22 @@ impl SessionManager {
                 path: resolved_source_path,
             });
         }
+        Self::fork_from_entries(
+            resolved_source_path,
+            resolved_target_cwd,
+            source_entries,
+            session_dir,
+            options,
+        )
+    }
+
+    pub(super) fn fork_from_entries(
+        resolved_source_path: String,
+        resolved_target_cwd: String,
+        mut source_entries: Vec<StoredFileEntry>,
+        session_dir: Option<&str>,
+        options: Option<NewSessionOptions>,
+    ) -> Result<Self, SessionManagerError> {
         let dir = resolve_session_dir(&resolved_target_cwd, session_dir)?;
         if !Path::new(&dir).exists() {
             std::fs::create_dir_all(&dir).map_err(|error| node_fs_error(error, "mkdir", &dir))?;
@@ -267,7 +391,7 @@ impl SessionManager {
     ///
     /// TS: session-manager.ts#SessionManager.setSessionFile
     pub fn set_session_file(&mut self, session_file: &str) -> Result<(), SessionManagerError> {
-        self.set_session_file_internal(session_file, None)
+        self.set_session_file_internal(session_file, None, false)
     }
 
     /// `_setSessionFile` 的实现：加载已有文件，或按该路径新建会话。
@@ -284,17 +408,26 @@ impl SessionManager {
         &mut self,
         session_file: &str,
         preloaded_file_entries: Option<Vec<StoredFileEntry>>,
+        require_existing: bool,
     ) -> Result<(), SessionManagerError> {
         let resolved = resolve_path_default(session_file);
         if self.session_file.as_deref() != Some(resolved.as_str()) {
             // 切换路径：旧 lease/旧文件身份都不再适用。
             self.writer_lease = None;
             self.file_identity = None;
+            self.selected_snapshot = None;
+            self.selected_digest = None;
+            self.needs_migration = false;
         }
         self.session_file = Some(resolved);
         let explicit_path = self.session_file.clone().unwrap_or_default();
         let observed_identity = stat_session_file(&explicit_path)?;
         if let SessionFileIdentity::Present { len, .. } = observed_identity {
+            if require_existing && len == 0 {
+                return Err(SessionManagerError::InvalidSessionFile {
+                    path: explicit_path,
+                });
+            }
             // Use the identity from before loading, so concurrent writes cannot be
             // mistaken for entries already loaded into memory.
             self.file_identity = preloaded_file_entries
@@ -304,13 +437,18 @@ impl SessionManager {
                 Some(entries) => entries,
                 None => load_stored_entries_from_file(&explicit_path)?,
             };
+            if require_existing && !entries.iter().any(|entry| entry.kind() == "session") {
+                return Err(SessionManagerError::InvalidSessionFile {
+                    path: explicit_path,
+                });
+            }
             if entries.is_empty() {
-                if len > 0 {
+                if len > 0 || self.read_only || require_existing {
                     return Err(SessionManagerError::InvalidSessionFile {
                         path: explicit_path,
                     });
                 }
-                self.new_session(None)?;
+                self.new_session_preserving_writer()?;
                 self.session_file = Some(explicit_path);
                 self.file_identity = Some(observed_identity);
                 self.rewrite_file()?;
@@ -320,11 +458,23 @@ impl SessionManager {
             self.load_entries(entries, None)?;
             self.flushed = true;
         } else {
-            self.new_session(None)?;
+            if self.read_only || require_existing {
+                return Err(SessionManagerError::SessionFileMissing {
+                    path: explicit_path,
+                });
+            }
+            self.new_session_preserving_writer()?;
             self.session_file = Some(explicit_path);
             self.file_identity = Some(SessionFileIdentity::Absent);
         }
         Ok(())
+    }
+
+    fn new_session_preserving_writer(&mut self) -> Result<Option<String>, SessionManagerError> {
+        let lease = self.writer_lease.take();
+        let result = self.new_session(None);
+        self.writer_lease = lease;
+        result
     }
 
     /// `newSession(options?)`。
@@ -367,6 +517,10 @@ impl SessionManager {
         self.flushed = false;
         self.writer_lease = None;
         self.file_identity = None;
+        self.selected_snapshot = None;
+        self.selected_digest = None;
+        self.needs_migration = false;
+        self.invalidate_projection();
         if self.persist {
             let file_timestamp = timestamp.replace([':', '.'], "-");
             self.session_file = Some(path_join(&[
@@ -397,14 +551,21 @@ impl SessionManager {
                 self.session_id = entries[position].id().to_string();
                 let version = stored_session_version(&entries[position]);
                 self.file_entries = entries;
+                self.needs_migration = false;
                 if version < CURRENT_SESSION_VERSION || version.is_nan() {
-                    self.with_refreshed_writer(|manager| {
-                        if migrate_stored_to_current_version(&mut manager.file_entries) {
-                            manager.backup_before_migration()?;
-                            manager.rewrite_current_file()?;
+                    if self.read_only {
+                        if migrate_stored_to_current_version(&mut self.file_entries) {
+                            self.needs_migration = true;
                         }
-                        Ok::<(), SessionManagerError>(())
-                    })?;
+                    } else {
+                        self.with_refreshed_writer(|manager| {
+                            if migrate_stored_to_current_version(&mut manager.file_entries) {
+                                manager.backup_before_migration()?;
+                                manager.rewrite_current_file()?;
+                            }
+                            Ok::<(), SessionManagerError>(())
+                        })?;
+                    }
                 }
             }
             None => {

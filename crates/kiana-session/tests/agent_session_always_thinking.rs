@@ -422,6 +422,7 @@ async fn resumes_legacy_session_without_rewriting_thinking_level() {
             r#"{"type":"message","id":"87654321","parentId":"12345678","timestamp":"2024-01-01T00:00:00.000Z","message":{"role":"user","content":"old message","timestamp":0}}"#, "\n",
         );
         std::fs::write(&path, legacy).expect("write legacy fixture");
+        let migrated = legacy.replacen("\"version\":3", "\"version\":4", 1);
         for (explicit, expected) in [(None, Medium), (Some(High), High)] {
             let manager = SessionManager::open(path.to_str().unwrap(), None, Some(&fixture.cwd))
                 .expect("open legacy session");
@@ -431,8 +432,16 @@ async fn resumes_legacy_session_without_rewriting_thinking_level() {
             assert_eq!(resumed.thinking_level(), expected);
             assert_eq!(saved_thinking_levels(&resumed), ["medium"]);
             resumed.dispose();
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), migrated);
         }
+
+        let backups: Vec<_> = std::fs::read_dir(fixture.temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("legacy-session.jsonl.bak-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), legacy);
 
         let new = open_session(&fixture, memory_session(&fixture), Some(model), None).await.session;
         assert_eq!(new.thinking_level(), Off);

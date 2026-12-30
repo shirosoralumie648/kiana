@@ -142,6 +142,7 @@ pub(super) fn report(
             InstructionOrigin::Project
                 | InstructionOrigin::Subdirectory
                 | InstructionOrigin::Import
+                | InstructionOrigin::Rule
         ) || !Path::new(&file.path).starts_with(&root)
             || !allowed(Path::new(&file.path))
         {

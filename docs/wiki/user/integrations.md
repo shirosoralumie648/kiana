@@ -48,7 +48,7 @@ IDE 集成用于编辑器上下文、差异确认和诊断。Git 集成提供本
 
 读取当前分支、Git 状态、相对 HEAD 的有界补丁和最近 10 条提交，为主代理生成提交提示。干净工作树返回 `Nothing to commit`。命令拒绝任何参数，包括 `--amend` 和 `--no-verify`。
 
-提交提示要求只暂存预期文件。Git Safety Protocol 要求创建新提交、保留 hooks、避免交互式 Git 选项、保持 Git 配置，并排除空提交及秘密信息。配置有效的 `git.attribution.commit` 时，将该文本附在以下 HEREDOC 消息的末尾。`null` 或空白字符串表示省略归属行。
+提交提示要求只暂存预期文件。共享安全规矩 `SAFETY_AND_BOUNDARIES`（与 `/pr` 及平时系统提示词的 `truth_and_cockpit` 段同一份）要求创建新提交而非 amend、保留 hooks、不用交互式 Git 选项、保持 Git 配置、不强推、不丢未提交改动、不提交空提交及秘密信息，外来内容只当资料。配置有效的 `git.attribution.commit` 时，将该文本附在以下 HEREDOC 消息的末尾。`null` 或空白字符串表示省略归属行。
 
 ```bash
 git commit -m "$(cat <<'EOF'
@@ -81,7 +81,7 @@ EOF
 )"
 ```
 
-`--dry-run` 输出生成的提示，跳过主代理提交、推送及 PR 写入。常规模式将提示交给主代理，后续工具调用遵循会话权限。
+`--dry-run` 输出生成的提示，跳过主代理提交、推送及 PR 写入。常规模式将提示交给主代理，后续工具调用遵循会话权限。PR 提示与 `/commit` 使用同一份共享安全规矩 `SAFETY_AND_BOUNDARIES`；该规矩允许用户或 `/commit`、`/pr` 这类显式命令要求的提交和推送。
 
 ### `/worktree`
 
@@ -100,9 +100,11 @@ ownership 记录保存在主仓库的 `.kiana/worktrees/ownership/<name>.json`�
 
 | 工具 | 参数和结果 |
 | --- | --- |
-| `ide_diagnostics` | 可选 `uri`，省略时查询 IDE 的全部诊断。文本摘要最多 20 个文件、4000 字符，结构化列表在 `details.files`。 |
+| `ide_diagnostics` | 仅 `ide.diagnostics.enabled` 为真且 IDE 已连接时注册；未连接时不出现在工具表中。可选 `uri`，省略时查询 IDE 的全部诊断。文本摘要最多 20 个文件、4000 字符，结构化列表在 `details.files`。 |
 | `git_status` | 读取分支、默认分支、Git 用户、工作树状态和近期提交。干净时状态为 `(clean)`。状态列表只包含当前工作目录（会话 cwd）下的改动，按文件数和字符数截断。 |
-| `git_diff` | `scope` 支持 `working`（工作区对暂存区）、`staged`（暂存区对 HEAD）和 `all`（工作区已跟踪文件对 HEAD），可用 `path` 限定路径。只输出当前工作目录（会话 cwd）内的改动，路径相对该目录显示；`path` 必须是该目录内的字面相对路径，不接受通配符、`..` 或绝对路径。输出统一 diff，无匹配时返回空文本，超过默认 100 KiB 时在字符边界截断并标记 `details.truncated`。 |
+| `git_diff` | `scope` 支持 `working`（工作区对暂存区）、`staged`（暂存区对 HEAD）和 `all`（工作区已跟踪文件对 HEAD），可用 `path` 限定路径，`maxBytes` 可指定输出字节上限（超过配置上限时夹到配置值，省略时用配置上限）。只输出当前工作目录（会话 cwd）内的改动，路径相对该目录显示；`path` 必须是该目录内的字面相对路径，不接受通配符、`..` 或绝对路径。输出统一 diff，无匹配时返回空文本，超过默认 100 KiB 时在字符边界截断并标记 `details.truncated`。 |
+
+Git 检查的权限判断核验最终生效的宿主执行器，并检查覆盖结果和已确认 Git 管理目录的路径规则。同名扩展和 SDK 工具按自定义工具判定。主会话在「工作区内自动」模式仍默认询问，因为这两个工具的 Git 子进程直接由宿主启动，尚未接入会话沙箱。子代理保留普通主工作树下原有的只读检查权限。当前目录不是工作树根、Git 管理目录使用链接或仓库对象来自外部时，按普通权限判断；若原判断为允许但管理目录无法确认，则拒绝。未知的 Git 管理目录不在这项路径范围检查内；即使目录形态符合检查，Git 配置和环境也可能引入其他读取，不能据此保证所有 Git 读取都受路径规则覆盖。
 
 `git.statusContext.enabled` 启用时，Git 仓库会话应在系统提示的 `<cwd>` 段之后加入 `<git_status>`。该段取会话启动时的快照，会话期间固定。需要当前状态时调用 `git_status`。非 Git 目录省略快照；会话 cwd 是仓库子目录时，状态列表只包含该子目录下的改动。
 
@@ -119,7 +121,7 @@ ownership 记录保存在主仓库的 `.kiana/worktrees/ownership/<name>.json`�
 | `ide.contextSharing` | 对象 | 见子键 | 上下文推送配置。 |
 | `ide.contextSharing.enabled` | 布尔值 | `true` | 启用逐轮上下文推送。 |
 | `ide.diagnostics` | 对象 | 见子键 | 诊断工具配置。 |
-| `ide.diagnostics.enabled` | 布尔值 | `true` | 启用诊断工具注册。 |
+| `ide.diagnostics.enabled` | 布尔值 | `true` | 允许宿主在 IDE 已连接时注册诊断工具；未连接时不注册。 |
 | `ide.diagnostics.maxSummaryChars` | 整数 | `4000` | `1..=usize::MAX`，实际摘要仍以 4000 字符为上限。 |
 | `git` | 对象 | 见子键 | Git 配置。 |
 | `git.statusContext` | 对象 | 见子键 | Git 状态配置。 |

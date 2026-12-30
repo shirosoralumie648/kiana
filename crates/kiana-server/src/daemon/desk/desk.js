@@ -716,7 +716,7 @@ $('#model-vision').onclick = () => {
 $('#model-back').onclick = () => { switchBackDeskModel(); };
 input.oninput = () => { localWarning = ''; controls(); };
 input.onkeydown = event => {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !matchMedia('(pointer: coarse)').matches) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && !matchMedia('(pointer: coarse)').matches) {
     event.preventDefault();
     change(false);
   }

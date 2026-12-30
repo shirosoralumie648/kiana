@@ -178,3 +178,11 @@ impl AgentSession {
         )
     }
 }
+
+/// 读取父会话当前的防死循环配置快照，供子助手新建独立 `LoopGuard`。
+pub(super) fn parent_loop_guard_config(
+    agent: &kiana_agent_core::agent::Agent,
+) -> Option<kiana_agent_core::LoopGuardConfig> {
+    let handle = agent.loop_guard()?;
+    Some(super::super::lock(&handle).config().clone())
+}

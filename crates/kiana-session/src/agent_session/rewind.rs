@@ -1,6 +1,8 @@
 //! Rewind an active conversation branch and its associated workspace snapshot.
 
 use super::*;
+
+mod history;
 use crate::checkpoint::{CheckpointError, RestoreReport};
 use kiana_ext_api::events::{
     SessionBeforeTreeEvent, SessionBeforeTreeEventType, SessionTreeEvent, SessionTreeEventType,
@@ -89,6 +91,11 @@ impl AgentSession {
             .ok_or(RewindError::CheckpointsDisabled)?;
         let workdir = Path::new(&self.core.cwd);
         let checkpoint = manager.resolve_checkpoint(workdir, &mapping.commit_sha)?;
+        if let Some(history) = self.rewind_history(turn_entry_id)? {
+            return Ok(manager
+                .restore_branch(workdir, &checkpoint.commit_sha, &history, true)?
+                .into_preview());
+        }
         let ledger = manager.ledger(workdir)?;
         Ok(manager.preview_restore(workdir, &checkpoint.commit_sha, &ledger)?)
     }
@@ -99,6 +106,7 @@ impl AgentSession {
         turn_entry_id: &str,
         mode: RewindMode,
     ) -> Result<RewindReport, RewindError> {
+        let _activity = self.core.follower_activity();
         self.check_rewind_ready()?;
         let (turn, is_leaf) = self.core.with_session(|manager| {
             let turn = manager.get_branch(None).into_iter().find_map(|entry| {
@@ -166,14 +174,7 @@ impl AgentSession {
                 ));
             }
         }
-        let (code, warning) = match mapping {
-            Some(mapping) => (self.restore_checkpoint_at(&mapping.commit_sha)?, None),
-            None if mode == RewindMode::CodeOnly => {
-                (self.restore_checkpoint()?, Some(REWIND_NO_MAPPING_WARNING))
-            }
-            None => return Err(RewindError::MissingMapping(turn_entry_id.to_owned())),
-        };
-        let code = code.ok_or(RewindError::CheckpointsDisabled)?;
+        let (code, warning) = self.rewind_code(turn_entry_id, mode, mapping.as_ref())?;
         let conversation = if mode == RewindMode::CodeAndConversation {
             // Keep restore and the leaf update in a single synchronous section. Tree
             // navigation's extension hooks can suspend before or after the leaf update.
@@ -219,6 +220,7 @@ impl AgentSession {
         expected_leaf: Option<&str>,
         previous_leaf: Option<&str>,
     ) -> Result<(), RewindError> {
+        let _activity = self.core.follower_activity();
         self.check_rewind_ready()?;
         self.core.with_session_mut(|manager| {
             if manager.get_leaf_id() != expected_leaf {
@@ -226,16 +228,13 @@ impl AgentSession {
                     "conversation changed after rewind".into(),
                 ));
             }
-            match previous_leaf {
-                Some(leaf) => manager.branch(leaf),
-                None => {
-                    manager.reset_leaf();
-                    Ok(())
-                }
-            }
-            .map_err(|error| RewindError::SessionRefused(error.to_string()))
+            manager
+                .select_branch_durable(previous_leaf)
+                .map_err(|error| RewindError::SessionRefused(error.to_string()))
         })?;
         self.core.refresh_finalized_context();
+        // 回退截断后旧的思考签名不再保证有效，显式剥离而不是等接口 400。
+        self.core.strip_replay_signatures_from_finalized();
         self.restore_tools_from_transcript(&[]);
         Ok(())
     }
@@ -276,15 +275,11 @@ impl AgentSession {
         message: &AgentMessage,
     ) -> Result<TreeNavigationResult, AgentSessionError> {
         self.core
-            .with_session_mut(|manager| match parent_id {
-                Some(id) => manager.branch(id),
-                None => {
-                    manager.reset_leaf();
-                    Ok(())
-                }
-            })
+            .with_session_mut(|manager| manager.select_branch_durable(parent_id))
             .map_err(|error| AgentSessionError::other(error.to_string()))?;
         self.core.refresh_finalized_context();
+        // 回退截断后旧的思考签名不再保证有效，显式剥离而不是等接口 400。
+        self.core.strip_replay_signatures_from_finalized();
         self.restore_tools_from_transcript(&[]);
         Ok(TreeNavigationResult {
             editor_text: Some(agent_message_text(message)),

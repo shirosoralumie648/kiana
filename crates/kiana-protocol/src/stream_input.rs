@@ -24,37 +24,62 @@ const MAX_PREVIEW_CHARS: usize = 160;
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
 #[schemars(with = "StreamInputWire")]
 pub enum StreamInputMessage {
+    /// 保活消息，读取方可以忽略。
     KeepAlive,
-    User { content: UserContent },
+    /// 一条用户消息，`content` 为其内容。
+    User {
+        /// 这条用户消息的内容。
+        content: UserContent,
+    },
+    /// 控制请求。
     ControlRequest(ControlRequest),
+    /// 控制响应。
     ControlResponse(ControlResponse),
+    /// 取消某个在途控制请求。
     ControlCancelRequest(ControlCancelRequest),
-    Unknown { msg_type: String },
+    /// 本版本不认识的 `type` 值；`type` 缺失或不是字符串也落入这里。
+    Unknown {
+        /// 未识别的消息类型原值；`type` 缺失时是 `"undefined"`，不是字符串时按 JS `String(...)` 转成文本。
+        msg_type: String,
+    },
 }
 
 /// Legacy input content represented as plain text or JSON blocks.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
 #[schemars(with = "UserContentWire")]
 pub enum UserContent {
+    /// 纯文本用户输入。
     Text(String),
+    /// 由多个文本块组成的用户输入。
     TextBlocks(Vec<String>),
 }
 
 /// An input line could not be parsed or mapped to a supported stream message.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum StreamInputError {
+    /// 这一行不是合法 JSON；诊断带行号、列号与脱敏预览。
     #[error(
         "Error parsing streaming input at line {line}, column {column}: {summary} Input preview (byte length {input_bytes}): {preview}"
     )]
     ParseError {
+        /// 解析失败所在的行号（1 起算）。
         line: usize,
+        /// 解析失败所在的列号（1 起算）。
         column: usize,
+        /// 解析错误的简短类别描述。
         summary: &'static str,
+        /// 这一行的字节长度。
         input_bytes: usize,
+        /// 这一行的开头预览，最多 `MAX_PREVIEW_CHARS` 个字符。
         preview: String,
     },
+    /// 内容块的 `type` 是字符串但不受支持（只接受 text）。
     #[error("Unsupported content block type at '{field}': expected \"text\"")]
-    UnsupportedContent { field: String },
+    UnsupportedContent {
+        /// 不支持的内容块字段路径（如 `message.content[0].type`）。
+        field: String,
+    },
+    /// JSON 合法但不符合协议字段约定。
     #[error(transparent)]
     Control(#[from] ProtocolError),
 }

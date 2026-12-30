@@ -4,7 +4,7 @@
 //!
 //! 一个 transcript 是「首条 system 消息 + 后续消息」：system prompt、sections 与工具声明都折叠进
 //! system 消息，之后每次工具变更也是一条 system 消息。本模块做的都是纯回放：
-//! [`normalize_context`] 是唯一产出 [`TranscriptContext`] 的入口；
+//! [`normalize_context`] 与 [`normalize_owned_context`] 负责归一化并生成 [`TranscriptContext`]；
 //! [`get_current_system_message`] / [`get_current_tools`] / [`resolve_transcript_tools`] 供各
 //! provider 适配层决定「顶层工具字段 vs 就地声明」。
 //!
@@ -27,8 +27,7 @@
 //! 2. 回放：provider 按自己的协议能力选择 [`resolve_transcript`]（是否折叠中途 system
 //!    消息）与 [`resolve_transcript_tools`]（顶层工具列表还是就地声明）。
 //!
-//! 本模块的函数不修改输入；除 [`get_initial_system_message`] 这类返回借用的函数外，其余
-//! 返回值是新分配的 [`Tool`] / 消息 / 字符串。
+//! 本模块提供借用输入的归一化入口，已有所有权时也可以直接移交消息和工具列表。
 //!
 //! # 注意事项
 //!
@@ -47,6 +46,11 @@ use crate::types::{
 };
 use crate::utils::text::{content_text_system, get_system_message_text, js_object_ordered_keys};
 use indexmap::IndexMap;
+
+mod normalization;
+pub use normalization::{
+    create_initial_system_message, normalize_context, normalize_owned_context,
+};
 
 /// TS 的 `TranscriptMessages`：只读 `role` 的消息视图。
 pub trait TranscriptMessage {
@@ -76,62 +80,6 @@ impl SystemMessageView for Message {
             _ => None,
         }
     }
-}
-
-/// `createInitialSystemMessage(systemPrompt, tools)`。
-///
-/// 把顶层 `systemPrompt` / `tools` 折叠成一条 system 消息。两者都为空时返回 `None`，
-/// 避免在消息列表最前面制造空壳消息；空字符串 prompt 与空工具数组都按「未提供」处理
-/// （对应 TS 的 `!== undefined && length > 0`）。
-///
-/// 生成的消息 `timestamp` 固定为 `0`（`docs/wiki/reference/spec/agent-codemode.md` §5.1 的
-/// `createInitialSystemMessage` 条目与 `docs/wiki/reference/spec/ai-core.md` §2.2.27 都规定恒为 `0`，未说明
-/// 理由）；回放时 [`get_current_system_message`] 会保留**第一条** system 消息的时间戳，
-/// 后续真实消息的时间戳不会覆盖它。
-pub fn create_initial_system_message(
-    system_prompt: Option<&str>,
-    tools: Option<&[Tool]>,
-) -> Option<SystemMessage> {
-    let has_system_prompt = system_prompt.is_some_and(|prompt| !prompt.is_empty());
-    let has_tools = tools.is_some_and(|tools| !tools.is_empty());
-    if !has_system_prompt && !has_tools {
-        return None;
-    }
-    Some(SystemMessage {
-        role: Default::default(),
-        content: SystemContent::Text(system_prompt.unwrap_or_default().to_string()),
-        sections: None,
-        tools_added: has_tools.then(|| tools.unwrap_or_default().to_vec()),
-        tools_removed: None,
-        timestamp: 0,
-    })
-}
-
-/// `normalizeContext(context)`：把 `systemPrompt` / `tools` 折叠进首条 system 消息。
-///
-/// 这是唯一产出 [`TranscriptContext`] 的入口；provider 面向的函数都期望它的结果。
-///
-/// 输入不被修改：返回的消息列表是克隆。初始 system 消息会被插到**最前面**，即使
-/// `context.messages` 已经以 system 消息开头（TS 语义如此，可能产生连续两条 system
-/// 消息，回放时会把内容合并）。对已归一化的 `Context` 再调用一次是幂等的——此时
-/// `system_prompt` 与 `tools` 都是 `None`，不会插入任何东西。
-pub fn normalize_context(context: &Context) -> TranscriptContext {
-    let initial_message =
-        create_initial_system_message(context.system_prompt.as_deref(), context.tools.as_deref());
-    let messages = match initial_message {
-        Some(initial) => {
-            let mut messages = Vec::with_capacity(context.messages.len() + 1);
-            messages.push(Message::System(initial));
-            messages.extend(context.messages.iter().cloned());
-            messages
-        }
-        None => context.messages.clone(),
-    };
-    TranscriptContext::from_normalized(Context {
-        system_prompt: None,
-        messages,
-        tools: None,
-    })
 }
 
 /// `getInitialSystemMessage(messages)`：仅当 transcript 以 system 消息开头时返回它。
@@ -169,19 +117,19 @@ fn system_messages(messages: &[Message]) -> Vec<&SystemMessage> {
 /// 同名工具」的结果是重新加入。返回顺序是首次插入序；被删除后重新添加的工具排到末尾，
 /// 这与 TS 的 `Map` 语义一致，也是 provider 看到的工具顺序。
 pub fn get_current_tools(messages: &[Message]) -> Vec<Tool> {
-    let mut tools: IndexMap<String, Tool> = IndexMap::new();
+    let mut tools: IndexMap<&str, &Tool> = IndexMap::new();
     for message in system_messages(messages) {
         for tool in message.tools_removed.iter().flatten() {
             // `shift_remove` 保留其余元素的相对顺序；`swap_remove` 会把末尾元素挪到空位，
             // 改变工具顺序（TS 的 `Map.delete` 不重排）。
-            tools.shift_remove(&tool.name);
+            tools.shift_remove(tool.name.as_str());
         }
         for tool in message.tools_added.iter().flatten() {
             // `IndexMap::insert` 对已有键只更新值、保留首次位置，对应 `Map.set`。
-            tools.insert(tool.name.clone(), tool.clone());
+            tools.insert(tool.name.as_str(), tool);
         }
     }
-    tools.into_values().collect()
+    tools.into_values().cloned().collect()
 }
 
 /// `getCurrentSystemMessage(messages)`：把每条 system 消息回放成一条首部 system 消息。
@@ -295,19 +243,17 @@ pub fn collapse_system_messages(context: &TranscriptContext) -> TranscriptContex
     })
 }
 
-/// Prepare system messages for the provider and sort each tool declaration batch.
+/// Prepare system messages for the provider while keeping tool declaration order.
 /// Keep incremental batches when supported, or fold them into one system message.
 pub fn resolve_transcript(
     context: &TranscriptContext,
     supports_mid_convo_system_messages: Option<bool>,
 ) -> TranscriptContext {
-    let mut resolved = if supports_mid_convo_system_messages == Some(true) {
+    if supports_mid_convo_system_messages == Some(true) {
         context.clone()
     } else {
         collapse_system_messages(context)
-    };
-    crate::cache_engineering::sort_transcript_tools(&mut resolved.0.messages);
-    resolved
+    }
 }
 
 /// `toToolDeclaration(tool)`：去掉可执行与仅显示的字段，供比较或持久化。
@@ -334,15 +280,23 @@ fn declaration_text(tool: &Tool) -> String {
 
 /// `declarationsEqual(left, right)`。
 ///
-/// 比较的是 `JSON.stringify(toToolDeclaration(..))` 文本，而不是结构体相等：这样 `None` 的
-/// `constrained_sampling` 因 serde 的 `skip_serializing_if` 被省略，与 TS 展开语义一致。
-/// 文本比较对键序敏感，但只对非数组索引键：`js_object::stringify` 会把整数索引键统一按
-/// 数值升序重排（与 JS 相同），其余键保持插入序。因此 `parameters` 里普通键的先后不同会
-/// 判为不相等，进而被当作一次工具变更（见 [`get_tool_state_changes`]）。这里刻意不做
-/// 结构体比较：TS 的 `declarationsEqual` 就是比较 `JSON.stringify` 文本，Rust 侧必须
-/// 保持同一判定，否则同一会话在两边会得到不同的工具变更序列。
+/// Compare tool declarations using the provider-visible JS JSON representation.
+/// Equal borrowed values in insertion order can reuse the answer without writing
+/// either declaration. The text comparison handles index keys, JS number
+/// normalization and optional constrained sampling.
 pub fn declarations_equal(left: &Tool, right: &Tool) -> bool {
-    declaration_text(left) == declaration_text(right)
+    let Tool {
+        name,
+        description,
+        parameters,
+        constrained_sampling,
+    } = left;
+    (constrained_sampling.is_none()
+        && right.constrained_sampling.is_none()
+        && name == &right.name
+        && description == &right.description
+        && kiana_json::js_object::equal_in_insertion_order(parameters, &right.parameters))
+        || declaration_text(left) == declaration_text(right)
 }
 
 /// `ToolStateChanges`。

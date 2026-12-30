@@ -3,6 +3,8 @@
 //! 这里只负责「把 `tokio::process::Command` 配好并 spawn」；等待、超时、流式输出
 //! 与进程树清理仍由调用方（`kiana-tools` 的 bash 执行器）负责。
 
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -97,10 +99,24 @@ pub(crate) fn spawn_with_attachments(
     let mut command = configured_command(program, args, options)?;
     #[cfg(unix)]
     {
-        let detached = options.detached;
+        let relay_background = attachments.status_fd.is_some()
+            && options.env.as_ref().is_some_and(|env| {
+                env.iter()
+                    .any(|(key, value)| key == OsStr::new("KIANA_RELAY_PARENT") && value.is_empty())
+            });
+        if attachments.status_fd.is_some() && !relay_background {
+            command.env("KIANA_RELAY_PARENT", std::process::id().to_string());
+        }
+        let child_options = UnixChildOptions {
+            detached: options.detached,
+            #[cfg(target_os = "linux")]
+            parent_death: !relay_background,
+            #[cfg(target_os = "linux")]
+            parent_pid: std::process::id() as libc::pid_t,
+        };
         // SAFETY: The child hook uses stack data and async-signal-safe calls only.
         unsafe {
-            command.pre_exec(move || prepare_unix_child(detached, &attachments));
+            command.pre_exec(move || prepare_unix_child(child_options, &attachments));
         }
     }
     #[cfg(not(unix))]
@@ -110,6 +126,10 @@ pub(crate) fn spawn_with_attachments(
     command.spawn().map_err(SandboxError::Spawn)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kiana-sandbox 不依赖 kiana-core；沙箱子进程需保留参数、环境与 stdio 配置"
+)]
 pub(crate) fn configured_command(
     program: &str,
     args: &[String],
@@ -154,17 +174,30 @@ pub(crate) fn configured_command(
 }
 
 #[cfg(unix)]
-fn prepare_unix_child(detached: bool, attachments: &SpawnAttachments) -> std::io::Result<()> {
+#[derive(Clone, Copy)]
+struct UnixChildOptions {
+    detached: bool,
+    #[cfg(target_os = "linux")]
+    parent_death: bool,
+    #[cfg(target_os = "linux")]
+    parent_pid: libc::pid_t,
+}
+
+#[cfg(unix)]
+fn prepare_unix_child(
+    options: UnixChildOptions,
+    attachments: &SpawnAttachments,
+) -> std::io::Result<()> {
     // SAFETY: A new session only affects the freshly forked child.
-    if detached && unsafe { libc::setsid() } == -1 {
+    if options.detached && unsafe { libc::setsid() } == -1 {
         return Err(std::io::Error::last_os_error());
     }
 
     crate::hardening::disable_core_dumps()?;
     #[cfg(target_os = "linux")]
-    prepare_linux_child(attachments)?;
+    prepare_linux_child(options, attachments)?;
     #[cfg(not(target_os = "linux"))]
-    let _ = attachments.landlock_fd;
+    let _ = (options, attachments.landlock_fd);
 
     if let Some(fd) = attachments.status_fd {
         crate::relay::inherit_writer(fd)?;
@@ -173,7 +206,22 @@ fn prepare_unix_child(detached: bool, attachments: &SpawnAttachments) -> std::io
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_linux_child(attachments: &SpawnAttachments) -> std::io::Result<()> {
+fn prepare_linux_child(
+    options: UnixChildOptions,
+    attachments: &SpawnAttachments,
+) -> std::io::Result<()> {
+    if options.parent_death {
+        // SAFETY: prctl is async-signal-safe in the forked child; a parent that
+        // exited before the hook ran is detected by the ppid check.
+        unsafe {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != options.parent_pid {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+        }
+    }
     if let Some(network) = &attachments.managed_network {
         network.enter()?;
     }

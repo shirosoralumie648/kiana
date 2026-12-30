@@ -10,10 +10,6 @@
 //!
 //! TS 测试用 mock（`sessionManager.getHeader()` 返回 `undefined`），因此这里同样用
 //! `MockHost`/`MockSession`，不触碰进程级 stdout/stderr。
-
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
-
 use async_trait::async_trait;
 use kiana_agent_core::AgentMessage;
 use kiana_ai::types::{
@@ -40,21 +36,19 @@ use kiana_session::agent_session::{
 };
 use kiana_session::agent_session_runtime::{ForkSessionResult, SessionReplacementResult};
 use kiana_session_core::session_manager::SessionHeader;
-
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
 const RUNTIME_ORDER_FIXTURE: &str = include_str!("fixtures/json_event/runtime_order_cases.json");
 const HEADER_FIXTURE: &str = include_str!("fixtures/print_mode/header.json");
 const HEADER_RAW_FIXTURE: &str = include_str!("fixtures/print_mode/header_raw.json");
-
 // ============================================================================
 // 测试夹具
 // ============================================================================
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
-
 /// 在 `LocalSet` 上驱动 `!Send` future（与生产调用方一致）。
 fn run<F: std::future::Future>(future: F) -> F::Output {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -63,7 +57,6 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
         .expect("tokio runtime");
     runtime.block_on(tokio::task::LocalSet::new().run_until(future))
 }
-
 /// 记录写入的 [`RawStdout`] 替身（spec §2.8 的测试纪律：不触进程级 stdout）。
 #[derive(Default)]
 struct CaptureStdout {
@@ -164,6 +157,8 @@ struct MockSessionState {
     /// `sessionManager.getHeader()` 的原始 JSON（TS JSON.stringify 的真实输入）。
     header_json: serde_json::Value,
     messages: Vec<AgentMessage>,
+    complete_prompt: bool,
+    invocation_start: Option<usize>,
     order: Vec<&'static str>,
     header_calls: usize,
     header_json_calls: usize,
@@ -178,12 +173,16 @@ struct MockSessionState {
     prompt_results: VecDeque<Result<(), String>>,
     queued_events: Vec<AgentSessionEvent>,
     wait_for_idle_calls: usize,
+    request_abort_calls: usize,
+    abort_bash_calls: usize,
     navigate_calls: Vec<(String, NavigateTreeOptions)>,
     navigate_results: VecDeque<Result<TreeNavigationResult, String>>,
     reload_calls: usize,
     reload_error: Option<String>,
     /// `session.setAutoApproveAsk` 的每次调用（不进入 `order`：TS 侧没有该步骤）。
     auto_approve_asks: Vec<bool>,
+    /// `session.setUnattended` 的每次调用（不进入 `order`：TS 侧没有该步骤）。
+    unattended: Vec<bool>,
     /// `session.agent`（`Some` 时 JSON 模式会建立 stdout 背压订阅）。
     agent: Option<kiana_agent_core::Agent>,
 }
@@ -206,6 +205,12 @@ impl MockSession {
             state.header = header;
             state.messages = messages;
         }
+        session
+    }
+
+    fn with_successful_prompt() -> Self {
+        let session = Self::new(None, Vec::new());
+        session.state().complete_prompt = true;
         session
     }
 
@@ -240,6 +245,22 @@ impl PrintSession for MockSession {
         state.messages_calls += 1;
         state.order.push("messages");
         state.messages.clone()
+    }
+
+    fn begin_invocation(&self) {
+        let mut state = lock(&self.state);
+        if state.complete_prompt {
+            state.invocation_start = Some(state.messages.len());
+        }
+    }
+
+    fn invocation_assistant(&self) -> Option<kiana_ai::types::AssistantMessage> {
+        let state = lock(&self.state);
+        state.messages[state.invocation_start.unwrap_or(0)..]
+            .iter()
+            .rev()
+            .find_map(AgentMessage::as_assistant)
+            .cloned()
     }
 
     fn header(&self) -> Option<SessionHeader> {
@@ -277,6 +298,10 @@ impl PrintSession for MockSession {
         self.state().auto_approve_asks.push(enabled);
     }
 
+    fn set_unattended(&self, enabled: bool) {
+        self.state().unattended.push(enabled);
+    }
+
     async fn bind_extensions(&self, bindings: ExtensionBindings) {
         let mut state = lock(&self.state);
         state.bindings.push(bindings);
@@ -298,8 +323,6 @@ impl PrintSession for MockSession {
             let agent = state.agent.clone();
             (result, listener, events, wait_for_dispose_started, agent)
         };
-        // 子进程信号场景：等信号处理器真正进入 dispose（最多 5s，避免无信号时永久挂起），
-        // 这样「main 在处理器完成前返回」是确定性的，不依赖机器负载。
         if let Some(counter) = wait_for_dispose_started {
             for _ in 0..500 {
                 if counter.load(std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -318,12 +341,26 @@ impl PrintSession for MockSession {
         if let Some(agent) = agent {
             let _ = agent.prompt_text(text).await;
         }
+        let mut state = self.state();
+        if result.is_ok() && state.complete_prompt {
+            state
+                .messages
+                .push(assistant_message(Some("done"), StopReason::Stop, None));
+        }
         result.map_err(AgentSessionError::Other)
     }
 
     async fn wait_for_idle(&self) {
         let mut state = lock(&self.state);
         state.wait_for_idle_calls += 1;
+    }
+
+    fn request_abort(&self) {
+        lock(&self.state).request_abort_calls += 1;
+    }
+
+    fn abort_bash(&self) {
+        lock(&self.state).abort_bash_calls += 1;
     }
 
     async fn navigate_tree(
@@ -667,6 +704,47 @@ fn auto_approve_ask_is_propagated_to_every_bound_session() {
         host.push_session(second.clone());
         host.trigger_rebind().await;
         assert_eq!(second.state().auto_approve_asks, vec![true]);
+        assert!(errors.lines().is_empty());
+    });
+}
+
+/// #396：print/headless 没有交互 UI，`setUnattended(true)` 必须传到当前会话，
+/// 并在 rebind 后传到新会话。
+#[test]
+fn unattended_is_propagated_to_every_bound_session() {
+    run(async {
+        let first = MockSession::new(
+            None,
+            vec![assistant_message(Some("done"), StopReason::Stop, None)],
+        );
+        let host = MockHost::new(first.clone());
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+
+        let options = PrintModeOptions {
+            mode: PrintOutputMode::Text,
+            messages: vec!["hello".to_string()],
+            ..Default::default()
+        };
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host.clone()),
+            options,
+            io,
+            errors.clone(),
+        )
+        .await;
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(first.state().unattended, vec![true]);
+
+        // 扩展切换会话后重新绑定：新会话同样按无人值守运行。
+        let second = MockSession::new(
+            None,
+            vec![assistant_message(Some("done"), StopReason::Stop, None)],
+        );
+        host.push_session(second.clone());
+        host.trigger_rebind().await;
+        assert_eq!(second.state().unattended, vec![true]);
         assert!(errors.lines().is_empty());
     });
 }
@@ -1253,8 +1331,9 @@ fn json_mode_writes_the_header_before_rebinding() {
     run(async {
         let session = MockSession::new(
             Some(session_header()),
-            vec![assistant_message(Some("done"), StopReason::Stop, None)],
+            vec![assistant_message(Some("previous"), StopReason::Stop, None)],
         );
+        session.state().complete_prompt = true;
         // 黄金样本由 Node v26.12.1 的 `JSON.stringify(header) + "\n"` 生成。
         let fixture: serde_json::Value =
             serde_json::from_str(HEADER_FIXTURE).expect("header fixture");
@@ -1274,14 +1353,16 @@ fn json_mode_writes_the_header_before_rebinding() {
 
         assert_eq!(exit_code, 0);
         assert_json_result_suffix(&io, &[expected_line], &["success"]);
+        let result: serde_json::Value = serde_json::from_str(&io.writes()[1]).unwrap();
+        assert_eq!(result["result"], "done");
         let order = session.state().order.clone();
         assert_eq!(
-            order[..4],
-            ["header_json", "bind", "subscribe", "prompt"],
+            order[..5],
+            ["header_json", "bind", "subscribe", "messages", "prompt"],
             "header must be written before bindExtensions/subscribe"
         );
         assert!(
-            order[4..].iter().all(|step| *step == "messages"),
+            order[5..].iter().all(|step| *step == "messages"),
             "only reads may follow the prompt: {order:?}"
         );
         assert_eq!(session.state().header_json_calls, 1);
@@ -1308,7 +1389,7 @@ fn json_mode_writes_the_raw_header_object_with_its_file_key_order() {
         let expected_line = case["line"].as_str().expect("golden line").to_string();
 
         run(async {
-            let session = MockSession::new(None, Vec::new());
+            let session = MockSession::with_successful_prompt();
             session.set_header_json(header);
             let host = MockHost::new(session);
             let io = Arc::new(CaptureStdout::default());
@@ -1333,7 +1414,7 @@ fn json_mode_writes_the_raw_header_object_with_its_file_key_order() {
 #[test]
 fn json_mode_without_a_header_writes_only_events() {
     run(async {
-        let session = MockSession::new(None, Vec::new());
+        let session = MockSession::with_successful_prompt();
         session.queue_event(AgentSessionEvent::AgentStart);
         let host = MockHost::new(session.clone());
         let io = Arc::new(CaptureStdout::default());
@@ -1370,7 +1451,7 @@ fn json_mode_serializes_events_through_the_wire_serializer() {
     let expected_line = case["line"].as_str().expect("golden line").to_string();
 
     run(async {
-        let session = MockSession::new(None, Vec::new());
+        let session = MockSession::with_successful_prompt();
         session.queue_event(event);
         let host = MockHost::new(session);
         let io = Arc::new(CaptureStdout::default());
@@ -1411,7 +1492,7 @@ fn message_update_with_non_assistant_message() -> AgentSessionEvent {
 #[test]
 fn json_mode_projection_errors_skip_the_event_and_keep_exit_zero() {
     run(async {
-        let session = MockSession::new(None, Vec::new());
+        let session = MockSession::with_successful_prompt();
         session.queue_event(message_update_with_non_assistant_message());
         let host = MockHost::new(session);
         let io = Arc::new(CaptureStdout::default());
@@ -1436,7 +1517,7 @@ fn json_mode_projection_errors_skip_the_event_and_keep_exit_zero() {
 #[test]
 fn json_mode_projection_error_suppresses_later_records_but_not_prompts() {
     run(async {
-        let session = MockSession::new(None, Vec::new());
+        let session = MockSession::with_successful_prompt();
         session.queue_event(AgentSessionEvent::AgentStart);
         session.queue_event(message_update_with_non_assistant_message());
         session.queue_event(AgentSessionEvent::AgentEnd {
@@ -1485,7 +1566,7 @@ fn json_mode_projection_error_suppresses_later_records_but_not_prompts() {
 fn json_mode_toolcall_start_projection_error_is_skipped() {
     run(async {
         let message = assistant_with(Vec::new(), StopReason::Stop, None);
-        let session = MockSession::new(None, Vec::new());
+        let session = MockSession::with_successful_prompt();
         session.queue_event(AgentSessionEvent::MessageUpdate {
             message,
             assistant_message_event: kiana_ai::types::AssistantMessageEvent::ToolCallStart {
@@ -1762,8 +1843,10 @@ fn dispose_runs_exactly_once_and_signal_paths_skip_flush() {
         for (signal, expected_code, expected_flushes) in [
             (PrintSignal::Term, 143, 0usize),
             (PrintSignal::Hup, 129, 0usize),
+            (PrintSignal::Int, 130, 0usize),
         ] {
             let session = MockSession::new(None, Vec::new());
+            let observed = session.clone();
             let host = MockHost::new(session);
             let io = Arc::new(CaptureStdout::default());
 
@@ -1779,6 +1862,9 @@ fn dispose_runs_exactly_once_and_signal_paths_skip_flush() {
             assert_eq!(exit_code, expected_code);
             assert!(print_signal_skips_flush(signal));
             assert_eq!(host.state().dispose_calls, 1, "dispose once per signal");
+            assert_eq!(observed.state().request_abort_calls, 1);
+            assert_eq!(observed.state().abort_bash_calls, 1);
+            assert_eq!(observed.state().wait_for_idle_calls, 1);
             assert_eq!(io.flush_calls(), expected_flushes);
             assert_eq!(io.take_overs(), 0);
         }
@@ -1832,6 +1918,7 @@ fn signal_child_scenario() {
     match scenario.as_str() {
         "sigterm_inflight" => run_inflight_signal_scenario(&runtime, &local, PrintSignal::Term),
         "sighup_inflight" => run_inflight_signal_scenario(&runtime, &local, PrintSignal::Hup),
+        "sigint_inflight" => run_inflight_signal_scenario(&runtime, &local, PrintSignal::Int),
         "restore_default" => run_restore_default_scenario(&runtime, &local),
         other => panic!("unknown signal child scenario: {other}"),
     }
@@ -1888,6 +1975,7 @@ fn run_inflight_signal_scenario(
     let os_signal = match signal {
         PrintSignal::Term => libc::SIGTERM,
         PrintSignal::Hup => libc::SIGHUP,
+        PrintSignal::Int => libc::SIGINT,
     };
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1973,6 +2061,19 @@ fn sighup_during_inflight_dispose_still_exits_129() {
     );
 }
 
+/// SIGINT 分支（终端 Ctrl+C）：`process.exit(130)`。
+#[cfg(unix)]
+#[test]
+fn sigint_during_inflight_dispose_still_exits_130() {
+    let output = run_signal_child("sigint_inflight");
+    assert_eq!(
+        output.status.code(),
+        Some(print_signal_exit_code(PrintSignal::Int)),
+        "stderr: {}",
+        child_stderr(&output)
+    );
+}
+
 /// 回归（review finding 2）：清理等价 `process.off`——移除监听器后恢复 SIGTERM 的默认处置。
 /// 修复前 tokio 的全局 libc 处理器永不注销，SIGTERM 被吞掉（进程正常退出 97）。
 #[cfg(unix)]
@@ -1994,53 +2095,14 @@ fn removing_the_signal_handler_restores_the_default_disposition() {
 // 回归（评审发现 1）：JSON 模式的 agent 背压订阅
 // ============================================================================
 
-/// 构造一个立即完成一次 assistant 消息的真实 [`kiana_agent_core::Agent`]。
-fn backpressure_test_agent() -> kiana_agent_core::Agent {
-    use kiana_ai::event_stream::AssistantMessageEventStream;
-    use kiana_ai::types::{
-        AssistantMessage, AssistantMessageEvent, AssistantRole, DoneReason, StopReason,
-    };
-
-    let stream_fn: kiana_agent_core::types::StreamFn = Arc::new(|_model, _context, _options| {
-        Box::pin(async move {
-            let message = AssistantMessage {
-                role: AssistantRole::Assistant,
-                stop_reason: StopReason::Stop,
-                ..Default::default()
-            };
-            let stream = AssistantMessageEventStream::new();
-            let _ = stream.push(AssistantMessageEvent::Done {
-                reason: DoneReason::Stop,
-                message: Box::new(message),
-            });
-            Ok(stream)
-        })
-    });
-    kiana_agent_core::Agent::new(kiana_agent_core::AgentOptions {
-        stream_fn: Some(stream_fn),
-        ..Default::default()
-    })
-    .expect("construct the backpressure test agent")
-}
-
-async fn wait_until(mut predicate: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !predicate() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for condition"
-        );
-        tokio::task::yield_now().await;
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
-}
+include!("support/print_backpressure_helpers.rs");
 
 /// TS 的 `mode === "json"` 分支：`session.agent.subscribe(async () => await
 /// waitForRawStdoutBackpressure())`。agent 事件派发必须等 stdout 写链。
 #[test]
 fn json_mode_awaits_stdout_backpressure_for_agent_events() {
     run(async {
-        let session = MockSession::new(None, Vec::new());
+        let session = MockSession::with_successful_prompt();
         session.state().agent = Some(backpressure_test_agent());
         let host = Arc::new(MockHost::new(session));
         let io = Arc::new(CaptureStdout::default());
@@ -2168,6 +2230,60 @@ fn text_mode_kiana_quota_and_fallback_keep_goldens() {
                 );
             }
             assert!(io.writes().is_empty());
+        }
+    });
+}
+
+#[test]
+fn text_mode_explains_common_provider_failures_in_chinese() {
+    run(async {
+        for (raw, expected) in [
+            (
+                "HTTP 402: insufficient balance",
+                "账户余额不足，无法继续请求；请充值或换用其他模型。上游原话：HTTP 402: insufficient balance",
+            ),
+            (
+                "HTTP 429: quota exceeded",
+                "请求额度已用完，请等待额度重置或换用其他模型。上游原话：HTTP 429: quota exceeded",
+            ),
+            (
+                "HTTP 400: maximum context length exceeded",
+                "当前对话太长，超过了模型上下文；请压缩上下文或换用上下文更大的模型。上游原话：HTTP 400: maximum context length exceeded",
+            ),
+            (
+                "HTTP 400: content policy violation",
+                "请求内容被服务方拦截，可能触发了内容安全限制；请修改内容后重试或换用其他模型。上游原话：HTTP 400: content policy violation",
+            ),
+            (
+                "HTTP 403: unsupported region",
+                "当前地区不支持这个模型或服务；请换用其他模型或服务地址。上游原话：HTTP 403: unsupported region",
+            ),
+            (
+                "HTTP 404: model not found",
+                "这个模型在上游不存在，或者服务地址不对（HTTP 404）；请换一个模型，或检查服务地址。上游原话：HTTP 404: model not found",
+            ),
+            (
+                "HTTP 429: rate limit exceeded",
+                "上游限流，请稍后重试或换用其他模型。上游原话：HTTP 429: rate limit exceeded",
+            ),
+        ] {
+            let session = MockSession::new(
+                None,
+                vec![assistant_message(None, StopReason::Error, Some(raw))],
+            );
+            let host = MockHost::new(session);
+            let io = Arc::new(CaptureStdout::default());
+            let errors = Arc::new(CaptureErrors::default());
+            let exit_code = run_print_mode_with_host_and_error_sink(
+                Arc::new(host),
+                text_options(None),
+                io.clone(),
+                errors.clone(),
+            )
+            .await;
+            assert_eq!(exit_code, 1, "{raw}");
+            assert_eq!(errors.lines(), vec![expected], "{raw}");
+            assert!(io.writes().is_empty(), "{raw}");
         }
     });
 }
@@ -2425,4 +2541,145 @@ fn text_mode_loop_guard_stop_with_trailing_tool_result_still_exits_one() {
         assert!(stderr.contains("loop guard"), "{stderr}");
         assert!(stderr.contains("loopDetected"), "{stderr}");
     });
+}
+
+// ============================================================================
+// 模型无回答（#415）：JSON/Text 终态失败、中文说明与退出码
+// ============================================================================
+
+fn empty_answer_failure() -> String {
+    kiana_core::content_retry::no_answer_failure_message(0)
+}
+
+fn run_json_with_assistant(
+    content: Vec<AssistantContentBlock>,
+) -> (i32, serde_json::Value, Vec<String>) {
+    run(async {
+        let session = MockSession::new(None, vec![assistant_with(content, StopReason::Stop, None)]);
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host),
+            json_options(vec!["hello"]),
+            io.clone(),
+            errors.clone(),
+        )
+        .await;
+        let writes = io.writes();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        let result = kiana_json::js_parse::parse(&writes[0]).expect("result json");
+        (exit_code, result, errors.lines())
+    })
+}
+
+fn run_text_with_assistant(content: Vec<AssistantContentBlock>) -> (i32, Vec<String>, Vec<String>) {
+    run(async {
+        let session = MockSession::new(None, vec![assistant_with(content, StopReason::Stop, None)]);
+        let host = MockHost::new(session);
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host),
+            text_options(Some("hello")),
+            io.clone(),
+            errors.clone(),
+        )
+        .await;
+        (exit_code, io.writes(), errors.lines())
+    })
+}
+
+/// JSON 模式：空回答终态 `is_error: true`，`result` 给出中文说明和换模型指引，退出码 1。
+#[test]
+fn json_mode_reports_empty_reply_as_error_with_guidance() {
+    let (exit_code, result, errors) = run_json_with_assistant(Vec::new());
+    assert_eq!(exit_code, 1);
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["subtype"], "error_during_execution");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["stop_reason"], "stop");
+    let message = result["result"].as_str().expect("result text");
+    assert_eq!(message, empty_answer_failure());
+    assert!(message.contains("模型没有给出回答"), "{message}");
+    assert!(message.contains("重试"), "{message}");
+    assert!(message.contains("/model"), "{message}");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Text 模式：空回答不写 stdout，stderr 写中文说明，退出码 1。
+#[test]
+fn text_mode_empty_reply_exits_one_and_explains_on_stderr() {
+    let (exit_code, stdout, stderr) = run_text_with_assistant(Vec::new());
+    assert_eq!(exit_code, 1);
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert_eq!(stderr, vec![empty_answer_failure()]);
+    let message = stderr.join("\n");
+    assert!(message.contains("模型没有给出回答"), "{message}");
+    assert!(message.contains("重试"), "{message}");
+    assert!(message.contains("/model"), "{message}");
+}
+
+/// 纯思考回答：JSON 与 Text 都按无回答失败。
+#[test]
+fn thinking_only_reply_is_treated_as_no_answer_in_json_and_text_modes() {
+    let expected = empty_answer_failure();
+    let content = vec![AssistantContentBlock::Thinking(ThinkingContent {
+        kind_thinking: ThinkingKind::Thinking,
+        thinking: "先想一想，不写正文".to_string(),
+        ..Default::default()
+    })];
+
+    let (exit_code, result, errors) = run_json_with_assistant(content.clone());
+    assert_eq!(exit_code, 1);
+    assert_eq!(result["subtype"], "error_during_execution");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["result"].as_str(), Some(expected.as_str()));
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let (exit_code, stdout, stderr) = run_text_with_assistant(content);
+    assert_eq!(exit_code, 1);
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert_eq!(stderr, vec![expected]);
+}
+
+/// 把工具调用写成文字：JSON 与 Text 都失败，Text 不把原始标记打印到 stdout。
+#[test]
+fn text_tool_call_markup_is_treated_as_no_answer_and_not_printed() {
+    let expected = empty_answer_failure();
+    let content = vec![text_block(
+        "<tool_call>{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}</tool_call>",
+    )];
+
+    let (exit_code, result, errors) = run_json_with_assistant(content.clone());
+    assert_eq!(exit_code, 1);
+    assert_eq!(result["subtype"], "error_during_execution");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["result"].as_str(), Some(expected.as_str()));
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let (exit_code, stdout, stderr) = run_text_with_assistant(content);
+    assert_eq!(exit_code, 1);
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert_eq!(stderr, vec![expected]);
+}
+
+/// 正文里引用 `<tool_call>` 示例的正常回答照常成功，原样输出。
+#[test]
+fn prose_example_with_tool_call_markup_succeeds_in_json_and_text_modes() {
+    let answer =
+        "工具调用示例：<tool_call>{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}</tool_call>";
+    let content = vec![text_block(answer)];
+
+    let (exit_code, result, errors) = run_json_with_assistant(content.clone());
+    assert_eq!(exit_code, 0);
+    assert_eq!(result["subtype"], "success");
+    assert_eq!(result["is_error"], false);
+    assert_eq!(result["result"], answer);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let (exit_code, stdout, stderr) = run_text_with_assistant(content);
+    assert_eq!(exit_code, 0);
+    assert_eq!(stdout, vec![format!("{answer}\n")]);
+    assert!(stderr.is_empty(), "{stderr:?}");
 }

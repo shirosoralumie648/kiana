@@ -40,17 +40,24 @@ fn user_text(message: &AgentMessage) -> Option<String> {
 
 // The anchor predates the user's manual input. A later tool response, queued
 // message or previous turn containing the same words cannot replace it.
-fn current(manager: &SessionManager, recall: &Recall) -> Option<String> {
+pub(super) fn current_message(
+    manager: &SessionManager,
+    recall: &Recall,
+) -> Option<(String, String)> {
     let query = recall.query.as_deref()?;
     work_branch_rev(manager)
         .take_while(|e| Some(e.id()) != recall.anchor.as_deref())
         .filter_map(|entry| match entry {
             SessionEntry::Message(item) if user_text(&item.message).as_deref() == Some(query) => {
-                Some(item.id.clone())
+                Some((item.id.clone(), item.timestamp.clone()))
             }
             _ => None,
         })
         .last()
+}
+
+fn current(manager: &SessionManager, recall: &Recall) -> Option<String> {
+    current_message(manager, recall).map(|(id, _)| id)
 }
 
 impl Recall {

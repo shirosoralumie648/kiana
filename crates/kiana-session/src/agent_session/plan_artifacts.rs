@@ -152,6 +152,7 @@ impl Core {
         if let Some(tool) = lock(&self.skill_tool).as_ref() {
             tool.end_session();
         }
+        self.reset_skill_runtime_state();
     }
 
     /// 会话级 artifact 存储；目录不可用（内存会话）时返回 `None`。
@@ -322,7 +323,7 @@ pub(super) fn transcript_for_context(context: &AgentContext) -> TranscriptContex
         .unwrap_or_default();
     let changes = get_tool_state_changes(&previous, &current);
     let tools = (!changes.tools_added.is_empty()).then_some(changes.tools_added);
-    normalize_context(&Context {
+    kiana_ai::utils::transcript::normalize_owned_context(Context {
         system_prompt: None,
         messages,
         tools,
@@ -376,15 +377,15 @@ pub(super) fn assistant_error_is_retryable(
         return false;
     }
     let raw = message.error_message.as_deref();
-    // A connection that consumed its entire time budget should be reported
-    // now. Retrying here would multiply that budget before the user sees it.
-    if raw.is_some_and(|v| {
-        v.contains("The network request timed out. Target endpoint ")
-            || kiana_ai::http::HttpError::unreachable_endpoint(v)
-    }) {
+    // 端点不可达仍不重试；请求超时（The network request timed out. Target endpoint …）
+    // 按断线走既有重试并保留已执行工具结果（#415）。
+    if raw.is_some_and(kiana_ai::http::HttpError::unreachable_endpoint) {
         return false;
     }
-    let status = raw.and_then(provider_status_from_message);
+    let hint = kiana_ai::utils::provider_retry::RateLimitRetry::from_message(message);
+    let status = hint
+        .map(|_| 429)
+        .or_else(|| raw.and_then(provider_status_from_message));
     let typed = TypedProviderError {
         status,
         message: raw,

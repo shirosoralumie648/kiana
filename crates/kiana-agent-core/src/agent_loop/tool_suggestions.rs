@@ -8,6 +8,14 @@ pub(super) fn unknown_tool_message(requested: &str, tools: &[AgentTool]) -> Stri
         return format!("{message} No tools are available in this turn.");
     }
 
+    let available = format!(
+        " Available tools: {}",
+        tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let normalized = requested.to_lowercase();
     let mut matches: Vec<_> = tools
         .iter()
@@ -19,11 +27,14 @@ pub(super) fn unknown_tool_message(requested: &str, tools: &[AgentTool]) -> Stri
     matches.sort_unstable();
     matches.dedup();
     if matches.is_empty() {
-        return message;
+        return format!("{message}{available}");
     }
 
     let suggestions: Vec<_> = matches.into_iter().take(3).map(|(_, name)| name).collect();
-    format!("{message} Did you mean: {}?", suggestions.join(", "))
+    format!(
+        "{message} Did you mean: {}?{available}",
+        suggestions.join(", ")
+    )
 }
 
 // The boolean breaks equal-distance ties in favor of a full name match.

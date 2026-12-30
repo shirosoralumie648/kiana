@@ -483,19 +483,12 @@ pub fn select_environment(
         }
     }
     let text = kiana_json::stringify_pretty(&serde_json::Value::Object(map), 2);
-    let temporary = kiana.join(format!(
-        ".project-environment.json.{}.tmp",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&temporary);
-    fs::write(&temporary, text.as_bytes()).map_err(|error| error.to_string())?;
-    if cfg!(windows) {
-        let _ = fs::remove_file(&path);
-    }
-    fs::rename(&temporary, &path).map_err(|error| {
-        let _ = fs::remove_file(&temporary);
-        error.to_string()
-    })
+    crate::atomic_file::write_atomic(
+        &path,
+        text.as_bytes(),
+        crate::atomic_file::AtomicWriteMode::ProjectShared,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Read the nearest `.envrc` for display after explicit user confirmation.

@@ -74,6 +74,7 @@ pub(crate) fn enqueue_team(
             incoming: Some(job.id),
             view: None,
             team: Some(job),
+            origin: Vec::new(),
         },
     )
 }
@@ -173,6 +174,8 @@ pub(crate) fn poll_team(
                 .saturating_add(p.lead_tokens.unwrap_or(0));
             Ok(ProjectState::Accepted { proof, tokens })
         }
+        State::AcceptedManual => Err("该派工由人工验收通过，不作为自动验收证明。".into()),
+        State::Reworked => Err("该派工已退回返工，请核对返工单。".into()),
         State::Cancelled => Err("该派工已在项目中取消。".into()),
         State::NeedsReview => Err("项目未通过验收，请核对原 Work，勿自动重复执行。".into()),
         State::Failed => Err("项目派工失败，请核对记录后再决定是否重试。".into()),

@@ -48,6 +48,10 @@
 //!
 //! [`HttpClient`]: crate::http::HttpClient
 
+#[path = "openrouter_images_usage.rs"]
+mod image_usage;
+use image_usage::parse_usage;
+
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
@@ -456,43 +460,6 @@ fn token_value(value: f64) -> u64 {
 /// 与 TS 的唯一差异来自冻结类型：TS 的 token 字段可以是任意 Number，而 [`Usage`] 的 token
 /// 字段是 `u64`，由 `token_value` 截断/饱和；费用字段仍是 `f64`，所以 NaN 会继续传播
 /// （不会静默变成 0）。畸形输入的具体期望见单测 `coerces_usage_numbers_like_js`。
-fn parse_usage(raw_usage: &Value, model: &Model) -> Usage {
-    let prompt_tokens = number_or_zero(raw_usage.get("prompt_tokens"));
-    let details = raw_usage.get("prompt_tokens_details");
-    let reported_cached_tokens =
-        number_or_zero(details.and_then(|details| details.get("cached_tokens")));
-    let cache_write_tokens =
-        number_or_zero(details.and_then(|details| details.get("cache_write_tokens")));
-    let cache_read_tokens = if cache_write_tokens > 0.0 {
-        non_negative(reported_cached_tokens - cache_write_tokens)
-    } else {
-        reported_cached_tokens
-    };
-    let input = non_negative(prompt_tokens - cache_read_tokens - cache_write_tokens);
-    let output = number_or_zero(raw_usage.get("completion_tokens"));
-    let cost_input = model.cost.input / 1_000_000.0 * input;
-    let cost_output = model.cost.output / 1_000_000.0 * output;
-    let cost_cache_read = model.cost.cache_read / 1_000_000.0 * cache_read_tokens;
-    let cost_cache_write = model.cost.cache_write / 1_000_000.0 * cache_write_tokens;
-    Usage {
-        input: token_value(input),
-        output: token_value(output),
-        cache_read: token_value(cache_read_tokens),
-        cache_write: token_value(cache_write_tokens),
-        cache_write1h: None,
-        reasoning: None,
-        total_tokens: token_value(input + output + cache_read_tokens + cache_write_tokens),
-        cost: UsageCost {
-            input: cost_input,
-            output: cost_output,
-            cache_read: cost_cache_read,
-            cache_write: cost_cache_write,
-            total: cost_input + cost_output + cost_cache_read + cost_cache_write,
-            total_from_provider: Some(false),
-        },
-    }
-}
-
 fn invalid_image_response(problem: &str) -> ClassifierHttpError {
     ClassifierHttpError::new(format!(
         "OpenRouter returned an invalid image response. {problem}. Check that the selected model supports image generation and that its baseUrl serves OpenRouter-compatible responses at /chat/completions."

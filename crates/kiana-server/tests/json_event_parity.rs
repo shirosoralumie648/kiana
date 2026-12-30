@@ -39,6 +39,8 @@ fn usage() -> Usage {
             total: 0.303,
             total_from_provider: Some(true),
         },
+        cache_read_evidence: None,
+        web_search_requests: 0,
     }
 }
 

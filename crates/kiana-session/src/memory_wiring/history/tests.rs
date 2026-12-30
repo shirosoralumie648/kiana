@@ -451,3 +451,111 @@ fn history_replay_pairs() {
         }
     }
 }
+
+#[tokio::test]
+async fn retained_source_requires_the_selected_leaf_and_one_time_confirmation() {
+    let dir = tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let sessions = dir.path().join("sessions");
+    let quote = "I confirm: releases are on Tuesdays";
+    fixture(&project, &sessions, &[("u1", None, "user", quote)]);
+    let memory = new_memory(&project, &sessions);
+    let timed = memory
+        .session_source
+        .load_session_sync("history-main")
+        .unwrap();
+    let source_time = timed.spoken_at[0].clone().unwrap();
+    let payload = serde_json::from_value(serde_json::json!({"memories":[{
+        "name":"releases", "type":"user", "body":quote,
+        "evidence":{"message":0,"kind":"confirmed","quote":quote}
+    }]}))
+    .unwrap();
+    let draft =
+        crate::memory_wiring::admission::filter(&timed.transcript, payload, &Default::default());
+    let entry = crate::memory_wiring::admission::create(&draft, "releases", quote).unwrap();
+    memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new().add(entry),
+            WriteSource::Tool,
+        )
+        .unwrap();
+    drop(memory);
+    let path = sessions.join("history-main.jsonl");
+    let text = fs::read_to_string(&path).unwrap();
+    let time = stamp(now_millis() as i64 - 2_000);
+    let sibling = kiana_json::stringify_native(&serde_json::json!({
+        "type":"message", "id":"u2", "parentId":null, "timestamp":time,
+        "message":{"role":"user","content":[{"type":"text","text":"更正，取消其他事情"}],"timestamp":now_millis()}
+    }));
+    fs::write(&path, format!("{text}{sibling}\n")).unwrap();
+    let memory = new_memory(&project, &sessions);
+    assert!(
+        memory
+            .history_command("destination", "history-source history-main u2 releases")
+            .is_err()
+    );
+    let preview = memory
+        .history_command("destination", "history-source history-main u1 releases")
+        .unwrap();
+    assert!(preview.contains("尚未带入对话") && preview.contains(quote));
+    let code = preview.rsplit_once("history-use ").unwrap().1;
+    assert!(
+        memory
+            .history_command("other", &format!("history-use {code}"))
+            .is_err()
+    );
+    let preview = memory
+        .history_command("destination", "history-source history-main u1 releases")
+        .unwrap();
+    let code = preview.rsplit_once("history-use ").unwrap().1;
+    memory
+        .history_command("destination", &format!("history-use {code}"))
+        .unwrap();
+    assert!(
+        memory
+            .take_history("destination", true)
+            .unwrap()
+            .unwrap()
+            .contains(quote)
+    );
+    assert!(memory.take_history("destination", true).unwrap().is_none());
+    let path = sessions.join("history-main.jsonl");
+    let text = fs::read_to_string(&path).unwrap();
+    let original = chrono::DateTime::parse_from_rfc3339(&source_time)
+        .unwrap()
+        .to_rfc3339();
+    let preview = memory
+        .history_command("destination", "history-source history-main u1 releases")
+        .unwrap();
+    let code = preview.rsplit_once("history-use ").unwrap().1;
+    fs::remove_file(&path).unwrap();
+    assert!(
+        memory
+            .history_command("destination", &format!("history-use {code}"))
+            .is_err()
+    );
+    fs::write(&path, &text).unwrap();
+    let preview = memory
+        .history_command("destination", "history-source history-main u1 releases")
+        .unwrap();
+    let code = preview.rsplit_once("history-use ").unwrap().1;
+    fs::write(&path, text.replace(&original, "2026-01-01T00:00:00Z")).unwrap();
+    assert!(
+        memory
+            .history_command("destination", &format!("history-use {code}"))
+            .is_err()
+    );
+    let time = stamp(now_millis() as i64 - 1_000);
+    let withdrawal = kiana_json::stringify_native(&serde_json::json!({
+        "type":"message", "id":"u3", "parentId":"u1", "timestamp":time,
+        "message":{"role":"user","content":[{"type":"text","text":"撤回 releases"}],"timestamp":now_millis()}
+    }));
+    fs::write(&path, format!("{text}{withdrawal}\n")).unwrap();
+    assert!(
+        memory
+            .history_command("destination", "history-source history-main u3 releases")
+            .is_err()
+    );
+}

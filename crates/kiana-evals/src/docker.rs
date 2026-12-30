@@ -57,8 +57,6 @@
 //! 并以退出码 1 结束（`main` 的实现见 `main.rs`）。
 
 use std::ffi::{OsStr, OsString};
-#[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -233,6 +231,10 @@ struct ExecOutput {
 
 /// 按 `spawnSync` 的 stdio 约定启动子进程：capture 时 stdin 为 null、stdout 管道、
 /// stderr 继承；否则三者全部继承。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "docker CLI 子进程需保留参数、流式输出与超时语义"
+)]
 fn spawn_process(
     command: &str,
     args: &[String],
@@ -833,11 +835,7 @@ fn create_dir_all_inner(
 
 /// 单层 `mkdir`（`mode` 受 umask 约束，权限位只在 unix 上生效）。
 fn create_dir_once(path: &Path, mode: u32) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    builder.mode(mode);
-    #[cfg(not(unix))]
-    let _ = mode;
+    let builder = crate::directory_builder::with_mode(mode);
     builder.create(path)
 }
 

@@ -52,6 +52,7 @@ pub struct ExtensionCapabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExtensionCapability<'a> {
+    /// 运行宿主授权的 shell 命令；未批准 `shell_exec` 时被拒。
     ShellExec,
     /// 宿主已解析的规范绝对路径。
     FsRead(&'a Path),
@@ -59,14 +60,23 @@ pub enum ExtensionCapability<'a> {
     FsWrite(&'a Path),
     /// 实际目标主机，不带 scheme、端口或 IPv6 方括号。
     NetworkHost(&'a str),
+    /// 读取或改写 provider 的请求、响应与流数据；未批准 `provider_intercept` 时被拒。
     ProviderIntercept,
+    /// 注册、替换或注销 provider；未批准 `provider_register` 时被拒。
     ProviderRegister,
+    /// 注册或注销 MCP 服务；未批准 `mcp_register` 时被拒。
     McpRegister,
+    /// 订阅原始终端输入；未批准 `terminal_raw_input` 时被拒。
     TerminalRawInput,
+    /// 修改会话状态；未批准 `session_mutate` 时被拒。
     SessionMutate,
+    /// 读取会话环境；未批准 `env_read` 时被拒。
     EnvRead,
+    /// 本次要授予的内存页数；为 0 或超过 `memory_max_pages` 时被拒。
     MemoryPages(u32),
+    /// 本次要授予的 fuel 用量；为 0 或超过 `fuel` 时被拒。
     Fuel(u64),
+    /// 本次操作允许的时长，单位毫秒；为 0 或超过 `timeout_ms` 时被拒。
     TimeoutMs(u64),
 }
 

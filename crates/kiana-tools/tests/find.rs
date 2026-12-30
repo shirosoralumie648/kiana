@@ -36,6 +36,14 @@ for last; do :; done
 if [ -n "$FAKE_FD_ARGV_FILE" ]; then
   printf '%s\n' "$@" > "$FAKE_FD_ARGV_FILE"
 fi
+max_results=0
+previous=""
+for arg in "$@"; do
+  if [ "$previous" = "--max-results" ]; then
+    max_results="${arg%.*}"
+  fi
+  previous="$arg"
+done
 mode="${FAKE_FD_MODE:-files}"
 case "$mode" in
   error) echo "fake fd failure" >&2; exit 2 ;;
@@ -63,7 +71,14 @@ fragment.txt" "$last/public.txt"
     exit 0 ;;
 esac
 if [ -n "$FAKE_FD_OUTPUT" ]; then
-  printf '%s\n' "$FAKE_FD_OUTPUT"
+  count=0
+  printf '%s\n' "$FAKE_FD_OUTPUT" | while IFS= read -r line; do
+    if [ "$max_results" -gt 0 ] && [ "$count" -ge "$max_results" ]; then
+      break
+    fi
+    printf '%s\n' "$line"
+    count=$((count+1))
+  done
   exit "${FAKE_FD_EXIT:-0}"
 fi
 printf '%s\n' "alpha.txt" "beta.txt"
@@ -465,7 +480,7 @@ async fn fd_argv_uses_full_path_and_double_star_for_slash_patterns() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn fd_argv_skips_full_path_for_basename_patterns() {
+async fn fd_argv_does_not_early_limit_path_sorted_basename_matches() {
     let temp = TempDir::new().expect("temp");
     let argv_file = temp.path().join("argv.txt");
     let definition = create_find_tool_definition(
@@ -498,8 +513,6 @@ async fn fd_argv_skips_full_path_for_basename_patterns() {
         "--color=never",
         "--hidden",
         "--no-require-git",
-        "--max-results",
-        "2.5",
         "--",
         "*.txt",
     ]
@@ -508,6 +521,84 @@ async fn fd_argv_skips_full_path_for_basename_patterns() {
     .collect();
     expected.push(temp.path().to_string_lossy().into_owned());
     assert_eq!(argv(&argv_file), expected);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn path_sort_orders_oversubscribed_results_before_applying_output_limit() {
+    let temp = TempDir::new().expect("temp");
+    let definition = create_find_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(FindToolOptions {
+            sort: FindSortOrder::Path,
+            max_scan_entries: 4,
+            ..Default::default()
+        }),
+    );
+    let result = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[(
+            "FAKE_FD_OUTPUT",
+            "z.txt\ny.txt\nf.txt\nb.txt\na.txt\ne.txt".to_string(),
+        )],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "*.txt", "limit": 2 }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("execute")
+        },
+    )
+    .await;
+
+    let output = text_output(&result);
+    assert!(
+        output.starts_with("a.txt\nb.txt\n\n[2 results limit reached"),
+        "{output}"
+    );
+    assert!(output.contains("maxScanEntries (4)"), "{output}");
+    assert_eq!(result.details["resultLimitReached"], json!(2));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn path_sort_preserves_all_matches_when_output_limit_exceeds_scan_cap() {
+    let temp = TempDir::new().expect("temp");
+    let definition = create_find_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(FindToolOptions {
+            sort: FindSortOrder::Path,
+            max_scan_entries: 4,
+            ..Default::default()
+        }),
+    );
+    let result = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[(
+            "FAKE_FD_OUTPUT",
+            "z.txt\ny.txt\nf.txt\nb.txt\na.txt\ne.txt".to_string(),
+        )],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "*.txt", "limit": 10 }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("execute")
+        },
+    )
+    .await;
+
+    assert_eq!(
+        text_output(&result),
+        "a.txt\nb.txt\ne.txt\nf.txt\ny.txt\nz.txt\n\n[Find exceeded tools.find.maxScanEntries (4). Applied path order before the requested result limit]"
+    );
+    assert_eq!(result.details, json!(null));
 }
 
 #[cfg(unix)]
@@ -710,10 +801,13 @@ async fn abort_interrupts_pending_custom_operations() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn uses_ctx_cwd_when_provided() {
+async fn resolves_relative_to_project_root_not_context_cwd() {
     let temp = TempDir::new().expect("temp");
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    std::fs::create_dir_all(&sub).expect("mkdir");
     let argv_file = temp.path().join("argv.txt");
-    let definition = find_definition("/", None);
+    let definition = find_definition(project.to_string_lossy(), None);
     with_fake_tool(
         "fd",
         FAKE_FD,
@@ -725,7 +819,7 @@ async fn uses_ctx_cwd_when_provided() {
             execute(
                 &definition,
                 json!({ "pattern": "ctx-cwd-find.txt" }),
-                &TestContext::new(temp.path()),
+                &TestContext::new(&sub),
             )
             .await
             .expect("execute")
@@ -735,7 +829,7 @@ async fn uses_ctx_cwd_when_provided() {
     let argv = argv(&argv_file);
     assert_eq!(
         argv.last().map(String::as_str),
-        Some(temp.path().to_string_lossy().as_ref())
+        Some(project.to_string_lossy().as_ref())
     );
     // 默认输出（alpha.txt/beta.txt）相对搜索目录展示。
     assert_eq!(argv[argv.len() - 3], "--");
@@ -928,7 +1022,7 @@ esac
         let result = execute(&rg_def, json!({ "pattern": "*.ts" }), &ctx)
             .await
             .expect("ripgrep exit 1 with empty stderr means no files found");
-        assert_eq!(text_output(&result), "No files found matching pattern");
+        assert_eq!(text_output(&result), "No files found matching pattern in .");
         assert_eq!(result.details, json!(null));
 
         // 路径过滤开启时同样按空结果处理。
@@ -950,7 +1044,7 @@ esac
             .expect("filtered rg exit 1 with empty stderr is also an empty result");
         assert_eq!(
             text_output(&filtered_result),
-            "No files found matching pattern"
+            "No files found matching pattern in ."
         );
 
         // fd 退出码 1 即使 stderr 为空仍然报错，不能跟着放宽。
@@ -1122,7 +1216,7 @@ printf '%s\n' "$last/src/main.rs" "$last/src/lib.rs" "$last/src/nested/deep.rs" 
         let result = execute(&definition, json!({ "pattern": missing }), &ctx)
             .await
             .unwrap();
-        assert_eq!(text_output(&result), "No files found matching pattern");
+        assert_eq!(text_output(&result), "No files found matching pattern in .");
     }
 
     #[tokio::test]

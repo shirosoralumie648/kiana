@@ -152,9 +152,10 @@ fn serves_after_extra_arguments_and_finds_the_token_anywhere() {
 
 #[test]
 fn reports_the_remote_environment_and_cleans_the_doctor_probe() {
-    let temp = TempDir::new("doctor");
+    let temp = TempDir::with_prefix("kiana-env-rs-doctor-");
+    let tmpdir = temp.scratch_dir().to_path_buf();
     let cwd = std::env::current_dir().unwrap();
-    let report = doctor(temp.path(), &cwd);
+    let report = doctor(&tmpdir, &cwd);
     assert_eq!(report["version"], env!("KIANA_ENV_VERSION"));
     assert_eq!(report["protocol"], 1);
     assert_eq!(report["os"], std::env::consts::OS);
@@ -173,14 +174,14 @@ fn reports_the_remote_environment_and_cleans_the_doctor_probe() {
         let soft = &report["handles"]["osOpenFileLimit"]["soft"];
         assert!(soft.is_number() || soft == "unlimited");
     }
-    assert_eq!(report["tmpdir"]["path"], temp.str());
+    assert_eq!(report["tmpdir"]["path"], tmpdir.to_string_lossy().as_ref());
     assert_eq!(report["tmpdir"]["writable"], true);
-    assert!(temp.path().read_dir().unwrap().next().is_none());
+    assert!(tmpdir.read_dir().unwrap().next().is_none());
 }
 
 #[test]
 fn reports_a_temporary_directory_write_failure() {
-    let temp = TempDir::new("doctor-no-tmp");
+    let temp = TempDir::with_prefix("kiana-env-rs-doctor-no-tmp-");
     let missing = temp.path().join("missing-directory");
     let report = doctor(&missing, temp.path());
     assert_eq!(report["tmpdir"]["path"], missing.to_string_lossy().as_ref());

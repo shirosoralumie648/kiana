@@ -10,11 +10,14 @@ struct Preview {
     conversation: Conversation,
     stage: String,
     changed: bool,
+    last_activity: Option<Instant>,
+    closeout_notice: Option<String>,
 }
 
 impl Preview {
     fn update(&mut self, event: &AgentSessionEvent) {
         self.conversation.push(event);
+        self.last_activity = Some(Instant::now());
         match event {
             AgentSessionEvent::MessageStart { message } if message.role() == "assistant" => {
                 self.stage.clear();
@@ -24,10 +27,22 @@ impl Preview {
             AgentSessionEvent::CompactionStart { .. } => self.stage = "正在整理上下文".into(),
             AgentSessionEvent::AutoRetryStart {
                 attempt,
-                max_attempts,
+                delay_ms,
+                error_message,
                 ..
             } => {
-                self.stage = format!("正在重试 {attempt}/{max_attempts}");
+                self.stage =
+                    kiana_core::provider_diagnostic::retry(error_message, *attempt, *delay_ms);
+            }
+            AgentSessionEvent::FallbackModelSwitched { warning, .. } => {
+                self.stage = warning.clone();
+            }
+            AgentSessionEvent::HookNotification {
+                hook_event,
+                message,
+                ..
+            } if hook_event == "background_closeout" => {
+                self.closeout_notice = Some(message.clone());
             }
             _ => {}
         }
@@ -67,7 +82,17 @@ impl Reply {
         } else {
             &lock.stage
         };
-        format!("{stage}  {}s", self.started.elapsed().as_secs())
+        let label = format!("{stage}  {}s", self.started.elapsed().as_secs());
+        let idle = lock
+            .last_activity
+            .unwrap_or(self.started)
+            .elapsed()
+            .as_secs();
+        if idle >= 20 {
+            format!("{label}  已经 20 秒没有新内容，可继续等，或按 Esc 停止后重试、换模型")
+        } else {
+            label
+        }
     }
 
     pub(super) fn with_live<T>(&self, paint: impl FnOnce(&mut Conversation) -> T) -> T {
@@ -77,6 +102,18 @@ impl Reply {
 }
 
 impl Ui {
+    pub(super) async fn tasks_command(&mut self, cmd: &str, args: &str) -> Result<()> {
+        if cmd != "tasks" || !(args == "closeout" || args.starts_with("closeout ")) {
+            self.root(Page::Tasks);
+            return Ok(());
+        }
+        let command = format!("/tasks {args}");
+        let text = kiana_session::panel_commands::execute_headless(&self.session, &command)
+            .await
+            .ok_or("没有这条指令。")??;
+        self.go(Page::Document("后台任务收尾".into(), text));
+        Ok(())
+    }
     pub(super) fn send_home(&mut self, text: &str, addressed: bool, queue: bool) -> Result<()> {
         // Match AgentSession::prompt_at_desk before reserving a turn or discarding the draft.
         if text.len() > 16_384 {
@@ -86,13 +123,18 @@ impl Ui {
         if text.starts_with(['/', ':', '!']) {
             return Err("管家只接收普通文字。请按 Ctrl+P 查看工作台命令。".into());
         }
+        if queue {
+            if self.page != Page::Home || addressed {
+                return Err("请在管家首页排队普通文字，草稿已保留。".into());
+            }
+            self.queue.push(&self.session, text)?;
+            return Ok(());
+        }
         if self.pending.is_some() {
             if self.page != Page::Home || addressed {
                 return Err("管家正在回复，草稿已保留。回到首页可以排队。".into());
             }
-            if queue {
-                self.queue.push(&self.session, text)?;
-            } else {
+            {
                 let turn = self.pending.as_ref().ok_or("当前对话已结束。")?;
                 if turn.job.is_finished() {
                     return Err("本轮已经结束，请再按 Enter 发送。".into());
@@ -119,7 +161,7 @@ impl Ui {
         self.client.begin_terminal(text)?;
         self.sync_chat();
         let preview = Arc::new(Mutex::new(Preview {
-            conversation: Conversation::start(&self.session, text),
+            conversation: Conversation::start(&self.session, text, self.locale),
             ..Preview::default()
         }));
         let sink = preview.clone();
@@ -162,6 +204,12 @@ impl Ui {
             .await
             .unwrap_or_else(|_| Err("本次回复中断。".into()));
         let settled = self.client.finish_terminal(outcome);
+        let closeout_notice = reply
+            .preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closeout_notice
+            .take();
         if settled.is_ok()
             && let Some(at) = self.client.message_times().last().copied()
             && let Some((question, answer)) = self.client.snapshot().0.last()
@@ -204,6 +252,9 @@ impl Ui {
             }
         }
         self.sync_chat();
+        if let Some(notice) = closeout_notice {
+            self.go(Page::Document("后台任务收尾".into(), notice));
+        }
         if self.session.has_dispatch_card() || self.session.has_private_brief() {
             self.queue.pause();
             if self.session.has_dispatch_card()
@@ -261,6 +312,20 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::terminal_ui::composer::{self, Action};
+
+    #[test]
+    fn closeout_notice_is_retained_for_the_work_user() {
+        let mut preview = Preview::default();
+        preview.update(&AgentSessionEvent::HookNotification {
+            message: "后台任务仍可能产生费用".into(),
+            level: "info".into(),
+            hook_event: "background_closeout".into(),
+        });
+        assert_eq!(
+            preview.closeout_notice.as_deref(),
+            Some("后台任务仍可能产生费用")
+        );
+    }
 
     fn queue(items: &[&str]) -> Queue {
         let mut queue = Queue::default();
@@ -320,5 +385,61 @@ mod tests {
         assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
         queue.sent();
         assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("C2"));
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn enter_saves_recalled_item_through_work_keys() {
+        use kiana_config::settings::SettingsManager;
+        use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+        use kiana_session::workspace_home::{self, WorkspaceHome};
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace_home::root(dir.path(), None);
+        let desk = kiana_session::personal_home::prepare_desk(&root).unwrap();
+        let home = WorkspaceHome::prepare(&root, &desk).unwrap();
+        let cwd = desk.to_string_lossy().into_owned();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.clone()),
+                    agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
+                    settings_manager: Some(SettingsManager::in_memory(Default::default())),
+                    session_manager: Some(home.open(&cwd).unwrap()),
+                    no_tools: Some(NoTools::All),
+                    memory_enabled_override: Some(false),
+                    skip_default_model_discovery: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+                session.work_engine().open_pm_home().unwrap();
+                assert!(session.on_pm_home());
+                let mut ui = Ui::new(session.clone(), projects::Local::new(None)).unwrap();
+                ui.queue.push(&session, "A").unwrap();
+                ui.queue.push(&session, "B").unwrap();
+                ui.compose_action(Action::Take(1)).unwrap();
+                *ui.draft() = Editor::new("/bad");
+                assert!(ui.key("\r").await.is_err());
+                assert_eq!(ui.draft().text, "/bad");
+                assert_eq!(ui.queue.next(&session).unwrap(), None);
+                *ui.draft() = Editor::new("A2");
+                assert_eq!(ui.queue.next(&session).unwrap(), None);
+                ui.queue.toggle().unwrap();
+                let original_plan = session.plan_state();
+                let mut changed_plan = original_plan.clone();
+                changed_plan.plan_mode = !changed_plan.plan_mode;
+                session.set_plan_state(changed_plan);
+                assert!(ui.key("\r").await.is_err());
+                assert_eq!(ui.draft().text, "A2");
+                session.set_plan_state(original_plan);
+                ui.key("\r").await.unwrap();
+                assert!(ui.draft().text.is_empty());
+                assert_eq!(ui.queue.next(&session).unwrap(), None);
+                ui.queue.toggle().unwrap();
+                assert_eq!(ui.queue.next(&session).unwrap().as_deref(), Some("A2"));
+                ui.queue.sent();
+                assert_eq!(ui.queue.next(&session).unwrap().as_deref(), Some("B"));
+                session.dispose();
+            })
+            .await;
     }
 }

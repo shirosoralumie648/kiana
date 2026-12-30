@@ -38,6 +38,8 @@ use kiana_core::process::{pid_exists, process_start_time};
 
 use crate::subagent::result::sha256_hex;
 
+mod atomic;
+
 /// 默认最大尝试次数。
 pub const DEFAULT_MAX_EXECUTION_ATTEMPTS: u32 = 10;
 /// 状态文件里保留的事件上限（terminal 事件在末尾）。
@@ -692,18 +694,6 @@ impl FileExecutionStore {
         }
     }
 
-    fn save_locked(&self, state: &ExecutionState) -> Result<(), ExecutionStoreError> {
-        fs::create_dir_all(&self.dir)?;
-        let path = self.state_path(&state.session_id);
-        let value = serde_json::to_value(state)
-            .map_err(|error| ExecutionStoreError::Corrupt(error.to_string()))?;
-        let bytes = kiana_json::js_object::stringify_pretty(&value, 2);
-        let temp = temp_path(&path);
-        fs::write(&temp, bytes)?;
-        fs::rename(&temp, &path)?;
-        Ok(())
-    }
-
     fn with_lock<T>(
         &self,
         session_id: &str,
@@ -962,12 +952,6 @@ pub(crate) fn claim_is_live(claim: &ExecutionClaim) -> bool {
 
 fn new_execution_id() -> String {
     format!("exec_{}", uuid::Uuid::new_v4())
-}
-
-fn temp_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".tmp.{}", std::process::id()));
-    path.with_file_name(name)
 }
 
 fn now_millis() -> u64 {

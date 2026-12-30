@@ -26,8 +26,8 @@ use std::{path::Path, time::Duration};
 type Result<T> = std::result::Result<T, String>;
 const USAGE: &str = "kiana backup status [--json] [--offline]
 kiana backup now [--json]
-kiana backup restore [会话 ID、项目别名或备份 ID] [--copy|--skip-existing] [--json]
-kiana backup restore --dry-run [会话 ID、项目别名或备份 ID] [--json]
+kiana backup restore [会话 ID、项目别名或备份 ID] [--copy|--skip-existing] [--merge|--map=<备份ID>=<绝对目录> ...] [--json]
+kiana backup restore --dry-run [会话 ID、项目别名或备份 ID] [--map=<备份ID>=<绝对目录> ...] [--json]
 kiana backup key export <新文件>
 kiana backup key import <私密文件>
 kiana backup key rotate <旧密钥归档文件> --confirm-empty-cloud
@@ -90,6 +90,7 @@ pub(super) struct Check {
 
 pub(super) struct Report {
     pub(super) items: Vec<Check>,
+    destinations: Vec<restore::Destination>,
     pub(super) not_included: Vec<String>,
     pub(super) hints: Vec<String>,
     pub(super) temp_cleaned: bool,
@@ -114,8 +115,19 @@ impl Report {
                 })
             })
             .collect::<Vec<_>>();
+        let destinations = self
+            .destinations
+            .iter()
+            .map(|row| {
+                json!({
+                    "stream": row.stream, "project": row.project,
+                    "directory": row.directory, "sessions": 1,
+                })
+            })
+            .collect::<Vec<_>>();
         stringify(&json!({
             "items": items,
+            "destinations": destinations,
             "notIncluded": &self.not_included,
             "hints": &self.hints,
             "tempCleaned": self.temp_cleaned,
@@ -128,6 +140,16 @@ impl Report {
             "试还原结果：共 {} 项（未写入现有会话、工作目录或恢复目录）。",
             self.items.len()
         )];
+        for row in &self.destinations {
+            lines.push(format!(
+                "去向：来源 {}（备份 {}） → {} → 1 个会话",
+                row.project.replace(char::is_control, " "),
+                row.stream,
+                row.directory
+                    .to_string_lossy()
+                    .replace(char::is_control, " ")
+            ));
+        }
         for check in &self.items {
             let kind = match check.kind {
                 Some("session") => "会话",
@@ -178,7 +200,9 @@ fn lock(dir: &Path) -> Result<FileLock> {
         .ok_or_else(|| BUSY.into())
 }
 fn device() -> Result<DeviceSession> {
-    load_device_session()?.ok_or_else(|| NEED_SESSION.into())
+    load_device_session()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| NEED_SESSION.into())
 }
 
 #[derive(Default)]
@@ -227,7 +251,7 @@ async fn upload(dir: &Path) -> Result<Progress> {
 
 async fn status(dir: &Path, offline: bool, as_json: bool) -> Result<String> {
     let policy = Policy::load(dir)?;
-    let session = load_device_session()?;
+    let session = load_device_session().map_err(|e| e.to_string())?;
     let local = session
         .as_ref()
         .is_some_and(|s| keys::local(dir, &keys::account(s)));
@@ -348,14 +372,39 @@ async fn command(words: &[&str], offline: bool, as_json: bool, output: &Output) 
             let _guard = lock(&dir)?;
             let server = Remote::connect(device()?).await?;
             let keys = server.keys(&dir, false)?;
-            let files = restore::run(&dir, &server, &keys, args, output).await?;
+            let (files, plan) = restore::run(&dir, &server, &keys, args, output, as_json).await?;
             if as_json {
-                return Ok(stringify(&json!({"restored":files.len(),"files":files})));
+                let destinations = plan
+                    .iter()
+                    .map(|row| {
+                        json!({"stream":row.stream,
+                    "project":row.project,"directory":row.directory,"sessions":1,
+                        "restored":row.saved.is_some(),"file":row.saved})
+                    })
+                    .collect::<Vec<_>>();
+                return Ok(stringify(
+                    &json!({"restored":files.len(),"files":files,"destinations":destinations}),
+                ));
             }
             let mut lines = vec![format!(
                 "已恢复 {} 项。运行 /resume 查看会话。",
                 files.len()
             )];
+            lines.extend(plan.iter().map(|row| {
+                format!(
+                    "来源 {}（备份 {}） → {} → 计划 1 个会话（{}）",
+                    row.project.replace(char::is_control, " "),
+                    row.stream,
+                    row.directory
+                        .to_string_lossy()
+                        .replace(char::is_control, " "),
+                    if row.saved.is_some() {
+                        "已恢复"
+                    } else {
+                        "已跳过"
+                    }
+                )
+            }));
             lines.extend(
                 files
                     .iter()

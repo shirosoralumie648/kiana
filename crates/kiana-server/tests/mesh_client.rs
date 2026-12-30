@@ -9,25 +9,20 @@ use kiana_server::mesh_client::{
 };
 use kiana_server::rpc_types::RpcCommand;
 use kiana_session_core::work_protocol::{TRANSPORT_VERSION, commands::SessionPrompt};
+use kiana_test_support::temp::TempProject;
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
 
-struct TempWorkspace(PathBuf);
+struct TempWorkspace(TempProject);
 
 impl TempWorkspace {
     fn new() -> Self {
-        let path = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("kiana-mesh-test-{}", Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        fs::create_dir(path.join("workspace")).unwrap();
-        fs::write(path.join("workspace/notes.txt"), "test content").unwrap();
-        Self(path)
+        let project = TempProject::new();
+        project.write_file("workspace/notes.txt", "test content");
+        Self(project)
     }
 
     fn root(&self) -> PathBuf {
-        self.0.join("workspace")
+        self.0.root().join("workspace")
     }
 
     fn read_task(&self) -> MeshTaskDispatch {
@@ -42,12 +37,6 @@ impl TempWorkspace {
             .unwrap()
             .insert("commandSummary".into(), "Update the test notes".into());
         task
-    }
-}
-
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -166,7 +155,7 @@ fn ceiling_defaults_to_read_only_and_blocks_outside_workspace_paths() {
             .is_err()
     );
 
-    let sibling = workspace.0.join("workspace-sibling");
+    let sibling = workspace.0.path().join("workspace-sibling");
     fs::create_dir(&sibling).unwrap();
     let path = sibling.join("notes.txt");
     fs::write(&path, "outside test notes").unwrap();
@@ -207,7 +196,7 @@ fn ceiling_defaults_to_read_only_and_blocks_outside_workspace_paths() {
 #[test]
 fn ceiling_rechecks_symlink_destinations_against_canonical_workspace() {
     let workspace = TempWorkspace::new();
-    let outside = workspace.0.join("outside-notes.txt");
+    let outside = workspace.0.path().join("outside-notes.txt");
     let escape = workspace.root().join("outside-link.txt");
     fs::write(&outside, "outside test notes").unwrap();
     std::os::unix::fs::symlink(outside, &escape).unwrap();
@@ -357,7 +346,7 @@ fn required_e2ee_rejects_plaintext_and_checks_authenticated_payload() {
     else {
         panic!("ciphertext must still wait for authentication");
     };
-    let outside = workspace.0.join("outside-notes.txt");
+    let outside = workspace.0.path().join("outside-notes.txt");
     fs::write(&outside, "outside test notes").unwrap();
     let mut outside_payload = workspace.write_task().payload.unwrap();
     outside_payload.insert("path".into(), outside.to_str().unwrap().into());
@@ -597,7 +586,7 @@ fn reconnect_delays_are_capped_and_heartbeat_timeout_is_inclusive() {
 #[test]
 fn guest_blocks_credential_storage_before_the_write_callback() {
     let workspace = TempWorkspace::new();
-    let credential = workspace.0.join("device-credential");
+    let credential = workspace.0.path().join("device-credential");
     let guest = MeshRelayBridge::new("node-a", MeshLocalCeiling::default(), true);
     assert!(
         guest

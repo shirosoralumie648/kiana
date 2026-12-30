@@ -1,8 +1,12 @@
 """scripts/check_quiet_skips.py 的回归测试。"""
 
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import check_quiet_skips
 
@@ -28,6 +32,24 @@ skipping: sshd is not installed</system-err></testcase>
         for name, why in check_quiet_skips.allowed(check_quiet_skips.REASONS.read_text(encoding="utf-8")).items():
             self.assertRegex(name, r"^kiana-[\w-]+(::\w+)+$")
             self.assertGreater(len(why), 5, name)
+
+    def test_unlisted_quiet_skip_makes_main_red(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        report = root / "junit.xml"
+        report.write_text("""<testsuites><testsuite name="x::suite">
+          <testcase classname="x::suite" name="a::quiet"><system-out>skipping: no tool</system-out></testcase>
+        </testsuite></testsuites>""", encoding="utf-8")
+        reasons = root / "quiet_skips.txt"
+        reasons.write_text("", encoding="utf-8")
+        output = io.StringIO()
+        with patch.object(check_quiet_skips, "REASONS", reasons), \
+                patch.object(sys, "argv", ["check_quiet_skips.py", str(report)]), \
+                redirect_stdout(output):
+            failed = check_quiet_skips.main()
+        self.assertTrue(failed)
+        self.assertIn("x::suite::a::quiet", output.getvalue())
 
 
 if __name__ == "__main__":

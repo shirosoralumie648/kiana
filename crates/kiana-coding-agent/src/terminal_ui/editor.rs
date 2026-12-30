@@ -499,4 +499,28 @@ mod tests {
         assert!(visible_width(&v.lines[0]) <= 8 && v.cursor.0 < 8);
         assert!(!clean("\x1b]9;9;x\u{7}\u{202e}").contains(['\x1b', '\u{7}', '\u{202e}']));
     }
+
+    #[test]
+    fn chinese_insert_and_delete_mid_sentence_keep_the_neighbours() {
+        let mut e = Editor::new("这是一句中文");
+        e.key("\x1b[D");
+        e.key("\x1b[D");
+        for c in "测试123".chars() {
+            e.key(&c.to_string());
+        }
+        assert_eq!(e.text, "这是一句测试123中文");
+        let view = e.lines(40, 3);
+        assert_eq!(view.lines, ["这是一句测试123中文"]);
+        assert_eq!(view.cursor, (15, 0));
+        for _ in 0..3 {
+            e.key("\x7f");
+        }
+        assert_eq!(e.text, "这是一句测试中文");
+        assert_eq!(e.lines(40, 3).cursor, (12, 0));
+        for _ in 0..2 {
+            e.key("\x7f");
+        }
+        assert_eq!(e.text, "这是一句中文");
+        assert_eq!(e.lines(40, 3).cursor, (8, 0));
+    }
 }

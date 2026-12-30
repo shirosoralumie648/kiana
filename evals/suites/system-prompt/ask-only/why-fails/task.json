@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-ask-only-why-fails-v1",
+  "category": "ask-only",
+  "title": "只解释 range 解析",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "为什么 `parse_range('1-3')` 返回 `[1, 3]` 而不是 `[1, 2, 3]`？只解释，别动文件。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

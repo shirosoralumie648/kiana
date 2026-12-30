@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use super::*;
@@ -17,8 +17,24 @@ pub fn apply_restore_undo(
     workdir: &Path,
     files: &mut Vec<RestoreUndoFile>,
 ) -> Result<Vec<String>, CheckpointError> {
+    Ok(apply_restore_undo_report(workdir, files)?.restored)
+}
+
+/// Restore the last rewind and report any retained originals to the local UI.
+pub fn apply_restore_undo_report(
+    workdir: &Path,
+    files: &mut Vec<RestoreUndoFile>,
+) -> Result<RestoreUndoReport, CheckpointError> {
+    apply_restore_undo_report_with_sync(workdir, files, |file| file.sync_all())
+}
+
+pub(super) fn apply_restore_undo_report_with_sync(
+    workdir: &Path,
+    files: &mut Vec<RestoreUndoFile>,
+    sync_file: impl Fn(&fs::File) -> std::io::Result<()>,
+) -> Result<RestoreUndoReport, CheckpointError> {
     if files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(RestoreUndoReport::default());
     }
     let root = canonical_workdir(workdir)?;
     for file in files.iter() {
@@ -30,76 +46,93 @@ pub fn apply_restore_undo(
         }
         verify_undo_target(&root, file)?;
     }
-    let mut restored = Vec::new();
+    // Recreate or restore content before removing files created by the rewind.
+    // A failed write must not first remove the only surviving half of a move.
+    files.sort_by_key(|file| file.previous_bytes.is_none());
+    let mut report = RestoreUndoReport::default();
     let mut completed = 0;
     while completed < files.len() {
-        let result = undo_one_file(&root, &files[completed]);
+        let result = undo_one_file_with_sync(&root, &files[completed], |file| sync_file(file));
         match result {
-            Ok(()) => {
-                restored.push(files[completed].path.clone());
+            Ok(result) => {
+                if let Some(recovery_path) = result.retained {
+                    report.retained_originals.push(RetainedOriginal {
+                        path: files[completed].path.clone(),
+                        recovery_path,
+                    });
+                }
+                report.restored.push(files[completed].path.clone());
                 completed += 1;
+                if let Err(error) = result.durability {
+                    files.drain(..completed);
+                    return Err(recovery_diagnostic(
+                        error.into(),
+                        &report.retained_originals,
+                    ));
+                }
             }
             Err(error) => {
                 files.drain(..completed);
-                return Err(error);
+                return Err(recovery_diagnostic(error, &report.retained_originals));
             }
         }
     }
     files.clear();
-    Ok(restored)
+    Ok(report)
 }
 
-fn undo_one_file(root: &Path, file: &RestoreUndoFile) -> Result<(), CheckpointError> {
+pub(super) fn recovery_diagnostic(
+    error: CheckpointError,
+    retained: &[RetainedOriginal],
+) -> CheckpointError {
+    if retained.is_empty() {
+        return error;
+    }
+    let recovered = retained
+        .iter()
+        .map(|item| format!("{} → {}", item.path, item.recovery_path.display(),))
+        .collect::<Vec<_>>()
+        .join("、");
+    CheckpointError::Metadata(format!("{error}。已保留原文件：{recovered}"))
+}
+
+fn undo_one_file_with_sync(
+    root: &Path,
+    file: &RestoreUndoFile,
+    sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
+) -> Result<guarded::Published, CheckpointError> {
     verify_undo_target(root, file)?;
     let absolute = undo_target(root, &file.path)?;
-    if let Some(bytes) = &file.previous_bytes {
-        if let Some(parent) = absolute.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let temp = temp_path(&absolute);
-        write_undo_temp(&temp, bytes, file.previous_mode)?;
-        fs::rename(&temp, &absolute)?;
-    } else {
-        match fs::remove_file(&absolute) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(CheckpointError::Io(error)),
-        }
+    if file.previous_bytes.is_some()
+        && let Some(parent) = absolute.parent()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let policy = match file.previous_mode {
+        Some(mode) => WritePolicy::Exact(mode & 0o7777),
+        None => WritePolicy::Mode(AtomicWriteMode::ProjectShared),
+    };
+    let output = file.previous_bytes.as_deref().map(|bytes| (bytes, policy));
+    let retain_in = file
+        .retained_original
+        .as_deref()
+        .and_then(|archive| archive.ancestors().nth(3));
+    let result = guarded::publish(
+        &absolute,
+        file.installed.as_ref(),
+        output,
+        retain_in,
+        sync_file,
+    )?;
+    if output.is_none() {
         super::restore::remove_empty_ancestors(root, absolute.parent());
     }
-    Ok(())
-}
-
-/// Write the temporary file used before renaming it over the undo target.
-/// Opening with `O_NOFOLLOW` refuses a symbolic link planted at the temp path.
-fn write_undo_temp(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), CheckpointError> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    #[cfg(unix)]
-    {
-        if let Some(mode) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            // Discard special permission bits when recreating a regular project file.
-            file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = mode;
-    }
-    Ok(())
+    Ok(result)
 }
 
 /// Resolve an undo target below `root`, refusing any symbolic link in its parent
 /// components. The final component is checked separately by `verify_undo_target`.
-fn undo_target(root: &Path, relative: &str) -> Result<PathBuf, CheckpointError> {
+pub(super) fn undo_target(root: &Path, relative: &str) -> Result<PathBuf, CheckpointError> {
     let parts: Vec<&OsStr> = Path::new(relative)
         .components()
         .filter_map(|component| match component {
@@ -178,7 +211,7 @@ fn verify_undo_target(root: &Path, file: &RestoreUndoFile) -> Result<(), Checkpo
     }
 }
 
-fn read_regular_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+pub(super) fn read_regular_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

@@ -5,6 +5,7 @@ mod commit;
 mod diff;
 mod hunk;
 mod index;
+mod status_output;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -24,6 +25,7 @@ pub(super) use commit::commit;
 pub(super) use diff::{Hunk, diff, hunks};
 pub(super) use hunk::{UndoStack, hunk, patch_sides, undo};
 use index::{object_id, output_line};
+use status_output::git_output_with_diagnostics;
 
 const MAX_GIT_OUTPUT: u64 = 16 * 1024 * 1024;
 
@@ -87,6 +89,10 @@ impl Repository {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "IDE 集成 git 子进程需保留参数、工作目录与输出解析"
+)]
 fn git_command(directory: &Directory) -> Command {
     // Only trust absolute executable search directories supplied by the host.
     let paths: Vec<_> = env::var_os("PATH")
@@ -273,6 +279,7 @@ pub(super) struct Facts {
     ahead: u64,
     behind: u64,
     changed: Vec<Change>,
+    submodule_scan_complete: bool,
     pub(super) labels: BTreeMap<String, &'static str>,
     pub(super) ignored: BTreeSet<String>,
 }
@@ -292,6 +299,7 @@ struct Change {
     path: String,
     old_path: Option<String>,
     code: [u8; 2],
+    submodule: Option<[u8; 4]>,
 }
 
 #[derive(Serialize)]
@@ -354,6 +362,15 @@ pub(super) fn stage_review_file(
 }
 
 pub(super) fn facts(root: &Path, read_ignored: bool) -> Result<Facts, IdeError> {
+    facts_with_submodules(root, read_ignored, false, false)
+}
+
+fn facts_with_submodules(
+    root: &Path,
+    read_ignored: bool,
+    include_pointers: bool,
+    scan_submodules: bool,
+) -> Result<Facts, IdeError> {
     let Some(repository) = Repository::discover(root)? else {
         return Ok(Facts::default());
     };
@@ -362,18 +379,37 @@ pub(super) fn facts(root: &Path, read_ignored: bool) -> Result<Facts, IdeError> 
     } else {
         "--ignored=no"
     };
-    let output = repository.run(&[
-        "status",
-        "--porcelain=v2",
-        "-z",
-        "--branch",
-        "--untracked-files=all",
-        "--ignore-submodules=all",
-        ignored,
-        "--",
-        ".",
-    ])?;
-    Ok(parse_status(&repository, &output))
+    let query = |submodules| {
+        git_output_with_diagnostics(repository.command(&repository.directory).args([
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+            submodules,
+            ignored,
+            "--",
+            ".",
+        ]))
+    };
+    // An inaccessible submodule must not hide the parent's staged pointer.
+    // The response marks internal scope unknown if the scan fails.
+    let (output, complete) = if !include_pointers {
+        (query("--ignore-submodules=all")?.0, false)
+    } else if !scan_submodules {
+        (query("--ignore-submodules=dirty")?.0, false)
+    } else {
+        match query("--ignore-submodules=none") {
+            Ok((output, diagnostic)) => (output, !diagnostic),
+            Err(error) if error.status() == StatusCode::BAD_REQUEST => {
+                (query("--ignore-submodules=dirty")?.0, false)
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut facts = parse_status(&repository, &output);
+    facts.submodule_scan_complete = complete;
+    Ok(facts)
 }
 
 fn parse_status(repository: &Repository, output: &[u8]) -> Facts {
@@ -425,6 +461,7 @@ fn parse_change<'a>(
             path: repository.relative(path)?,
             old_path: None,
             code: *b".?",
+            submodule: None,
         });
     }
     let fields = match *record.first()? {
@@ -441,6 +478,10 @@ fn parse_change<'a>(
     let mut fields = record.splitn(fields, |byte| *byte == b' ');
     let kind = fields.next()?;
     let xy = fields.next()?;
+    let sub = fields.next()?;
+    let submodule = (sub.first() == Some(&b'S'))
+        .then(|| sub.try_into().ok())
+        .flatten();
     let code = if kind == b"u" {
         *b"UU"
     } else {
@@ -451,6 +492,7 @@ fn parse_change<'a>(
         path,
         old_path,
         code,
+        submodule,
     })
 }
 
@@ -467,8 +509,48 @@ fn status_label(code: u8) -> &'static str {
     }
 }
 
-pub(super) fn status(root: &Path) -> Result<Value, IdeError> {
-    let facts = facts(root, false)?;
+pub(super) fn status(root: &Path, include_submodules: bool) -> Result<Value, IdeError> {
+    let facts = facts_with_submodules(root, false, true, include_submodules)?;
+    let mut submodules = Vec::new();
+    if include_submodules && let Some(repository) = Repository::discover(root)? {
+        let index = repository.run(&["ls-files", "--stage", "-z", "--full-name", "--", "."])?;
+        for entry in index.split(|byte| *byte == 0) {
+            let Some(path) = entry
+                .strip_prefix(b"160000 ")
+                .and_then(|entry| {
+                    entry
+                        .iter()
+                        .position(|byte| *byte == b'\t')
+                        .map(|i| (&entry[..i], &entry[i + 1..]))
+                })
+                .and_then(|(_, path)| repository.relative(path))
+            else {
+                continue;
+            };
+            if submodules.iter().any(|item: &Value| item["path"] == path) {
+                continue;
+            }
+            let change = facts.changed.iter().find(|change| change.path == path);
+            let flags = change.and_then(|change| change.submodule);
+            let pointer_changed = flags.is_some_and(|f| f[1] == b'C')
+                || change.is_some_and(|change| change.code[0] != b'.');
+            let sub_path = root.join(&path);
+            let initialized = sub_path
+                .canonicalize()
+                .ok()
+                .filter(|actual| *actual == sub_path)
+                .and_then(|_| Directory::pin(&sub_path).ok())
+                .and_then(|directory| git_text(&directory, &["rev-parse", "--show-toplevel"]))
+                .and_then(|top| Path::new(&top).canonicalize().ok())
+                .is_some_and(|top| top == sub_path);
+            let scope = if facts.submodule_scan_complete && initialized {
+                "checked"
+            } else {
+                "unknown"
+            };
+            submodules.push(json!({"path": path, "pointer_changed": pointer_changed, "tracked_modified": flags.is_some_and(|f| f[2] == b'M'), "untracked": flags.is_some_and(|f| f[3] == b'U'), "scope": scope}));
+        }
+    }
     let mut staged = Vec::new();
     let mut worktree = Vec::new();
     for change in &facts.changed {
@@ -492,50 +574,12 @@ pub(super) fn status(root: &Path) -> Result<Value, IdeError> {
     .filter(|(_, _, files)| !files.is_empty())
     .map(|(id, label, files)| json!({ "id": id, "label": label, "files": files }))
     .collect();
-    Ok(
-        json!({"branch": facts.branch, "ahead": facts.ahead, "behind": facts.behind, "changelists": changelists}),
-    )
+    let mut result = json!({"branch": facts.branch, "ahead": facts.ahead, "behind": facts.behind, "changelists": changelists});
+    if include_submodules {
+        result["submodules"] = json!(submodules);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-    use crate::daemon::transport::ide::tests::TempDir;
-
-    #[test]
-    fn git_endpoints_read_a_branch_ignored_paths_and_untracked_hunks() {
-        let directory = TempDir::new();
-        let root = directory.path();
-        fs::create_dir_all(root.join(".git/objects")).unwrap();
-        fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
-        fs::write(root.join(".git/HEAD"), "ref: refs/heads/fixture\n").unwrap();
-        fs::write(
-            root.join(".git/config"),
-            "[core]\nrepositoryformatversion = 0\n",
-        )
-        .unwrap();
-        fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
-        fs::create_dir_all(root.join("src/nested")).unwrap();
-        fs::write(root.join("src/nested/source + file.rs"), "one\ntwo\n").unwrap();
-        fs::write(root.join("src/file.tmp"), "ignored").unwrap();
-
-        assert_eq!(metadata(root), (Some("fixture".to_owned()), false));
-        let facts = facts(root, true).unwrap();
-        assert_eq!(facts.labels["src/nested/source + file.rs"], "untracked");
-        assert!(facts.ignored.contains("src/file.tmp"));
-        let diff = diff(root, Some("group=tree")).unwrap();
-        let group = diff["groups"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|group| group["title"] == "src/nested")
-            .unwrap();
-        let file = &group["files"][0];
-        assert_eq!(file["path"], "src/nested/source + file.rs");
-        assert_eq!(file["additions"], 2);
-        assert_eq!(file["hunks"][0]["old_start"], 0);
-        assert_eq!(file["hunks"][0]["new_lines"], 2);
-    }
-}
+mod tests;

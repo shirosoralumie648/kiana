@@ -39,6 +39,7 @@ pub(crate) struct Proposal {
     pub request: WorkProposal,
     pub delivery: Delivery,
     pub parallel: Vec<Peer>,
+    pub(crate) origin: Vec<Quote>,
 }
 
 impl std::ops::Deref for Proposal {
@@ -73,6 +74,44 @@ fn extract(mut raw: Value) -> Result<(WorkProposal, Details)> {
     request.validate()?;
     Ok((request, details))
 }
+// Recognize only explicit execution requests; do not infer a command from prose.
+fn check_test_request(user: &str, objective: &str, checks: &[String]) -> Result<()> {
+    let text = format!("{user}\n{objective}").to_lowercase();
+    let phrases = [
+        "跑测试",
+        "运行测试",
+        "执行测试",
+        "跑一遍测试",
+        "run tests",
+        "run the tests",
+        "run pytest",
+        "跑一遍 pytest",
+        "运行 pytest",
+        "执行 pytest",
+        "跑 pytest",
+    ];
+    // Remove adjacent explicit negations before looking for positive requests.
+    // A negation elsewhere must not suppress a separate instruction to run.
+    let mut positive = text.clone();
+    for phrase in phrases {
+        for prefix in ["不要", "不", "无需", "禁止", "do not ", "don't ", "never "] {
+            positive = positive.replace(&format!("{prefix}{phrase}"), "");
+        }
+    }
+    let requested = phrases.iter().any(|phrase| positive.contains(phrase));
+    if requested
+        && !checks.iter().any(|check| {
+            matches!(
+                crate::acceptance::criterion_target(check),
+                Some((crate::acceptance::AcceptanceFamily::TestsPassed, _, _))
+            )
+        })
+    {
+        return Err("用户要求运行测试，请核对是否要求执行测试；如是，补充 tests_passed: 后跟实际约定的测试命令；不明确时先询问用户。".into());
+    }
+    Ok(())
+}
+
 fn ordered(text: &str) -> bool {
     let text = text.to_lowercase();
     (text.contains('先') && (text.contains('再') || text.contains("然后")))
@@ -109,6 +148,7 @@ impl Proposal {
             .map_err(error)?
             .unwrap_or_default();
         let (mut request, details) = extract(args)?;
+        check_test_request(user, &request.objective, &request.acceptance_criteria)?;
         request.objective = request.objective.trim().into();
         request.after.sort_unstable();
         let serial = !request.after.is_empty() || ordered(user) || ordered(&request.objective);
@@ -147,6 +187,7 @@ impl Proposal {
                     "并行分工须各有独立的本地项目和目标，不能覆盖权限或设置前置步骤。".into(),
                 );
             }
+            check_test_request("", &other.objective, &other.acceptance_criteria)?;
             let delivery = Delivery::new(&other, fields, Shape::Parallel)?;
             parallel.push(Peer {
                 project: other.project,
@@ -160,6 +201,7 @@ impl Proposal {
             request,
             delivery,
             parallel,
+            origin: Vec::new(),
         })
     }
 
@@ -179,6 +221,7 @@ impl Proposal {
                 team: None,
                 device: None,
                 delivery: Some(self.delivery.clone()),
+                origin: self.origin.clone(),
             },
         )
     }
@@ -263,23 +306,24 @@ impl Delivery {
 }
 
 pub(crate) fn schema(checks: &Value) -> Value {
-    let list = json!({"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512}});
     let mut item = json!({"type":"object","additionalProperties":false,"required":["project","objective","deliverable","out_of_scope"],
     "properties":{
-        "project":{"type":"string","minLength":1,"maxLength":40},
-        "objective":{"type":"string","minLength":1,"maxLength":4096},
+        "project":{"type":"string","minLength":1,"maxLength":40,"description":"Registered local project alias that owns this work."},
+        "objective":{"type":"string","minLength":1,"maxLength":4096,"description":"What to achieve, stated as a clear outcome."},
         "deliverable":{"type":"string","minLength":1,"maxLength":512,"description":"Concrete output form or artifact."},
-        "out_of_scope":list,
-        "sources":list,
-        "acceptanceCriteria":checks,"acceptance_criteria":checks
+        "out_of_scope":{"type":"array","description":"Things explicitly not included; may be an empty array.","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One excluded item."}},
+        "sources":{"type":"array","description":"Optional reference sources; they grant no access or execution.","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One reference source."}},
+        "acceptanceCriteria":checks
     }});
-    let peer = item.clone();
+    let mut peer = item.clone();
+    peer["description"] =
+        json!("One additional independent local project entry in a parallel handoff.");
     let props = &mut item["properties"];
     props["reason"] = json!({"type":"string","minLength":1,"maxLength":512,"description":"Why this project and execution shape."});
     props["access"] = json!({"type":"string","enum":["read","write","execute"],"description":"Advisory only. Existing approvals still apply."});
     props["network"] = json!({"type":"boolean","description":"Cannot grant network access."});
-    props["after"] = json!({"type":"array","maxItems":8,"items":{"type":"string","minLength":36,"maxLength":36}});
-    props["shape"] = json!({"type":"string","enum":["direct","sequential","coupled","parallel"]});
+    props["after"] = json!({"type":"array","description":"Run IDs that must finish before this work starts.","maxItems":8,"items":{"type":"string","minLength":36,"maxLength":36,"description":"One prerequisite Run ID."}});
+    props["shape"] = json!({"type":"string","enum":["direct","sequential","coupled","parallel"],"description":"Execution shape: direct (one owner), sequential (ordered steps), coupled (one owner for shared files), or parallel (independent projects)."});
     props["parallel"] = json!({"type":"array","maxItems":3,"items":peer,"description":"Additional independent local projects only, each with distinct ownership. No dependencies."});
     item
 }
@@ -303,4 +347,27 @@ pub(super) fn validate_group(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_test_request_needs_execution_check() {
+        let base = json!({"project":"demo", "objective":"修好 inventory.py", "deliverable":"代码", "out_of_scope":[], "acceptanceCriteria":["file:inventory.py exists"]});
+        assert!(Proposal::parse(base.clone(), "修完跑一遍 pytest").is_err());
+        let mut with_test = base.clone();
+        with_test["acceptanceCriteria"] = json!(["tests_passed:pytest -q"]);
+        assert!(Proposal::parse(with_test, "修完跑一遍 pytest").is_ok());
+        assert!(Proposal::parse(base.clone(), "只修改测试文件").is_ok());
+        assert!(Proposal::parse(base.clone(), "不要运行测试").is_ok());
+        assert!(Proposal::parse(base.clone(), "只改代码，不要执行测试").is_ok());
+        assert!(Proposal::parse(base.clone(), "不要跑一遍测试").is_ok());
+        assert!(Proposal::parse(base.clone(), "不要运行测试 A，但请运行 pytest").is_err());
+        let mut mixed = base.clone();
+        mixed["objective"] = json!("运行 pytest");
+        assert!(Proposal::parse(mixed, "不要运行测试").is_err());
+        assert!(Proposal::parse(base, "文档应包含‘运行测试’字样").is_err());
+    }
 }

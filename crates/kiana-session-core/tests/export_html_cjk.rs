@@ -64,7 +64,7 @@ fn renders_emphasis_delimited_next_to_cjk_punctuation() {
     // 锁定 viewer 与提供 CJK 强调逻辑的 vendored tokenizer。
     assert_eq!(
         sha256_hex(kiana_session_core::export::assets::TEMPLATE_JS.as_bytes()),
-        "03b9f452d8bf953914527c4214a0984d752e984ffe5e1c58543bbf6732aed95b"
+        "7833503662ee45960eed0845e05a820be6aac01ed2fe17ba697f320e3aa0d123"
     );
     assert_eq!(
         sha256_hex(kiana_session_core::export::assets::MARKED_CJK_FRIENDLY_MIN_JS.as_bytes()),

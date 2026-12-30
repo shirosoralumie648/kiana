@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::entry::{MemoryHeader, expiration_at};
 use crate::error::{MemoryResult, io_error};
 
-use super::{INDEX_FILE_NAME, Manifest, ManifestEntry, MemoryStore, SUMMARY_FILE_NAME, ScanError};
+use super::{
+    INDEX_FILE_NAME, Manifest, ManifestEntry, MemoryStore, RecallScan, SUMMARY_FILE_NAME, ScanError,
+};
 
 /// 扫描读取文件数的预算倍数：停用项和坏文件不占可用候选名额，但仍受读取硬上限约束。
 const MANIFEST_READ_BUDGET_FACTOR: usize = 2;
@@ -20,7 +22,15 @@ impl MemoryStore {
 
     /// 用给定时间扫描（测试可注入）。
     pub fn scan_manifest_at(&self, now: SystemTime) -> MemoryResult<Manifest> {
-        self.with_read_lock(|_| self.scan_manifest_locked(now))
+        self.with_read_lock(|_| {
+            self.scan_manifest_locked(now, false)
+                .map(|scan| scan.manifest)
+        })
+    }
+
+    /// Scan for ordinary recall, keeping inactive headers for context while filling candidate slots.
+    pub fn scan_recall_at(&self, now: SystemTime) -> MemoryResult<RecallScan> {
+        self.with_read_lock(|_| self.scan_manifest_locked(now, true))
     }
 
     /// Bind the header scan to the index revision before any provider call.
@@ -38,13 +48,14 @@ impl MemoryStore {
                 .collect();
             Ok((
                 revision,
-                self.scan_manifest_locked(SystemTime::now())?,
+                self.scan_manifest_locked(SystemTime::now(), false)?
+                    .manifest,
                 retired,
             ))
         })
     }
 
-    fn scan_manifest_locked(&self, now: SystemTime) -> MemoryResult<Manifest> {
+    fn scan_manifest_locked(&self, now: SystemTime, recall: bool) -> MemoryResult<RecallScan> {
         let mut files = Vec::new();
         collect_markdown_files(&self.paths.root, &mut files)?;
         files.sort();
@@ -68,8 +79,12 @@ impl MemoryStore {
         let mut entries = Vec::new();
         let mut errors = Vec::new();
         let mut read_files = 0usize;
+        let mut usable = 0usize;
+        let mut inactive_paths = Vec::new();
         for (path, mtime) in stamped {
-            if entries.len() >= scan_max_files || read_files >= read_limit {
+            if (if recall { usable } else { entries.len() }) >= scan_max_files
+                || read_files >= read_limit
+            {
                 break;
             }
             read_files += 1;
@@ -88,6 +103,19 @@ impl MemoryStore {
                         {
                             continue;
                         }
+                        let inactive = recall
+                            && header.valid_interval.is_some_and(|(start, end)| {
+                                let now_ms = system_time_millis(now);
+                                start.is_some_and(|start| now_ms < start)
+                                    || end.is_some_and(|end| now_ms >= end)
+                            });
+                        let superseded = recall && header.superseded_by.is_some();
+                        if inactive {
+                            inactive_paths.push(path.clone());
+                        }
+                        if !inactive && !superseded {
+                            usable += 1;
+                        }
                         let relative_path = path
                             .strip_prefix(&self.paths.root)
                             .unwrap_or(&path)
@@ -100,6 +128,8 @@ impl MemoryStore {
                             description: header.description,
                             mtype: header.mtype,
                             preference_scope: header.preference_scope,
+                            aliases: header.aliases,
+                            superseded_by: header.superseded_by,
                             revision: header.revision,
                             derived_from: header.derived_from,
                             source_key: header.source_key,
@@ -124,12 +154,17 @@ impl MemoryStore {
             }
         }
         let truncated = read_files < sorted_total;
-        Ok(Manifest {
-            entries,
-            scanned_files,
-            read_files,
-            truncated,
-            errors,
+        let base_count = entries.len().min(scan_max_files);
+        Ok(RecallScan {
+            manifest: Manifest {
+                entries,
+                scanned_files,
+                read_files,
+                truncated,
+                errors,
+            },
+            base_count,
+            inactive_paths,
         })
     }
 }

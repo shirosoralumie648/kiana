@@ -23,11 +23,13 @@ use super::instruction_imports::expand_imports;
 use super::source_info_map::{basename, dirname, join_path};
 
 mod files;
+mod rules;
 mod settings;
 pub(super) use files::{
     InstructionExcludes, absolute_lexical_path, is_sensitive_path, read_canonical_file, read_file,
 };
-
+pub(super) use rules::PathRuleSet;
+pub use rules::{RuleInfo, RuleOrigin, list_rules, validate_rule_pattern};
 /// 系统提示视图采用的转义方式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -261,6 +263,10 @@ pub enum InstructionOrigin {
     Import,
     /// 读取项目文件时发现的子目录指令。
     Subdirectory,
+    /// 项目 `.kiana/rules` 或 `.claude/rules` 中按路径匹配的规则。
+    Rule,
+    /// 全局 `<agentDir>/rules` 中按路径匹配的规则。
+    UserRule,
 }
 
 /// 一个指令文件的未转义视图，包括加载来源与解码后的字节计数。
@@ -282,6 +288,8 @@ pub struct InstructionFile {
     pub truncated: bool,
     /// 导入深度，根文件为 `0`。
     pub depth: usize,
+    /// 按路径规则匹配时触发加载的文件路径；开场规则、导入和其他来源为空。
+    pub rule_trigger: Option<String>,
 }
 
 impl InstructionFile {
@@ -296,6 +304,7 @@ impl InstructionFile {
             original_bytes: bytes,
             truncated: false,
             depth: 0,
+            rule_trigger: None,
         }
     }
 
@@ -431,7 +440,7 @@ pub(super) fn load_root_instructions(
     project_trusted: bool,
     mut config: InstructionsConfig,
     mut diagnostics: Vec<ResourceDiagnostic>,
-) -> InstructionsResult {
+) -> (InstructionsResult, PathRuleSet) {
     let project_files: Vec<PathBuf> = config
         .project_files
         .iter()
@@ -565,6 +574,8 @@ pub(super) fn load_root_instructions(
             }
         }
     }
+    #[rustfmt::skip]
+    let path_rules = rules::attach_root(&mut files, &mut seen_paths, (cwd, agent_dir, additional_dirs, &config, &excludes, load_project), &mut diagnostics);
     if cfg!(windows) {
         for file in &mut files {
             file.path = file.path.replace('\\', "/");
@@ -582,7 +593,7 @@ pub(super) fn load_root_instructions(
     );
     result.apply_budgets(&config);
     result.deduplicate_diagnostics();
-    result
+    (result, path_rules)
 }
 
 /// 按调用方给出的目录顺序发现子目录指令，每批重新计算预算。

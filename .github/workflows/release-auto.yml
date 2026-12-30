@@ -1,6 +1,9 @@
 name: release-auto
 on:
   # GitHub reads this file from master, and the scripts below from dev.
+  # zizmor: ignore[dangerous-triggers] 只处理本仓库的 workflow_run，不运行 PR 代码：
+  # 顶层 permissions: {}；retry 检查 head_repository.full_name == github.repository；
+  # next 只接受 push 到 dev 且成功；checkout 固定 ref: dev。
   workflow_run:
     workflows: [gate-check, cloud, Kiana IDE]
     types: [completed]

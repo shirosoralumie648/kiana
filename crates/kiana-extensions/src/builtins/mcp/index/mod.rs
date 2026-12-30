@@ -1,5 +1,5 @@
 //! 内建 MCP 扩展的公开入口、扩展选项和共享状态，对应 `extensions/mcp/index.ts`。
-//! 会话先登记连接并在后台启动，首个提示只等待直接暴露工具的服务器。
+//! 会话先登记连接并在后台启动，首个提示按运行模式等待服务器连接（`-p`/JSON 等全部，TUI/RPC 等 direct 前缀）。
 //! 连接回调通过通道交给本地任务注册工具和更新界面，连接尝试标识用于丢弃过期事件。
 //! 子模块分别负责连接、会话生命周期、工具与提示注册，以及 `/mcp` 命令和管理器。
 
@@ -40,6 +40,7 @@ mod manager;
 #[cfg(feature = "tui")]
 mod manager_menu;
 pub mod panel;
+mod project_review;
 mod prompt_updates;
 mod prompts;
 mod resource_registration;
@@ -49,6 +50,7 @@ mod server_status;
 mod state_helpers;
 mod text;
 mod tool_catalog;
+mod tool_definition;
 mod tool_registration;
 
 pub use crate::builtins::mcp::modern::{McpSamplingError, McpSamplingFn};
@@ -88,7 +90,9 @@ pub struct McpExtensionOptions {
     pub open_url: Option<OpenUrlFn>,
     /// 保存 `/mcp` 的改动（`override` 优先，否则 `source`）。缺省编辑该 `mcp.json`。
     pub update_config: Option<McpUpdateConfigFn>,
-    /// 首个 prompt 等待 direct 服务器的毫秒数。缺省 10000。
+    /// 首个 prompt 等待服务器启动连接的毫秒数。缺省 10000。
+    ///
+    /// `Print`/`Json` 等待全部可用服务器；`Tui`/`Rpc` 等待到最后一个 direct 服务器为止。
     pub startup_wait_ms: Option<u64>,
     /// 注入会话策略快照；缺省在会话启动时读取标准设置层。
     pub policy: Option<Arc<McpGovernance>>,
@@ -240,6 +244,7 @@ struct State {
     configured_entries: Vec<McpServerEntry>,
     /// 配置读取/校验错误（逐字），由 `/mcp` 与 `report_problems` 展示。
     config_errors: Vec<String>,
+    manifest_errors: Vec<String>,
     /// 受信任项目的 `mcp.json`（`/mcp` 把全局服务器的改动写在这里）。
     project_config: Option<String>,
     /// 被 `mcp.json` 覆盖的已注册服务器说明。
@@ -270,6 +275,8 @@ struct State {
     /// Host tool name → original server and wire name. Retired names stay reserved.
     tool_owners: HashMap<String, (String, String)>,
     effect_trackers: HashMap<String, super::tools::effects::Effects>,
+    /// 当前会话的写合同读取回执与指标（只在内存，不落盘）。
+    write_receipts: super::tools::write_contract::WriteReceipts,
     mcp_recovery_command_registered: bool,
     /// Latest published catalog in normalized server/tool order.
     registered_tools: IndexMap<String, tool_registration::RegisteredTool>,
@@ -307,6 +314,7 @@ impl State {
             policy_provider: None,
             configured_entries: Vec::new(),
             config_errors: Vec::new(),
+            manifest_errors: Vec::new(),
             project_config: None,
             overridden: Vec::new(),
             auto_enable_codemode: true,
@@ -322,6 +330,7 @@ impl State {
             requests: None,
             tool_owners: HashMap::new(),
             effect_trackers: HashMap::new(),
+            write_receipts: super::tools::write_contract::WriteReceipts::default(),
             mcp_recovery_command_registered: false,
             registered_tools: IndexMap::new(),
             resource_tools_exposure: None,
@@ -381,14 +390,20 @@ enum ConnectionEvent {
 struct LocalOnly {
     panel: RefCell<Option<panel::Binding>>,
     announced_instructions: RefCell<HashMap<String, String>>,
+    /// 上次 prompt 告知模型的服务器连接与工具状态，用于生成后续变化通知。
+    announced_servers: RefCell<Option<HashMap<String, prompt_updates::ServerStatusSnapshot>>>,
     /// 线程本地表里的标识（[`show_mcp_manager`] 的 `Send` 闭包用它取回本值）。
     token: u64,
     /// 扩展 API；`!Send`，因此只能在本线程使用。
     kiana: std::sync::Weak<dyn ExtensionApi>,
     lifetime: CancellationToken,
     /// 连接回调（可能在其它线程或任务上，不保证是扩展的 `LocalSet` 线程）向本地桥任务
-    /// 发送的事件队列。
-    sender: mpsc::UnboundedSender<ConnectionEvent>,
+    /// 发送的事件队列；有界，满时 `Change` 合并丢弃、`Tools` 落到 `queued_tools`。
+    sender: mpsc::Sender<ConnectionEvent>,
+    /// 通道满时按服务器保存的最新 `Tools` 事件，由桥任务在下一轮先取走。
+    queued_tools: Arc<Mutex<HashMap<String, ConnectionEvent>>>,
+    /// 通道满时唤醒桥任务去取 `queued_tools`。
+    wake: Arc<tokio::sync::Notify>,
     /// `subscribe` 的监听器；`emit_change` 按插入顺序调用它们（管理器菜单据此重建）。
     listeners: RefCell<Vec<Listener>>,
     /// `session_start` 的启动 future；非 TUI 的 `/mcp` 状态展示与带子命令的 `/mcp` 分派
@@ -396,6 +411,30 @@ struct LocalOnly {
     pending: RefCell<Option<SharedLocal<()>>>,
     /// `track` 登记的后台动作；`session_shutdown` 会等它们全部完成再清空。
     background_actions: RefCell<Vec<SharedLocal<()>>>,
+}
+
+/// 向本地桥任务投递连接事件：`Change` 满时直接丢弃（只触发重绘，可合并）；
+/// `Tools` 满时按服务器合并到 `queued_tools` 并唤醒桥任务，避免丢工具列表更新。
+fn send_connection_event(
+    sender: &mpsc::Sender<ConnectionEvent>,
+    queued_tools: &Arc<Mutex<HashMap<String, ConnectionEvent>>>,
+    wake: &Arc<tokio::sync::Notify>,
+    event: ConnectionEvent,
+) {
+    match sender.try_send(event) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(ConnectionEvent::Change)) => {}
+        Err(mpsc::error::TrySendError::Full(event @ ConnectionEvent::Tools { .. })) => {
+            if let ConnectionEvent::Tools { server, .. } = &event {
+                queued_tools
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(server.clone(), event);
+            }
+            wake.notify_one();
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
 }
 
 impl LocalOnly {

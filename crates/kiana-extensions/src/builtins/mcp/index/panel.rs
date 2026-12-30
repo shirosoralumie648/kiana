@@ -2,6 +2,8 @@
 //! Match the resolved command by identity. A command supplied by another
 //! extension or another session can never redirect a management action.
 pub use super::login_ui::RedirectRequest;
+use super::project_review;
+pub use super::project_review::ApprovalDetails;
 use super::*;
 use crate::builtins::mcp::diagnostic::safe_diagnostic;
 use crate::builtins::mcp::{approval, config, runtime::ServerState};
@@ -41,8 +43,13 @@ pub struct Snapshot {
 
 pub enum Action {
     Reconnect,
+    ProjectApproval {
+        review: ApprovalDetails,
+        allow: bool,
+    },
+    RevokeProjectApproval,
     Login {
-        sender: tokio::sync::mpsc::UnboundedSender<RedirectRequest>,
+        sender: tokio::sync::mpsc::Sender<RedirectRequest>,
         cancel: CancellationToken,
     },
     Logout,
@@ -52,8 +59,8 @@ pub enum Action {
 
 #[derive(Clone)]
 pub struct Panel {
-    binding: Binding,
-    local: Rc<LocalOnly>,
+    pub(super) binding: Binding,
+    pub(super) local: Rc<LocalOnly>,
 }
 
 impl Panel {
@@ -72,6 +79,18 @@ impl Panel {
         })
     }
 
+    /// Reconcile project rows when the local terminal opens the resource panel.
+    pub fn refresh_project_configuration(
+        &self,
+        ctx: &dyn ExtensionContextApi,
+    ) -> Result<(), String> {
+        project_review::refresh(self, ctx)
+    }
+
+    pub fn approval_details(&self, name: &str) -> Option<ApprovalDetails> {
+        project_review::details(self, name)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let guard = lock(&self.binding.state);
         let servers = guard
@@ -88,7 +107,38 @@ impl Panel {
                 let paused = server.paused;
                 let mut error = server.governance_status_text();
                 let mut tools = vec![];
-                let state = if error.is_some() {
+                let state = if server.blocked_by.is_some()
+                    || server.project_approval == Some(ProjectApprovalStatus::PolicyDenied)
+                {
+                    error = Some(
+                        match server.blocked_by.as_deref() {
+                            Some("allowedMcpServers (empty)") => {
+                                "管理员策略禁止连接。允许列表为空。"
+                            }
+                            Some("allowedMcpServers (no match)") => {
+                                "管理员策略禁止连接。此服务器不在允许列表中。"
+                            }
+                            Some("deniedMcpServers (unparsable)") => {
+                                "管理员策略禁止连接。拒绝规则无法读取。"
+                            }
+                            Some("governance settings unavailable") => "无法读取 MCP 管理员策略。",
+                            _ => "管理员策略禁止连接。此服务器匹配拒绝规则。",
+                        }
+                        .into(),
+                    );
+                    "policy-denied"
+                } else if server.project_approval == Some(ProjectApprovalStatus::Pending)
+                    && server.entry.config.base().enabled != Some(false)
+                {
+                    error = None;
+                    "pending-approval"
+                } else if server.project_approval == Some(ProjectApprovalStatus::Rejected) {
+                    error = Some("已有本机设置禁止连接。".into());
+                    "rejected"
+                } else if server.entry.config.base().enabled == Some(false) {
+                    error = None;
+                    "disabled"
+                } else if error.is_some() {
                     "failed"
                 } else if paused || !server.is_available() {
                     "disabled"
@@ -128,6 +178,19 @@ impl Panel {
         name: &str,
         action: Action,
     ) -> Result<(), String> {
+        let action = match action {
+            Action::ProjectApproval { review, allow } => {
+                if name != review.name {
+                    return Err("审批目标已变化。".into());
+                }
+                return project_review::apply(self, ctx.as_ref(), name, Some((review, allow)))
+                    .await;
+            }
+            Action::RevokeProjectApproval => {
+                return project_review::apply(self, ctx.as_ref(), name, None).await;
+            }
+            other => other,
+        };
         let local = &self.local;
         let state = &self.binding.state;
         let api = local.live_api().ok_or("会话已结束。")?;
@@ -199,6 +262,7 @@ impl Panel {
             Action::Logout => {
                 server_actions::sign_out(state, name).await?;
             }
+            Action::ProjectApproval { .. } | Action::RevokeProjectApproval => unreachable!(),
         }
         tool_registration::register_tools_if_ready(&api, state);
         tool_registration::ensure_discovery_active(local, state, ctx.as_ref());
@@ -280,6 +344,14 @@ impl Panel {
             conn.close().await;
             return Err(safe_diagnostic(&entry, reason));
         }
+        if project
+            && conn
+                .protect_project_requests(&kiana_core::config::get_agent_dir(), &cwd)
+                .is_err()
+        {
+            conn.close().await;
+            return Err("已写入项目配置，无法为当前会话启用此连接。".into());
+        }
         let mut server = McpServer::new(entry.clone());
         if project {
             server.project_approval = Some(ProjectApprovalStatus::Approved);
@@ -306,9 +378,11 @@ impl Panel {
         }
         if entry.scope == Some(McpServerScope::Project)
             && !matches!(
-                ProjectApprovalStatus::from_governance(
+                ProjectApprovalStatus::evaluate(
                     entry,
-                    policy.as_ref().ok().and_then(|x| x.as_deref())
+                    policy.as_ref().ok().and_then(|x| x.as_deref()),
+                    &kiana_core::config::get_agent_dir(),
+                    &lock(&self.binding.state).session_cwd,
                 ),
                 ProjectApprovalStatus::Approved | ProjectApprovalStatus::Pending
             )
@@ -334,12 +408,16 @@ impl Panel {
         self.check_add(entry)?;
         config::insert_server(path, &entry.name, &entry.config).map_err(|e| e.to_string())?;
         if entry.scope == Some(McpServerScope::Project) {
-            approval::write_project_approval(
-                &kiana_config::settings::permissions::local_settings_path(cwd),
-                &entry.name,
-                approval::ProjectApprovalChoice::Approve,
-            )
-            .map_err(|e| format!("已写入项目配置，未能保存本机审批，服务器未启用。{e}"))?;
+            use super::super::approval_store::{ApprovalStore, StoreChoice};
+            ApprovalStore::new(&kiana_core::config::get_agent_dir(), cwd)
+                .and_then(|store| {
+                    store.record(
+                        &entry.name,
+                        &approval::fingerprint(entry),
+                        StoreChoice::Approve,
+                    )
+                })
+                .map_err(|e| format!("已写入项目配置，未能保存本机审批，服务器未启用。{e}"))?;
         }
         Ok(())
     }

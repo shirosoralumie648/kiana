@@ -53,9 +53,15 @@ const NON_RETRYABLE_PATTERNS: &[&str] = &[
     "FreeUsageLimitError",
     "Monthly usage limit reached",
     "available balance",
+    "insufficient.?balance",
+    "credit.?balance",
     "insufficient_quota",
     "out of budget",
     "quota exceeded",
+    "quota.?exhausted",
+    "quota.?reached",
+    "quota.?depleted",
+    "payment.?required",
     "billing",
     "subscription_sharing_usage_limit_exceeded",
     "subscription_sharing_workplace_individual_usage_limit_exceeded",
@@ -93,6 +99,7 @@ const RETRYABLE_PATTERNS: &[&str] = &[
     "connection.?error",
     "connection.?refused",
     "connection.?lost",
+    "connection reset by peer",
     "other side closed",
     "fetch failed",
     // node-fetch 系统错误，例如 google-vertex 的 Google ADC OAuth token 刷新（#10996）。
@@ -343,7 +350,16 @@ where
 
         // 不可重试或预算耗尽：返回最后的错误消息。
         // 顺序是先看预算再看分类，但两者都不做重试，因此不会影响回调参数。
-        if attempt >= max_attempts || !is_retryable_assistant_error(&response) {
+        let hint = super::provider_retry::RateLimitRetry::from_message(&response);
+        let wait_ms = hint.map_or(0, |hint| hint.remaining_ms());
+        let blocked = hint.is_some_and(|hint| hint.blocked())
+            || policy.is_some_and(|policy| {
+                wait_ms
+                    > policy
+                        .max_agent_delay_ms
+                        .unwrap_or(DEFAULT_MAX_AGENT_RETRY_DELAY_MS)
+            });
+        if blocked || attempt >= max_attempts || !is_retryable_assistant_error(&response) {
             if let (Some(last), Some(callbacks)) = (&last_retry, callbacks)
                 && let Some(finished) = &callbacks.on_retry_finished
             {
@@ -364,7 +380,8 @@ where
         last_retry = Some((attempt, error_message.clone()));
         // 能走到这里说明 max_attempts > 0，因此策略一定存在且已启用（见函数文档的不变量）。
         let policy = policy.expect("enabled policy");
-        let delay_ms = retry_delay_ms(policy.base_delay_ms, policy.max_agent_delay_ms, attempt);
+        let delay_ms =
+            retry_delay_ms(policy.base_delay_ms, policy.max_agent_delay_ms, attempt).max(wait_ms);
         if let Some(callbacks) = callbacks
             && let Some(scheduled) = &callbacks.on_retry_scheduled
         {
@@ -538,7 +555,13 @@ mod tests {
             "FreeUsageLimitError",
             "Monthly usage limit reached",
             "insufficient_quota",
+            "insufficient balance",
+            "credit balance",
             "quota exceeded",
+            "quota exhausted",
+            "quota reached",
+            "quota depleted",
+            "payment required",
             "billing",
             "subscription_sharing_usage_limit_exceeded",
         ] {

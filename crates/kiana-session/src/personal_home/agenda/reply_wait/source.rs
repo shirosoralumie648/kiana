@@ -33,6 +33,17 @@ struct SourceMessage {
     subject: Option<String>,
     snippet: Option<String>,
     sent_at: String,
+    #[serde(default)]
+    reply_kind: ReplyKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReplyKind {
+    Automatic,
+    Human,
+    #[default]
+    Unknown,
 }
 
 pub(super) struct ParsedMessage {
@@ -45,6 +56,7 @@ pub(super) struct ParsedMessage {
     pub(super) snippet: Option<String>,
     pub(super) sent_at: String,
     pub(super) sent_at_unix: i64,
+    pub(super) reply_kind: ReplyKind,
 }
 
 #[derive(Default)]
@@ -106,6 +118,7 @@ fn parse_message(msg: SourceMessage) -> Option<ParsedMessage> {
         snippet: msg.snippet.and_then(|s| sanitize(&s, 300)),
         sent_at: msg.sent_at.trim().to_owned(),
         sent_at_unix,
+        reply_kind: msg.reply_kind,
     })
 }
 
@@ -169,33 +182,97 @@ impl SourceView {
     }
 
     pub(super) fn matching_reply(&self, wait: &ReplyWait) -> Option<&ParsedMessage> {
+        let kind = if wait.mode == ReplyMode::Human {
+            Some(ReplyKind::Human)
+        } else {
+            None
+        };
+        let reply = self.matching_kind(wait, kind)?;
+        if wait.mode == ReplyMode::Human
+            && self.conflicting_human_id(wait, Some(&reply.id)).is_some()
+        {
+            return None;
+        }
+        Some(reply)
+    }
+
+    pub(super) fn conflicting_human_id(
+        &self,
+        wait: &ReplyWait,
+        id: Option<&str>,
+    ) -> Option<&ParsedMessage> {
+        if !self.targets_wait(wait) {
+            return None;
+        }
+        let mut kinds =
+            std::collections::HashMap::<&str, (Option<(usize, &ParsedMessage)>, bool)>::new();
+        for (index, msg) in self.messages.iter().enumerate() {
+            if id.is_some_and(|id| msg.id != id) || !self.message_matches(wait, msg) {
+                continue;
+            }
+            let entry = kinds.entry(&msg.id).or_default();
+            if msg.reply_kind == ReplyKind::Human {
+                if entry
+                    .0
+                    .is_none_or(|(_, old)| precise_time(&msg.sent_at) < precise_time(&old.sent_at))
+                {
+                    entry.0 = Some((index, msg));
+                }
+            } else {
+                entry.1 = true;
+            }
+        }
+        kinds
+            .into_values()
+            .filter_map(|(human, other)| other.then_some(human).flatten())
+            .min_by_key(|(index, msg)| (precise_time(&msg.sent_at), *index))
+            .map(|(_, msg)| msg)
+    }
+
+    pub(super) fn matching_kind(
+        &self,
+        wait: &ReplyWait,
+        kind: Option<ReplyKind>,
+    ) -> Option<&ParsedMessage> {
+        self.matching_kind_id(wait, kind, None)
+    }
+
+    pub(super) fn matching_kind_id(
+        &self,
+        wait: &ReplyWait,
+        kind: Option<ReplyKind>,
+        id: Option<&str>,
+    ) -> Option<&ParsedMessage> {
         if !self.targets_wait(wait) {
             return None;
         }
         let mut best: Option<&ParsedMessage> = None;
         for msg in &self.messages {
-            let account = msg.account.as_deref().unwrap_or(self.account.as_str());
-            if !same_address(account, &wait.account) {
+            if kind.is_some_and(|kind| msg.reply_kind != kind) || id.is_some_and(|id| msg.id != id)
+            {
                 continue;
             }
-            let thread = msg.thread_id.as_deref().or(self.thread_id.as_deref());
-            if thread != Some(wait.thread_id.as_str()) {
+            if !self.message_matches(wait, msg) {
                 continue;
             }
-            if !same_address(&msg.from, &wait.from) || same_address(&msg.from, &wait.account) {
-                continue;
-            }
-            if !msg.to.is_empty() && !msg.to.iter().any(|to| same_address(to, &wait.account)) {
-                continue;
-            }
-            if msg.sent_at_unix < wait.since {
-                continue;
-            }
-            if best.is_none_or(|current| msg.sent_at_unix < current.sent_at_unix) {
+            if best
+                .is_none_or(|current| precise_time(&msg.sent_at) < precise_time(&current.sent_at))
+            {
                 best = Some(msg);
             }
         }
         best
+    }
+
+    fn message_matches(&self, wait: &ReplyWait, msg: &ParsedMessage) -> bool {
+        let account = msg.account.as_deref().unwrap_or(self.account.as_str());
+        let thread = msg.thread_id.as_deref().or(self.thread_id.as_deref());
+        same_address(account, &wait.account)
+            && thread == Some(wait.thread_id.as_str())
+            && same_address(&msg.from, &wait.from)
+            && !same_address(&msg.from, &wait.account)
+            && (msg.to.is_empty() || msg.to.iter().any(|to| same_address(to, &wait.account)))
+            && msg.sent_at_unix >= wait.since
     }
 
     pub(super) fn coverage(&self, wait: &ReplyWait, zone: FixedOffset) -> Result<(), String> {

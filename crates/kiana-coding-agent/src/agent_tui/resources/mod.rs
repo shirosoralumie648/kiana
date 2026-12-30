@@ -2,7 +2,10 @@
 use super::*;
 use crate::terminal_ui::{clean, style::*};
 use kiana_core::source_info::SourceScope;
+use kiana_extensions::builtins::mcp::index::panel::ApprovalDetails;
 use kiana_session::resource_panels::{self as host, Action, ServerRow, SkillRow};
+use std::cell::Cell;
+use std::collections::HashSet;
 
 mod actions;
 mod login;
@@ -18,6 +21,7 @@ enum Page {
     Confirm,
     Install,
     ConfirmInstall,
+    Approval,
 }
 
 #[derive(Default)]
@@ -32,6 +36,13 @@ pub(super) struct Manager {
     job: Option<tokio::task::JoinHandle<Result<String, String>>>,
     last: Option<Instant>,
     pub(super) failures: usize,
+    review: Option<ApprovalDetails>,
+    reviewed: HashSet<String>,
+    review_offset: usize,
+    review_history: Vec<usize>,
+    review_visible: Cell<usize>,
+    automatic: bool,
+    login_after_approval: bool,
 }
 
 impl Drop for Manager {
@@ -48,6 +59,9 @@ fn state(s: &ServerRow) -> String {
         "connecting" => "连接中",
         "needs_auth" => "需要登录",
         "disabled" => "已停用",
+        "pending-approval" => "等待你批准",
+        "rejected" => "已拒绝",
+        "policy-denied" => "管理员规定禁止",
         _ => "失败",
     };
     let scope = match s.source.as_str() {
@@ -60,6 +74,18 @@ fn state(s: &ServerRow) -> String {
 }
 
 impl Manager {
+    pub(super) fn next_deadline(&self, now: Instant, active: bool) -> Option<Instant> {
+        if self.login.is_some() || self.job.is_some() {
+            return Some(now + Duration::from_millis(25));
+        }
+        let interval = if active {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_secs(3)
+        };
+        Some(self.last.map_or(now, |at| at + interval))
+    }
+
     fn current(&self) -> Option<&ServerRow> {
         self.data.mcp.servers.iter().find(|s| s.name == self.server)
     }
@@ -76,6 +102,7 @@ impl Manager {
             Page::Confirm => "连接测试前确认",
             Page::Install => "输入技能包来源",
             Page::ConfirmInstall => "确认安装到用户目录",
+            Page::Approval => "项目 MCP · 核对后决定",
         }
     }
     pub(super) fn form(&self) -> bool {
@@ -83,6 +110,19 @@ impl Manager {
     }
     fn server_actions(s: &ServerRow) -> Vec<Choice> {
         let mut items = Vec::new();
+        if s.state == "policy-denied" {
+            return items;
+        }
+        if s.state == "rejected" {
+            return items;
+        }
+        if s.state == "pending-approval" {
+            items.push(Choice::new("review", "核对并批准", "查看来源和连接内容"));
+            return items;
+        }
+        if s.source == "project" {
+            items.push(Choice::new("revoke", "撤销批准", "断开并移除工具"));
+        }
         if s.paused {
             items.push(Choice::new("resume", "恢复连接", "仅本会话"));
         } else if s.state != "disabled" {
@@ -137,6 +177,13 @@ impl Manager {
                 }
                 items.push(Choice::new("back", "返回服务器列表", "Esc"));
             }
+            Page::Approval => {
+                items.push(Choice::new("later", "这次不用", "本次会话不再询问"));
+                items.push(Choice::new("allow", "允许", "批准当前显示的连接"));
+                items.push(Choice::new("deny", "不再询问", "拒绝此连接"));
+                items.push(Choice::new("previous", "上一段", "核对完整内容"));
+                items.push(Choice::new("next", "下一段", "核对完整内容"));
+            }
             Page::Scope => {
                 items.push(Choice::new("user", "用户", "所有工作目录"));
                 items.push(Choice::new(
@@ -162,6 +209,22 @@ impl Manager {
             _ => {}
         }
         items
+    }
+
+    fn review_text(&self) -> String {
+        self.review
+            .as_ref()
+            .map(|review| {
+                let mut text = format!(
+                    "{} · 来源：{} · 连接：{}",
+                    review.name, review.source, review.launch
+                );
+                if !review.changed_fields.is_empty() {
+                    text.push_str(&format!(" · 已更改：{}", review.changed_fields.join("、")));
+                }
+                clean(&text)
+            })
+            .unwrap_or_default()
     }
 
     fn details(&self) -> Vec<String> {
@@ -209,7 +272,47 @@ impl Manager {
     }
 }
 
+// Advance only by characters actually displayed, even after a terminal resize.
+fn review_page(text: &str, offset: usize, width: usize, capacity: usize) -> (Vec<String>, usize) {
+    if width == 0 || capacity == 0 {
+        return (Vec::new(), 0);
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    let mut line_width = 0;
+    for ch in text.chars().skip(offset) {
+        let char_width = kiana_tui::text::visible_width(&ch.to_string());
+        if line_width + char_width > width {
+            if line.is_empty() {
+                break;
+            }
+            lines.push(std::mem::take(&mut line));
+            if lines.len() == capacity {
+                break;
+            }
+            line_width = 0;
+            if char_width > width {
+                break;
+            }
+        }
+        line.push(ch);
+        line_width += char_width;
+        used += 1;
+    }
+    if !line.is_empty() && lines.len() < capacity {
+        lines.push(line);
+    }
+    (lines, used)
+}
+
 impl Ui {
+    pub(super) fn hide_resource_details(&self) {
+        if self.manager.page == Page::Approval {
+            self.manager.review_visible.set(0);
+        }
+    }
+
     pub(super) fn skill_rows(&mut self) -> Vec<Choice> {
         self.manager.data = host::inventory(&self.session);
         let data = &self.manager.data;
@@ -227,10 +330,14 @@ impl Ui {
             } else {
                 "未加载"
             };
+            let mut hint = format!("{scope} · {status} · {}  {}", s.source, s.description);
+            if let Some(first) = s.unsupported.first() {
+                hint.push_str(&format!(" · 未生效 {} 项：{first}", s.unsupported.len()));
+            }
             items.push(Choice::new(
                 i.to_string(),
                 &format!("/skill:{}", s.name),
-                &format!("{scope} · {status} · {}  {}", s.source, s.description),
+                &hint,
             ));
         }
         for error in &data.skill_errors {
@@ -250,13 +357,32 @@ impl Ui {
         let t = self.theme;
         let items = self.choices();
         let mut lines = vec![t.ink(Hint, &clip(title, w))];
-        let detail = if self.manager.job.is_some() || self.picker == Some(Picker::Resources) {
+        if self.manager.page == Page::Approval && self.manager.job.is_none() {
+            let text = self.manager.review_text();
+            let (page, consumed) = review_page(
+                &text,
+                self.manager.review_offset,
+                w,
+                cap.saturating_sub(2).min(6),
+            );
+            self.manager.review_visible.set(consumed);
+            for line in page {
+                lines.push(t.ink(Text, &line));
+            }
+        }
+        let detail = if self.manager.page == Page::Approval && self.manager.job.is_none() {
+            Vec::new()
+        } else if self.manager.job.is_some() || self.picker == Some(Picker::Resources) {
             self.manager.details()
         } else {
             items
                 .get(self.selected)
                 .and_then(|choice| self.selected_skill(choice).ok())
-                .map(|row| vec![row.path.clone()])
+                .map(|row| {
+                    let mut lines = vec![row.path.clone()];
+                    lines.extend(row.unsupported.iter().cloned());
+                    lines
+                })
                 .unwrap_or_default()
         };
         for (i, line) in detail
@@ -286,3 +412,6 @@ impl Ui {
         lines
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -4,7 +4,7 @@
 use crate::mesh_client::channel::{self, Event};
 use kiana_config::cloud::{DeviceSession, load_device_session, now_ms};
 use kiana_pm_core::{self as core, Device, Outbound, Store};
-use kiana_protocol::mesh_sync::relay::MeshWireFrame as Frame;
+use kiana_protocol::mesh_sync::relay::{MeshWireFrame as Frame, work::WorkMessage};
 use kiana_session::personal_home::AccountDesk;
 use serde_json::{Value, json};
 use std::{io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
@@ -13,12 +13,15 @@ use tokio::{
     sync::{Mutex, mpsc},
 };
 
+mod approval;
 mod http;
+
+use approval::Connection;
 
 struct Desk {
     store: AccountDesk,
     user: Arc<DeviceSession>,
-    gate: Mutex<Option<mpsc::Sender<Frame>>>,
+    gate: Mutex<Option<Connection>>,
 }
 
 pub async fn serve(
@@ -28,8 +31,9 @@ pub async fn serve(
     if !address.ip().is_loopback() || kiana_core::config::is_offline_mode_enabled() {
         return Err("自托管 PM 需要本机回环地址和在线账号。".into());
     }
-    let session =
-        load_device_session()?.ok_or("请先为 PM 服务器执行 kiana login --device-code。")?;
+    let session = load_device_session()
+        .map_err(|e| e.to_string())?
+        .ok_or("请先为 PM 服务器执行 kiana login --device-code。")?;
     let store = AccountDesk::open(
         &kiana_core::config::get_agent_dir(),
         &session.origin,
@@ -80,18 +84,26 @@ impl Desk {
                     });
                 }
                 _=alarm.tick()=>{
-                    if !load_device_session()?.is_some_and(|active|
+                    if !load_device_session().map_err(|e| e.to_string())?.is_some_and(|active|
                         active.origin==self.user.origin&&active.device_id==self.user.device_id
                         &&active.access_token()==self.user.access_token()){
                         return Err("登录状态已变更，PM 已停止。".into());
                     }
-                    let sender=self.gate.lock().await;
-                    let (_,jobs)=core::advance(&self.store,now_ms()).await.map_err(|_|"PM 账本写入失败。")?;
-                    let _=deliver(sender.as_ref(),jobs);
+                    let mut sender=self.gate.lock().await;
+                    let (state,jobs)=core::advance(&self.store,now_ms()).await.map_err(|_|"PM 账本写入失败。")?;
+                    if let Some(peer)=sender.as_mut(){
+                        peer.refresh(&state,now_ms());
+                    }
+                    if deliver(sender.as_ref(),&state,jobs).is_err(){
+                        kiana_core::tracing::warn!("PM scheduled delivery unavailable");
+                    }
                 }
                 event=input.recv()=>match event{
                     Some(Event::Online(sender))=>{
-                        *self.gate.lock().await=Some(sender);
+                        let mut peer=Connection::new(sender);
+                        let state=self.store.load().await.map_err(|_|"无法读取 PM 账本。")?;
+                        peer.refresh(&state,now_ms());
+                        *self.gate.lock().await=Some(peer);
                         if let Some(notify)=announce.take(){
                             notify(listener.local_addr().map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
                         }
@@ -111,15 +123,62 @@ impl Desk {
             Frame::StreamChunk { task_id, .. } | Frame::TaskResult { task_id, .. } => task_id,
             _ => return Ok(()),
         };
-        let _guard = self.gate.lock().await;
-        let view = self.store.load().await.map_err(|_| "无法读取 PM 账本。")?;
-        let Some(device) = view.ticket(id).and_then(|t| t.device.as_deref()) else {
+        let mut guard = self.gate.lock().await;
+        let Some(peer) = guard.as_mut() else {
             return Ok(());
         };
-        if let Err(core::Error::Unavailable) =
-            core::receive(&self.store, device, &frame, now_ms()).await
+        let view = self.store.load().await.map_err(|_| "无法读取 PM 账本。")?;
+        let Some(ticket) = view.ticket(id) else {
+            return Ok(());
+        };
+        let Some(device) = ticket.device.as_deref() else {
+            return Ok(());
+        };
+        let now = now_ms();
+        if ticket.expires_at <= now {
+            return Ok(());
+        }
+        let message = match &frame {
+            Frame::StreamChunk { content, .. } => WorkMessage::parse(content).ok(),
+            _ => None,
+        };
+        if let Some(WorkMessage::ApprovalCapabilityV2 {}) = &message {
+            if ticket.state.active() {
+                peer.capability(id);
+            }
+            return Ok(());
+        }
+        // A reconnected executor projects a legacy card even if this
+        // controller stayed online. Core refuses a downgrade, so renew
+        // the handshake against the stored identity before that check.
+        if let Some(WorkMessage::ApprovalRequest(card)) = &message
+            && card.instance_id.is_none()
+            && ticket.state.active()
         {
-            return Err("无法写入 PM 账本。".into());
+            let replay = ticket.approvals.iter().any(|existing| {
+                let mut projection = existing.clone();
+                projection.instance_id = None;
+                projection == *card
+            });
+            if replay {
+                peer.legacy_card(id, true);
+                peer.refresh(&view, now);
+            }
+        }
+        let state = match core::receive(&self.store, device, &frame, now).await {
+            Ok(state) => state,
+            Err(core::Error::Unavailable) => return Err("无法写入 PM 账本。".into()),
+            Err(_) => return Ok(()),
+        };
+        if let Some(WorkMessage::ApprovalRequest(card)) = &message {
+            if card.instance_id.is_none() {
+                peer.legacy_card(id, false);
+            }
+            peer.refresh(&state, now_ms());
+        } else if let Some(message) = message
+            && let Some(saved) = state.ticket(id)
+        {
+            peer.after_commit(saved, message, now_ms());
         }
         Ok(())
     }
@@ -158,8 +217,26 @@ impl Desk {
         devices: &[Device],
     ) -> Result<Value, u16> {
         let sender = self.gate.lock().await;
-        let (state, jobs) = if let Some(cmd) = request {
-            if sender.is_none() {
+        let (state, jobs) = if let Some(mut cmd) = request {
+            if let core::Action::Review {
+                actor,
+                actor_kind,
+                actor_device,
+                ..
+            } = &mut cmd.action
+            {
+                *actor = Some(self.user.account_id.clone());
+                *actor_kind = Some("device".into());
+                *actor_device = Some(self.user.device_id.clone());
+            }
+            let review_accept = matches!(
+                &cmd.action,
+                core::Action::Review {
+                    decision: core::ReviewDecision::Accept,
+                    ..
+                }
+            );
+            if sender.is_none() && !review_accept {
                 return Err(503);
             }
             if let core::Action::Decide { task_id, .. } = &cmd.action {
@@ -168,7 +245,10 @@ impl Desk {
                     .ticket(task_id)
                     .and_then(|t| t.device.as_deref())
                     .ok_or(409u16)?;
-                if !devices.iter().any(|d| d.id == target && d.online) {
+                if (!desk.duplicate(&cmd.id)
+                    && !sender.as_ref().is_some_and(|peer| peer.ready(task_id)))
+                    || !devices.iter().any(|d| d.id == target && d.online)
+                {
                     return Err(409);
                 }
             }
@@ -178,19 +258,23 @@ impl Desk {
         }
         .map_err(|err| match err {
             core::Error::Unavailable => 503u16,
-            core::Error::Invalid => 400,
+            core::Error::Invalid | core::Error::ReworkObjectiveTooLong => 400,
             _ => 409,
         })?;
-        deliver(sender.as_ref(), jobs)?;
+        deliver(sender.as_ref(), &state, jobs)?;
         Ok(state.snapshot(devices))
     }
 }
 
-fn deliver(sender: Option<&mpsc::Sender<Frame>>, jobs: Vec<Outbound>) -> Result<(), u16> {
+fn deliver(
+    sender: Option<&Connection>,
+    state: &core::Desk,
+    jobs: Vec<Outbound>,
+) -> Result<(), u16> {
     for job in jobs {
-        sender
-            .ok_or(503u16)?
-            .try_send(job.frame)
+        let peer = sender.ok_or(503u16)?;
+        peer.sender
+            .try_send(peer.outbound(state, job)?)
             .map_err(|_| 503u16)?;
     }
     Ok(())

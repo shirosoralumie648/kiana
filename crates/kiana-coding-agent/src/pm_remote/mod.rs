@@ -1,24 +1,32 @@
 //! Thin account desk. Resolve the user's PM before entering project startup
 //! so a remote conversation cannot implicitly open an execution workspace.
 use crate::cli::setup::Output;
+use crate::cloud_error;
 use crate::terminal_ui::clean;
+use kiana_config::cloud::CloudError;
 use kiana_config::cloud::pm::{PmClient, location};
 use kiana_json::js_object::stringify;
-use kiana_pm_core::{Action, Request};
+use kiana_pm_core::{Action, Request, ReviewDecision};
 use serde_json::{Value, json};
 use std::{io::IsTerminal, time::Duration};
 use uuid::Uuid;
 
+mod planner_hint;
 mod screen;
+mod time_view;
 
 const HELP: &str = "kiana work pm [status] [--json]
 kiana work pm send <消息> [--project 别名] [--device 名称或编号] [--accept 验收项]...
     [--write | --execute [--network]] [--timeout 秒] [--wait] [--json]
 kiana work pm choose <派工号> <设备> <项目> [--accept 验收项]... [--confirm] [--wait]
+kiana work pm time <派工号> none --confirm
+kiana work pm time <派工号> <最早 UTC 毫秒或 -> <截止 UTC 毫秒或 -> <时区> --confirm
 kiana work pm auto-read <on|off>
 kiana work pm history <project> [clear --confirm]
-kiana work pm approve <派工号> <请求号> [--ticket] --confirm
-kiana work pm deny <派工号> <请求号> [原因]
+kiana work pm approve <派工号> <请求号> <审批实例> [--ticket] --confirm
+kiana work pm deny <派工号> <请求号> <审批实例> <原因>
+kiana work pm accept <派工号>
+kiana work pm rework <派工号> <返工要求>
 kiana work pm cancel <派工号>
 kiana work pm prefer <项目或 ->
 kiana work pm model <托管模型编号或 ->
@@ -72,7 +80,10 @@ pub(crate) async fn dispatch(args: &[String], blocked: bool, output: &Output) ->
     Some(match result {
         Ok(()) => 0,
         Err(e) => {
-            output.write_line_stderr(&format!("Error: {e}"));
+            output.write_line_stderr(&format!(
+                "Error: {}",
+                cloud_error::describe(cloud_error::locale_from_env(), &e)
+            ));
             2
         }
     })
@@ -125,20 +136,37 @@ fn command(words: &[&str]) -> Result<Action, String> {
             json!({"type":"choose","taskId":id,"device":device,"project":project,
                 "confirmed":confirmed,"acceptanceCriteria":checks})
         }
+        ["time", id, "none", "--confirm"] => {
+            json!({"type":"set_time","taskId":id,"time":null,"confirmed":true})
+        }
+        ["time", id, start, deadline, zone, "--confirm"] => {
+            let instant = |value: &str| -> Result<Option<u64>, String> {
+                if value == "-" {
+                    Ok(None)
+                } else {
+                    value.parse::<u64>().map(Some).map_err(|_| HELP.into())
+                }
+            };
+            json!({"type":"set_time","taskId":id,"time":{"earliestStart":instant(start)?,"deadline":instant(deadline)?,"timezone":zone},"confirmed":true})
+        }
         ["history", project, "clear", "--confirm"] => {
             json!({"type":"clear_history","project":project,"confirmed":true})
         }
         ["auto-read", enabled @ ("on" | "off")] => {
             json!({"type":"auto_read","enabled":*enabled=="on"})
         }
-        ["approve", id, req, flags @ ..]
+        ["approve", id, req, instance, flags @ ..]
             if flags.contains(&"--confirm")
                 && flags.iter().all(|f| matches!(*f, "--ticket" | "--confirm")) =>
         {
-            json!({"type":"decide","taskId":id,"requestId":req,"decision":if flags.contains(&"--ticket"){"ticket"}else{"once"},"confirmed":true})
+            json!({"type":"decide","taskId":id,"requestId":req,"instanceId":instance,"decision":if flags.contains(&"--ticket"){"ticket"}else{"once"},"confirmed":true})
         }
-        ["deny", id, req, why @ ..] => {
-            json!({"type":"decide","taskId":id,"requestId":req,"decision":"deny","reason":(!why.is_empty()).then(||why.join(" "))})
+        ["deny", id, req, instance, why @ ..] if !why.is_empty() => {
+            json!({"type":"decide","taskId":id,"requestId":req,"instanceId":instance,"decision":"deny","reason":why.join(" ")})
+        }
+        ["accept", id] => json!({"type":"review","taskId":id,"decision":"accept","confirmed":true}),
+        ["rework", id, why @ ..] if !why.is_empty() => {
+            json!({"type":"review","taskId":id,"decision":"rework","reason":why.join(" "),"confirmed":true})
         }
         ["cancel", id] => json!({"type":"cancel","taskId":id}),
         ["model", name] => json!({"type":"model","model":(*name!="-").then_some(name)}),
@@ -173,6 +201,15 @@ fn new_request(action: Action) -> Request {
     }
 }
 
+fn awaiting_receipt(ticket: &Value, card: &Value) -> bool {
+    let Some(instance) = card["instanceId"].as_str().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    array(ticket, "pendingApprovals").iter().any(|pending| {
+        pending["requestId"] == card["requestId"] && pending["instanceId"] == instance
+    })
+}
+
 fn done(view: &Value, selector: &str) -> bool {
     view["tickets"].as_array().is_none_or(|list| {
         list.iter()
@@ -184,12 +221,23 @@ fn done(view: &Value, selector: &str) -> bool {
             .all(|t| {
                 !matches!(t["state"].as_str(), Some("queued" | "running"))
                     || !t["attention"].is_null()
-                    || t["approvals"].as_array().is_some_and(|a| !a.is_empty())
+                    || array(t, "approvals")
+                        .iter()
+                        .any(|card| !awaiting_receipt(t, card))
             })
     })
 }
 
-async fn run(origin: &str, args: &[String], explicit: bool, output: &Output) -> Result<(), String> {
+fn hint_eligible(words: &[&str], json_output: bool) -> bool {
+    !json_output && matches!(words.first(), Some(&"send" | &"-p" | &"--print"))
+}
+
+async fn run(
+    origin: &str,
+    args: &[String],
+    explicit: bool,
+    output: &Output,
+) -> Result<(), CloudError> {
     let words: Vec<_> = args
         .iter()
         .map(String::as_str)
@@ -225,9 +273,26 @@ async fn run(origin: &str, args: &[String], explicit: bool, output: &Output) -> 
         }
         [] | ["status"] => client.request(None).await?,
         _ => {
+            if hint_eligible(&words, json_output) {
+                match client.request(None).await {
+                    Ok(before) => {
+                        if let Some(text) =
+                            planner_hint::first_time(&before, client.origin(), client.account_id())
+                        {
+                            output.write_line_stderr(&text);
+                        }
+                    }
+                    Err(error) => output.write_line_stderr(&format!(
+                        "没能先读取当前管家状态（{error}），继续执行本次动作。"
+                    )),
+                }
+            }
             let request = new_request(command(&words)?);
             let selector = match &request.action {
-                Action::Choose { task_id, .. } | Action::Decide { task_id, .. } => task_id.clone(),
+                Action::SetTime { task_id, .. }
+                | Action::Choose { task_id, .. }
+                | Action::Decide { task_id, .. }
+                | Action::Review { task_id, .. } => task_id.clone(),
                 _ => format!("pm-{}-", request.id),
             };
             let mut result = client.request(Some(&json!(request))).await?;
@@ -282,6 +347,19 @@ fn planning_details(task: &Value) -> String {
     )
 }
 
+fn state_label(state: &str) -> &str {
+    match state {
+        "queued" => "等待接单",
+        "running" => "执行中",
+        "accepted" => "已验收",
+        "accepted_manual" => "已验收（人工）",
+        "needs_review" => "需复核",
+        "reworked" => "已退回返工",
+        "cancelled" => "已取消",
+        _ => "未完成",
+    }
+}
+
 fn lines(view: &Value) -> Vec<String> {
     let mut out = vec!["Kiana Work · 私人管家".into()];
     for line in array(view, "conversation").iter().rev().take(6).rev() {
@@ -296,7 +374,7 @@ fn lines(view: &Value) -> Vec<String> {
             "{}  {}  {}  {}",
             val(item, "taskId"),
             val(item, "project"),
-            val(item, "state"),
+            state_label(val(item, "state")),
             val(item, "objective")
         )));
         let checks = array(item, "acceptanceCriteria")
@@ -312,6 +390,9 @@ fn lines(view: &Value) -> Vec<String> {
             .collect::<Vec<_>>()
             .join("；");
         out.push(clean(&format!("  验收条件  {checks}")));
+        if let Some((_, summary)) = time_view::summary(item) {
+            out.push(clean(&format!("  {summary}")));
+        }
         if item["plan"].is_object() {
             out.push(clean(&planning_details(item)));
             if item["state"] == "queued" && item["device"].is_null() {
@@ -319,6 +400,9 @@ fn lines(view: &Value) -> Vec<String> {
                     "  核对后用 kiana work pm choose <派工号> <设备> <项目> --confirm 派工".into(),
                 );
             }
+        }
+        if item["attention"] == "choose_time" {
+            out.push("  请确认时间：网页设置，或 kiana work pm time <派工号> none --confirm 确认无时间要求。".into());
         }
         if item["attention"] == "needs_criteria" {
             out.push("  需先补验收条件：kiana work pm choose <派工号> <设备> <项目> --accept <条件> --confirm".into());
@@ -332,21 +416,131 @@ fn lines(view: &Value) -> Vec<String> {
             )));
         }
         for card in array(item, "approvals") {
+            let label = if awaiting_receipt(item, card) {
+                "等待执行设备回报"
+            } else if array(item, "uncertainApprovals").contains(&card["requestId"])
+                || !card["instanceId"].is_string()
+            {
+                "请在执行设备核对"
+            } else {
+                "需要审批"
+            };
             out.push(clean(&format!(
-                "  需要审批  {}  {}  {}  {}",
+                "  {label}  {}  实例 {}  {}  {}  {}",
                 val(card, "requestId"),
+                val(card, "instanceId"),
                 val(card, "tool"),
                 val(card, "summary"),
                 val(card, "reason")
             )));
+        }
+        if let Some(rework) = item["reworkOf"].as_str() {
+            out.push(clean(&format!("  返工自  {rework}")));
+        }
+        let review = &item["manualReview"];
+        if review.is_object() {
+            let decision = match review["decision"].as_str() {
+                Some("accept") => "通过",
+                Some("rework") => "退回返工",
+                _ => "人工验收",
+            };
+            let source = match review["actorKind"].as_str() {
+                Some("browser") => "网页",
+                _ => "设备",
+            };
+            let device = review["actorDevice"]
+                .as_str()
+                .map(|value| format!(" {value}"))
+                .unwrap_or_default();
+            let mut text = format!(
+                "  人工验收  {decision} · {} · {source}{device}",
+                val(review, "actor")
+            );
+            if let Some(reason) = review["reason"].as_str() {
+                text.push_str(&format!(" · 返工要求 {reason}"));
+            }
+            if let Some(child) = review["reworkTaskId"].as_str() {
+                text.push_str(&format!(" · 返工单 {child}"));
+            }
+            if let Some(note) = review["executorNote"].as_str() {
+                text.push_str(&format!(" · {note}"));
+            }
+            out.push(clean(&text));
         }
     }
     out
 }
 
 #[cfg(test)]
+mod approval_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_shows_ticket_time_and_zone() {
+        let view = json!({"conversation":[],"tickets":[{"taskId":"pm-r-0","project":"gallery","state":"queued","objective":"检查 README","acceptanceCriteria":[],"time":{"earliestStart":0,"deadline":null,"timezone":"Asia/Shanghai"}}]});
+        let text = lines(&view).join("\n");
+        assert!(text.contains("Asia/Shanghai"));
+        assert!(text.contains("+08:00"));
+        assert!(text.contains("UTC 1970-01-01"));
+    }
+
+    #[test]
+    fn time_commands_require_confirmation_and_preserve_instants() {
+        assert!(command(&["time", "pm-1-0", "none"]).is_err());
+        let none = command(&["time", "pm-1-0", "none", "--confirm"]).unwrap();
+        assert!(matches!(
+            none,
+            Action::SetTime {
+                time: None,
+                confirmed: true,
+                ..
+            }
+        ));
+        let timed =
+            command(&["time", "pm-1-0", "100", "200", "Asia/Shanghai", "--confirm"]).unwrap();
+        let Action::SetTime {
+            time: Some(time), ..
+        } = timed
+        else {
+            panic!("expected time");
+        };
+        assert_eq!(
+            (time.earliest_start, time.deadline, time.timezone.as_str()),
+            (Some(100), Some(200), "Asia/Shanghai")
+        );
+        assert!(command(&["time", "pm-1-0", "bad", "200", "UTC", "--confirm"]).is_err());
+    }
+
+    #[test]
+    fn approval_commands_require_the_displayed_instance_and_deny_reason() {
+        let Action::Decide {
+            instance_id,
+            decision,
+            ..
+        } = command(&["approve", "task", "request", "instance", "--confirm"]).unwrap()
+        else {
+            panic!("expected decision")
+        };
+        assert_eq!(instance_id.as_deref(), Some("instance"));
+        assert_eq!(
+            decision,
+            kiana_protocol::mesh_sync::relay::work::WorkDecision::Once
+        );
+        let Action::Decide {
+            instance_id,
+            reason,
+            ..
+        } = command(&["deny", "task", "request", "instance", "只留草稿"]).unwrap()
+        else {
+            panic!("expected decision")
+        };
+        assert_eq!(instance_id.as_deref(), Some("instance"));
+        assert_eq!(reason.as_deref(), Some("只留草稿"));
+        assert!(command(&["deny", "task", "request", "instance"]).is_err());
+    }
 
     #[test]
     fn choose_command_accepts_criteria_for_waiting_tickets() {
@@ -373,5 +567,54 @@ mod tests {
         assert!(confirmed);
         assert_eq!(acceptance_criteria.len(), 2);
         assert!(command(&["choose", "pm-1-0", "dev", "gallery", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn review_commands_carry_decision_reason_and_confirmation() {
+        let Action::Review {
+            task_id,
+            decision,
+            reason,
+            confirmed,
+            ..
+        } = command(&["accept", "pm-1-0"]).unwrap()
+        else {
+            panic!("expected review");
+        };
+        assert_eq!(task_id, "pm-1-0");
+        assert_eq!(decision, ReviewDecision::Accept);
+        assert_eq!(reason, None);
+        assert!(confirmed);
+
+        let Action::Review {
+            decision,
+            reason,
+            confirmed,
+            ..
+        } = command(&["rework", "pm-1-0", "请补充", "测试"]).unwrap()
+        else {
+            panic!("expected rework");
+        };
+        assert_eq!(decision, ReviewDecision::Rework);
+        assert_eq!(reason.as_deref(), Some("请补充 测试"));
+        assert!(confirmed);
+        assert!(command(&["rework", "pm-1-0"]).is_err());
+    }
+
+    #[test]
+    fn planner_hint_runs_before_the_action_request() {
+        assert!(hint_eligible(&["send", "hello"], false));
+        assert!(hint_eligible(&["-p", "hello"], false));
+        assert!(hint_eligible(&["--print", "hello"], false));
+        assert!(!hint_eligible(&["send", "hello"], true));
+        assert!(!hint_eligible(&["status"], false));
+        let source = include_str!("mod.rs");
+        let hint = source.find("planner_hint::first_time").unwrap();
+        let action = source
+            .find("client.request(Some(&json!(request)))")
+            .unwrap();
+        assert!(hint < action);
+        let failure = source.find("没能先读取当前管家状态").unwrap();
+        assert!(failure < action);
     }
 }

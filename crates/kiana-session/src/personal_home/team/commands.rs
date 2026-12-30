@@ -122,23 +122,65 @@ pub enum Action {
         #[serde(default)]
         configure: bool,
     },
+    SourceChoose {
+        run: String,
+        step: String,
+        point: String,
+        chosen: bool,
+    },
+    SourceRewrite {
+        run: String,
+        step: String,
+        point: String,
+        text: String,
+    },
+    SourceDelete {
+        run: String,
+        step: String,
+        point: String,
+    },
+    SourceAdd {
+        run: String,
+        step: String,
+        text: String,
+    },
+    SourceConfirm {
+        run: String,
+        step: String,
+    },
+    SourceRecheck {
+        run: String,
+        step: String,
+    },
+}
+
+impl Action {
+    fn bypasses_admission(&self) -> bool {
+        matches!(
+            self,
+            Action::DeleteRun { .. }
+                | Action::DeleteTeam { .. }
+                | Action::ClearThread { .. }
+                | Action::DeleteTurn { .. }
+                | Action::CancelTurn { .. }
+                | Action::Cancel { .. }
+        )
+    }
 }
 
 impl Board {
     pub(super) fn apply(&mut self, root: &Path, command: Action) -> Result<String> {
         use Action::*;
-        if !matches!(
-            &command,
-            DeleteRun { .. }
-                | DeleteTeam { .. }
-                | ClearThread { .. }
-                | DeleteTurn { .. }
-                | CancelTurn { .. }
-                | Cancel { .. }
-        ) {
+        if !command.bypasses_admission() {
             self.admission()?;
         }
         match command {
+            action @ (SourceChoose { .. }
+            | SourceRewrite { .. }
+            | SourceDelete { .. }
+            | SourceAdd { .. }
+            | SourceConfirm { .. }
+            | SourceRecheck { .. }) => source_writing::apply_source(self, action),
             SaveTeam { team } => self.save(root, team),
             CreateDelivery { setup } => self.save(root, setup.definition()?),
             CreateFlat { plan } => self.save(root, plan.definition()?),

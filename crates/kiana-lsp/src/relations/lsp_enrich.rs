@@ -44,12 +44,18 @@ pub struct LspEnrichmentInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum LspEnrichmentOutcome {
+    /// LSP 数据成功合入投影。
     Enriched {
+        /// 这次补进投影的新符号数。
         symbols_added: usize,
+        /// 被 LSP 数据更新过的已有符号数。
         symbols_updated: usize,
+        /// 新增的符号关系边数。
         edges_added: usize,
     },
+    /// LSP 数据没能合入，退回只用静态分析。
     Degraded {
+        /// 降级为静态分析的原因说明。
         reason: String,
     },
 }

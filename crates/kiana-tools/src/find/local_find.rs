@@ -87,9 +87,17 @@ fn spawn_options() -> SpawnOptions {
 fn retain_limit(options: &FindToolOptions, effective_limit: f64) -> usize {
     let output_limit = effective_limit.ceil() as usize;
     match options.sort {
-        FindSortOrder::Mtime => options.max_scan_entries.max(output_limit),
-        FindSortOrder::Path => output_limit,
+        FindSortOrder::Mtime | FindSortOrder::Path => options.max_scan_entries.max(output_limit),
     }
+}
+
+pub(super) fn scan_limit_notice(sort: FindSortOrder, scan_limit: usize) -> String {
+    let action = if sort == FindSortOrder::Mtime {
+        "Skipped modification-time scan and applied the result limit in path order"
+    } else {
+        "Applied path order before the requested result limit"
+    };
+    format!("Find exceeded tools.find.maxScanEntries ({scan_limit}). {action}")
 }
 
 /// 返回 `path` 所在的文件系统根（Unix 为 `/`，Windows 为盘符根）。
@@ -261,6 +269,7 @@ async fn collect_symlink_entries(
 }
 
 struct Collected {
+    search_path: PathBuf,
     candidates: Vec<FindMatch>,
     matched: usize,
     stderr: String,
@@ -412,6 +421,7 @@ async fn spawn_and_collect(
         }
     }
     Ok(Collected {
+        search_path: search_path.to_path_buf(),
         candidates: candidates.into_vec(),
         matched,
         stderr,
@@ -424,13 +434,13 @@ async fn finish_collected(
     execute: &FindExecute,
     program: &str,
     collected: Collected,
-    filtered: bool,
     signal: Option<&CancellationToken>,
     effective_limit: f64,
 ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
     if collected.aborted || signal.is_some_and(CancellationToken::is_cancelled) {
         return Err(tool_error("Operation aborted"));
     }
+    let filtered = execute.options.path_filter.is_some();
     let stderr = kiana_json::js_string::js_trim(&collected.stderr);
     // `rg --files` 没有匹配文件时以退出码 1 结束且 stderr 为空，这是正常的空结果而非错误。
     let rg_no_match = program == "ripgrep" && collected.exit_code == Some(1) && stderr.is_empty();
@@ -447,6 +457,7 @@ async fn finish_collected(
     }
     execute
         .ordered_result(
+            &collected.search_path,
             collected.candidates,
             collected.matched,
             signal,
@@ -478,10 +489,6 @@ async fn run_fd(
     if filtered {
         args.push("--print0".to_string());
     }
-    if execute.options.sort == FindSortOrder::Path {
-        args.push("--max-results".to_string());
-        args.push(js_number(if filtered { 0.0 } else { effective_limit }));
-    }
     let mut effective_pattern = input.pattern.clone();
     if input.pattern.contains('/') {
         args.push("--full-path".to_string());
@@ -508,7 +515,7 @@ async fn run_fd(
         signal,
     )
     .await?;
-    finish_collected(execute, "fd", collected, filtered, signal, effective_limit).await
+    finish_collected(execute, "fd", collected, signal, effective_limit).await
 }
 
 fn full_path_glob(pattern: &str) -> String {
@@ -587,13 +594,23 @@ async fn run_rg_fallback(
         signal,
     )
     .await?;
-    finish_collected(
-        execute,
-        "ripgrep",
-        collected,
-        filtered,
-        signal,
-        effective_limit,
-    )
-    .await
+    finish_collected(execute, "ripgrep", collected, signal, effective_limit).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_sort_retains_scan_cap_or_larger_output_limit() {
+        let options = FindToolOptions {
+            sort: FindSortOrder::Path,
+            max_scan_entries: 4,
+            ..Default::default()
+        };
+
+        assert_eq!(retain_limit(&options, 2.0), 4);
+        assert_eq!(retain_limit(&options, 2.5), 4);
+        assert_eq!(retain_limit(&options, 10.0), 10);
+    }
 }

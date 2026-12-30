@@ -37,9 +37,11 @@ mod modes;
 mod permissions;
 mod personal_desk;
 mod remote_workspace;
+mod resume_selection;
 mod runtime_models;
 mod runtime_project;
 mod runtime_services;
+mod session_handoff;
 mod session_runtime;
 mod session_selection;
 mod skill_cli;
@@ -48,6 +50,7 @@ mod startup_session;
 mod stdin;
 mod subcommands;
 mod support;
+pub(crate) mod terminal_auto;
 #[cfg(test)]
 mod tests;
 mod work_tui;
@@ -55,7 +58,7 @@ mod work_tui;
 pub use session_runtime::default_interactive_continuity;
 pub use session_selection::create_session_manager;
 pub(crate) use session_selection::{all_sessions_root, resolve_session_dir};
-pub(crate) use support::is_truthy_env_flag;
+pub(crate) use support::{MainThreadStallMonitor, is_truthy_env_flag};
 
 fn offline_requested(args: &[String]) -> bool {
     (args.iter().any(|arg| arg == "--offline") && parse_args(args).offline)
@@ -69,6 +72,10 @@ fn offline_requested(args: &[String]) -> bool {
 /// Call this from the single-threaded process entry point before starting any threads or creating
 /// an async runtime. On platforms where environment mutation is unsafe, no other thread may read
 /// or write the process environment during this call.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "启动最早期、尚未起线程/运行时，按 R09 环境注册表一次性设置 KIANA_OFFLINE 与 KIANA_SKIP_VERSION_CHECK"
+)]
 pub unsafe fn configure_offline_process(args: &[String]) -> bool {
     let (flags, _) = GlobalFlags::parse(args);
     let offline = flags.offline || offline_requested(args);
@@ -120,7 +127,32 @@ pub struct MainOptions {
 /// 退出前还会 `await` 一次 `Output::process().flush()`；若嵌入方自行结束进程，应保持
 /// 同样的冲刷纪律（见 `kiana_core::output_guard` 的模块文档：raw stdout 队列不冲刷
 /// 就可能丢失未写出的字节）。
-pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
+pub async fn main(mut args: Vec<String>, options: Option<MainOptions>) -> i32 {
+    use crate::work_cli::auto::worker;
+    let (_, tail) = GlobalFlags::parse(&args);
+    if tail.first().is_some_and(|arg| arg == worker::ARG) {
+        let offset = args.len() - tail.len();
+        let output = crate::cli::setup::Output::process();
+        let guard = match worker::Worker::enter(&tail[1..]) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                output
+                    .write_line_stderr("Another worker or its recovery owns this work auto take.");
+                return crate::work_cli::auto::WORK_HOME_BUSY;
+            }
+            Err(error) => {
+                output.write_line_stderr(&error);
+                return 1;
+            }
+        };
+        let dir = std::path::PathBuf::from(&tail[1]);
+        args.drain(offset..offset + 3);
+        return guard.run(&dir, main_entry(args, options)).await;
+    }
+    main_entry(args, options).await
+}
+
+async fn main_entry(args: Vec<String>, options: Option<MainOptions>) -> i32 {
     let mut args = ProcessArgs(args);
     if let Err(message) = personal_desk::normalize(&mut args.0) {
         crate::cli::setup::Output::process().write_line_stderr(message);
@@ -135,7 +167,8 @@ pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
         && !flags.offline
         && !args.iter().any(|s| s == "--no-config");
     crate::product::allow_crash_recording(collect);
-    if let Some(code) = dispatch_top_level(command_args, flags).await {
+    // Keep independent subcommands out of the interactive and print startup state.
+    if let Some(code) = Box::pin(dispatch_top_level(command_args, flags)).await {
         return code;
     }
     let command_offset = args.len() - command_args.len();
@@ -154,11 +187,7 @@ pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
     }
     // 退出码是排障最常用的一条元数据。
     if !flags.ephemeral {
-        kiana_config::logging::log(
-            kiana_config::logging::LogLevel::Info,
-            "kiana::app",
-            &format!("exit code={code}"),
-        );
+        kiana_core::tracing::info!(target: "kiana::app", "exit code={code}");
     }
     code
 }

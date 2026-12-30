@@ -111,9 +111,9 @@ pub async fn select_session(
     let (sender, mut receiver) = tokio::sync::oneshot::channel::<SelectionOutcome>();
     let settled: Rc<RefCell<Option<tokio::sync::oneshot::Sender<SelectionOutcome>>>> =
         Rc::new(RefCell::new(Some(sender)));
-    // 组件要求 `requestRender` 是 `Send + Sync`，但 TUI 与组件都在 `Rc` 上；用无界通道
-    // 把“需要重绘”这件事送回驱动循环，由循环在可安全借用 TUI 的时刻执行渲染。
-    let (render_tx, mut render_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    // 组件要求 `requestRender` 是 `Send + Sync`，但 TUI 与组件都在 `Rc` 上；用容量 1 的
+    // 有界通道把“需要重绘”送回驱动循环（满时合并请求），由循环在可安全借用 TUI 的时刻渲染。
+    let (render_tx, mut render_rx) = tokio::sync::mpsc::channel::<()>(1);
 
     let select_settled = Rc::clone(&settled);
     let on_select = Box::new(move |path: &str| {
@@ -139,7 +139,7 @@ pub async fn select_session(
     let request_render: kiana_selectors::components::session_selector::RequestRenderFn = {
         let render_tx = render_tx.clone();
         std::sync::Arc::new(move || {
-            let _ = render_tx.send(());
+            let _ = render_tx.try_send(());
         })
     };
 

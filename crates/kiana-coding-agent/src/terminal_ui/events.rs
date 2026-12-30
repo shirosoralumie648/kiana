@@ -1,10 +1,12 @@
 //! One Kiana RPC run can contain many tool and model steps. Only
 //! agent_settled ends it. Both terminal clients share this projection,
 //! in particular its matching of request IDs to actual tool arguments.
+mod display;
 mod preview;
+pub(crate) use display::loop_stop_summary;
 mod requests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -28,11 +30,18 @@ pub(crate) struct Events {
     sequence: usize,
     text: String,
     text_id: Option<String>,
+    retry_reuse: Option<String>,
     tools: BTreeMap<String, Tool>,
     announced: BTreeMap<String, Value>,
     pending: BTreeMap<String, Dialog>,
+    pending_questions: Vec<PendingQuestion>,
+    /// IDs of `pending` entries opened from a pending question row: they wait
+    /// for a late answer, so a turn boundary must not drop them.
+    pending_question_dialogs: BTreeSet<String>,
     failure: Option<String>,
+    loop_failure_detail: Option<String>,
     interrupted: bool,
+    last_assistant: Option<Value>,
     memory_context: bool,
     memory_writes: usize,
 }
@@ -52,6 +61,17 @@ enum Dialog {
     Input,
     Select(Vec<Value>),
     Confirm,
+}
+
+/// A question the session already answered with its default. It stays
+/// available for a late answer without blocking the current turn.
+pub(crate) struct PendingQuestion {
+    pub(crate) id: String,
+    pub(crate) header: String,
+    pub(crate) question: String,
+    pub(crate) packet: Value,
+    pub(crate) source: Value,
+    dialog: Dialog,
 }
 
 fn now_ms() -> u64 {
@@ -74,6 +94,26 @@ pub(crate) fn content(message: &Value) -> String {
         .collect()
 }
 
+fn assistant_failure(message: &Value) -> Option<String> {
+    // An automatic retry may recover from a provider error.
+    let failure = (message["stopReason"] == "error").then(|| {
+        message["errorMessage"]
+            .as_str()
+            .unwrap_or("Model request failed")
+            .to_owned()
+    });
+    if message["stopReason"] == "length"
+        && message["diagnostics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item["type"] == kiana_ai::model_refusal::MODEL_REFUSAL_DIAGNOSTIC)
+    {
+        return Some("模型拒答，输出达到长度上限".to_owned());
+    }
+    failure
+}
+
 fn cancelled(id: &str) -> Value {
     json!({"type":"extension_ui_response","id":id,"cancelled":true})
 }
@@ -88,15 +128,27 @@ impl Events {
     }
 
     pub(crate) fn start(&mut self, thread: &str, turn: &str) {
-        // A Work broker request can outlive the PM turn that spawned it.
-        self.pending
-            .retain(|_, d| self.thread == thread && matches!(d, Dialog::WorkerCommand));
+        // A Work broker request can outlive the PM turn that spawned it. An
+        // opened pending question dialog is waiting for its late answer, so
+        // it outlives the turn too.
+        self.pending.retain(|id, d| {
+            self.thread == thread
+                && (matches!(d, Dialog::WorkerCommand)
+                    || self.pending_question_dialogs.contains(id))
+        });
+        self.pending_question_dialogs
+            .retain(|id| self.pending.contains_key(id));
+        // A pending question belongs to its session and survives the turn
+        // that asked it; switching sessions drops it.
+        self.pending_questions.retain(|_| self.thread == thread);
         *self = Self {
             thread: thread.to_owned(),
             turn: turn.to_owned(),
             active: true,
             cwd: std::mem::take(&mut self.cwd),
             pending: std::mem::take(&mut self.pending),
+            pending_questions: std::mem::take(&mut self.pending_questions),
+            pending_question_dialogs: std::mem::take(&mut self.pending_question_dialogs),
             ..Self::default()
         };
     }
@@ -113,10 +165,34 @@ impl Events {
         self.pending.keys().cloned().collect()
     }
 
+    pub(crate) fn pending_questions(&self) -> &[PendingQuestion] {
+        &self.pending_questions
+    }
+
+    /// Move a pending question into the active dialog slot so the existing
+    /// answer path handles it. Returns its request packet and source event.
+    pub(crate) fn open_pending_question(&mut self, index: usize) -> Option<(Value, Value)> {
+        let record = self.pending_questions.get(index)?;
+        if self.pending.contains_key(&record.id) {
+            return None;
+        }
+        let record = self.pending_questions.remove(index);
+        self.pending_question_dialogs.insert(record.id.clone());
+        self.pending.insert(record.id.clone(), record.dialog);
+        Some((record.packet, record.source))
+    }
+
+    pub(crate) fn resolve_request(&mut self, id: &str) {
+        self.pending_questions.retain(|q| q.id != id);
+        self.pending_question_dialogs.remove(id);
+    }
+
     pub(crate) fn local_result(&mut self, result: Result<String, String>) -> Vec<Value> {
         let mut output = vec![];
         match result {
-            Ok(text) => self.end_message(&text, &mut output),
+            Ok(text) => {
+                let _ = self.end_message(&text, &mut output);
+            }
             Err(error) => self.failure = Some(error),
         }
         self.finish(&mut output);
@@ -152,8 +228,12 @@ impl Events {
             return;
         }
         if self.text_id.is_none() {
-            self.sequence += 1;
-            let id = format!("{}-message-{}", self.turn, self.sequence);
+            let id = self.retry_reuse.take().unwrap_or_else(|| {
+                self.sequence += 1;
+                format!("{}-message-{}", self.turn, self.sequence)
+            });
+            // Reusing the id of a partial answer keeps one message row in
+            // the client while a retry replaces its text in place.
             output.push(self.item(&self.agent_message(&id, ""), false));
             self.text_id = Some(id);
         }
@@ -164,7 +244,7 @@ impl Events {
         ));
     }
 
-    fn end_message(&mut self, complete: &str, output: &mut Vec<Value>) {
+    fn end_message(&mut self, complete: &str, output: &mut Vec<Value>) -> Option<String> {
         let claimed_unsaved = self.memory_context
             && self.memory_writes == 0
             && kiana_session::memory_intent::claims_memory_saved(complete);
@@ -180,15 +260,17 @@ impl Events {
         if let Some(rest) = complete.strip_prefix(&self.text) {
             self.append(rest, output);
         }
-        if let Some(id) = self.text_id.take() {
+        let ended = self.text_id.take();
+        if let Some(id) = &ended {
             let text = if complete.is_empty() {
                 &self.text
             } else {
                 complete
             };
-            output.push(self.item(&self.agent_message(&id, text), true));
+            output.push(self.item(&self.agent_message(id, text), true));
         }
         self.text.clear();
+        ended
     }
 
     fn finish(&mut self, output: &mut Vec<Value>) {
@@ -196,9 +278,11 @@ impl Events {
             return;
         }
         self.active = false;
-        self.end_message("", output);
+        let _ = self.end_message("", output);
         self.pending.retain(|id, dialog| {
-            if matches!(dialog, Dialog::WorkerCommand) {
+            if matches!(dialog, Dialog::WorkerCommand)
+                || self.pending_question_dialogs.contains(id)
+            {
                 return true;
             }
             output.push(json!({"method":"serverRequest/resolved","params":{"threadId": self.thread,"requestId":id}}));
@@ -217,7 +301,8 @@ impl Events {
         };
         let mut result = turn(&self.turn, status);
         if let Some(message) = self.failure.take().filter(|_| !self.interrupted) {
-            let error = json!({"message":message,"codexErrorInfo":null,"additionalDetails":null,"misalignment":null});
+            let error = json!({"message":message,"codexErrorInfo":null,"additionalDetails":null,"misalignment":null,
+                "kianaLoopStop": self.loop_failure_detail.take()});
             output.push(self.notification("error", json!({"error":error,"willRetry":false})));
             result["error"] = error;
         }
@@ -241,10 +326,12 @@ impl Events {
             return output;
         }
         if kind == "extension_ui_closed" {
-            if let Some(id) = event["id"].as_str()
-                && self.pending.remove(id).is_some()
-            {
-                output.push(json!({"method":"serverRequest/resolved","params":{"threadId":self.thread,"requestId":id}}));
+            if let Some(id) = event["id"].as_str() {
+                self.pending_questions.retain(|q| q.id != id);
+                self.pending_question_dialogs.remove(id);
+                if self.pending.remove(id).is_some() {
+                    output.push(json!({"method":"serverRequest/resolved","params":{"threadId":self.thread,"requestId":id}}));
+                }
             }
             return output;
         }
@@ -272,7 +359,12 @@ impl Events {
             }
             "message_end" if event["message"]["role"] == "assistant" => {
                 let message = &event["message"];
-                self.end_message(&content(message), &mut output);
+                self.last_assistant = Some(message.clone());
+                let partial = !content(message).trim().is_empty();
+                let ended = self.end_message(&content(message), &mut output);
+                self.retry_reuse = (message["stopReason"] == "error" && partial)
+                    .then_some(ended)
+                    .flatten();
                 for call in message["content"].as_array().into_iter().flatten() {
                     if call["type"] == "toolCall"
                         && let Some(id) = call["id"].as_str()
@@ -280,13 +372,7 @@ impl Events {
                         self.announced.insert(id.to_owned(), call.clone());
                     }
                 }
-                // An automatic retry may recover from a provider error.
-                self.failure = (message["stopReason"] == "error").then(|| {
-                    message["errorMessage"]
-                        .as_str()
-                        .unwrap_or("Model request failed")
-                        .to_owned()
-                });
+                self.set_message_failure(message);
                 self.interrupted = message["stopReason"] == "aborted";
             }
             // The scheduler can reject unknown or invalid tools before
@@ -307,18 +393,35 @@ impl Events {
                 }
             }
             "turn_end" if event["message"]["rawStopReason"] == "loopDetected" => {
-                self.failure = Some(
+                self.loop_failure_detail = Some(
                     event["message"]["errorMessage"]
                         .as_str()
-                        .unwrap_or("Stopped by the loop guard")
+                        .unwrap_or_default()
                         .to_owned(),
                 );
+                self.failure = Some(loop_stop_summary(&event["message"]));
             }
             "tool_execution_start" => self.start_tool(event, &mut output),
             "tool_execution_update" => self.update_tool(event, &mut output),
             "tool_execution_end" => self.end_tool(event, &mut output),
+            "auto_retry_end" => {
+                if event["success"] == false {
+                    let message = event["finalError"].as_str().unwrap_or_default();
+                    if !message.is_empty() {
+                        self.failure = Some(message.to_owned());
+                    }
+                }
+            }
             "agent_settled" => {
                 self.interrupted |= event["aborted"] == true;
+                if !self.interrupted
+                    && self.failure.is_none()
+                    && self.last_assistant.as_ref().is_some_and(|message| {
+                        kiana_core::content_retry::classify_empty_reply_json(message).is_some()
+                    })
+                {
+                    self.failure = Some(kiana_core::content_retry::no_answer_failure_message(0));
+                }
                 self.finish(&mut output);
             }
             _ => {}
@@ -333,6 +436,16 @@ impl Events {
         let Some(name) = event["toolName"].as_str() else {
             return;
         };
+        let script_step = event["parentToolCallId"].as_str().and_then(|parent| {
+            let tool = self.tools.get(parent)?;
+            if tool.name != "codemode" {
+                return None;
+            }
+            id.strip_prefix(parent)?
+                .strip_prefix('/')?
+                .parse::<u64>()
+                .ok()
+        });
         if name == "memory" {
             self.memory_context = true;
         }
@@ -346,14 +459,14 @@ impl Events {
             _ => None,
         };
         let args = prepared.unwrap_or(args);
-        let item = if let Some(command) = shell_command(name, &args) {
+        let mut item = if let Some(command) = shell_command(name, &args) {
             json!({
                 "type":"commandExecution","id":id,"command":command,"cwd":self.cwd,
                 "source":"agent","status":"inProgress","pluginId":null,"scriptPath":null,
                 "processId":null,"commandActions":[{"type":"unknown","command":command}],
                 "aggregatedOutput":null,"exitCode":null,"durationMs":null
             })
-        } else if let Some(changes) = file_changes(name, &args) {
+        } else if let Some(changes) = file_changes(name, &args, &self.cwd) {
             json!({"type":"fileChange","id":id,"changes":changes,"status":"inProgress"})
         } else {
             json!({
@@ -361,6 +474,9 @@ impl Events {
                 "status":"inProgress","arguments":args,"contentItems":null,"success":null,"durationMs":null
             })
         };
+        if let Some(step) = script_step {
+            item["scriptStep"] = json!(step);
+        }
         output.push(self.item(&item, false));
         self.tools.insert(
             id.to_owned(),
@@ -418,6 +534,7 @@ impl Events {
             self.memory_writes += 1;
         }
         let item = &mut tool.item;
+        display::summarize_tool(item, result, tool.declined);
         item["status"] = json!(if success {
             "completed"
         } else if tool.declined {
@@ -436,8 +553,13 @@ impl Events {
             if let Some(files) = item["changes"].as_array_mut() {
                 for file in files {
                     file["diff"] = Value::Null;
+                    if let Some(object) = file.as_object_mut() {
+                        object.remove("previewError");
+                    }
                 }
             }
+        } else if item["type"] == "fileChange" && success {
+            preview::calibrate(item, &result["details"]);
         } else if item["type"] == "dynamicToolCall" {
             item["contentItems"] = json!([{"type":"inputText","text":text}]);
             item["success"] = json!(success);

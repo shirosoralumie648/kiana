@@ -132,6 +132,7 @@ fn domain_http_for(patterns: &[String], http_candidates: &[String]) -> Vec<Strin
 pub(in crate::agent_session) fn network_card_reason(
     suggestion: &NetworkDomainSuggestion,
     base_reason: &str,
+    can_persist: bool,
 ) -> String {
     let mut text = format!(
         "{base_reason}\n将访问的网站：{}。\n规则：默认只允许这些网站的 HTTPS（443 端口）；换用 IP、跳转到其他网站或安装脚本里再联网都会被代理拦下。",
@@ -143,9 +144,15 @@ pub(in crate::agent_session) fn network_card_reason(
             suggestion.http_domains.join("、")
         ));
     }
-    text.push_str(
-        "\n批准后本次直接在允许访问这些网站的代理环境中运行，不再重跑。\n本会话允许只记在当前会话；这个项目一直允许只把精确域名写入 <项目>/.kiana/settings.local.json。可在 /permissions 查看和撤销。",
-    );
+    if can_persist {
+        text.push_str(
+            "\n批准后本次直接在允许访问这些网站的代理环境中运行，不再重跑。\n本会话允许只记在当前会话；这个项目一直允许只把精确域名写入 <项目>/.kiana/settings.local.json。可在 /permissions 查看和撤销。",
+        );
+    } else {
+        text.push_str(
+            "\n批准后本次直接在允许访问这些网站的代理环境中运行，不再重跑。\n这次只能本次允许，不会记住授权。",
+        );
+    }
     text
 }
 
@@ -194,7 +201,8 @@ impl Core {
         {
             return (reason, default_scopes, false);
         }
-        let persistent = persistent_allowed(engine, request);
+        let persistent = persistent_allowed(engine, request)
+            && !self.private_content_gate_applies(engine, request);
         if per_domain_backend(&manager)
             && let Some(suggestion) = suggest_network_domains(request)
         {
@@ -208,7 +216,11 @@ impl Core {
                     scopes.push(PermissionScopeKind::Project);
                 }
             }
-            return (network_card_reason(&suggestion, &reason), scopes, true);
+            return (
+                network_card_reason(&suggestion, &reason, persistent),
+                scopes,
+                true,
+            );
         }
         let explanation = if per_domain_backend(&manager) {
             "无法从命令中识别要访问的网站，当前后端不能按网站放行。\n批准后本次允许整次联网（保留文件隔离），不再重跑。"
@@ -242,7 +254,8 @@ impl Core {
                 .is_some_and(|manager| manager.approved_network_retry().is_ok());
         let key = network_once_key(tool_call_id, request);
         let command = request.command.clone().unwrap_or_default();
-        let persistent = persistent_allowed(engine, request);
+        let persistent = persistent_allowed(engine, request)
+            && !self.private_content_gate_applies(engine, request);
         let store = |patterns: Vec<String>, http_domains: Vec<String>, full_access: bool| {
             engine.store_network_once(
                 &key,
@@ -312,17 +325,10 @@ impl Core {
                 )
                 .await
             }
-            ApprovalDecision::Reject { reason } => {
-                let message = match reason.as_deref().map(str::trim) {
-                    Some(reason) if !reason.is_empty() => {
-                        format!("Permission denied by the user: {reason}")
-                    }
-                    _ => "Permission denied by the user.".to_string(),
-                };
-                self.report_permission_denial(request, "user-reject", &message)
-                    .await;
-                Some(self.permission_denied_message(request, message).await)
-            }
+            ApprovalDecision::Reject { reason } => Some(
+                self.finish_user_rejection(request, reason.as_deref(), tool_call_id)
+                    .await,
+            ),
         }
     }
 
@@ -470,7 +476,8 @@ pub(in crate::agent_session) fn network_grant_manager(
     }
     let manager = core.sandbox_manager()?;
     let engine = lock(&core.permissions).clone()?;
-    let cwd = core.bash_cwd_for_spawn();
+    let cwd = Core::permission_shell_workdir("bash", true, params, &core.permission_project_root())
+        .unwrap_or_else(|| core.bash_cwd_for_spawn());
     let request = PermissionRequest::from_tool_call("bash", params, cwd);
     refresh_project_domains(core, &engine);
     granted_manager(&manager, &engine, tool_call_id, &request)
@@ -612,12 +619,18 @@ mod tests {
             http_domains: vec!["registry.npmjs.org".to_string()],
             summary: "registry.npmjs.org".to_string(),
         };
-        let text = network_card_reason(&suggestion, "command may access the network");
+        let text = network_card_reason(&suggestion, "command may access the network", true);
         assert!(text.contains("registry.npmjs.org"));
         assert!(text.contains("HTTPS"));
         assert!(text.contains("80 端口"));
         assert!(text.contains(".kiana/settings.local.json"));
         assert!(text.contains("/permissions"));
+
+        let one_shot = network_card_reason(&suggestion, "command may access the network", false);
+        assert!(one_shot.contains("本次"));
+        assert!(!one_shot.contains(".kiana/settings.local.json"));
+        assert!(!one_shot.contains("/permissions"));
+        assert!(!one_shot.contains("这个项目一直允许"));
     }
 
     #[test]

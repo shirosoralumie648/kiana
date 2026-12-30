@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::future::Future;
-use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -89,16 +88,13 @@ async fn report_install_once<F: Future<Output = bool>>(
     }
 }
 
-fn atomic_stamp(agent_dir: &Path, path: &Path, bytes: &[u8]) -> bool {
-    if let Ok(mut file) = tempfile::NamedTempFile::new_in(agent_dir)
-        && file
-            .write_all(bytes)
-            .and_then(|()| file.as_file().sync_all())
-            .is_ok()
-    {
-        return file.persist(path).is_ok();
-    }
-    false
+fn atomic_stamp(_agent_dir: &Path, path: &Path, bytes: &[u8]) -> bool {
+    kiana_core::atomic_file::write_atomic(
+        path,
+        bytes,
+        kiana_core::atomic_file::AtomicWriteMode::Private,
+    )
+    .is_ok()
 }
 
 #[cfg(test)]

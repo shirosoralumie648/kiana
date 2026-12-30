@@ -132,7 +132,7 @@ impl std::error::Error for SandboxClosed {}
 ///
 /// 公开字段 `.0` 是错误文本，`Display` 逐字输出它（与 TS 的 `Error.message` 相同）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartError(pub String);
+pub struct StartError(/** 错误文本。 */ pub String);
 
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -223,12 +223,13 @@ enum EntryOwner<'a> {
     Unfocused,
 }
 
-fn scope_projection_for_focus(
-    projection: &SessionProjection,
+fn history_owners(
     history: &[SessionEntry],
-    active: Option<FocusIdentity<'_>>,
-    work_uid: Option<&str>,
-) -> ScopedProjection {
+) -> (
+    std::collections::HashMap<String, EntryOwner<'_>>,
+    bool,
+    bool,
+) {
     let mut owners = std::collections::HashMap::new();
     let mut current: Option<FocusIdentity<'_>> = None;
     let mut marker_found = false;
@@ -255,6 +256,53 @@ fn scope_projection_for_focus(
         };
         owners.insert(entry.id().to_string(), owner);
     }
+    (owners, marker_found, separate_agent_history)
+}
+
+fn belongs(
+    owner: Option<EntryOwner<'_>>,
+    active: Option<FocusIdentity<'_>>,
+    separate_agent_history: bool,
+) -> bool {
+    match (owner, active) {
+        (Some(EntryOwner::Baseline), Some(FocusIdentity::Home)) => false,
+        (Some(EntryOwner::Baseline), Some(_)) if separate_agent_history => false,
+        (Some(EntryOwner::Baseline), _) => true,
+        (Some(EntryOwner::Work(identity)), Some(active)) => identity == active,
+        (Some(EntryOwner::Unfocused), None) => true,
+        _ => false,
+    }
+}
+
+/// Original branch entries authorized for this scope, including entries covered by a checkpoint.
+pub(crate) fn scoped_history(
+    history: &[SessionEntry],
+    scope: &ScopedProjection,
+) -> Vec<SessionEntry> {
+    let active = match scope.status {
+        ScopeStatus::LegacyChat | ScopeStatus::Degraded => return history.to_vec(),
+        ScopeStatus::PersonalHome => Some(FocusIdentity::Home),
+        ScopeStatus::Unfocused => None,
+        ScopeStatus::Applied => scope
+            .work_id
+            .map(FocusIdentity::Legacy)
+            .or_else(|| scope.work_uid.as_deref().map(FocusIdentity::Uid)),
+    };
+    let (owners, _, separate) = history_owners(history);
+    history
+        .iter()
+        .filter(|entry| belongs(owners.get(entry.id()).copied(), active, separate))
+        .cloned()
+        .collect()
+}
+
+fn scope_projection_for_focus(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    active: Option<FocusIdentity<'_>>,
+    work_uid: Option<&str>,
+) -> ScopedProjection {
+    let (owners, mut marker_found, separate_agent_history) = history_owners(history);
     let legacy_id = active.and_then(|identity| match identity {
         FocusIdentity::Legacy(id) => Some(id),
         FocusIdentity::Uid(_) | FocusIdentity::Home => None,
@@ -302,14 +350,7 @@ fn scope_projection_for_focus(
         // The legacy set_active_work API shared a pre-focus baseline. Product
         // navigation assigns that baseline to the original Agent conversation.
         let owner = owners.get(&entry_id).copied();
-        let include = match (owner, active) {
-            (Some(EntryOwner::Baseline), Some(FocusIdentity::Home)) => false,
-            (Some(EntryOwner::Baseline), Some(_)) if separate_agent_history => false,
-            (Some(EntryOwner::Baseline), _) => true,
-            (Some(EntryOwner::Work(identity)), Some(active)) => identity == active,
-            (Some(EntryOwner::Unfocused), None) => true,
-            _ => false,
-        };
+        let include = belongs(owner, active, separate_agent_history);
         if include {
             messages.extend(projected.messages.iter().cloned());
             included_entry_ids.push(entry_id);
@@ -318,6 +359,9 @@ fn scope_projection_for_focus(
         }
     }
     let home = active == Some(FocusIdentity::Home);
+    if home {
+        remove_home_project_sections(&mut messages);
+    }
     ScopedProjection {
         messages,
         included_entry_ids,
@@ -332,5 +376,34 @@ fn scope_projection_for_focus(
         work_uid: active.filter(|_| !home).and(work_uid).map(str::to_owned),
         degraded_reason: None,
         marker_found,
+    }
+}
+
+// Old Home transcripts can carry execution facts even after a newer snapshot
+// omits them. Only edit the scoped copy, including during checkpoint replay.
+pub(crate) fn remove_home_project_sections(messages: &mut [AgentMessage]) {
+    for message in messages {
+        if let AgentMessage::Standard(kiana_ai::types::Message::System(system)) = message
+            && let Some(sections) = &mut system.sections
+        {
+            if let Some(Some(cwd)) = sections.get("cwd")
+                && !matches!(
+                    cwd.as_str(),
+                    "<cwd>\nProject PM Home\n</cwd>" | "<cwd>\nPersonal PM Home\n</cwd>"
+                )
+            {
+                sections.shift_remove("cwd");
+            }
+            for key in [
+                "environment",
+                "project_environment",
+                "project_context",
+                "git_status",
+                "memory",
+                "skills",
+            ] {
+                sections.shift_remove(key);
+            }
+        }
     }
 }

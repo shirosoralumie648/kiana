@@ -1,7 +1,29 @@
 //! Pin recent model selections without promoting stale or unavailable entries.
 use super::*;
 use kiana_ai::types::Model;
+use kiana_config::models::recommendation::ModelTier;
 use selection::SHOW_ALL;
+
+pub(super) const TIER_CHEAP: &str = "@tier-cheap";
+pub(super) const TIER_BALANCED: &str = "@tier-balanced";
+pub(super) const TIER_BEST: &str = "@tier-best";
+
+pub(super) fn tier_id(tier: ModelTier) -> &'static str {
+    match tier {
+        ModelTier::Cheap => TIER_CHEAP,
+        ModelTier::Balanced => TIER_BALANCED,
+        ModelTier::Best => TIER_BEST,
+    }
+}
+
+pub(super) fn tier_from_id(id: &str) -> Option<ModelTier> {
+    match id {
+        TIER_CHEAP => Some(ModelTier::Cheap),
+        TIER_BALANCED => Some(ModelTier::Balanced),
+        TIER_BEST => Some(ModelTier::Best),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ModelList {
@@ -42,6 +64,9 @@ impl Ui {
         self.feed.model_list.rank(&mut models);
         let mut items = Vec::new();
         if !self.work && !vision_only {
+            for tier in ModelTier::ALL {
+                items.push(Choice::new(tier_id(tier), tier.label(), "按当前任务推荐"));
+            }
             let hint = if models.is_empty() {
                 "尚无可用模型 · 管理渠道"
             } else {
@@ -51,6 +76,9 @@ impl Ui {
         }
         let mut ready = HashSet::new();
         for model in models {
+            if !all && kiana_config::models::resolver::is_known_non_chat_model(&model) {
+                continue;
+            }
             if vision_only
                 && !model
                     .input

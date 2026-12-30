@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use base64::Engine as _;
+
 use kiana_session::export_adapter::theme_export_colors_from_theme;
 use kiana_session_core::export::{ExportError, ExportOptions, export_from_file};
 use kiana_tui::theme::THEME_COLOR_NAMES;
@@ -34,6 +36,24 @@ fn export_with_theme(
     std::fs::read_to_string(path).map_err(ExportError::Io)
 }
 
+// Existing full-document hashes were recorded with v3 headers. Check the v4
+// header explicitly, then restore only that byte to retain the full HTML baseline.
+fn v3_baseline_html(html: &str) -> String {
+    let marker = "<script id=\"session-data\" type=\"application/json\">";
+    let start = html.find(marker).unwrap() + marker.len();
+    let end = start + html[start..].find("</script>").unwrap();
+    let payload = base64::engine::general_purpose::STANDARD
+        .decode(&html[start..end])
+        .unwrap();
+    let payload = String::from_utf8(payload).unwrap();
+    let current = "{\"header\":{\"type\":\"session\",\"version\":4,";
+    let legacy = "{\"header\":{\"type\":\"session\",\"version\":3,";
+    assert!(payload.starts_with(current));
+    let payload = payload.replacen(current, legacy, 1);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+    format!("{}{}{}", &html[..start], encoded, &html[end..])
+}
+
 #[test]
 fn dark_theme_preserves_full_html_baselines() {
     let fixtures = [
@@ -59,14 +79,18 @@ fn dark_theme_preserves_full_html_baselines() {
     for (name, expected) in fixtures {
         let fixture = format!("{FIXTURES}/{name}");
         let html = export_with_theme(&fixture, &output, Some("dark")).unwrap();
-        assert_eq!(hex::encode(Sha256::digest(html)), expected.trim(), "{name}");
+        assert_eq!(
+            hex::encode(Sha256::digest(v3_baseline_html(&html))),
+            expected.trim(),
+            "{name}"
+        );
     }
 
     kiana_tui::theme::init_theme(Some("dark"), false);
     let fixture = format!("{FIXTURES}/golden-session.jsonl");
     let current = export_with_theme(&fixture, &output, None).unwrap();
     assert_eq!(
-        hex::encode(Sha256::digest(current)),
+        hex::encode(Sha256::digest(v3_baseline_html(&current))),
         include_str!("golden/export_html.sha256").trim()
     );
 }

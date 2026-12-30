@@ -59,6 +59,10 @@ fn daemon_context_frames_forward_every_cache_ledger_cause() {
             requests: 1,
             tokens: 400,
         },
+        provider_miss: CacheMissCount {
+            requests: 4,
+            tokens: 500,
+        },
     });
     context.prepare(view);
     context.publish_prepared(&[], SPACE, &feed);
@@ -77,6 +81,7 @@ fn daemon_context_frames_forward_every_cache_ledger_cause() {
             "compaction_repay": {"requests": 3, "tokens": 200},
             "upstream_ttl_expired": {"requests": 2, "tokens": 300},
             "model_or_prefix_changed": {"requests": 1, "tokens": 400},
+            "provider_miss": {"requests": 4, "tokens": 500},
         })
     );
     let sse = sse_frame(&events[0]);
@@ -204,12 +209,13 @@ async fn daemon_context_uses_final_prompt_and_publishes_zero_hit_ledger_changes(
         json!({"requests": 1, "tokens": 16})
     );
     assert_eq!(frames[2]["cache_ledger"], frames[1]["cache_ledger"]);
-    assert_eq!(
-        frames[3]["cache_ledger"]["latest_reason"],
-        "normal_suffix_growth"
-    );
+    assert_eq!(frames[3]["cache_ledger"]["latest_reason"], "provider_miss");
     assert_eq!(
         frames[3]["cache_ledger"]["normal_suffix_growth"],
-        json!({"requests": 2, "tokens": 32})
+        json!({"requests": 1, "tokens": 16})
+    );
+    assert_eq!(
+        frames[3]["cache_ledger"]["provider_miss"],
+        json!({"requests": 1, "tokens": 16})
     );
 }

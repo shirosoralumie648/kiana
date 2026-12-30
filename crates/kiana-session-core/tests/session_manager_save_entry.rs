@@ -152,7 +152,7 @@ fn custom_entry_uses_the_typescript_key_order() {
     let header = session.get_header().expect("header");
     let serialized = entry_json_string(&FileEntry::Header(header.clone()));
     assert!(
-        serialized.starts_with("{\"type\":\"session\",\"version\":3,\"id\":\""),
+        serialized.starts_with("{\"type\":\"session\",\"version\":4,\"id\":\""),
         "{serialized}"
     );
 }

@@ -90,7 +90,7 @@ impl AgentSession {
             session: SessionFleetExecutor::with_stream(self.clone(), stream),
             admission,
         };
-        Fleet::new(registry, cwd, authority, Rc::new(executor))
+        Fleet::native(registry, cwd, authority, Rc::new(executor), self.clone())
     }
 }
 

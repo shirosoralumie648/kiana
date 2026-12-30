@@ -32,6 +32,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+kiana-test-support = { workspace = true }
 tempfile = { workspace = true }
 unicode-width = { workspace = true }
 
@@ -56,3 +57,11 @@ name = "suite_theme"
 
 [[test]]
 name = "uninitialized_theme"
+
+[[bench]]
+name = "alt_screen_bench"
+harness = false
+
+[[bench]]
+name = "render_churn_bench"
+harness = false

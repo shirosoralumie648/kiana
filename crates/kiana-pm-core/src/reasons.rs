@@ -5,6 +5,7 @@
 pub const MODEL_AUTH_FAILED: &str = "model_auth_failed";
 pub const NO_MODEL: &str = "no_model";
 pub const SANDBOX_FAILED: &str = "sandbox_failed";
+pub const APPROVAL_EXPIRED: &str = "approval_expired";
 pub const TIMEOUT: &str = "timeout";
 pub const CHECKS_UNVERIFIABLE: &str = "checks_unverifiable";
 pub const WORKSPACE_UNAVAILABLE: &str = "workspace_unavailable";
@@ -18,6 +19,7 @@ pub fn label(code: &str) -> Option<&'static str> {
         MODEL_AUTH_FAILED => "模型鉴权失败",
         NO_MODEL => "没有可用模型",
         SANDBOX_FAILED => "沙箱启动失败",
+        APPROVAL_EXPIRED => "审批过期，未及时处理",
         TIMEOUT => "超时",
         CHECKS_UNVERIFIABLE => "验收条件无法检查",
         WORKSPACE_UNAVAILABLE => "允许目录不可用",
@@ -30,6 +32,20 @@ pub fn is_known(code: &str) -> bool {
     label(code).is_some()
 }
 
+/// 设备只接受原有的未就绪原因。审批过期属于工单回执，不能阻止设备接单。
+pub fn is_readiness_reason(code: &str) -> bool {
+    matches!(
+        code,
+        MODEL_AUTH_FAILED
+            | NO_MODEL
+            | SANDBOX_FAILED
+            | TIMEOUT
+            | CHECKS_UNVERIFIABLE
+            | WORKSPACE_UNAVAILABLE
+            | WORKSPACE_NOT_WRITABLE
+    )
+}
+
 /// 执行者拒绝接单时使用的错误码：`device_not_ready:<类别>`。
 pub fn not_ready_code(reason: &str) -> String {
     format!("{NOT_READY_PREFIX}{reason}")
@@ -38,7 +54,7 @@ pub fn not_ready_code(reason: &str) -> String {
 pub fn not_ready_reason(error: &str) -> Option<&str> {
     error
         .strip_prefix(NOT_READY_PREFIX)
-        .filter(|reason| is_known(reason))
+        .filter(|reason| is_readiness_reason(reason))
 }
 
 pub fn not_ready_message(reason: &str) -> String {
@@ -59,6 +75,7 @@ pub fn fix_hint(code: &str) -> &'static str {
         WORKSPACE_NOT_WRITABLE => {
             "检查 --allow-root 指向的目录当前用户是否可写，或去掉 --allow-write。"
         }
+        APPROVAL_EXPIRED => "请核对工单后重新派工。",
         TIMEOUT => "检查网络或缩小任务范围后重试。",
         CHECKS_UNVERIFIABLE => "请在项目中核对未完成的验收条件。",
         _ => "运行 kiana daemon status 查看执行者状态。",

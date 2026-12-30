@@ -29,11 +29,17 @@ pub(super) fn subscribe(agent: &Agent, runtime: &Arc<SubagentRuntime>) -> Subscr
                     }
                 }
                 AgentEvent::TurnEnd { message, .. } => {
-                    if let Some(assistant) = message.as_assistant()
-                        && (runtime.record_usage(&assistant.usage)
-                            || record_shared_budget_stop(&runtime, assistant.stop_reason))
-                    {
-                        agent.abort();
+                    if let Some(assistant) = message.as_assistant() {
+                        // 防死循环硬停后，`MessageEnd` 落盘的 assistant 还是 `toolUse`；
+                        // 用 `TurnEnd` 的终态版本原位替换，transcript 与终态保持一致。
+                        if assistant.raw_stop_reason.as_deref() == Some("loopDetected") {
+                            let _ = runtime.replace_last_assistant_message(message.clone());
+                        }
+                        if runtime.record_usage(&assistant.usage)
+                            || record_shared_budget_stop(&runtime, assistant.stop_reason)
+                        {
+                            agent.abort();
+                        }
                     }
                 }
                 _ => {}

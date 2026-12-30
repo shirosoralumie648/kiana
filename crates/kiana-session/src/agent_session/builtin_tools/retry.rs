@@ -3,12 +3,20 @@
 //! approval from output supplied by a child process.
 
 use super::*;
+use kiana_agent_core::ConcurrencySafety;
 use kiana_sandbox::{
     DenialInput, ExecutionStatus, NetworkPolicy, RetryPermission, SandboxViolationKind,
     classify_denial,
 };
 
 impl ToolDefinitionExecute for SessionBashExecute {
+    fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        let Some(core) = self.core.upgrade() else {
+            return Some(ConcurrencySafety::Exclusive);
+        };
+        Some(classify_shell_concurrency(&core, params))
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,
@@ -77,7 +85,7 @@ impl ToolDefinitionExecute for SessionBashExecute {
             let reason = retry.message();
             if let Some(kiana_ai::types::UserContentBlock::Text(text)) = result.content.first_mut()
             {
-                text.text = format!("{reason}\n{}", text.text);
+                text.text = format!("{}\n{reason}", text.text);
             }
             if !s.valid(&core, signal, retry.network())
                 || !s.can_retry(&retry)
@@ -103,6 +111,34 @@ impl ToolDefinitionExecute for SessionBashExecute {
     }
 }
 
+fn classify_shell_concurrency(core: &Core, params: &JsonValue) -> ConcurrencySafety {
+    if params.get("background").and_then(JsonValue::as_bool) == Some(true) {
+        return ConcurrencySafety::Exclusive;
+    }
+    let Some(command) = params.get("command").and_then(JsonValue::as_str) else {
+        return ConcurrencySafety::Exclusive;
+    };
+    if core
+        .settings_manager
+        .get_shell_command_prefix()
+        .is_some_and(|prefix| !prefix.is_empty())
+    {
+        return ConcurrencySafety::Exclusive;
+    }
+    // Space 未知范围命令由项目根沙箱单独执行，无法证明只读时保持独占。
+    let request = PermissionRequest::from_tool_call("bash", params, core.bash_cwd_for_spawn());
+    if core.is_space_unverified_command(&request) {
+        return ConcurrencySafety::Exclusive;
+    }
+    if kiana_policy::classify_read_only_shell(command, &ReadOnlyShellConfig::default())
+        == kiana_policy::ReadOnlyShellDecision::Allow
+    {
+        ConcurrencySafety::Shared
+    } else {
+        ConcurrencySafety::Exclusive
+    }
+}
+
 fn scoped_tool(core: &Core, manager: SandboxManager) -> Arc<dyn ToolDefinitionExecute> {
     let options = core.builtin_shell_options(Some(Arc::new(manager))).0;
     create_bash_tool_definition(core.workspace_execution_cwd(), Some(options)).execute
@@ -122,7 +158,9 @@ impl Retry {
             Self::Write(Some(path)) => {
                 format!("沙箱拦下了这条命令：不允许写入目录 {}。", path.display())
             }
-            Self::Write(None) => "沙箱拦下了这条命令：写入路径受保护。".to_owned(),
+            Self::Write(None) => {
+                "命令报告写入失败，当前策略没有可用的重跑许可。展开可查看完整输出。".to_owned()
+            }
         }
     }
 }
@@ -152,7 +190,7 @@ impl Snapshot {
             request: PermissionRequest::from_tool_call(
                 "bash",
                 params,
-                core.workspace_execution_cwd(),
+                core.permission_request_cwd("bash", true, params),
             ),
         })
     }
@@ -160,7 +198,7 @@ impl Snapshot {
     fn classify(&self, result: &AgentToolResult<JsonValue>) -> Option<Retry> {
         let data = result.structured_content.as_ref()?;
         let code = i32::try_from(data["exit_code"].as_i64()?).ok()?;
-        if !(1..=125).contains(&code) {
+        if !(1..=125).contains(&code) && code != 128 {
             return None;
         }
         let text = data["output"].as_str()?;
@@ -187,7 +225,12 @@ impl Snapshot {
                         }
                         _ => None,
                     });
-            return Some(Retry::Write(dir));
+            // Git uses 128 for ordinary errors too. Never offer a wider retry
+            // solely because a child printed a matching diagnostic.
+            return Some(Retry::Write(if code == 128 { None } else { dir }));
+        }
+        if code == 128 {
+            return None;
         }
         if self.engine.shell_network_allowed(&self.request.cwd) {
             return None;

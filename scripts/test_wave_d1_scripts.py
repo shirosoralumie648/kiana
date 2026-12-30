@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import zipfile
 import check_release_artifacts as release
 import tempfile
@@ -75,7 +76,8 @@ class WorkspaceCoverageTests(unittest.TestCase):
         # Once as a step and once in the certified record. A pull request also runs it in an earlier job.
         verify = commands.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
         clippy_runs = re.findall(r"cargo clippy(.*?)--no-deps", verify, re.S)
-        self.assertEqual(len(clippy_runs), 2)
+        self.assertEqual(len(clippy_runs), 3)
+        self.assertIn("cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings", verify)
         for run in clippy_runs:
             if "--workspace" in run:
                 continue
@@ -90,12 +92,26 @@ class WorkspaceCoverageTests(unittest.TestCase):
         self.assertEqual(len(workspace_nextest_runs), 2)
         integration_nextest_runs = [match for match in all_nextest_runs if "--tests" in match]
         self.assertEqual(len(integration_nextest_runs), 2)
-        manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-        members = re.search(r"^members\s*=\s*\[(.*?)\]", manifest, re.MULTILINE | re.DOTALL)
-        self.assertIsNotNone(members)
-        packages = [Path(member).name for member in re.findall(r'"([^"]+)"', members[1])]
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+        packages = set()
+        integration_packages = set()
+        for member in workspace["members"]:
+            crate = ROOT / member
+            manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
+            package = manifest["package"]
+            name = package["name"]
+            packages.add(name)
+            tests = crate / "tests"
+            discovered_tests = any(path.is_file() for path in tests.glob("*.rs")) or any(
+                path.is_file() for path in tests.glob("*/main.rs")
+            )
+            if manifest.get("test") or (package.get("autotests", True) and discovered_tests):
+                integration_packages.add(name)
         for run in integration_nextest_runs:
-            self.assertCountEqual(re.findall(r"-p\s+([\w-]+)", run), packages)
+            selected = re.findall(r"-p\s+([\w-]+)", run)
+            self.assertLessEqual(integration_packages, set(selected))
+            self.assertLessEqual(set(selected), packages)
+            self.assertCountEqual(selected, set(selected))
         self.assertEqual(
             workflow.count('RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps'),
             2,
@@ -104,6 +120,40 @@ class WorkspaceCoverageTests(unittest.TestCase):
         self.assertIn("python3 scripts/check_cpo_redlines.py --strict", workflow)
         self.assertIn("cargo deny check advisories licenses bans sources", workflow)
         self.assertIn("run: cargo audit", workflow)
+
+    def test_one_round_reports_every_problem_but_certifies_only_a_clean_run(self):
+        workflow = (ROOT / ".github/workflows/gate-check.yml").read_text(encoding="utf-8")
+        verify = workflow.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
+        steps = {step.split("\n", 1)[0]: step for step in re.split(r"\n      - (?:name: )?", verify)[1:]}
+        checks = [name for name, step in steps.items() if "| tee artifacts/gates/kiana-v1/evidence" in step.replace("\\\n", " ")
+                  or "cargo " in step.split("VERIFY_COMMAND", 1)[0]]
+        self.assertGreater(len(checks), 8)
+        for name in checks:
+            if name != "Format check":
+                self.assertIn("if: ${{ !cancelled() && ", steps[name], f"前一步失败时“{name}”不会跑")
+        for name in ("Write a CI-bound gate record (G0)", "Verify the G0 certification and recompute results as the tag workflow will"):
+            self.assertNotIn("        if: ", steps[name], f"有检查没过时也会写“{name}”")
+
+    def test_failed_compile_or_build_blocks_tests_and_preserves_evidence(self):
+        workflow = (ROOT / ".github/workflows/gate-check.yml").read_text(encoding="utf-8")
+        verify = workflow.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
+        steps = {step.split("\n", 1)[0]: step for step in re.split(r"\n      - name: ", verify)[1:]}
+        for name in ("Workspace unit tests (all 29 crates)", "Workspace integration tests (all 29 crates)",
+                     "Product smoke E2E (real binary + local mock provider)"):
+            self.assertIn("steps.compile.outcome == 'success'", steps[name])
+            self.assertIn("steps.test_programs.outcome == 'success'", steps[name])
+            self.assertIn("!cancelled()", steps[name])
+        integration = steps["Workspace integration tests (all 29 crates)"]
+        self.assertIn("steps.workspace_lib.outcome == 'failure'", integration)
+        self.assertIn("nextest-lib.xml", integration)
+        self.assertIn("nextest.xml", integration)
+        diagnostic = steps["Collect pending protocol snapshots after a protocol test failure"]
+        self.assertIn("steps.workspace.outcome == 'failure'", diagnostic)
+        self.assertIn("exit \"$snapshot_status\"", diagnostic)
+        clippy = steps["Clippy check (workspace libraries and binaries)"]
+        self.assertIn("-- -D warnings", clippy)
+        self.assertIn('exit "$clippy_status"', clippy)
+        self.assertNotIn("continue-on-error", verify)
 
     def test_ci_and_release_verify_the_packaged_extension(self):
         for file in ("gate-check.yml", "release.yml"):
@@ -116,7 +166,7 @@ class WorkspaceCoverageTests(unittest.TestCase):
                 self.assertNotIn("desktop/src-tauri", workflow)
                 self.assertNotIn("desktop/ui/", workflow)
         release_workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn("needs: [prepare, build, desktop, ide]", release_workflow)
+        self.assertIn("needs: [prepare, build, desktop, ide, cloud]", release_workflow)
         self.assertIn("uses: ./.github/workflows/ide.yml", release_workflow)
         self.assertIn("pattern: kiana-ide-package-*", release_workflow)
         self.assertEqual(release_workflow.count("name: release-vscode"), 2)
@@ -128,6 +178,7 @@ class ReleaseTests(FixtureTests):
     def test_release_workflow_packages_native_clients(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         self.assertIn("scripts/release.py package", workflow)
+        self.assertIn("scripts/release.py symbols", workflow)
         script = ROOT / "scripts/release.py"
         for platform in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
             with self.subTest(platform=platform):
@@ -151,6 +202,28 @@ class ReleaseTests(FixtureTests):
                 release.check_archive_contents(root / "dist" / f"kiana-v1.0.0-{platform}.{archive}")
 
                 release.check_archive_contents(root / "dist" / f"kiana-codex-v1.0.0-{platform}.{archive}")
+
+                build_id = f"{HEAD[:12]}-{platform}"
+                if platform.startswith("macos-"):
+                    debug = root / "kiana.dSYM"
+                    (debug / "Contents/Resources/DWARF").mkdir(parents=True)
+                    (debug / "Contents/Resources/DWARF/kiana").write_bytes(b"symbols")
+                else:
+                    debug = root / ("kiana.dwp" if platform.startswith("linux-") else "kiana.pdb")
+                    debug.write_bytes(b"symbols")
+                subprocess.run([sys.executable, "-B", script, "symbols", "--tag", "v1.0.0",
+                                "--platform", platform, "--build-id", build_id, "--debug", debug],
+                               cwd=root, check=True)
+                self.assertEqual(
+                    release.check_symbol_archive(
+                        root / "dist" / f"kiana-v1.0.0-{platform}.symbols.{archive}",
+                        version="v1.0.0", build_id=build_id),
+                    build_id,
+                )
+                if not windows:
+                    with tarfile.open(root / "dist" / f"kiana-v1.0.0-{platform}.symbols.tar.gz") as bundle:
+                        for member in bundle.getmembers():
+                            self.assertEqual((member.uid, member.gid), (0, 0))
 
     def test_archive_requires_one_executable_and_the_matching_metadata(self):
         for windows in (False, True):

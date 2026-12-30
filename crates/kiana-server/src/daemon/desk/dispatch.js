@@ -96,6 +96,10 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       if (current().connection !== start) return;
       if (response.status === 401) return disconnect();
       if (!response.ok) {
+        if (fields.action === 'edit') {
+          $('#dispatch-status').textContent = await response.text();
+          return;
+        }
         if (fields.action !== 'preview' || showing !== 'note') close();
         warn('派工卡不可用。请核对会话、项目约定和工单状态。');
         return;
@@ -103,14 +107,31 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       const data = await response.json();
       if (current().connection === start) success(data);
     } catch {
-      if (current().connection === start) {
+      if (current().connection === start && fields.action === 'edit' && pending) {
+        const {revision,recoveryToken,note} = pending;
+        try {
+          const response = await request('dispatch',{action:'recover',revision,recovery_token:recoveryToken});
+          if (current().connection !== start) return;
+          if (response.status === 401) return disconnect();
+          if (response.ok) {
+            const data = await response.json();
+            if (current().connection !== start) return;
+            if (data.revision !== current().view?.revision) { close(); return; }
+            showCard(data,note);
+            $('#dispatch-status').textContent = '当前卡已重新读取，编辑请求可能仍在处理，请核对后再确认。';
+            return;
+          }
+        } catch { /* The result remains unknown. */ }
+        close();
+        warn('编辑结果不明，未启动派工。请重新打开派工卡并核对；未确认的编辑可能丢失。');
+      } else if (current().connection === start) {
         close();
         warn('无法确认请求结果，请查看进行中。不会自动重试。');
       }
     } finally {
       if (current().connection === start) {
         busy = false;
-        if (fields.action !== 'preview') await refresh();
+        if (fields.action !== 'preview' && fields.action !== 'edit') await refresh();
       }
     }
   }
@@ -142,23 +163,67 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
     if (!view || view.pending != null) return warn('请等待当前对话完成。');
     post({action:'preview',revision:view.revision,id,note},data => {
       if (data.revision !== current().view?.revision) return;
+      showCard(data,note);
+    });
+  }
+  function showCard(data,note) {
       pending = {...data,note};
       const {card,policy,deferred} = data;
       page('card','核对派工卡');
       $('#dispatch-status').textContent = '尚未启动 · 本次核对两分钟内有效';
       field('项目',card.project);
       if (!card.linked) field('尚未登记','先在项目目录运行 kiana work link ' + card.project + '，然后重新提出要求。');
+      else if (data.modelBindingUnavailable) field('无法开始','当前执行器不支持绑定所选模型，可仅入队。');
+      else if (!data.model) field('尚未选择模型','请先选择模型，再打开派工卡。');
       else if (!policy) field('未授权执行','请在终端用 --project-dir 指定接单项目，并按需提供上游目录。');
       else {
         if (data.permissionWarning) body.append(node('p',data.permissionWarning,'dispatch-warning'));
-        field('执行权限与预算',policy.mode + ' · ' + policy.budget + ' · 路由 ' + policy.engagement +
+        if (data.model) field('接单会话模型',data.model.provider + ' / ' + data.model.id);
+        field('执行权限与预算',policy.mode + ' · 会话上限 ' + policy.budget + ' · 路由 ' + policy.engagement +
           '\n走项目 PM 时，规划和执行共享 ' + policy.projectPmBudget + ' token 上限。');
       }
       if (card.assignment) field('团队分工',card.assignment.member + ' · 仅限工具 ' + card.assignment.tools.join('、'));
       if (card.parent) field('关联原工单',card.parent);
       field('目标',card.objective);
+      if (!card.ticket && !card.parent && !card.parallel?.length && card.objectiveItem) {
+        const objective = card.objectiveItem;
+        const applyObjective = kind => {
+          const text = window.prompt(kind === 'edit_objective' ? '修改目标' : '写下对目标的意见', kind === 'edit_objective' ? objective.text : '');
+          if (text === null) return;
+          const {revision,token,note} = pending;
+          post({action:'edit',revision,token,operation:{kind,id:objective.id,text}}, updated => showCard(updated,note));
+        };
+        body.append(button('修改目标',()=>applyObjective('edit_objective')),button('批注目标',()=>applyObjective('note_objective')));
+      }
       if (card.delivery) field('交付范围',deliveryText(card));
       field('验收条件',card.checks.map((v,i) => (i+1) + '. ' + v).join('\n'));
+      if (!card.ticket && !card.parent && !card.parallel?.length && card.checkItems) {
+        const apply = operation => {
+          const {revision,token,note} = pending;
+          post({action:'edit',revision,token,operation}, updated => showCard(updated,note));
+        };
+        body.append(button('新增验收条件',()=>{
+          const text = window.prompt('填写新的验收条件');
+          if (text !== null) apply({kind:'add',text});
+        }));
+        card.checkItems.forEach((item,i,items) => {
+          const row = node('div');
+          row.append(node('p',(i+1) + '. ' + item.text));
+          row.append(button('修改',()=>{
+            const text = window.prompt('修改这条验收条件',item.text);
+            if (text !== null) apply({kind:'edit',id:item.id,text});
+          }),button('批注',()=>{
+            const text = window.prompt('写下对这条的意见');
+            if (text !== null) apply({kind:'note',id:item.id,text});
+          }),button('删除',()=>{
+            if (window.confirm('删除这条验收条件？意见会保留。')) apply({kind:'delete',id:item.id});
+          }));
+          if (i > 0) row.append(button('上移',()=>apply({kind:'move',id:item.id,before:items[i-1].id})));
+          if (i+1 < items.length) row.append(button('下移',()=>apply({kind:'move',id:item.id,before:items[i+2]?.id || null})));
+          body.append(row);
+        });
+        for (const opinion of card.opinions || []) body.append(node('p','意见：' + (opinion.note || opinion.before + ' → ' + (opinion.after || '已删除'))));
+      }
       coverage(card.coverage,card.checks);
       (card.parallelCoverage || []).forEach((rows,i) => coverage(rows,card.parallel[i].checks,null,card.parallel[i].project));
       field('前置工单',card.after.join('\n') || '无');
@@ -181,7 +246,6 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       } else if (card.linked && !card.ticket) {
         actions.append(button('仅加入清单',()=>decide('queue'),true));
       }
-    });
   }
   function follow(row,initial = '') {
     if (row.assignment) { close(); run(row.assignment.run); return; }

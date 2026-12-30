@@ -1,6 +1,7 @@
 //! Only the RPC host can replace an Agent session. Reload every projection
 //! from its new handle, including the catalog, before accepting another turn.
 use super::*;
+use kiana_policy::PermissionMode as Mode;
 use kiana_session_core::session_manager::SessionManager;
 use std::collections::HashMap;
 
@@ -13,6 +14,9 @@ pub(super) struct Inputs {
     images: Vec<Value>,
     queue: Queue,
     references: Vec<files::Reference>,
+    rejected_steering: VecDeque<turn::SteerDraft>,
+    reclaim_paths: bool,
+    recovered_steer: bool,
 }
 
 #[derive(Default)]
@@ -30,10 +34,51 @@ impl Drop for Sessions {
 }
 
 impl Sessions {
+    pub(super) fn has_drafts(&self) -> bool {
+        self.drafts.values().any(|input| {
+            !input.draft.text.is_empty()
+                || !input.images.is_empty()
+                || !input.references.is_empty()
+                || !input.queue.is_empty()
+                || !input.rejected_steering.is_empty()
+                || input.recovered_steer
+                || input
+                    .stash
+                    .as_ref()
+                    .is_some_and(|draft| !draft.text.is_empty())
+        })
+    }
+
+    pub(super) fn steer_usage(&self) -> (usize, usize) {
+        self.drafts
+            .values()
+            .fold((0usize, 0usize), |(count, bytes), input| {
+                let count = count
+                    .saturating_add(input.rejected_steering.len())
+                    .saturating_add(usize::from(input.recovered_steer));
+                let bytes = input
+                    .rejected_steering
+                    .iter()
+                    .fold(bytes, |sum, draft| sum.saturating_add(draft.bytes()));
+                let bytes = if input.recovered_steer {
+                    bytes.saturating_add(turn::snapshot_bytes(&input.images))
+                } else {
+                    bytes
+                };
+                (count, bytes)
+            })
+    }
+
     pub(super) fn cancel(&mut self) {
         if let Some(job) = self.listing.take() {
             job.abort();
         }
+    }
+
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.listing
+            .as_ref()
+            .map(|_| now + Duration::from_millis(25))
     }
 
     pub(super) fn loading(&self) -> bool {
@@ -75,6 +120,8 @@ impl Ui {
             || self.stash.is_some()
             || !self.images.is_empty()
             || !self.queue.is_empty()
+            || !self.rejected_steering.is_empty()
+            || self.recovered_steer
         {
             self.queue.pause();
             self.sessions.drafts.insert(
@@ -85,6 +132,9 @@ impl Ui {
                     images: std::mem::take(&mut self.images),
                     queue: std::mem::take(&mut self.queue),
                     references: std::mem::take(&mut self.references),
+                    rejected_steering: std::mem::take(&mut self.rejected_steering),
+                    reclaim_paths: std::mem::take(&mut self.reclaim_paths),
+                    recovered_steer: std::mem::take(&mut self.recovered_steer),
                 },
             );
         }
@@ -95,14 +145,22 @@ impl Ui {
         self.images = inputs.images;
         self.queue = inputs.queue;
         self.references = inputs.references;
+        self.rejected_steering = inputs.rejected_steering;
+        self.reclaim_paths = inputs.reclaim_paths;
+        self.recovered_steer = inputs.recovered_steer;
         self.feed = Feed::load(&self.session, self.work);
         self.history = self.feed.history();
+        self.bash.mode = false;
+        self.bash.running = None;
+        self.bash.recall = None;
+        self.bash.history = self.feed.bash_commands();
         self.recalled = None;
         self.scroll = 0;
         self.context_percent.take();
         self.steering.clear();
         self.retry = Default::default();
         self.files = files::FileMenu::default();
+        self.follower = Default::default();
     }
 
     pub(super) fn can_browse(&self) -> Result<(), String> {
@@ -124,6 +182,7 @@ impl Ui {
             || self.session.is_compacting()
             || self.session.is_streaming()
             || !self.steering.is_empty()
+            || self.bash.running.is_some()
         {
             return Err("当前会话仍有请求在处理，稍后再切换。".into());
         }
@@ -159,21 +218,13 @@ impl Ui {
             tokio::task::spawn_blocking(move || {
                 list.into_iter()
                     .map(|s| {
-                        let title = s
-                            .name
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(&s.first_message);
+                        let title = session_title(s.name.as_deref(), &s.first_message);
                         let prefix = if current == s.id { "✓ 当前  " } else { "" };
-                        let short = s.id.chars().take(8).collect::<String>();
-                        let (last, model) = session_preview(&s.path);
-                        let detail = format!(
-                            "{prefix}{} · {} · {} · {short}",
-                            relative_time(s.modified),
-                            model,
-                            last
-                        );
-                        Choice::new(s.id, title, &detail)
+                        let (lines, model) = session_preview(&s.path);
+                        let detail = format!("{prefix}{} · {}", relative_time(s.modified), model);
+                        Choice::new(s.id, &title, &detail)
+                            .with_search(&s.first_message)
+                            .with_preview(lines)
                     })
                     .collect()
             })
@@ -211,6 +262,7 @@ impl Ui {
             return Err("请输入单行会话名称。".into());
         }
         if id == self.session.session_id() {
+            self.ensure_writable()?;
             self.session.set_session_name(&name);
             if self.session.session_name().as_deref() != Some(name.as_str()) {
                 return Err("会话名称保存失败。".into());
@@ -226,11 +278,22 @@ impl Ui {
             if size > 16 * 1024 * 1024 {
                 return Err("会话过大，请恢复会话后使用 /rename。".into());
             }
-            let mut manager =
-                SessionManager::open(&path, Some(&dir), None).map_err(|e| e.to_string())?;
-            manager
-                .append_session_info(&name)
-                .map_err(|e| e.to_string())?;
+            let mut manager = SessionManager::open(&path, Some(&dir), None).map_err(|e| {
+                if e.is_session_busy() {
+                    "会话正在另一个窗口使用，当前窗口为只读，不能改名。请先接手这个会话。"
+                        .to_string()
+                } else {
+                    e.to_string()
+                }
+            })?;
+            manager.append_session_info(&name).map_err(|e| {
+                if e.is_session_busy() {
+                    "会话正在另一个窗口使用，当前窗口为只读，不能改名。请先接手这个会话。"
+                        .to_string()
+                } else {
+                    e.to_string()
+                }
+            })?;
         }
         self.session_picker(Picker::Sessions, "")?;
         self.notice = "已更新会话名称".into();
@@ -244,6 +307,8 @@ impl Ui {
     ) -> Result<(), String> {
         self.can_switch()?;
         let old = self.scope();
+        let is_new = matches!((self.picker, choice), (None, None));
+        let old_mode = self.session.permission_mode();
         let (request, label) = match (self.picker, choice) {
             (Some(Picker::Sessions), Some(item)) => {
                 if old.0 == item.id {
@@ -285,16 +350,41 @@ impl Ui {
         let result = rpc
             .call_observing(request, |event| updates.push(event))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                let text = e.to_string();
+                if text.contains("Session file is busy") {
+                    "会话正在另一个窗口使用，未能切换，请稍后再试。".to_string()
+                } else {
+                    text
+                }
+            })?;
         if result["cancelled"] == true {
             return Err("已取消切换，仍在原会话。".into());
         }
         self.close_picker();
         self.session = rpc.current_session();
+        self.approvals.rebind(&self.session);
         self.fast = None;
         self.ultra_mode = false;
         self.catalog = Default::default();
         self.reset_conversation(old);
+        if is_new {
+            // A new conversation keeps the user's current permission mode so
+            // `/new` does not silently change what the agent may do. Bypass
+            // always needs an explicit confirmation again.
+            if let Some(mode) = old_mode.filter(|mode| !mode.is_bypass()) {
+                self.session.set_permission_mode(mode);
+            }
+            if let Some(note) =
+                new_session_permission_note(old_mode, self.session.permission_mode())
+            {
+                self.feed.note(false, note);
+            }
+            self.started = Instant::now();
+        } else {
+            self.session.prewarm_background_transport();
+            self.session.maybe_emit_recap();
+        }
         self.events = Events::default();
         self.events.set_cwd(&self.cwd);
         self.resources.clear();
@@ -309,8 +399,35 @@ impl Ui {
         }
         self.resources =
             commands::resources(&commands.map_err(|e| format!("{label}，读取命令失败 · {e}"))?);
-        self.notice = label.into();
+        self.notice = if self.session.is_read_only() {
+            "已打开会话 · 正在另一个窗口使用，当前只读跟随".into()
+        } else {
+            label.into()
+        };
         Ok(())
+    }
+}
+
+/// Explain on the first line of a new conversation whether the previous
+/// permission mode carried over, and why if it did not.
+fn new_session_permission_note(before: Option<Mode>, after: Option<Mode>) -> Option<String> {
+    let before = before?;
+    if after == Some(before) {
+        return Some(format!("新会话沿用「{}」档位。", settings::label(before)));
+    }
+    let current = after.map(settings::label).unwrap_or("权限检查已关闭");
+    if before.is_bypass() {
+        Some(format!(
+            "新会话未沿用「{}」，当前为「{}」；需要时请在 /permissions 重新确认开启。",
+            settings::label(before),
+            current
+        ))
+    } else {
+        Some(format!(
+            "新会话未能沿用「{}」，当前为「{}」。",
+            settings::label(before),
+            current
+        ))
     }
 }
 
@@ -319,10 +436,11 @@ pub(super) fn rename_shortcut(key: &str, navigated: bool, query: &str) -> bool {
 }
 
 // Read a bounded tail; incomplete or exceptionally large records are ignored.
-fn session_preview(path: &str) -> (String, String) {
+fn session_preview(path: &str) -> (Vec<String>, String) {
     use std::io::{Read, Seek, SeekFrom};
     const LIMIT: u64 = 128 * 1024;
-    let mut last = None;
+    const SENTENCES: usize = 3;
+    let mut recent = Vec::new();
     let mut model = None;
     let result = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::open(path)?;
@@ -342,7 +460,9 @@ fn session_preview(path: &str) -> (String, String) {
                 continue;
             };
             let message = &entry["message"];
-            if last.is_none() && message["role"] == "user" {
+            if recent.len() < SENTENCES
+                && matches!(message["role"].as_str(), Some("user" | "assistant"))
+            {
                 let content = &message["content"];
                 let text = content.as_str().map(str::to_owned).or_else(|| {
                     content.as_array().map(|blocks| {
@@ -356,14 +476,12 @@ fn session_preview(path: &str) -> (String, String) {
                     })
                 });
                 if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
-                    last = Some(
-                        text.split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(30)
-                            .collect::<String>(),
-                    );
+                    for sentence in split_sentences(&text).into_iter().rev() {
+                        if recent.len() == SENTENCES {
+                            break;
+                        }
+                        recent.push(preview_line(&sentence));
+                    }
                 }
             }
             if model.is_none() {
@@ -373,17 +491,73 @@ fn session_preview(path: &str) -> (String, String) {
                     .or_else(|| message["model"].as_str())
                     .map(str::to_owned);
             }
-            if last.is_some() && model.is_some() {
+            if recent.len() == SENTENCES && model.is_some() {
                 break;
             }
         }
         Ok(())
     })();
     let _ = result;
-    (
-        last.unwrap_or_else(|| "无最近消息".into()),
-        model.unwrap_or_else(|| "模型未知".into()),
-    )
+    recent.reverse();
+    if recent.is_empty() {
+        recent.push("无最近消息".into());
+    }
+    (recent, model.unwrap_or_else(|| "模型未知".into()))
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let flush = |current: &mut String, out: &mut Vec<String>| {
+        let line = current.split_whitespace().collect::<Vec<_>>().join(" ");
+        current.clear();
+        if !line.is_empty() {
+            out.push(line);
+        }
+    };
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            flush(&mut current, &mut out);
+            continue;
+        }
+        current.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';') {
+            flush(&mut current, &mut out);
+        }
+    }
+    flush(&mut current, &mut out);
+    out
+}
+
+fn preview_line(text: &str) -> String {
+    const WIDTH: usize = 36;
+    let mut chars = text.chars();
+    let line: String = chars.by_ref().take(WIDTH).collect();
+    if chars.next().is_some() {
+        format!("{line}…")
+    } else {
+        line
+    }
+}
+
+fn session_title(name: Option<&str>, first_message: &str) -> String {
+    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+        return name.to_owned();
+    }
+    const WIDTH: usize = 28;
+    let compact = first_message
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = compact.chars();
+    let title: String = chars.by_ref().take(WIDTH).collect();
+    if title.is_empty() {
+        "未命名会话".into()
+    } else if chars.next().is_some() {
+        format!("{title}…")
+    } else {
+        title
+    }
 }
 
 fn relative_time(timestamp_ms: f64) -> String {
@@ -412,6 +586,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_session_keeps_safe_modes_and_explains_bypass_reset() {
+        use kiana_policy::PermissionMode::*;
+        assert_eq!(
+            new_session_permission_note(Some(AcceptEdits), Some(AcceptEdits)).as_deref(),
+            Some("新会话沿用「改文件不问」档位。")
+        );
+        assert_eq!(
+            new_session_permission_note(Some(ReadOnly), Some(Default)).as_deref(),
+            Some("新会话未能沿用「只读」，当前为「改文件先问」。")
+        );
+        let bypass = new_session_permission_note(Some(BypassPermissions), Some(Default));
+        assert!(bypass.as_deref().is_some_and(
+            |note| note.contains("未沿用「跳过权限检查」") && note.contains("/permissions")
+        ));
+        assert_eq!(new_session_permission_note(None, None), None);
+    }
+
+    #[test]
     fn rename_shortcut_keeps_r_available_for_search() {
         assert!(!rename_shortcut("r", false, ""));
         assert!(!rename_shortcut("r", true, "rust"));
@@ -430,8 +622,8 @@ mod tests {
         )
         .unwrap();
         writeln!(file, r#"{{"type":"message","message":{{"role":"user","content":[{{"type":"text","text":"最新消息"}}]}}}}"#).unwrap();
-        let (last, model) = session_preview(file.path().to_str().unwrap());
-        assert_eq!(last, "最新消息");
+        let (lines, model) = session_preview(file.path().to_str().unwrap());
+        assert_eq!(lines, vec!["旧消息", "最新消息"]);
         assert_eq!(model, "test-model");
         assert_eq!(relative_time(f64::NAN), "时间未知");
     }
@@ -446,6 +638,37 @@ mod tests {
             r#"{{"type":"message","message":{{"role":"user","content":"末尾"}}}}"#
         )
         .unwrap();
-        assert_eq!(session_preview(file.path().to_str().unwrap()).0, "末尾");
+        assert_eq!(
+            session_preview(file.path().to_str().unwrap()).0,
+            vec!["末尾"]
+        );
+    }
+
+    #[test]
+    fn preview_shows_last_sentences_and_skips_tool_results() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"message","message":{{"role":"user","content":"第一句。第二句！"}}}}"#
+        )
+        .unwrap();
+        writeln!(file, r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"tool_result","content":"隐藏"}},{{"type":"text","text":"第三句？最后一句"}}]}}}}"#).unwrap();
+        let (lines, _) = session_preview(file.path().to_str().unwrap());
+        assert_eq!(lines, vec!["第二句！", "第三句？", "最后一句"]);
+    }
+
+    #[test]
+    fn session_title_prefers_name_and_shortens_first_message() {
+        assert_eq!(session_title(Some("  发布准备  "), "原始消息"), "发布准备");
+        assert_eq!(
+            session_title(None, "  第一条\n消息   很长   "),
+            "第一条 消息 很长"
+        );
+        let long = "很".repeat(40);
+        let title = session_title(None, &long);
+        assert_eq!(title.chars().count(), 29);
+        assert!(title.ends_with('…'));
+        assert_eq!(session_title(None, "   "), "未命名会话");
     }
 }

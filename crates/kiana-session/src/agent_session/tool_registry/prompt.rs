@@ -12,6 +12,7 @@ impl Core {
         signal: Option<CancellationToken>,
         previous: Option<kiana_agent_core::agent::AgentPrepareNextTurnWithContextFn>,
     ) -> Option<AgentLoopTurnUpdate> {
+        self.sync_skill_runtime();
         let context = self
             .compact_before_next_assistant_response(turn.context)
             .await;
@@ -41,11 +42,17 @@ impl Core {
         let options = self.normalize_build_options(&run_options, self.get_active_tool_names());
         let update_message = self.prepare_prompt_and_tool_loadout(&options, &next_context.messages);
         *lock(&self.run_system_prompt_options) = Some(options);
-        let state = self.agent.state();
+        let (tools, model, thinking_level) = self.agent.with_state(|state| {
+            (
+                state.tools.clone(),
+                state.model.clone(),
+                state.thinking_level,
+            )
+        });
         Some(AgentLoopTurnUpdate {
             context: Some(AgentContext {
                 messages: next_context.messages,
-                tools: Some(state.tools),
+                tools: Some(tools),
             }),
             messages: match update_message {
                 Some(message) => {
@@ -60,8 +67,8 @@ impl Core {
                     .as_ref()
                     .and_then(|update| update.messages.clone()),
             },
-            model: state.model,
-            thinking_level: Some(state.thinking_level),
+            model,
+            thinking_level: Some(thinking_level),
         })
     }
 
@@ -110,7 +117,12 @@ impl Core {
                         // The provider reconstructs declarations from system
                         // messages. Keep these schemas separate from runtime
                         // validation and the persisted session entries.
-                        crate::agent_session::plan_tools::describe_steps(added);
+                        for tool in added.iter_mut() {
+                            self.apply_dynamic_tool_declaration(tool);
+                            if self.is_builtin_plan_tool(&tool.name) {
+                                crate::agent_session::plan_tools::describe_steps(tool);
+                            }
+                        }
                         if let Some(description) = &structured_output_description {
                             for tool in added
                                 .iter_mut()

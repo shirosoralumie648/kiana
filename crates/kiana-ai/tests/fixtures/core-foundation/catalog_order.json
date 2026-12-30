@@ -220,6 +220,7 @@
    "chat": [
     "claude-fable-5",
     "claude-fable-5-1",
+    "claude-fable-5-2",
     "claude-haiku-4-5",
     "claude-haiku-4-5-20251001",
     "claude-haiku-5-5",
@@ -230,11 +231,13 @@
     "claude-opus-4-8",
     "claude-opus-5",
     "claude-opus-5-5",
+    "claude-opus-5-6",
     "claude-sonnet-4-5",
     "claude-sonnet-4-5-20250929",
     "claude-sonnet-4-6",
     "claude-sonnet-5",
-    "claude-sonnet-5-5"
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-6"
    ],
    "image": [],
    "classifier": []
@@ -840,9 +843,11 @@
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-6-astra",
+    "gpt-6.3-astra",
     "gpt-6-luna",
     "gpt-6-sol",
     "gpt-6.1-sol",
+    "gpt-6.2-sol",
     "gpt-daybreak-blue-latest",
     "gpt-daybreak-red-latest",
     "gpt-realtime-2.1",

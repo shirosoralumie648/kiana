@@ -5,7 +5,7 @@ mod memory;
 pub mod session;
 
 #[cfg(not(target_arch = "wasm32"))]
-mod file_durability;
+pub(crate) mod file_durability;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod jsonl;
 #[cfg(not(target_arch = "wasm32"))]

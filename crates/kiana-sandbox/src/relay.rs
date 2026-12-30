@@ -15,15 +15,45 @@ use crate::execution_policy::ExecutionStatus;
 
 /// The supervisor owns fd 3, and clears it before invoking the command.
 /// Explicitly preserve stdin for an asynchronous POSIX shell command.
+/// A non-empty `KIANA_RELAY_PARENT` makes a watchdog kill the relay's process
+/// group when the Kiana parent dies (including SIGKILL); an empty value marks
+/// a background task whose command must outlive the parent.
 #[cfg(unix)]
 const RELAY_SCRIPT: &str = r#"
 exec 9<&0 || exit 125
+__kiana_parent=${KIANA_RELAY_PARENT-}
+unset KIANA_RELAY_PARENT
 if ! command printf 'started %s\n' "$$" >&3; then
   exit 125
 fi
+relay_pid=$$
+__kiana_watchdog() {
+  trap '' INT HUP QUIT
+  while command kill -0 "$1" 2>/dev/null && command kill -0 "$2" 2>/dev/null; do
+    command sleep 0.1
+  done
+  if ! command kill -0 "$1" 2>/dev/null; then
+    command kill -KILL "-$2" 2>/dev/null ||
+      { [ -n "${3-}" ] && command kill -KILL "$3" 2>/dev/null; }
+  fi
+}
+case "$__kiana_parent" in
+  ''|*[!0-9]*) ;;
+  *)
+    if command kill -0 "-$relay_pid" 2>/dev/null; then
+      ( __kiana_watchdog "$__kiana_parent" "$relay_pid" ) </dev/null >/dev/null 2>&1 3>&- 9<&- &
+    else
+      __kiana_watchdog_late=1
+    fi
+    ;;
+esac
 "$@" <&9 9<&- 3>&- &
 child=$!
 exec 9<&-
+if [ -n "${__kiana_watchdog_late-}" ]; then
+  ( __kiana_watchdog "$__kiana_parent" "$relay_pid" "$child" ) </dev/null >/dev/null 2>&1 3>&- 9<&- &
+fi
+unset __kiana_parent __kiana_watchdog_late relay_pid
 forward() { command kill -TERM "$child" 2>/dev/null; }
 trap forward TERM INT HUP QUIT
 while :; do

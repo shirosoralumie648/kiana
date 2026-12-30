@@ -46,6 +46,7 @@ async fn replay(
     let spec = Manifest::new(v, &plan, "low".into());
     let mut journal = Attempt::start(repo, spec).unwrap();
     let mut receipts = Vec::new();
+    let mut pairs = Vec::new();
     for case in plan.tasks {
         let revised = answer(case.expected);
         let baseline = if fixes {
@@ -68,6 +69,7 @@ async fn replay(
             "{} · {} / {}",
             record.task, record.baseline.id, record.candidate.id
         ));
+        pairs.push(record.result().unwrap());
         library = next;
         journal.pair(record).unwrap();
         if interrupt {
@@ -80,6 +82,7 @@ async fn replay(
         broken,
         tasks: receipts.len(),
         receipts,
+        pairs,
         revision: v.revision(),
     };
     journal.finish(&score).unwrap();
@@ -236,4 +239,109 @@ fn published_sequences_cannot_be_replaced() {
     journal.append(0, &first).unwrap();
     assert!(journal.append(0, &json!({"id":"replacement"})).is_err());
     assert_eq!(journal.records().unwrap(), [first]);
+}
+
+#[tokio::test]
+async fn host_verified_retention_batch_requires_admission_and_exact_saved_results() {
+    use super::super::super::{approve_candidate, attestation};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::fixture(tmp.path());
+    let mut v = candidate();
+    let mut plan = super::super::retention_plan(&v, 2, &[1]).unwrap();
+    plan.started = true;
+    v.retention = Some(plan);
+
+    // Each completed round runs the real host verifier and writes its audit.
+    let first = replay(&repo, &v, true, false, false).await.unwrap();
+    v.retention_runs.push(first.clone());
+    v.score = Some(first);
+    repo.update(|board| {
+        board.versions.push(v.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert!(!v.evaluated()); // A partial batch cannot be approved.
+    assert!(approve_candidate(&repo, v.id, &v, &v.binding).is_err());
+
+    let second = replay(&repo, &v, true, false, false).await.unwrap();
+    v.retention_runs.push(second);
+    assert!(v.evaluated());
+    repo.update(|board| {
+        *board.edit(v.id)? = v.clone();
+        Ok(())
+    })
+    .unwrap();
+    assert!(approve_candidate(&repo, v.id, &v, &v.binding).is_err());
+    attestation::register(&repo, &v).unwrap();
+
+    // Preserve the score's internal consistency while changing its evidence.
+    let mut changed = v.clone();
+    changed.retention_runs[0].pairs[0].receipt.push('!');
+    changed.retention_runs[0].receipts[0].push('!');
+    changed.score = Some(changed.retention_runs[0].clone());
+    assert!(changed.evaluated());
+    repo.update(|board| {
+        *board.edit(v.id)? = changed.clone();
+        Ok(())
+    })
+    .unwrap();
+    assert!(approve_candidate(&repo, changed.id, &changed, &changed.binding).is_err());
+    repo.update(|board| {
+        *board.edit(v.id)? = v.clone();
+        Ok(())
+    })
+    .unwrap();
+    approve_candidate(&repo, v.id, &v, &v.binding).unwrap();
+    assert_eq!(
+        repo.read().unwrap().get(v.id).unwrap().status,
+        Status::Approved
+    );
+    attestation::forget(&repo, v.id);
+    assert_eq!(
+        repo.read().unwrap().get(v.id).unwrap().status,
+        Status::Review
+    );
+}
+
+#[test]
+fn required_holdouts_are_frozen_into_the_library_revision() {
+    let v = candidate();
+    let tasks = cases(v.entry);
+    let mut library = bound_library(&v, &tasks, "previous-task").unwrap();
+    let before = library.get(v.id).unwrap().evaluation_revision();
+    let required = skill_task_id(&WorkUid(tasks[0].id.clone()));
+    library.require_holdouts(v.id, [required]).unwrap();
+    assert_ne!(before, library.get(v.id).unwrap().evaluation_revision());
+    assert!(library.require_holdouts(v.id, [required]).is_err());
+}
+
+#[test]
+fn historic_interrupted_attempt_blocks_retroactive_protection() {
+    use super::super::super::{protect, replan};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::fixture(tmp.path());
+    let v = candidate();
+    repo.update(|board| {
+        assert!(board.propose(v.entry, v.origin.clone(), &v.binding, None));
+        Ok(())
+    })
+    .unwrap();
+    let plan = Plan {
+        baseline: "builtin".into(),
+        revised: v.rule(),
+        tasks: cases(v.entry),
+        activated: vec![],
+    };
+    Attempt::start(&repo, Manifest::new(&v, &plan, "low".into()))
+        .unwrap()
+        .stop("中断")
+        .unwrap();
+    let board = repo.read().unwrap();
+    assert!(protect(&repo, &board, &v.binding, "1", "1", "1").is_err());
+    assert!(repo.read().unwrap().get(v.id).unwrap().retention.is_none());
+    replan(&repo, v.id, board.get(v.id).unwrap()).unwrap();
+    let fresh = repo.read().unwrap();
+    protect(&repo, &fresh, &v.binding, "2", "1", "1").unwrap();
+    assert!(repo.read().unwrap().get(2).unwrap().retention.is_some());
 }

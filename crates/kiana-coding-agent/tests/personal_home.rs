@@ -362,6 +362,283 @@ fn scoped_receipts_never_follow_an_alias_into_another_directory() {
     assert_eq!(all["tickets"][0]["objective"], "RETIRED");
 }
 
+#[test]
+fn run_receipts_store_export_and_verify_costs_and_unknown_usage() {
+    use kiana_session::acceptance::{AcceptanceFamily, AcceptanceLeaf};
+    use kiana_session::personal_home::portfolio::{
+        AcceptanceRecord, AttemptRecord, Conclusion, DeliveryRecord, EventRecord, EvidenceRef,
+        FinalReport, InterruptionRecord, RunReceiptRecorder, SelectionRecord, TicketChange,
+        TicketRecord, Totals, UsageRecord, UsageStatus,
+    };
+
+    let w = Workspace::new();
+    let root = workspace_home::root(&w.agent, None);
+    let mut recorder =
+        RunReceiptRecorder::new("run-483-lib", "交付两份报告并处理一次退回").unwrap();
+    for (id, after) in [("T-1", Vec::new()), ("T-2", vec!["T-1".to_owned()])] {
+        recorder.add_ticket(TicketRecord {
+            id: id.to_owned(),
+            objective: format!("完成 {id}"),
+            acceptance_criteria: vec![format!("file:{id}.md exists")],
+            after,
+            delivery: Some(DeliveryRecord {
+                deliverable: format!("{id}.md"),
+                out_of_scope: Vec::new(),
+                sources: vec!["spec.md".to_owned()],
+            }),
+            changes: Vec::new(),
+        });
+    }
+    recorder
+        .change(
+            "T-1",
+            TicketChange {
+                at_ms: 1_100,
+                summary: "补充报告标题".to_owned(),
+            },
+        )
+        .unwrap();
+    assert!(
+        recorder
+            .change(
+                "missing",
+                TicketChange {
+                    at_ms: 1_100,
+                    summary: "不应写入".to_owned(),
+                },
+            )
+            .is_err()
+    );
+    let usage = |input: u64, output: u64, cost: f64, turns: u64| UsageRecord {
+        input_tokens: Some(input),
+        output_tokens: Some(output),
+        cache_read_tokens: Some(0),
+        cache_write_tokens: Some(0),
+        total_tokens: Some(input + output),
+        cost_usd: Some(cost),
+        tool_calls: Some(1),
+        turns: Some(turns),
+    };
+    let attempt =
+        |ticket: &str, number: u32, work_id: i64, model: &str, usage: UsageRecord| AttemptRecord {
+            ticket_id: ticket.to_owned(),
+            attempt: number,
+            work_id: Some(work_id),
+            run_id: Some(format!("work-run-{work_id}")),
+            executor: "model".to_owned(),
+            model: model.to_owned(),
+            strength: Some("high".to_owned()),
+            started_at_ms: 1_000 + u64::from(number) * 100,
+            finished_at_ms: 1_050 + u64::from(number) * 100,
+            terminal: "success".to_owned(),
+            stop_reason: None,
+            usage,
+            usage_status: UsageStatus::Unknown,
+        };
+    recorder.attempt(attempt("T-1", 1, 21, "model-a", usage(100, 20, 0.01, 1)));
+    recorder.attempt(attempt("T-1", 2, 22, "model-b", usage(120, 25, 0.02, 2)));
+    recorder.attempt(attempt("T-2", 1, 23, "model-a", usage(80, 15, 0.03, 1)));
+    recorder.selection(SelectionRecord {
+        ticket_id: "T-1".to_owned(),
+        candidates: vec!["model-a".to_owned(), "model-b".to_owned()],
+        chosen: "model-a".to_owned(),
+        reason: "首选执行者".to_owned(),
+    });
+    let failed = AcceptanceLeaf {
+        criterion: "file:T-1.md exists".to_owned(),
+        family: AcceptanceFamily::FileExists,
+        checked: true,
+        holds: false,
+        detail: "file:T-1.md 缺失".to_owned(),
+    };
+    let mut first = AcceptanceRecord::from_leaf("T-1", 1, &failed);
+    first.evidence = vec![EvidenceRef {
+        seq: Some(1),
+        sha256: None,
+        artifact: None,
+    }];
+    first.returned = true;
+    first.return_reason = Some("返工补齐报告标题".to_owned());
+    recorder.acceptance(first);
+    let passed = AcceptanceLeaf {
+        criterion: "file:T-1.md exists".to_owned(),
+        family: AcceptanceFamily::FileExists,
+        checked: true,
+        holds: true,
+        detail: "file:T-1.md 存在".to_owned(),
+    };
+    let mut second = AcceptanceRecord::from_leaf("T-1", 2, &passed);
+    second.evidence = vec![EvidenceRef {
+        seq: Some(1),
+        sha256: None,
+        artifact: None,
+    }];
+    recorder.acceptance(second);
+    let mut third = AcceptanceRecord::from_leaf("T-2", 1, &passed);
+    third.criterion = "file:T-2.md exists".to_owned();
+    third.evidence = vec![EvidenceRef {
+        seq: Some(2),
+        sha256: None,
+        artifact: None,
+    }];
+    recorder.acceptance(third);
+    recorder.event(EventRecord {
+        at_ms: 1_300,
+        kind: "rework_requested".to_owned(),
+        affected_tickets: vec!["T-1".to_owned()],
+    });
+    recorder.question(InterruptionRecord {
+        at_ms: 1_400,
+        question: "是否确认返工？".to_owned(),
+    });
+    recorder.final_report(FinalReport {
+        text: "两份报告已交付；第一份退回返工后通过验收。".to_owned(),
+        conclusions: vec![
+            Conclusion {
+                sentence: "T-1 经一次退回后通过验收。".to_owned(),
+                evidence_ids: vec!["seq:1".to_owned()],
+            },
+            Conclusion {
+                sentence: "T-2 通过验收。".to_owned(),
+                evidence_ids: vec!["seq:2".to_owned()],
+            },
+        ],
+    });
+
+    let stored = recorder.write(&root).unwrap();
+    assert_eq!(
+        stored,
+        root.join("personal-pm/work-runs")
+            .join("run-483-lib")
+            .join("work-run.json")
+    );
+    let read = RunReceiptRecorder::read(&root, "run-483-lib").unwrap();
+    assert_eq!(read.run_id, "run-483-lib");
+    assert_eq!(read.attempts.len(), 3);
+    assert_eq!(read.attempts[0].usage_status, UsageStatus::Complete);
+    assert_eq!(read.attempts[1].model, "model-b");
+    assert_eq!(read.totals.usage_status, UsageStatus::Complete);
+    let cost = read.totals.cost_usd.unwrap();
+    assert!((cost - 0.06).abs() <= 1e-9, "{cost}");
+    assert_eq!(read.totals.input_tokens, Some(300));
+    assert_eq!(read.totals.output_tokens, Some(60));
+    assert_eq!(read.totals.total_tokens, Some(360));
+    assert_eq!(read.totals.tool_calls, Some(3));
+    assert_eq!(read.totals.turns, Some(4));
+
+    let exported = RunReceiptRecorder::export(&root, "run-483-lib").unwrap();
+    RunReceiptRecorder::verify(&exported).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(value["receiptVersion"], 1);
+    assert_eq!(value["payload"]["attempts"][2]["usageStatus"], "complete");
+    assert_eq!(
+        value["digest"],
+        kiana_session::subagent::result::sha256_hex(
+            kiana_session::work_ops::canonical_lexical_json(&value["payload"]).as_bytes()
+        )
+    );
+    let mut tampered = value.clone();
+    tampered["payload"]["totals"]["costUsd"] = serde_json::json!(0.07);
+    assert!(
+        RunReceiptRecorder::verify(&kiana_session::work_ops::canonical_lexical_json(&tampered))
+            .is_err()
+    );
+    let mut invalid = value;
+    invalid["payload"]["acceptance"][0]["holds"] = serde_json::json!(true);
+    invalid["digest"] = serde_json::json!(kiana_session::subagent::result::sha256_hex(
+        kiana_session::work_ops::canonical_lexical_json(&invalid["payload"]).as_bytes()
+    ));
+    assert!(
+        RunReceiptRecorder::verify(&kiana_session::work_ops::canonical_lexical_json(&invalid))
+            .is_err()
+    );
+
+    let mut unknown = RunReceiptRecorder::new("run-483-unknown", "外部命令行没有用量").unwrap();
+    unknown.add_ticket(TicketRecord {
+        id: "T-1".to_owned(),
+        objective: "执行一次外部命令".to_owned(),
+        acceptance_criteria: vec!["file:out.txt exists".to_owned()],
+        after: Vec::new(),
+        delivery: None,
+        changes: Vec::new(),
+    });
+    unknown.attempt(AttemptRecord {
+        ticket_id: "T-1".to_owned(),
+        attempt: 1,
+        work_id: None,
+        run_id: None,
+        executor: "shell".to_owned(),
+        model: "unknown".to_owned(),
+        strength: None,
+        started_at_ms: 10,
+        finished_at_ms: 20,
+        terminal: "success".to_owned(),
+        stop_reason: None,
+        usage: UsageRecord::default(),
+        usage_status: UsageStatus::Complete,
+    });
+    unknown.write(&root).unwrap();
+    let read = RunReceiptRecorder::read(&root, "run-483-unknown").unwrap();
+    assert_eq!(read.attempts[0].usage_status, UsageStatus::Unknown);
+    assert_eq!(read.attempts[0].usage.input_tokens, None);
+    assert_eq!(read.attempts[0].usage.cost_usd, None);
+    assert_eq!(
+        read.totals,
+        Totals {
+            usage_status: UsageStatus::Incomplete,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: None,
+            cost_usd: None,
+            tool_calls: None,
+            turns: None,
+        }
+    );
+
+    let mut partial = RunReceiptRecorder::new("run-483-partial", "只有部分用量").unwrap();
+    partial.add_ticket(TicketRecord {
+        id: "T-1".to_owned(),
+        objective: "只报告总 token".to_owned(),
+        acceptance_criteria: vec!["file:out.txt exists".to_owned()],
+        after: Vec::new(),
+        delivery: None,
+        changes: Vec::new(),
+    });
+    partial.attempt(AttemptRecord {
+        ticket_id: "T-1".to_owned(),
+        attempt: 1,
+        work_id: Some(31),
+        run_id: None,
+        executor: "model".to_owned(),
+        model: "model-a".to_owned(),
+        strength: None,
+        started_at_ms: 10,
+        finished_at_ms: 20,
+        terminal: "success".to_owned(),
+        stop_reason: None,
+        usage: UsageRecord {
+            total_tokens: Some(5),
+            ..UsageRecord::default()
+        },
+        usage_status: UsageStatus::Unknown,
+    });
+    partial.write(&root).unwrap();
+    let read = RunReceiptRecorder::read(&root, "run-483-partial").unwrap();
+    assert_eq!(read.attempts[0].usage_status, UsageStatus::Incomplete);
+    assert_eq!(read.totals.usage_status, UsageStatus::Incomplete);
+    assert_eq!(read.totals.total_tokens, None);
+
+    for bad in ["", ".", "..", "../escape", "a/b", "a\\b"] {
+        assert!(RunReceiptRecorder::new(bad, "目标").is_err(), "{bad}");
+        assert!(RunReceiptRecorder::read(&root, bad).is_err(), "{bad}");
+        assert!(RunReceiptRecorder::export(&root, bad).is_err(), "{bad}");
+    }
+    assert!(RunReceiptRecorder::new("run-empty", "  ").is_err());
+    assert!(RunReceiptRecorder::read(&root, "absent").is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_reviews_every_target_then_runs_independent_workers_once() {
     use serde_json::{Value, json};

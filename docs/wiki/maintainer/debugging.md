@@ -28,6 +28,8 @@ KIANA_TIMING=1 kiana --help 2>&1 | tail -40
 
 ## 2. 按层定位
 
+`verify` 的工作区测试失败时，在 GitHub Actions 摘要里分别查看单元测试和集成测试的普通失败与 SIGABRT 崩溃条数。重试后通过的不计入失败。日志不全时，按 `verify-evidence` 里的 `nextest-lib.log` 和 `nextest.log` 核对已确认的结果。
+
 | 现象 | 优先检查 | 代码入口 |
 |---|---|---|
 | 编译失败 | 工具链版本、feature、C 工具链、build.rs | `Cargo.toml`、各 crate `build.rs` |
@@ -39,6 +41,10 @@ KIANA_TIMING=1 kiana --help 2>&1 | tail -40
 | 会话丢失/格式错误 | JSONL 写入、键序、cwd、迁移 | `kiana-session-core` |
 | 卡死/不返回 | 事件流未 end、取消未传播、锁重入 | `agent_loop.rs`、`local` set |
 | 崩溃 | panic 钩子、崩溃日志 | `setup.rs`、`kiana-resources/src/crash_log.rs` |
+
+### 2.1 主线程卡顿日志
+
+开发构建（`cfg!(debug_assertions)`）下，Agent 与 Work 的 TUI 启动 `MainThreadStallMonitor`：后台线程每 10ms 查看主线程心跳，主线程超过 50ms 没打点就向 `kiana::tui::stall` 记录一条 `warn`，字段为 `main_thread_stalled_ms` 和 `phase`（`agent_poll`/`agent_draw`/`agent_input`/`agent_dispatch`/`agent_idle` 等）。同一段卡顿只报一次，下一次打点后重新计时；release 构建不启动该线程。它不需要也不会读取新的环境变量。
 
 ---
 
@@ -103,6 +109,8 @@ cargo check -p kiana-coding-agent --no-default-features
 
 `kiana-ai` 的 provider 适配器把厂商响应翻译成统一的 `AssistantMessageEvent`；
 按当前 provider 的错误类型、HTTP 状态、错误码和取消分支定位，再核对适配层对用户呈现的文案。协议字段以当前测试为准。
+
+`scripts/test_chinese_compaction_tui.py` 的发送前预检用例使用默认工具和 32000 token 窗口。等待压缩或回复失败时，先看追加长消息后的摘要和普通请求次数，再看隔离会话里的检查点数、最后一次回复的结束原因和预算。预算数字只从终端或会话错误中提取，缺失时不能据此断定请求被预检拦下。
 
 ### 5.2 代理
 
@@ -189,6 +197,8 @@ cargo test -p kiana-ai --tests -- <相关测试>:: --nocapture
 - 不要在持锁时调用可能重入的用户回调。
 
 ### 10.4 看不到日志
+
+启动和退出、诊断计数及无界面记忆回执使用 tracing；记忆回执只记录发生事件，不记录正文。其他旧调用点仍待迁移（#523）。
 
 代码只用 `tracing` 打点。进程启动后，`kiana.log` 是 tracing 的默认输出：警告和错误不设环境变量
 就会写进 `<agentDir>/logs/kiana.log`，格式仍是 `<时间> <级别> <target>: <消息>`，沿用 8 MiB × 5 份

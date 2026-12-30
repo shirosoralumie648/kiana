@@ -6,6 +6,7 @@
 mod advice;
 mod brief;
 mod planner;
+mod progress;
 pub use advice::{Advice, Proposal};
 pub use brief::WorkProposal;
 pub use planner::PlanReview;
@@ -14,8 +15,10 @@ mod criteria;
 mod delivery;
 mod history;
 pub mod reasons;
+mod review;
 mod routing;
 mod store;
+mod timing;
 
 pub use history::{Outcome, RecentRate, TaskKind, recent_rate};
 use kiana_protocol::mesh_sync::relay::{
@@ -24,7 +27,9 @@ use kiana_protocol::mesh_sync::relay::{
 pub use routing::{Access, Ceiling, Choice, Device, select, select_with_history};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub use store::{Store, advance, apply, apply_advised, receive};
+pub use store::{
+    Store, advance, apply, apply_advised, apply_advised_for, apply_advised_with_model, receive,
+};
 
 /// All tool names available to a hosted PM. Local Work execution tools
 /// are deliberately absent from this interface.
@@ -42,7 +47,9 @@ pub enum State {
     Queued,
     Running,
     Accepted,
+    AcceptedManual,
     NeedsReview,
+    Reworked,
     Cancelled,
     Failed,
 }
@@ -74,6 +81,10 @@ pub fn valid_alias(alias: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 fn text_ok(value: &str, limit: usize) -> bool {
     !value.trim().is_empty()
         && value.len() <= limit
@@ -95,6 +106,7 @@ pub fn validate_brief(objective: &str, checks: &[String]) -> Result<(), String> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Invalid,
+    ReworkObjectiveTooLong,
     Conflict,
     Full,
     Unavailable,
@@ -131,6 +143,13 @@ pub enum Action {
         network: bool,
         #[serde(default)]
         timeout_seconds: Option<u32>,
+        #[serde(default)]
+        time: Option<TicketTime>,
+    },
+    SetTime {
+        task_id: String,
+        time: Option<TicketTime>,
+        confirmed: bool,
     },
     Redispatch {
         task_id: String,
@@ -162,11 +181,28 @@ pub enum Action {
     Decide {
         task_id: String,
         request_id: String,
+        #[serde(default)]
+        instance_id: Option<String>,
         decision: kiana_protocol::mesh_sync::relay::work::WorkDecision,
         #[serde(default)]
         reason: Option<String>,
         #[serde(default)]
         confirmed: bool,
+    },
+    /// Human acceptance of a ticket that the executor left for review.
+    Review {
+        task_id: String,
+        decision: ReviewDecision,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        confirmed: bool,
+        #[serde(default)]
+        actor: Option<String>,
+        #[serde(default)]
+        actor_kind: Option<String>,
+        #[serde(default)]
+        actor_device: Option<String>,
     },
     Cancel {
         task_id: String,
@@ -179,14 +215,64 @@ pub enum Action {
     },
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, Default)]
 pub struct Preferences {
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub auto_read: bool,
+    /// 用户显式关掉规划模型后为真：不再回退到部署默认模型。
+    pub model_disabled: bool,
     pub project: Option<String>,
+}
+
+impl Serialize for Preferences {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire<'a> {
+            model: &'a Option<String>,
+            auto_read: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            model_disabled: Option<bool>,
+            project: &'a Option<String>,
+        }
+        Wire {
+            model: &self.model,
+            auto_read: self.auto_read,
+            // 选了模型时省略 modelDisabled：旧 Worker 的 Preferences 有
+            // deny_unknown_fields，不认识这个字段。model 为空时保留原值，
+            // 否则旧快照「缺字段按已关闭读」的规则会把未设置误判为已关闭。
+            model_disabled: (self.model.is_none() || self.model_disabled)
+                .then_some(self.model_disabled),
+            project: &self.project,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// 旧快照没有 `modelDisabled`：`model` 为空时按「用户已关掉规划模型」读，
+/// 升级后不会突然改用部署默认模型。
+impl<'de> Deserialize<'de> for Preferences {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            auto_read: bool,
+            #[serde(default)]
+            model_disabled: Option<bool>,
+            project: Option<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let model_disabled = wire.model_disabled.unwrap_or(wire.model.is_none());
+        Ok(Self {
+            model: wire.model,
+            auto_read: wire.auto_read,
+            model_disabled,
+            project: wire.project,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +282,16 @@ pub struct Message {
     pub text: String,
     pub at: u64,
     pub task_id: Option<String>,
+}
+
+/// One-off time constraints. Instants are Unix milliseconds; timezone records
+/// the user's explicit zone for display and subsequent confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TicketTime {
+    pub earliest_start: Option<u64>,
+    pub deadline: Option<u64>,
+    pub timezone: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,6 +308,12 @@ pub struct Ticket {
     pub attention: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<TicketTime>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub time_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u32>,
     pub expires_at: u64,
     pub updated_at: u64,
     pub ticket_id: Option<String>,
@@ -231,8 +333,90 @@ pub struct Ticket {
     /// only and must never change the cancelled ticket into an active outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_result: Option<LateResult>,
+    /// Human acceptance or return decision for a ticket left for review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_review: Option<ManualReview>,
+    /// Set on a rework ticket created by a human return; points at the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_of: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     answered: Vec<String>,
+    /// Decisions awaiting an authenticated device result. User text is not stored here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approvals: Vec<PendingApproval>,
+    /// A card disappeared from an unverified device observation. Never infer a decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertain_approvals: Vec<String>,
+    /// Durable receipt identities for idempotent acknowledgement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approval_receipts: Vec<ApprovalReceipt>,
+}
+
+/// An approval decision remains uncertain until the assigned device confirms it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingApproval {
+    pub request_id: String,
+    pub decision_id: String,
+    pub instance_id: Option<String>,
+    pub decision: kiana_protocol::mesh_sync::relay::work::WorkDecision,
+    pub submitted_at: u64,
+}
+
+/// A device result already recorded for this decision identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalReceipt {
+    pub request_id: String,
+    pub decision_id: String,
+    pub outcome: kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome,
+}
+
+impl Ticket {
+    /// Whether a matching result is already durable and can be acknowledged.
+    pub fn knows_approval_receipt(
+        &self,
+        request_id: &str,
+        decision_id: &str,
+        outcome: kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome,
+    ) -> bool {
+        use kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome;
+        (outcome == WorkApprovalOutcome::Unknown
+            && self
+                .pending_approvals
+                .iter()
+                .any(|p| p.request_id == request_id && p.decision_id == decision_id))
+            || self.approval_receipts.iter().any(|receipt| {
+                receipt.request_id == request_id
+                    && receipt.decision_id == decision_id
+                    && receipt.outcome == outcome
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Accept,
+    Rework,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManualReview {
+    pub decision: ReviewDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub actor: String,
+    pub actor_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_device: Option<String>,
+    pub at: u64,
+    pub executor_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_task_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

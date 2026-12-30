@@ -150,6 +150,47 @@ jobs:
     with:
       revision: ${{ needs.prepare.outputs.sha }}
 
+  cloud:
+    name: package the account service
+    needs: [prepare, gates]
+    if: needs.prepare.outputs.candidate == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: cloud/package-lock.json
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+          targets: wasm32-unknown-unknown
+      - name: Install the pinned Worker build tool
+        run: cargo install --locked worker-build --version 0.8.7
+      - name: Build the account Worker
+        run: |
+          npm --prefix cloud ci
+          npm --prefix cloud run build
+      - name: Package the Node-only account service archive
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          VERSION="${VERSION%%-*}"
+          node cloud/scripts/package.mjs --version "$VERSION" --out "dist/kiana-cloud-$VERSION.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-cloud
+          path: dist/kiana-cloud-*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
   build:
     name: build (${{ matrix.platform }})
     needs: [prepare, gates]
@@ -184,6 +225,8 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_STRIP: "symbols"
+      CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
+      KIANA_BUILD_ID: ${{ needs.prepare.outputs.sha }}-${{ matrix.platform }}
       KIANA_RELEASE_UPDATE_KEYS: ${{ needs.prepare.outputs.update_keys }}
       KIANA_CATALOG_PUBLIC_KEY: ${{ vars.KIANA_CATALOG_PUBLIC_KEY }}
       KIANA_GITHUB_COPILOT_CLIENT_ID: ${{ vars.KIANA_GITHUB_COPILOT_CLIENT_ID }}
@@ -240,9 +283,34 @@ jobs:
           CURL_HOME="$curl_home" GITHUB_WORKSPACE="$GITHUB_WORKSPACE/codex-src" \
             python -B codex-src/.github/scripts/prebuilt_v8_source.py --metadata-only
       - name: Build the Kiana multicall executable
+        env:
+          CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: "packed"
         run: |
           set -euo pipefail
+          # Keep build-machine paths out of the shipped debug information.
+          workspace="$GITHUB_WORKSPACE"
+          home="$HOME"
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          runner_temp="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            workspace="$(cygpath -m "$workspace")"
+            home="$(cygpath -m "$home")"
+            cargo_home="$(cygpath -m "$cargo_home")"
+            runner_temp="$(cygpath -m "$runner_temp")"
+          fi
+          export RUSTFLAGS="--remap-path-prefix=$workspace=/src --remap-path-prefix=$runner_temp=/tmp --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$home=/home"
           cargo build --release --locked --target "$TARGET" -p kiana-coding-agent --bin kiana
+      - name: Check the build identifier and split debug symbols
+        run: |
+          set -euo pipefail
+          binary="target/$TARGET/release/kiana"
+          debug="target/$TARGET/release/kiana.dwp"
+          case "$PLATFORM" in
+            macos-*) debug="target/$TARGET/release/kiana.dSYM" ;;
+            windows-*) binary="$binary.exe"; debug="target/$TARGET/release/kiana.pdb" ;;
+          esac
+          grep -a -q -F -- "$KIANA_BUILD_ID" "$binary"
+          test -e "$debug"
       - name: Smoke-test Agent, RPC and Host entry points
         env:
           KIANA_OFFLINE: "1"
@@ -383,6 +451,16 @@ jobs:
         run: |
           python -B scripts/release.py package --tag "$TAG" --platform "$PLATFORM" \
             --binaries "target/$TARGET/release"
+      - name: Package the split debug symbols
+        run: |
+          set -euo pipefail
+          debug="target/$TARGET/release/kiana.dwp"
+          case "$PLATFORM" in
+            macos-*) debug="target/$TARGET/release/kiana.dSYM" ;;
+            windows-*) debug="target/$TARGET/release/kiana.pdb" ;;
+          esac
+          python -B scripts/release.py symbols --tag "$TAG" --platform "$PLATFORM" \
+            --build-id "$KIANA_BUILD_ID" --debug "$debug" --dist dist
       - name: Verify Windows launchers and optional client from the packaged assets
         if: runner.os == 'Windows'
         shell: pwsh
@@ -419,7 +497,7 @@ jobs:
 
   verify:
     name: verify release candidate
-    needs: [prepare, build, desktop, ide]
+    needs: [prepare, build, desktop, ide, cloud]
     runs-on: ubuntu-24.04
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
@@ -444,6 +522,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-vscode
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-cloud
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -630,7 +712,9 @@ jobs:
 
   record:
     name: record the automatic release
-    needs: [prepare, gates, desktop, ide, build, verify, attest, release, promote]
+    # cloud 进 record.needs 是协调者 2026-12-28 批准的例外扩展：
+    # 让 scripts/auto_release.py 的自动失败记录能看到 cloud 构建失败。
+    needs: [prepare, gates, desktop, ide, build, cloud, verify, attest, release, promote]
     if: ${{ inputs.automatic && (failure() || cancelled() || needs.release.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -723,3 +807,74 @@ jobs:
           path: ${{ runner.temp }}/pkg-out/
           if-no-files-found: warn
           retention-days: 14
+  publish-pypi:
+    name: publish Python SDK to PyPI
+    needs: [prepare, release]
+    if: ${{ !cancelled() && needs.prepare.outputs.publish == 'true' && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: kiana-pypi-publish
+      cancel-in-progress: false
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check whether PyPI credentials are configured
+        id: plan
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
+        run: python3 -B scripts/release_sdks.py plan pypi
+      - name: Install pinned build and upload tools
+        if: steps.plan.outputs.publish == 'true'
+        run: python3 -m pip install --disable-pip-version-check "build==1.2.2" "twine==6.1.0"
+      - name: Build and publish Python SDK
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
+        run: python3 -B scripts/release_sdks.py publish pypi --tag "$TAG"
+  publish-npm:
+    name: publish TypeScript SDK to npm
+    needs: [prepare, release]
+    if: ${{ !cancelled() && needs.prepare.outputs.publish == 'true' && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: kiana-npm-publish
+      cancel-in-progress: false
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Check whether npm credentials are configured
+        id: plan
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: python3 -B scripts/release_sdks.py plan npm
+      - name: Build and publish TypeScript SDK
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: python3 -B scripts/release_sdks.py publish npm --tag "$TAG"

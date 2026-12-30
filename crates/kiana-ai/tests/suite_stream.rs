@@ -1,7 +1,11 @@
+#[path = "support/api_anthropic_codex.rs"]
+mod api_anthropic_codex;
 mod common;
 #[allow(dead_code)]
 #[path = "common/credentials.rs"]
 mod credentials;
+#[path = "support/live.rs"]
+mod live;
 #[path = "fixtures/api-openai/mock_http.rs"]
 mod mock_http;
 mod model_data_support;
@@ -9,6 +13,7 @@ mod models_support;
 
 mod abort;
 mod cache_retention;
+mod cache_retention_providers;
 mod classifier_images_live;
 mod constrained_sampling;
 mod context_estimate;
@@ -25,6 +30,8 @@ mod image_tool_result;
 mod json_parse;
 mod kiana_messages;
 mod lax_message_content;
+mod live_models;
+mod live_replay;
 mod message_types;
 mod node_http_proxy;
 mod overflow;

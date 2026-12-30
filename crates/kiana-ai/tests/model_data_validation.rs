@@ -33,7 +33,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = TempDir::new("kiana-model-data-");
+        let root = TempDir::with_prefix("kiana-model-data-");
         let package_root = root.path().join("package");
         let providers_dir = package_root.join("src").join("providers");
         let data_dir = providers_dir.join("data");
@@ -805,7 +805,7 @@ mod filesystem_error_text {
 
     #[test]
     fn read_model_data_provider_ids_reports_enoent_open() {
-        let root = TempDir::new("kiana-model-data-missing-agg-");
+        let root = TempDir::with_prefix("kiana-model-data-missing-agg-");
         let package_root = root.path().join("package");
         let path = package_root.join("src/models.generated.ts");
         let error = read_model_data_provider_ids(&package_root)
@@ -822,7 +822,7 @@ mod filesystem_error_text {
 
     #[test]
     fn read_model_data_structure_reports_enoent_scandir() {
-        let root = TempDir::new("kiana-model-data-missing-providers-");
+        let root = TempDir::with_prefix("kiana-model-data-missing-providers-");
         let package_root = root.path().join("package");
         write_file(
             &package_root.join("src/models.generated.ts"),
@@ -843,7 +843,7 @@ mod filesystem_error_text {
 
     #[test]
     fn create_staging_dir_reports_enoent_mkdtemp_with_the_template() {
-        let root = TempDir::new("kiana-model-data-missing-staging-");
+        let root = TempDir::with_prefix("kiana-model-data-missing-staging-");
         let providers_dir = root.path().join("package/src/providers");
         let error = create_staging_dir(&providers_dir, ".model-hydration-")
             .expect_err("missing providers dir")

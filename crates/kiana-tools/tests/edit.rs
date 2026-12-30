@@ -63,10 +63,7 @@ async fn edit(
 }
 
 fn replace(old: &str, new: &str) -> ReplaceEdit {
-    ReplaceEdit {
-        old_text: old.to_string(),
-        new_text: new.to_string(),
-    }
+    ReplaceEdit::new(old, new)
 }
 
 /// `diff` npm 包 `applyPatch` 的最小等价实现（仅用于统一 diff 格式的测试断言）。
@@ -547,7 +544,7 @@ async fn matches_unicode_dashes_and_nbsp() {
     )
     .await
     .expect("fuzzy nbsp");
-    assert!(read(&nbsp).contains("universe"));
+    assert_eq!(read(&nbsp), "hello\u{00a0}universe\n");
 }
 
 #[tokio::test]
@@ -711,7 +708,7 @@ async fn supports_fuzzy_matching_in_multi_edit_mode() {
     .expect("fuzzy multi");
     assert_eq!(
         read(&file),
-        "console.log(\u{2018}world\u{2019});\nhello universe\n"
+        "console.log(\u{2018}world\u{2019});\nhello\u{00a0}universe\n"
     );
 }
 
@@ -1023,20 +1020,29 @@ fn prepare_edit_arguments_is_public() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn uses_the_context_cwd() {
+async fn resolves_relative_to_project_root_not_context_cwd() {
     let temp = TempDir::new().expect("temp");
-    let file = temp.path().join("ctx-cwd-edit.txt");
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    std::fs::create_dir_all(&sub).expect("mkdir");
+    let file = project.join("ctx-cwd-edit.txt");
     write(&file, "old text");
+    write(&sub.join("ctx-cwd-edit.txt"), "sub old text");
     record_read(&file);
-    let definition = create_edit_tool_definition("/", None);
-    execute(
+    let definition = create_edit_tool_definition(project.to_string_lossy(), None);
+    let result = execute(
         &definition,
         json!({ "path": "ctx-cwd-edit.txt", "edits": [{ "oldText": "old text", "newText": "new text" }] }),
-        &TestContext::new(temp.path()),
+        &TestContext::new(&sub),
     )
     .await
     .expect("edit");
+    assert_eq!(
+        text_output(&result),
+        "Successfully replaced 1 block(s) in ctx-cwd-edit.txt."
+    );
     assert_eq!(read(&file), "new text");
+    assert_eq!(read(&sub.join("ctx-cwd-edit.txt")), "sub old text");
 }
 
 #[tokio::test]
@@ -1528,4 +1534,26 @@ async fn edit_rejects_placeholder_omission_and_preserves_file_bytes() {
         read(&with_ellipsis),
         "fn a() { let x = 1; }\n// ...\nfn b() {}\n"
     );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 32, rng_seed: proptest::test_runner::RngSeed::Fixed(518), ..proptest::test_runner::Config::default() })]
+    #[test]
+    fn edit_preserves_line_endings_and_failed_batch_preserves_file(
+        suffix in "[a-z]{1,20}", crlf in proptest::bool::ANY, trailing in proptest::bool::ANY,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("file.txt");
+        let newline = if crlf { "\r\n" } else { "\n" };
+        let ending = if trailing { newline } else { "" };
+        let original = format!("before{newline}tail {suffix}{ending}");
+        write(&path, &original);
+        runtime.block_on(edit(temp.path(), &path, vec![replace("before", "after")])).unwrap();
+        let changed = format!("after{newline}tail {suffix}{ending}");
+        proptest::prop_assert_eq!(read(&path), changed.clone());
+        let result = runtime.block_on(edit(temp.path(), &path, vec![replace("after", "again"), replace("absent marker", "x")]));
+        proptest::prop_assert!(result.is_err());
+        proptest::prop_assert_eq!(read(&path), changed);
+    }
 }

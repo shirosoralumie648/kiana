@@ -434,7 +434,7 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
         if let Some(rest) = text.strip_prefix(r"\\?\") {
             return PathBuf::from(rest);
         }
-        return path;
+        path
     }
     #[cfg(not(windows))]
     {

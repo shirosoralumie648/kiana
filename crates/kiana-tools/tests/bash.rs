@@ -11,11 +11,12 @@
 use crate::search_shell_test_support;
 
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
 use kiana_agent_core::{AgentToolError, AgentToolUpdateCallback, ThinkingLevel};
 use kiana_ai::types::JsonValue;
+use kiana_core::output_files::{DEFAULT_FULL_OUTPUT_MAX_BYTES, output_files_dir};
 use kiana_core::shell::{CommandTransport, ShellConfig};
 use kiana_ext_api::BoxFuture;
 use kiana_ext_api::tool_result::{BashExecOptions, BashExecResult, BashOperations};
@@ -1027,6 +1028,95 @@ async fn should_persist_full_output_when_truncation_happens_by_line_count_only()
     assert!(full.contains("2998\n2999\n3000"));
 }
 
+#[tokio::test]
+async fn full_output_is_written_under_the_kiana_output_directory() {
+    let temp = TempDir::new().expect("temp");
+    let operations = scripted(|_command, _cwd, on_data| {
+        for index in 1..=3000 {
+            on_data(format!("{index}\n").as_bytes());
+        }
+        Ok(Some(0))
+    });
+    let definition = bash_definition(temp.path(), operations);
+    let result = execute(
+        &definition,
+        json!({ "command": "seq 3000" }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect("execute");
+
+    let full_output_path = result.details["fullOutputPath"].as_str().expect("path");
+    let path = std::path::Path::new(full_output_path);
+    assert_eq!(path.parent(), Some(output_files_dir().as_path()));
+    assert_eq!(
+        output_files_dir()
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("outputs")
+    );
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("name");
+    assert!(file_name.starts_with("kiana-bash-"));
+    assert!(file_name.ends_with(".log"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn huge_output_stays_within_the_file_limit_and_keeps_head_tail_and_exit_code() {
+    let temp = TempDir::new().expect("temp");
+    let operations = scripted(|_command, _cwd, on_data| {
+        on_data(b"HEAD-MARKER\n");
+        let chunk = vec![b'x'; 64 * 1024];
+        // 64 MiB 上限之外再多写一些，确认文件被限制在上限内且保留首尾。
+        let repeats = DEFAULT_FULL_OUTPUT_MAX_BYTES / chunk.len() + 2;
+        for _ in 0..repeats {
+            on_data(&chunk);
+        }
+        on_data(b"TAIL-MARKER\n");
+        Ok(Some(7))
+    });
+    let definition = bash_definition(temp.path(), operations);
+    let result = execute(
+        &definition,
+        json!({ "command": "yes" }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect("execute");
+
+    assert_eq!(result.is_error, Some(true));
+    let structured = result.structured_content.as_ref().expect("structured");
+    assert_eq!(structured["exit_code"], 7);
+    assert_eq!(structured["truncated"], true);
+    let output = structured["output"].as_str().expect("output");
+    assert!(output.starts_with("HEAD-MARKER\n"));
+    assert!(output.ends_with("TAIL-MARKER\n"));
+
+    let full_output_path = structured["full_output_path"].as_str().expect("path");
+    let path = std::path::Path::new(full_output_path);
+    assert_eq!(path.parent(), Some(output_files_dir().as_path()));
+    let metadata = std::fs::metadata(path).expect("metadata");
+    assert!(
+        metadata.len() <= DEFAULT_FULL_OUTPUT_MAX_BYTES as u64,
+        "output file size {} exceeds limit {}",
+        metadata.len(),
+        DEFAULT_FULL_OUTPUT_MAX_BYTES
+    );
+    let mut file = std::fs::File::open(path).expect("open");
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut head = vec![0u8; 12];
+    file.read_exact(&mut head).expect("read head");
+    assert_eq!(&head, b"HEAD-MARKER\n");
+    file.seek(SeekFrom::End(-12)).expect("seek tail");
+    let mut tail = vec![0u8; 12];
+    file.read_exact(&mut tail).expect("read tail");
+    assert_eq!(&tail, b"TAIL-MARKER\n");
+    let _ = std::fs::remove_file(path);
+}
+
 // ===========================================================================
 // 本地操作 / 环境
 // ===========================================================================
@@ -1168,6 +1258,66 @@ async fn bash_uses_ctx_cwd_when_provided() {
         .canonicalize()
         .expect("reported working directory");
     assert_eq!(actual, override_cwd.canonicalize().expect("canonical"));
+}
+
+#[tokio::test]
+async fn bash_workdir_resolves_relative_to_definition_cwd() {
+    let temp = TempDir::new().expect("temp");
+    let project = temp.path().join("project");
+    let sub = project.join("sub");
+    let override_cwd = temp.path().join("context");
+    std::fs::create_dir_all(&sub).expect("sub directory");
+    std::fs::create_dir(&override_cwd).expect("context directory");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_script = Arc::clone(&seen);
+    let definition = create_bash_tool_definition(
+        project.to_string_lossy().into_owned(),
+        Some(BashToolOptions {
+            operations: Some(scripted(move |_command, cwd, _on_data| {
+                seen_for_script
+                    .lock()
+                    .expect("recorded cwds")
+                    .push(cwd.to_string());
+                Ok(Some(0))
+            })),
+            expose_session_environment: false,
+            ..BashToolOptions::default()
+        }),
+    );
+    assert!(
+        definition.description.contains("workdir"),
+        "description must mention workdir"
+    );
+    assert!(
+        definition.parameters["properties"]["workdir"]["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("project root")),
+        "workdir schema must be documented"
+    );
+    assert_eq!(definition.parameters["required"], json!(["command"]));
+    let ctx = TestContext::new(&override_cwd);
+
+    let result = execute(
+        &definition,
+        json!({ "command": "pwd", "workdir": "sub" }),
+        &ctx,
+    )
+    .await
+    .expect("execute");
+    assert_eq!(result.is_error, None);
+    assert!(!text_output(&result).contains("Shell cwd is now"));
+
+    execute(&definition, json!({ "command": "pwd" }), &ctx)
+        .await
+        .expect("execute");
+    let recorded = seen.lock().expect("recorded cwds").clone();
+    assert_eq!(
+        recorded,
+        [
+            sub.to_string_lossy().into_owned(),
+            override_cwd.to_string_lossy().into_owned()
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1510,5 +1660,190 @@ async fn temp_file_failures_fail_the_call_instead_of_returning_a_bogus_footer() 
             .starts_with("ENOENT: no such file or directory, open"),
         "{}",
         error.message
+    );
+}
+
+#[cfg(unix)]
+const PARENT_DEATH_CHILD: &str = "KIANA_BASH_PARENT_DEATH_CHILD";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_bash_foreground_shell_dies_with_kiana_parent() {
+    if std::env::var_os(PARENT_DEATH_CHILD).is_none() {
+        return;
+    }
+    let pids = std::env::var("KIANA_TEST_PIDS").expect("pids path");
+    let late = std::env::var("KIANA_TEST_LATE").expect("late path");
+    let cwd = std::env::var("KIANA_TEST_CWD").expect("cwd");
+    let script = format!(
+        "sleep 2 & child=$!; printf '%s %s\\n' \"$$\" \"$child\" > '{pids}'; wait \"$child\"; printf late > '{late}'"
+    );
+    let operations = create_local_bash_operations(None);
+    let on_data = |_: &[u8]| {};
+    let execution = operations.exec(
+        &script,
+        &cwd,
+        BashExecOptions {
+            on_data: &on_data,
+            signal: None,
+            timeout: None,
+            env: None,
+            login: false,
+        },
+    );
+    if std::env::var_os("KIANA_TEST_BACKGROUND").is_some() {
+        let _ = kiana_tools::bash::with_background_task(execution).await;
+    } else {
+        let _ = execution.await;
+    }
+}
+
+#[cfg(unix)]
+fn process_is_running(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let state = rest.trim_start().chars().next().unwrap_or('Z');
+        !matches!(state, 'Z' | 'X' | 'x')
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: signal 0 only probes whether the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+}
+
+#[cfg(unix)]
+fn wait_until_gone(pids: &[i32], deadline: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < deadline {
+        if pids.iter().all(|pid| !process_is_running(*pid)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    pids.iter().all(|pid| !process_is_running(*pid))
+}
+
+#[cfg(unix)]
+fn spawn_parent_death_child(
+    temp: &TempDir,
+    background: bool,
+) -> (std::process::Child, std::path::PathBuf, std::path::PathBuf) {
+    let pids = temp.path().join("pids.txt");
+    let late = temp.path().join("late.txt");
+    let exe = std::env::current_exe().expect("current test binary");
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--exact")
+        .arg(test_name!(
+            "child_bash_foreground_shell_dies_with_kiana_parent"
+        ))
+        .arg("--nocapture")
+        .env(PARENT_DEATH_CHILD, "1")
+        .env("KIANA_TEST_PIDS", &pids)
+        .env("KIANA_TEST_LATE", &late)
+        .env("KIANA_TEST_CWD", temp.path());
+    if background {
+        command.env("KIANA_TEST_BACKGROUND", "1");
+    }
+    let child = command.spawn().expect("spawn child test process");
+    (child, pids, late)
+}
+
+#[cfg(unix)]
+fn wait_for_pids(path: &std::path::Path) -> (i32, i32) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Some(line) = text.lines().next()
+            && let Some((shell, child)) = line.split_once(' ')
+            && let (Ok(shell), Ok(child)) =
+                (shell.trim().parse::<i32>(), child.trim().parse::<i32>())
+        {
+            return (shell, child);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("child did not write pids file {}", path.display());
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_bash_shell_and_children_die_when_kiana_parent_is_killed() {
+    let temp = TempDir::new().expect("temp");
+    let started = Instant::now();
+    let (mut helper, pids_path, late_path) = spawn_parent_death_child(&temp, false);
+    let (shell, child) = wait_for_pids(&pids_path);
+    // SAFETY: the helper pid belongs to this test and is not reused while unreaped.
+    unsafe {
+        libc::kill(helper.id() as i32, libc::SIGKILL);
+    }
+    let _ = helper.wait();
+    assert!(
+        wait_until_gone(&[shell, child], Duration::from_secs(1)),
+        "foreground shell {shell} or child {child} survived parent SIGKILL"
+    );
+    let wait = Duration::from_millis(2600).saturating_sub(started.elapsed());
+    std::thread::sleep(wait);
+    assert!(
+        !late_path.exists(),
+        "interrupted command still wrote {}",
+        late_path.display()
+    );
+}
+
+/// 看着主进程的小任务不算用户命令的后台任务，否则命令里单写一个 `wait` 会永远等下去。
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bare_wait_only_waits_for_the_commands_own_jobs() {
+    use kiana_tools::bash_executor::execute_bash_with_operations;
+
+    let temp = TempDir::new().expect("temp");
+    let operations = create_local_bash_operations(None);
+    let cwd = temp.path().to_string_lossy();
+    let run = execute_bash_with_operations(
+        "sleep 0.1 & sleep 0.2 & wait; echo \"jobs=[$(jobs)]\"; exit 7",
+        &cwd,
+        &*operations,
+        None,
+    );
+    let result = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("`wait` 没有返回")
+        .unwrap();
+    assert_eq!(result.exit_code, Some(7));
+    assert!(result.output.contains("jobs=[]"), "{}", result.output);
+}
+
+#[cfg(unix)]
+#[test]
+fn background_bash_shell_survives_kiana_parent_exit() {
+    let temp = TempDir::new().expect("temp");
+    let (mut helper, pids_path, late_path) = spawn_parent_death_child(&temp, true);
+    let (shell, _child) = wait_for_pids(&pids_path);
+    // SAFETY: the helper pid belongs to this test and is not reused while unreaped.
+    unsafe {
+        libc::kill(helper.id() as i32, libc::SIGKILL);
+    }
+    let _ = helper.wait();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) && !late_path.exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let survived = late_path.exists();
+    // SAFETY: signal the detached process group started by the helper.
+    unsafe {
+        libc::kill(-shell, libc::SIGKILL);
+        libc::kill(shell, libc::SIGKILL);
+    }
+    assert!(
+        survived,
+        "background shell {shell} did not finish after parent exited"
     );
 }

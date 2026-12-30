@@ -1,10 +1,12 @@
 //! AgentSession 的模块内测试。
 //! 直接调用会话内部辅助函数，验证配置、上下文与执行策略等行为。
 
+mod runtime_performance;
 mod space_confinement;
 mod tool_policy;
 mod workspace_tools;
 
+use super::helpers::session_cache_retention;
 use super::plan_artifacts::provider_status_from_message;
 use super::*;
 
@@ -165,7 +167,7 @@ fn fingerprint_is_stable_across_resolutions() {
     );
 }
 
-fn precheck_tool(name: &str) -> kiana_agent_core::types::AgentTool {
+pub(super) fn precheck_tool(name: &str) -> kiana_agent_core::types::AgentTool {
     struct UnusedExecute;
     impl kiana_agent_core::types::AgentToolExecute for UnusedExecute {
         fn execute<'a>(
@@ -1042,7 +1044,7 @@ async fn asynchronous_hook_reminders_are_deduplicated_bounded_and_session_local(
             let workspace = tempfile::tempdir().unwrap();
             let cwd = workspace.path().to_str().unwrap();
             let (runner, diagnostics) =
-                build_hook_runner(&layers, &effective, &settings, cwd, audit.clone());
+                build_hook_runner(&layers, &effective, &settings, cwd, audit.clone(), &[]);
             assert!(diagnostics.is_empty(), "{diagnostics:?}");
             let overflow = Arc::new(tokio::sync::Notify::new());
             let overflow_notice = overflow.clone();
@@ -1267,4 +1269,56 @@ async fn space_confinement_applies_to_host_nested_direct_shell_and_subagent_call
             }
         })
         .await;
+}
+
+#[test]
+fn session_cache_retention_maps_setting_to_retention_with_capability_gate() {
+    use kiana_ai::types::CacheRetention;
+    use kiana_config::settings::CacheRetentionMode;
+
+    let model = policy_model();
+    let short = text_context("hello");
+    let long = text_context(&"x".repeat(160_000));
+
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::FiveMinutes, &model, &short),
+        Some(CacheRetention::Short)
+    );
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::OneHour, &model, &short),
+        Some(CacheRetention::Long)
+    );
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::Auto, &model, &short),
+        None,
+        "auto keeps the adapter default for short conversations"
+    );
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::Auto, &model, &long),
+        Some(CacheRetention::Long)
+    );
+
+    let mut bedrock = policy_model();
+    bedrock.api = "bedrock-converse-stream".to_string();
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::OneHour, &bedrock, &short),
+        Some(CacheRetention::Long),
+        "bedrock cachePoint writes ttl 1h for long retention"
+    );
+    let mut kiana_messages = policy_model();
+    kiana_messages.api = "kiana-messages".to_string();
+    assert_eq!(
+        session_cache_retention(CacheRetentionMode::OneHour, &kiana_messages, &short),
+        Some(CacheRetention::Long),
+        "kiana-messages passes cacheRetention"
+    );
+    for api in ["google-generative-ai", "mistral-conversations"] {
+        let mut unsupported = policy_model();
+        unsupported.api = api.to_string();
+        assert_eq!(
+            session_cache_retention(CacheRetentionMode::OneHour, &unsupported, &short),
+            None,
+            "1h must not send a long-retention parameter to providers without one: {api}"
+        );
+    }
 }

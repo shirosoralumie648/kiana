@@ -2,9 +2,9 @@
 
 | 页面字段 | 内容 |
 | --- | --- |
-| 页面范围 | 团队文字交付中已送达的材料、证据版本与回查 |
+| 页面范围 | 团队文字交付中已送达的材料、证据版本与回查，以及文字步骤的可选资料写作 |
 | 负责维护者 | `crates/kiana-session/src/personal_home/team/` |
-| 最后核对 | 2026-12-26 |
+| 最后核对 | 2026-12-28 |
 | 权威性 | 证据投影和回查接口以团队宿主和本地回归为准 |
 
 在合稿步骤的说明中单独加一行 `[team-evidence]`。合稿步骤及其直接文字前置步骤会在原有文字请求中收到证据记录说明。使用同样的模型、团队、工序和权限。成员照常独立交稿，证据声明随本次交付保存。项目步骤继续读取项目端的正常回执。
@@ -71,3 +71,65 @@ cargo test --locked --offline -j 2 -p kiana-session --lib personal_home::team::e
 同源夹具逐项汇总会计入 3 条确认，按可定位声明分为 2 个原件段落组，5/5 条引文可定位。上述结果来自固定夹具。提醒组无法读取等分后截断的更正，逐项组为该来源保留足够额度，因此本机解释器可以从实际正文读取退款修订。
 
 六场交接的旧输入投影为 179–193 字节。加入实送范围和版本元数据后为 267–281 字节，额外的可定位观察及冲突投影为 631–665 字节。跨环境场景没有冲突提示。持久化命令测试验证预览、查看、引文与建议均通过，一次未实送范围的回查被拒绝，读取期间档案未发生变化。
+
+## 资料写作
+
+在文字步骤的说明里单独写一行 `[team-source]`，该步骤就改用资料写作：先从可读的文字资料中提取要点，用户勾选并确认后才起草，成稿的每段可跳回所引来源的对应版本。不写这一行时流程和以前完全一样，默认模板不含这个标记。资料写作只用于文字步骤，一个流程最多一个步骤启用。
+
+### 资料、版本与段落范围
+
+资料取自该步骤可读的文字材料：相关成员 `knowledge` 里的每份资料（来源编号 `knowledge:<角色编号>:<资料名>`）、步骤有权接收时的 `@reference`，以及直接前置步骤的交付（来源编号是前置步骤编号）。每份资料记录正文的 sha256 版本和 UTF-8 字节段落范围（起始 0，结束不包含，不含段尾换行）。
+
+提取时按总预算 32 KiB 在全部资料间平分，每份最多实送 8 KiB，截断停在 UTF-8 边界。实送范围之外的内容看不到；要点如果只能来自看不到的位置，就保留为“待核”。资料改版后版本号随之变化。
+
+### 要点提取与待核
+
+步骤进入可提取状态后（前置步骤完成、必需输入和共同资料门控通过），宿主先发一次 `work-source` 提取请求：请求带目标、步骤名、步骤指令，以及每份资料的文本、`id`、`name`、`sha256`、`bytes`、`sentBytes`、`truncated` 和段落范围，要求返回 `points`，每项有 `text`、`quote`（原文短引）、`source`、`version`、`start`、`end` 和 `stance`（`supports` 或 `refutes`）。宿主逐条核对引文必须在对应版本的实送范围内精确可定位并落在 UTF-8 边界；核对不上或来自看不到的位置时标 `pending`（待核），不能当已核实引用。
+
+同一观点、同一立场的要点合并为一条并保留多个来源；文本相同但立场相反的要点不合并，并在视图的 `opposed` 里并排列出。提取要点每次从 `p1` 起编号，用户新增的无出处观点编号以 `u` 开头，两者分开计数；已有用户观点时，提取只补足到带引文要点与用户观点合计 64 条。
+
+### 勾选、改写与确认门控
+
+```sh
+kiana work team source-preview <任务> <步骤>
+kiana work team source-choose <任务> <步骤> <要点> on|off
+kiana work team source-rewrite <任务> <步骤> <要点> <文字>
+kiana work team source-delete <任务> <步骤> <要点>
+kiana work team source-add <任务> <步骤> <文字>
+kiana work team source-confirm <任务> <步骤>
+kiana work team source-links <任务> <步骤>
+kiana work team source-recheck <任务> <步骤>
+```
+
+`source-preview` 和 `source-links` 返回同一份 `sourceWriting` 投影：`step`、`confirmed`、`extracted`、`extracting`、`invalid`、`sources`、`points`、`userPoints`、`links`、`coverage`、`opposed`、`pending`、`stale` 和 `note`。未勾选的要点只给编号和立场，不给正文；勾选的要点带 `text`、`quote`、`stance`、`sources`、`pending`、`full`。
+
+`source-choose`、`source-rewrite`、`source-delete` 对带引文要点和 `userPoints` 里的用户观点都可用，用户观点同样能勾选、改写、删除。`source-choose`、`source-rewrite`、`source-delete`、`source-add` 改动要点后会把 `confirmed` 清掉，需要重新确认。`source-add` 增加的是用户自己写的无出处观点（编号以 `u` 开头，存在 `userPoints`，默认勾选），与有引文要点分开存储；带引文要点和用户观点合计最多 64 条。`source-confirm` 要求已提取完且至少勾选一个要点（带引文要点或用户观点都算）。确认前该步骤不就绪、不起草，也不覆盖原稿；确认只置确认状态并放行步骤，已有交付的 `text`、`edited`、`superseded` 保持不变。确认后再勾选、改写、删除或新增要点会重新清掉 `confirmed`，要再次确认才能继续；已完成的交付不会自动重新起草。
+
+### 只带勾选片段起草
+
+确认后起草请求里，`member.knowledge` 换成已勾选的要点：每条带 `id`、`text`、`quote`、`stance`、`pending` 和 `sources`（来源、版本、字节范围及所在段落）。未勾选的要点、未勾选的资料正文和完整 `Role.knowledge` 都不进入请求，`inputs` 为空数组。用户的无出处观点放在 `unsourcedUserPoints` 里，让模型区分引用与个人观点；`sourcePointsGuidance` 说明只能引用勾选要点、不得为无出处观点编造来源。
+
+### 段落跳转与反向覆盖
+
+起草完成时正文末尾要附一个 `team-source-points` 围栏 JSON 块（`{"links":[{"paragraph":[起,止],"point":"p1","source":"…","version":"…","start":0,"end":20}]}`），声明每段对应哪个要点和哪份来源的哪个版本切片；`paragraph` 是该段正文的 UTF-8 字节范围（结束不包含，不含段尾换行）。宿主从正文里去掉这个块，并逐条解析声明：形状不合法（段落或字节范围倒置、越界，`point`/`source`/`version` 为空、超长、首尾有空白或含换行/制表符）的声明会被丢弃并置 `invalid`，不保存成链接；形状合法的声明都保存进 `links` 并给出 `verified`——只有段落范围正好是正文的某个段落、要点已勾选且 id 匹配、声明的 `source`/`version`/`start`/`end` 与要点的一个来源完全一致，并且该范围在对应版本原文里的切片与要点引文逐字节相同时，`verified` 才为 true。未核实的声明也保存（`verified=false`），不计入覆盖。
+
+视图的 `links` 给出 `paragraph`、`point`、`source`、`version`、`start`、`end`、`verified`、`stale`；`coverage` 有 `chosen`、`written`、`unwritten`，`unwritten` 就是已勾选但正文没有可定位链接的要点。链接可定位只说明引文在对应版本的字节范围内精确存在，不代表它支持整段结论，视图的 `note` 也写明这一点。
+
+资料改版（同名资料的 sha256 和链接的 `version` 不同）时，对应链接标 `stale` 待重核；`source-recheck` 按当前资料版本重新标记，不按相似句改绑来源，新的版本只能由用户重新核对或重新选择。`stale` 的链接不按当前正文切片跳转（避免切到新版本同一字节偏移），只显示待重核提示。`invalid` 表示正文的 `team-source-points` 块解析失败或缺少这个块；缺块同样会把旧 `links` 清空作废，避免把上一次的链接继续算作已覆盖。
+
+兼容性：旧 `teams.json` 没有 `sourceWriting` 字段时按空记录读入；含非空 `sourceWriting` 的记录不能被旧版本二进制读取（`Run` 带 `deny_unknown_fields`）。这次不升版本号。
+
+### 资料写作离线对照
+
+```sh
+cargo test --locked --offline -j 2 -p kiana-session --lib personal_home::team::source_writing::tests -- --nocapture
+```
+
+夹具用两份含同一句不同结论的含糖量资料（A 三句、B 两句），比较普通整篇生成与资料写作的固定输入。普通路径把整篇资料交给模型一次；资料写作先提取并勾选 3 条要点、确认后才起草。日志打印两条路径的输入字节、遗漏勾选要点数、错引数、人工操作数和本机耗时，所有模型调用与 API 费用为零。
+
+| 路径 | 输入字节 | 遗漏勾选要点 | 错引 | 人工操作 |
+| --- | ---: | ---: | ---: | ---: |
+| 普通整篇生成 | 566 | 1 | 1 | 0 |
+| 资料写作 | 2,247 | 0 | 0 | 4 |
+
+数字来自固定夹具的 JSON 序列化输入投影（含转义和元数据），本机未运行验证；回归测试对这两个数只断言资料写作的输入字节大于普通路径且小于它的 8 倍（相对断言），序列化格式变化不直接失败。遗漏勾选要点以资料写作的 3 条勾选要点为准，看正文有没有写到；错引是把 B 的“柠檬含糖约两成”说成 A 的资料。资料写作的人工操作数是 3 次勾选加 1 次确认。本机耗时记在日志的 `evaluation_us` 字段，随机器而变，这里不写死。夹具未测真实模型是否遵循声明或提高正确率，真实模型与用户对照实测由协调者补；核对成本高于省下的查证时间时仍保留普通写作路径（资料写作默认不启用）。

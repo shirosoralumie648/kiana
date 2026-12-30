@@ -16,9 +16,9 @@ use common::*;
 use kiana_agent_core::types::{
     AgentMessage, AgentTool, AgentToolError, AgentToolResult, BoxFuture,
 };
-use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};
+use kiana_ai::providers::faux::{FauxModelDefinition, faux_assistant_message};
 use kiana_ai::types::{
-    Message, StopReason, TextContent, TextKind, ToolCall, ToolCallKind, UserContent,
+    Message, ModelCost, StopReason, TextContent, TextKind, ToolCall, ToolCallKind, UserContent,
     UserContentBlock, UserMessage, UserRole,
 };
 use kiana_config::settings::SettingsManager;
@@ -38,6 +38,14 @@ fn bypass_settings() -> Settings {
     settings
         .extra
         .insert("permissions".to_string(), json!({"mode": "bypass"}));
+    settings
+}
+
+fn bypass_settings_with_background_model() -> Settings {
+    let mut settings = bypass_settings();
+    settings
+        .extra
+        .insert("background".into(), json!({"model": "faux-1"}));
     settings
 }
 
@@ -61,6 +69,40 @@ fn seed_memory(root: &std::path::Path) {
         .expect("seed memory");
 }
 
+fn background_family_models() -> Vec<FauxModelDefinition> {
+    vec![
+        FauxModelDefinition {
+            id: "claude-sonnet-5".to_string(),
+            cost: Some(ModelCost {
+                input: 3.0,
+                output: 15.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        FauxModelDefinition {
+            id: "claude-haiku-5-5".to_string(),
+            cost: Some(ModelCost {
+                input: 0.5,
+                output: 1.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    ]
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
 #[tokio::test]
 async fn memory_index_and_recall_are_wired_into_the_session() {
     run(async {
@@ -68,7 +110,7 @@ async fn memory_index_and_recall_are_wired_into_the_session() {
         seed_memory(memory_dir.path());
 
         let harness = create_harness(HarnessOptions {
-            settings: Some(bypass_settings()),
+            settings: Some(bypass_settings_with_background_model()),
             memory: Some(MemoryWiringOptions {
                 enabled: true,
                 auto_extract: false,
@@ -114,10 +156,11 @@ async fn memory_index_and_recall_are_wired_into_the_session() {
             .expect("load-time index");
         assert!(index.contains("deploy-rule"), "index: {index}");
 
-        harness.set_responses(vec![FauxResponseStep::Message(faux_assistant_message(
-            "acknowledged",
-            Default::default(),
-        ))]);
+        harness.set_responses(vec![
+            // 记忆召回使用 provider selector 做一次 side query（JSON id 数组）。
+            faux_text_response("[\"deploy-rule\"]"),
+            faux_text_response("acknowledged"),
+        ]);
         harness
             .session
             .prompt(
@@ -318,12 +361,7 @@ fn add_memory_args(name: &str) -> Value {
     })
 }
 
-async fn run_memory_tool(
-    harness: &Harness,
-    call_id: &str,
-    args: Value,
-    has_entries: bool,
-) -> (bool, String) {
+async fn run_memory_tool(harness: &Harness, call_id: &str, args: Value) -> (bool, String) {
     let tool_call = ToolCall {
         kind_tool_call: ToolCallKind::ToolCall,
         id: call_id.into(),
@@ -333,14 +371,11 @@ async fn run_memory_tool(
         namespace: None,
         arguments_error: None,
     };
-    let mut responses = Vec::new();
-    if has_entries {
-        responses.push(faux_text_response("[]"));
-    }
-    responses.extend([
+    // Recall uses the separate background model; these are main-model responses.
+    let responses = vec![
         faux_tool_response(tool_call, StopReason::ToolUse),
         faux_text_response("done"),
-    ]);
+    ];
     harness.set_responses(responses);
     harness
         .session
@@ -402,12 +437,12 @@ async fn allow_always_session_approves_subsequent_memory_writes() {
         .await;
         let ui = bind_session_approval_ui(&harness).await;
         let (is_error, text) =
-            run_memory_tool(&harness, "first", add_memory_args("first-note"), false).await;
+            run_memory_tool(&harness, "first", add_memory_args("first-note")).await;
         assert!(!is_error, "{text}");
         assert_eq!(ui.select_count(), 2);
         assert_eq!(ui.select_options.lock().unwrap()[1], ["This session"]);
         let (is_error, text) =
-            run_memory_tool(&harness, "second", add_memory_args("second-note"), true).await;
+            run_memory_tool(&harness, "second", add_memory_args("second-note")).await;
         assert!(!is_error, "{text}");
         assert_eq!(ui.select_count(), 2);
 
@@ -430,13 +465,8 @@ async fn allow_always_session_approves_subsequent_memory_writes() {
         })
         .await;
         let ui = bind_session_approval_ui(&second_session).await;
-        let (is_error, text) = run_memory_tool(
-            &second_session,
-            "third",
-            add_memory_args("third-note"),
-            true,
-        )
-        .await;
+        let (is_error, text) =
+            run_memory_tool(&second_session, "third", add_memory_args("third-note")).await;
         assert!(!is_error, "{text}");
         assert_eq!(ui.select_count(), 2);
         assert_eq!(fs::read(&settings_path).unwrap(), original_bytes);
@@ -466,7 +496,7 @@ async fn headless_memory_harness(writes: Value) -> (Harness, ScopePaths) {
 async fn memory_tool_fails_closed_without_ui() {
     run(async {
         let (harness, paths) = headless_memory_harness(json!({})).await;
-        let (is_error, text) = run_memory_tool(&harness, "add", add_memory_args("blocked-note"), false).await;
+        let (is_error, text) = run_memory_tool(&harness, "add", add_memory_args("blocked-note")).await;
         assert!(is_error, "{text}");
         assert_eq!(text, concat!(
             "memory write denied: memory write requires interactive approval, but no UI is available; ",
@@ -492,15 +522,13 @@ async fn memory_tool_allowed_when_tool_source_auto_approved() {
     run(async {
         let (harness, paths) =
             headless_memory_harness(json!({"autoApproveSources": ["extraction", "tool"]})).await;
-        let (is_error, text) =
-            run_memory_tool(&harness, "add", add_memory_args("auto-note"), false).await;
+        let (is_error, text) = run_memory_tool(&harness, "add", add_memory_args("auto-note")).await;
         assert!(!is_error, "{text}");
         assert_applied_add(&paths, "auto-note", "tool");
         let (is_error, text) = run_memory_tool(
             &harness,
             "forget",
             json!({"action": "forget", "id": "auto-note"}),
-            true,
         )
         .await;
         assert!(!is_error, "{text}");
@@ -519,7 +547,7 @@ async fn memory_tool_allowed_when_approval_not_required() {
     run(async {
         let (harness, paths) = headless_memory_harness(json!({"requireApproval": false})).await;
         let (is_error, text) =
-            run_memory_tool(&harness, "add", add_memory_args("no-approval-note"), false).await;
+            run_memory_tool(&harness, "add", add_memory_args("no-approval-note")).await;
         assert!(!is_error, "{text}");
         assert_applied_add(&paths, "no-approval-note", "tool");
         harness.cleanup();
@@ -547,11 +575,15 @@ async fn extraction_allowed_without_ui_by_default() {
         let persisted_path = persisted.get_session_file().unwrap().to_string();
         drop(persisted);
         fs::OpenOptions::new().write(true).open(persisted_path).unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
+            .set_modified(SystemTime::now() - Duration::from_secs(25_200)).unwrap();
 
+        let mut settings = default_memory_settings(json!({}));
+        settings
+            .extra
+            .insert("background".into(), json!({"model": "faux-1"}));
         let harness = create_harness(HarnessOptions {
             temp_dir: Some(workspace),
-            settings: Some(default_memory_settings(json!({}))),
+            settings: Some(settings),
             memory: Some(MemoryWiringOptions {
                 auto_extract: true,
                 session_dir: Some(sessions),
@@ -608,7 +640,7 @@ async fn memory_overlay_survives_tool_turns_without_duplication() {
         let note_path = note.path().join("note.txt");
         std::fs::write(&note_path, "hello from disk").unwrap();
         let harness = create_harness(HarnessOptions {
-            settings: Some(bypass_settings()),
+            settings: Some(bypass_settings_with_background_model()),
             tools: Some(vec![probe_tool()]),
             memory: Some(MemoryWiringOptions {
                 enabled: true,
@@ -771,6 +803,293 @@ async fn confirmed_history_reaches_exactly_one_request_without_becoming_a_user_e
                 .all(|m| !get_message_text(m).contains("fixture-outage"))
         );
         harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn background_model_off_skips_memory_recall_and_extraction_requests() {
+    run(async {
+        // 正向对照：同样的模型和记忆配置，background=auto 时会发出后台请求。
+        let on_workspace = tempfile::tempdir().unwrap();
+        let on_agent_dir = tempfile::tempdir().unwrap();
+        let on_cwd = on_workspace.path().to_str().unwrap().to_string();
+        fs::write(
+            on_agent_dir.path().join("settings.json"),
+            json!({
+                "permissions": {"mode": "bypass"},
+                "memory": {"enabled": true},
+                "background": {"model": "auto"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let on_memory_dir = tempfile::tempdir().expect("memory dir");
+        seed_memory(on_memory_dir.path());
+        let on = create_harness(HarnessOptions {
+            temp_dir: Some(on_workspace),
+            models: Some(background_family_models()),
+            settings_manager: Some(SettingsManager::create(
+                &on_cwd,
+                on_agent_dir.path().to_str().unwrap(),
+            )),
+            memory: Some(MemoryWiringOptions {
+                enabled: true,
+                auto_extract: false,
+                root: Some(on_memory_dir.path().to_path_buf()),
+                user_scope: false,
+                user_root: None,
+                session_dir: None,
+            }),
+            ..Default::default()
+        })
+        .await;
+        assert!(on.session.memory_enabled());
+        assert!(
+            on.session
+                .memory_prompt_index()
+                .expect("load-time memory index")
+                .contains("deploy-rule"),
+            "seeded memory must be loaded by the on harness"
+        );
+        on.set_responses(vec![
+            faux_text_response("[\"deploy-rule\"]"),
+            faux_text_response("acknowledged"),
+            faux_text_response("acknowledged"),
+            faux_text_response("acknowledged"),
+        ]);
+        on.session
+            .prompt(
+                "should we deploy on friday?".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("prompt");
+        wait_until(
+            || on.faux.state().call_count() > 1,
+            "background request while background is on",
+        )
+        .await;
+        on.cleanup();
+
+        // 同一套配置只把 background.model 改成 off：不应有召回/抽取请求。
+        let memory_dir = tempfile::tempdir().expect("memory dir");
+        seed_memory(memory_dir.path());
+        let paths = ScopePaths::at_root(MemoryScope::Project, memory_dir.path());
+        let manifest = MemoryStore::open(
+            ScopePaths::at_root(MemoryScope::Project, memory_dir.path()),
+            MemoryConfig::default(),
+        )
+        .unwrap()
+        .scan_manifest()
+        .unwrap();
+        assert!(
+            !manifest.entries.is_empty(),
+            "seeded memory must be visible to the harness"
+        );
+
+        let workspace = tempfile::tempdir().unwrap();
+        let agent_dir = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_str().unwrap().to_string();
+        let sessions = workspace.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let mut persisted = SessionManager::create(&cwd, sessions.to_str(), None).unwrap();
+        persisted
+            .append_message(AgentMessage::Standard(Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Text("Release cadence: Tuesdays.".into()),
+                timestamp: 1,
+            })))
+            .unwrap();
+        persisted
+            .append_message(AgentMessage::Standard(Message::Assistant(
+                faux_assistant_message("We release on Tuesdays", Default::default()),
+            )))
+            .unwrap();
+        let persisted_path = persisted.get_session_file().unwrap().to_string();
+        drop(persisted);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(persisted_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(25_200))
+            .unwrap();
+
+        fs::write(
+            agent_dir.path().join("settings.json"),
+            json!({
+                "permissions": {"mode": "bypass"},
+                "memory": {"enabled": true},
+                "background": {"model": "off"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(workspace),
+            models: Some(background_family_models()),
+            settings_manager: Some(SettingsManager::create(
+                &cwd,
+                agent_dir.path().to_str().unwrap(),
+            )),
+            memory: Some(MemoryWiringOptions {
+                enabled: true,
+                auto_extract: true,
+                root: Some(memory_dir.path().to_path_buf()),
+                user_scope: false,
+                user_root: None,
+                session_dir: Some(sessions),
+            }),
+            ..Default::default()
+        })
+        .await;
+        assert!(harness.session.memory_enabled());
+        assert!(
+            harness
+                .session
+                .memory_prompt_index()
+                .expect("load-time memory index")
+                .contains("deploy-rule"),
+            "seeded memory must be loaded by the harness"
+        );
+
+        harness.set_responses(vec![faux_text_response("acknowledged")]);
+        harness
+            .session
+            .prompt(
+                "should we deploy on friday?".to_string(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("prompt");
+
+        assert_eq!(
+            harness.faux.state().call_count(),
+            1,
+            "background off must leave only the main request"
+        );
+        let extraction_state =
+            FileExtractionStore::for_scope(&paths, MemoryConfig::default().lock_timeout);
+        assert_eq!(
+            extraction_state.load().unwrap().watermark_ms,
+            0,
+            "background extraction must not run when background is off"
+        );
+        assert!(harness.session.take_pending_background_notice().is_none());
+        assert_eq!(harness.session.background_usage_summary().requests, 0);
+        assert!(!agent_dir.path().join("background-usage").exists());
+
+        // 有界等待：若后台任务被错误地 spawn，它会在超时内跑到。
+        let quiet = tokio::time::timeout(Duration::from_millis(200), async {
+            while harness.faux.state().call_count() == 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            quiet.is_err(),
+            "background off must not issue another request"
+        );
+        assert_eq!(harness.faux.state().call_count(), 1);
+        assert_eq!(extraction_state.load().unwrap().watermark_ms, 0);
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn provider_request_excludes_expired_and_revoked_index_rows() {
+    use kiana_ai::providers::faux::FauxResponseStep;
+    use kiana_ai::utils::transcript::get_current_system_prompt;
+    use std::sync::{Arc, Mutex};
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ScopePaths::at_root(MemoryScope::Project, dir.path());
+        let service = MemoryService::trusted(
+            MemoryStore::open(paths.clone(), MemoryConfig::default()).unwrap(),
+        );
+        service
+            .apply(
+                WriteBatch::new()
+                    .add(MemoryEntryDraft::new(
+                        "temporary agreement",
+                        "temporary visible row",
+                        MemoryType::User,
+                        "temporary body",
+                    ))
+                    .add(MemoryEntryDraft::new(
+                        "revoked agreement",
+                        "revoked visible row",
+                        MemoryType::User,
+                        "revoked body",
+                    ))
+                    .add(MemoryEntryDraft::new(
+                        "unrelated agreement",
+                        "unrelated visible row",
+                        MemoryType::User,
+                        "unrelated body",
+                    )),
+                WriteSource::User,
+            )
+            .unwrap();
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let until = now.saturating_sub(1);
+        let mut entry = service.store().read_entry("temporary-agreement").unwrap();
+        entry.valid_until_ms = Some(until);
+        fs::write(paths.entry_path(&entry.id), entry.to_file_bytes()).unwrap();
+        // Keep the on-disk index unchanged so loading must filter the expired row.
+        let harness = create_harness(HarnessOptions {
+            settings: Some(bypass_settings_with_background_model()),
+            memory: Some(MemoryWiringOptions {
+                enabled: true,
+                auto_extract: false,
+                root: Some(dir.path().to_path_buf()),
+                user_scope: false,
+                user_root: None,
+                session_dir: None,
+            }),
+            ..Default::default()
+        })
+        .await;
+        let before = harness.session.memory_prompt_index().unwrap();
+        assert!(!before.contains("temporary visible row"));
+        assert!(before.contains("revoked visible row") && before.contains("unrelated visible row"));
+        let revoked = service.store().read_entry("revoked-agreement").unwrap();
+        service
+            .set_recall_hold(&revoked.id, revoked.revision, Some(0), now)
+            .unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let responses = (0..4)
+            .map(|_| {
+                let captured = Arc::clone(&captured);
+                FauxResponseStep::message_factory(move |input| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        captured.lock().unwrap().push(get_current_system_prompt(
+                            &input.context.as_context().messages,
+                        ));
+                        faux_assistant_message("[]", Default::default())
+                    }
+                })
+            })
+            .collect();
+        harness.set_responses(responses);
+        harness
+            .session
+            .prompt("unrelated agreement".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let requests = captured.lock().unwrap();
+        let request = requests
+            .iter()
+            .find(|prompt| prompt.contains("unrelated visible row"))
+            .expect("provider request must include the unrelated memory index");
+        assert!(!request.contains("temporary visible row"));
+        assert!(!request.contains("revoked visible row"));
     })
     .await;
 }

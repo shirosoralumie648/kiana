@@ -22,8 +22,9 @@ use kiana_config::models::resolver::{
     DEFAULT_MODEL_PER_PROVIDER, FindInitialModelOptions, ModelReferenceRequest,
     ModelReferenceResult, ModelResolverRuntime, ResolveCliModelOptions, ScopedModel,
     ThinkingSuffixMode, default_models_ordered, find_exact_model_reference_match,
-    find_initial_model, parse_thinking_level, resolve_cli_model, resolve_model_reference,
-    resolve_model_scope, resolve_model_scope_from_models, resolve_model_scope_with_diagnostics,
+    find_initial_model, find_initial_model_with_settings, parse_thinking_level, resolve_cli_model,
+    resolve_configured_default_model, resolve_model_reference, resolve_model_scope,
+    resolve_model_scope_from_models, resolve_model_scope_with_diagnostics,
     resolve_model_scope_writing_to, restore_model_from_session,
 };
 use serde::Deserialize;
@@ -718,6 +719,66 @@ async fn all_valid_thinking_levels_work_in_the_custom_model_fallback_path() {
     }
 }
 
+#[tokio::test]
+async fn unknown_claude_model_uses_the_latest_known_model_in_the_same_family() {
+    // 未知 Claude 型号按同族最新已知型号的规则处理，并在警告里写明基座。
+    let mut models = Vec::new();
+    for (id, api, context_window) in [
+        ("claude-opus-4-8", "anthropic-messages", 200_000),
+        ("claude-opus-5", "anthropic-messages", 300_000),
+        ("claude-opus-5-5", "anthropic-messages", 400_000),
+        ("claude-sonnet-5", "anthropic-messages", 250_000),
+        ("claude-sonnet-5-5", "anthropic-messages", 450_000),
+        ("claude-fable-5", "anthropic-messages", 150_000),
+        ("claude-fable-5-1", "anthropic-messages", 350_000),
+    ] {
+        models.push(Model {
+            id: id.to_string(),
+            name: id.to_string(),
+            api: api.to_string(),
+            provider: "anthropic".to_string(),
+            context_window: Some(context_window),
+            ..Model::default()
+        });
+    }
+    let runtime = FakeRuntime::new(models);
+
+    for (requested, base) in [
+        ("claude-opus-5-6", "claude-opus-5-5"),
+        ("claude-sonnet-5-6", "claude-sonnet-5-5"),
+        ("claude-fable-5-2", "claude-fable-5-1"),
+    ] {
+        let result = resolve_cli_model(&ResolveCliModelOptions {
+            cli_provider: Some("anthropic".to_string()),
+            cli_model: Some(requested.to_string()),
+            cli_thinking: None,
+            inline_api_key: false,
+            model_runtime: &runtime,
+        });
+        assert_eq!(result.error, None, "{requested}");
+        let model = result.model.expect("fallback model");
+        assert_eq!(model.id, requested, "{requested}");
+        assert_eq!(model.api, "anthropic-messages", "{requested}");
+        let base_model = runtime
+            .models
+            .iter()
+            .find(|model| model.id == base)
+            .expect("base model");
+        assert_eq!(
+            model.context_window, base_model.context_window,
+            "{requested}"
+        );
+        let expected_warning = format!(
+            "Model \"{requested}\" not found for provider \"anthropic\". Using custom model id with the rules for \"{base}\"."
+        );
+        assert_eq!(
+            result.warning.as_deref(),
+            Some(expected_warning.as_str()),
+            "{requested}"
+        );
+    }
+}
+
 fn find_model(models: &[Model], provider: &str, id: &str) -> Model {
     models
         .iter()
@@ -839,7 +900,7 @@ async fn resolve_cli_model_treats_empty_strings_as_absent() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn initial_model_cases_match_the_reference_implementation() {
+async fn initial_model_cases_reject_unverified_reference_fallbacks() {
     let fixture = fixture("initial_model_cases.json");
     let saved = model_from(&fixture["savedDeepSeekModel"]);
     let local = model_from(&fixture["localDeepSeekModel"]);
@@ -883,23 +944,21 @@ async fn initial_model_cases_match_the_reference_implementation() {
         })
         .await;
         let expected = &case["expected"];
-        let actual_model = result
-            .model
-            .as_ref()
-            .map(|model| (model.provider.clone(), model.id.clone()));
-        let expected_model = expected["model"].as_object().map(|model| {
-            (
-                model["provider"].as_str().expect("provider").to_string(),
-                model["id"].as_str().expect("id").to_string(),
-            )
-        });
-        assert_eq!(actual_model, expected_model, "{name}");
+        // These historical fixtures expected an unverified or different-provider
+        // fallback. They now require an explicit user choice instead.
+        assert!(result.model.is_none(), "{name}");
+        assert!(
+            result
+                .fallback_message
+                .as_deref()
+                .is_some_and(|s| s.contains("选择")),
+            "{name}"
+        );
         assert_eq!(
             Some(result.thinking_level),
             parse_thinking_level(expected["thinkingLevel"].as_str().expect("thinkingLevel")),
             "{name}"
         );
-        assert_eq!(result.fallback_message, None, "{name}");
         let _ = (&saved, &local, &ai_gateway);
     }
 }
@@ -1057,24 +1116,17 @@ async fn restore_model_from_session_falls_back_to_the_current_model() {
 }
 
 #[tokio::test]
-async fn restore_model_from_session_reports_a_missing_model_and_falls_back() {
+async fn restore_model_from_session_requires_selection_when_saved_provider_is_missing() {
     let fixture = json_fixture("initial_model_cases.json");
     let ai_gateway = model_from(&fixture["aiGatewayModel"]);
-    let runtime = FakeRuntime::new(vec![ai_gateway.clone()]);
+    let runtime = FakeRuntime::new(vec![ai_gateway]);
     let result = restore_model_from_session("deepseek", "gone", None, false, &runtime).await;
-    assert_eq!(
-        result.model.as_ref().map(model_ref),
-        Some(model_ref(&ai_gateway))
-    );
-    assert_eq!(
-        result.fallback_message.as_deref(),
-        Some(
-            format!(
-                "Could not restore model deepseek/gone (model no longer exists). Using {}/{}.",
-                ai_gateway.provider, ai_gateway.id
-            )
-            .as_str()
-        )
+    assert!(result.model.is_none());
+    assert!(
+        result
+            .fallback_message
+            .as_deref()
+            .is_some_and(|s| s.contains("选择"))
     );
 }
 
@@ -1083,5 +1135,492 @@ async fn restore_model_from_session_without_any_model_returns_nothing() {
     let runtime = FakeRuntime::new(Vec::new());
     let result = restore_model_from_session("deepseek", "gone", None, false, &runtime).await;
     assert_eq!(result.model, None);
-    assert_eq!(result.fallback_message, None);
+    assert!(
+        result
+            .fallback_message
+            .as_deref()
+            .is_some_and(|s| s.contains("选择"))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #461：选好的模型和思考强度不被悄悄换掉
+// ---------------------------------------------------------------------------
+
+struct CatalogGuardRuntime {
+    inner: FakeRuntime,
+    account_catalog: Vec<String>,
+}
+
+#[async_trait]
+impl ModelResolverRuntime for CatalogGuardRuntime {
+    fn has_account_catalog(&self, provider: &str) -> bool {
+        self.account_catalog.iter().any(|p| p == provider)
+    }
+
+    fn get_models(&self) -> Vec<Model> {
+        self.inner.models.clone()
+    }
+
+    fn get_model(&self, provider: &str, model_id: &str) -> Option<Model> {
+        self.inner.get_model(provider, model_id)
+    }
+
+    fn has_configured_auth(&self, provider: &str) -> bool {
+        self.inner.has_configured_auth(provider)
+    }
+
+    fn get_available_snapshot(&self) -> Vec<Model> {
+        self.inner.available.clone()
+    }
+
+    async fn get_available(
+        &self,
+        _provider: Option<&str>,
+        _options: AuthOperationOptions,
+    ) -> Result<Vec<Model>, AuthError> {
+        Ok(self.inner.available.clone())
+    }
+}
+
+fn builtin_chat(provider: &str, id: &str) -> Model {
+    kiana_ai::providers::all::get_builtin_model(provider, id)
+        .unwrap_or_else(|| panic!("builtin chat model {provider}/{id}"))
+}
+
+fn guard_runtime(
+    models: Vec<Model>,
+    account_catalog: &[&str],
+    configured: &[&str],
+) -> CatalogGuardRuntime {
+    CatalogGuardRuntime {
+        inner: FakeRuntime::new(models)
+            .with_configured(&configured.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+        account_catalog: account_catalog.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn configured_default_is_never_silently_replaced_when_catalog_missing() {
+    use kiana_config::settings::Settings;
+
+    // (1) claude-opus-5-6 + 列表没取到：发原名、支持并发出 high、提示没能核对。
+    let seed = vec![builtin_chat("anthropic", "claude-opus-5-5")];
+    let runtime = guard_runtime(seed, &[], &["anthropic"]);
+    let settings = Settings {
+        default_provider: Some("anthropic".to_owned()),
+        default_model: Some("claude-opus-5-6".to_owned()),
+        default_thinking_level: Some(ModelThinkingLevel::High),
+        ..Settings::default()
+    };
+    let result = find_initial_model_with_settings(
+        &FindInitialModelOptions {
+            scoped_models: &[],
+            is_continuing: false,
+            default_provider: None,
+            default_model_id: None,
+            default_thinking_level: None,
+            model_thinking_levels: None,
+            model_runtime: &runtime,
+        },
+        &settings,
+    )
+    .await;
+    let model = result
+        .model
+        .expect("unverified list keeps requested model id");
+    assert_eq!(model.id, "claude-opus-5-6");
+    assert_eq!(model.provider, "anthropic");
+    assert_eq!(model.reasoning, Some(true));
+    assert_eq!(result.thinking_level, ModelThinkingLevel::High);
+    assert_eq!(
+        kiana_ai::models::clamp_thinking_level(&model, result.thinking_level),
+        ModelThinkingLevel::High
+    );
+    let warning = result.fallback_message.expect("unverified notice");
+    assert!(warning.contains("没能核对这个型号"), "{warning}");
+    assert!(!warning.contains("这个型号没有按你选的强度发"), "{warning}");
+
+    // (2) gpt-6.3-astra + 列表没取到：发原名并提示没能核对（即便内置列表为空）。
+    let runtime = guard_runtime(Vec::new(), &[], &["openai"]);
+    let result = resolve_configured_default_model(
+        "openai",
+        "gpt-6.3-astra",
+        Some(ModelThinkingLevel::High),
+        None,
+        &runtime,
+        None,
+    )
+    .expect("explicit default model returns decision");
+    let model = result.model.expect("gpt-6.3-astra kept");
+    assert_eq!(model.id, "gpt-6.3-astra");
+    // 列表里没有任何同系列型号可参考：思考强度发不出去，必须明说。
+    assert_eq!(
+        kiana_ai::models::clamp_thinking_level(&model, ModelThinkingLevel::High),
+        ModelThinkingLevel::Off
+    );
+    let warning = result.fallback_message.unwrap_or_default();
+    assert!(warning.contains("没能核对这个型号"), "{warning}");
+    assert!(warning.contains("这个型号没有按你选的强度发"), "{warning}");
+
+    // (3) 写错名字 claude-typo-9 + 列表没取到：照原名发，提示没能核对 + 没按你选的强度发。
+    let runtime = guard_runtime(
+        vec![builtin_chat("anthropic", "claude-opus-5-6")],
+        &[],
+        &["anthropic"],
+    );
+    let result = resolve_configured_default_model(
+        "anthropic",
+        "claude-typo-9",
+        Some(ModelThinkingLevel::High),
+        None,
+        &runtime,
+        None,
+    )
+    .unwrap();
+    let model = result.model.expect("typo id is still sent as written");
+    assert_eq!(model.id, "claude-typo-9");
+    let warning = result.fallback_message.unwrap_or_default();
+    assert!(warning.contains("没能核对这个型号"), "{warning}");
+    assert!(warning.contains("这个型号没有按你选的强度发"), "{warning}");
+
+    // 家族模板按同系列最新已知型号取：同系列两条中取新版本。
+    let newer = builtin_chat("anthropic", "claude-opus-5-6");
+    let mut older = newer.clone();
+    older.id = "claude-opus-5-1".to_owned();
+    let candidates = [older, newer.clone()];
+    let template = kiana_config::models::model_family::family_thinking_template(
+        "anthropic",
+        "claude-opus-5-99",
+        &candidates,
+    );
+    assert_eq!(template.map(|m| m.id.as_str()), Some(newer.id.as_str()));
+
+    // (5) provider 未配置认证 + 列表没取到：忽略未认证的已存默认，不伪造自定义模型。
+    let runtime = guard_runtime(Vec::new(), &[], &[]);
+    assert!(
+        resolve_configured_default_model(
+            "fixture",
+            "local-test",
+            Some(ModelThinkingLevel::High),
+            None,
+            &runtime,
+            None,
+        )
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn configured_default_missing_from_present_account_catalog_errors_with_available_models() {
+    let luna = builtin_chat("openai", "gpt-6-luna");
+    let astra = builtin_chat("openai", "gpt-6.3-astra");
+    let runtime = guard_runtime(vec![astra.clone(), luna.clone()], &["openai"], &["openai"]);
+
+    // (4) gpt-6-luna 在列表中（Chat 条目）：发 Luna，不发列表排第一的 astra。
+    let result = resolve_configured_default_model(
+        "openai",
+        "gpt-6-luna",
+        Some(ModelThinkingLevel::High),
+        None,
+        &runtime,
+        None,
+    )
+    .unwrap();
+    let model = result.model.expect("Luna is in catalog");
+    assert_eq!(model.id, "gpt-6-luna");
+    assert_eq!(
+        model.model_type.unwrap_or(kiana_ai::types::ModelType::Chat),
+        kiana_ai::types::ModelType::Chat
+    );
+
+    // 设置写错名字且账号列表已取到：model 为 None，错误说明“找不到”与“可用的有”。
+    let missing = resolve_configured_default_model(
+        "openai",
+        "gpt-6-luna-typo",
+        Some(ModelThinkingLevel::High),
+        None,
+        &runtime,
+        None,
+    )
+    .unwrap();
+    assert!(missing.model.is_none());
+    let message = missing.fallback_message.unwrap_or_default();
+    assert!(
+        message.contains("找不到模型")
+            && message.contains("可用的有：")
+            && message.contains("gpt-6-luna"),
+        "{message}"
+    );
+
+    // --model 在账号目录中缺失：命令行 error（非 warning fallback），带“找不到/可用的有”。
+    let cli = resolve_cli_model(&ResolveCliModelOptions {
+        cli_provider: Some("openai".to_owned()),
+        cli_model: Some("gpt-6-luna-typo".to_owned()),
+        cli_thinking: Some(ModelThinkingLevel::High),
+        inline_api_key: false,
+        model_runtime: &runtime,
+    });
+    assert!(cli.model.is_none());
+    let error = cli.error.unwrap_or_default();
+    assert!(
+        error.contains("account catalog") && error.contains("找不到") && error.contains("可用的有"),
+        "{error}"
+    );
+}
+
+#[test]
+fn family_key_groups_versions_together() {
+    use kiana_config::models::model_family::family_key_and_version;
+    assert_eq!(
+        family_key_and_version("claude-opus-5-6"),
+        ("claude-opus".to_owned(), vec![5, 6])
+    );
+    assert_eq!(
+        family_key_and_version("gpt-6.3-astra"),
+        ("gpt-astra".to_owned(), vec![6, 3])
+    );
+    assert_eq!(
+        family_key_and_version("gpt-6-astra").0,
+        family_key_and_version("gpt-6.3-astra").0
+    );
+    assert_eq!(
+        family_key_and_version("gpt-6.2-sol").0,
+        family_key_and_version("gpt-6-sol").0
+    );
+    assert_ne!(
+        family_key_and_version("claude-typo-9").0,
+        family_key_and_version("claude-opus-5-6").0
+    );
+}
+
+#[tokio::test]
+async fn account_default_uses_recommendation_independent_of_listing_order() {
+    let recommended = builtin_chat("openai", "gpt-5.5");
+    let mut voice = recommended.clone();
+    voice.id = "gpt-live-1.2".into();
+    for models in [
+        vec![voice.clone(), recommended.clone()],
+        vec![recommended.clone(), voice.clone()],
+    ] {
+        let runtime = guard_runtime(models, &["openai"], &["openai"]);
+        let result = find_initial_model(&FindInitialModelOptions {
+            scoped_models: &[],
+            is_continuing: false,
+            default_provider: Some("openai"),
+            default_model_id: None,
+            default_thinking_level: None,
+            model_thinking_levels: None,
+            model_runtime: &runtime,
+        })
+        .await;
+        assert_eq!(
+            result.model.as_ref().map(|m| m.id.as_str()),
+            Some("gpt-5.5")
+        );
+    }
+}
+
+#[tokio::test]
+async fn account_default_rejects_unknown_and_non_chat_without_evidence() {
+    let mut unknown = builtin_chat("openai", "gpt-5.5");
+    unknown.id = "gpt-6.1-terra".into();
+    unknown.compat = None;
+    let mut voice = unknown.clone();
+    voice.id = "gpt-live-1.2".into();
+    let runtime = guard_runtime(vec![voice, unknown], &["openai"], &["openai"]);
+    let result = find_initial_model(&FindInitialModelOptions {
+        scoped_models: &[],
+        is_continuing: false,
+        default_provider: Some("openai"),
+        default_model_id: None,
+        default_thinking_level: None,
+        model_thinking_levels: None,
+        model_runtime: &runtime,
+    })
+    .await;
+    assert!(result.model.is_none());
+    assert!(
+        result
+            .fallback_message
+            .as_deref()
+            .is_some_and(|s| s.contains("选择"))
+    );
+}
+
+#[test]
+fn openai_non_chat_filter_does_not_hide_other_providers_or_chat_models() {
+    let mut model = builtin_chat("openai", "gpt-5.5");
+    for id in [
+        "whisper-1",
+        "tts-1",
+        "text-embedding-3-large",
+        "omni-moderation-latest",
+        "gpt-image-2",
+        "gpt-realtime",
+        "gpt-realtime-preview",
+        "gpt-audio",
+        "gpt-audio-mini",
+        "gpt-4o-mini-tts",
+        "gpt-4o-mini-tts-2025-12-15",
+        "gpt-live-1.2",
+        "gpt-4o-transcribe",
+    ] {
+        model.id = id.into();
+        assert!(
+            kiana_config::models::resolver::is_known_non_chat_model(&model),
+            "{id}"
+        );
+    }
+    model.id = "gpt-5.5".into();
+    assert!(!kiana_config::models::resolver::is_known_non_chat_model(
+        &model
+    ));
+    model.id = "gpt-live-1.2".into();
+    model.provider = "private".into();
+    assert!(!kiana_config::models::resolver::is_known_non_chat_model(
+        &model
+    ));
+}
+
+#[tokio::test]
+async fn account_default_respects_explicit_tool_restrictions_and_window() {
+    let mut preferred = builtin_chat("openai", "gpt-5.5");
+    preferred.compat = Some(serde_json::json!({"supportsTools": false}));
+    let mut fallback = builtin_chat("openai", "gpt-4.1");
+    fallback.compat = Some(serde_json::json!({"supportsTools": true}));
+    for models in [
+        vec![preferred.clone(), fallback.clone()],
+        vec![fallback.clone(), preferred.clone()],
+    ] {
+        let runtime = guard_runtime(models, &["openai"], &["openai"]);
+        let result = find_initial_model(&FindInitialModelOptions {
+            scoped_models: &[],
+            is_continuing: false,
+            default_provider: Some("openai"),
+            default_model_id: None,
+            default_thinking_level: None,
+            model_thinking_levels: None,
+            model_runtime: &runtime,
+        })
+        .await;
+        assert_eq!(
+            result.model.as_ref().map(|m| m.id.as_str()),
+            Some("gpt-4.1")
+        );
+    }
+    fallback.context_window = Some(8192);
+    let runtime = guard_runtime(vec![preferred, fallback], &["openai"], &["openai"]);
+    let result = find_initial_model(&FindInitialModelOptions {
+        scoped_models: &[],
+        is_continuing: false,
+        default_provider: Some("openai"),
+        default_model_id: None,
+        default_thinking_level: None,
+        model_thinking_levels: None,
+        model_runtime: &runtime,
+    })
+    .await;
+    assert!(result.model.is_none());
+}
+
+#[tokio::test]
+async fn account_default_does_not_trust_builtin_id_on_another_endpoint() {
+    let mut model = builtin_chat("openai", "gpt-5.5");
+    model.base_url = "https://example.invalid/v1".into();
+    let runtime = guard_runtime(vec![model], &["openai"], &["openai"]);
+    let result = find_initial_model(&FindInitialModelOptions {
+        scoped_models: &[],
+        is_continuing: false,
+        default_provider: Some("openai"),
+        default_model_id: None,
+        default_thinking_level: None,
+        model_thinking_levels: None,
+        model_runtime: &runtime,
+    })
+    .await;
+    assert!(result.model.is_none());
+}
+
+#[tokio::test]
+async fn unavailable_catalog_never_switches_provider_or_selects_unknown_models() {
+    let preferred_elsewhere = builtin_chat("openai", "gpt-5.5");
+    let runtime = guard_runtime(vec![preferred_elsewhere.clone()], &[], &["openai"]);
+    fn choose(runtime: &dyn ModelResolverRuntime) -> FindInitialModelOptions<'_> {
+        FindInitialModelOptions {
+            scoped_models: &[],
+            is_continuing: false,
+            default_provider: Some("private"),
+            default_model_id: None,
+            default_thinking_level: None,
+            model_thinking_levels: None,
+            model_runtime: runtime,
+        }
+    }
+    let result = find_initial_model(&choose(&runtime)).await;
+    assert!(result.model.is_none());
+    assert!(
+        result
+            .fallback_message
+            .as_deref()
+            .is_some_and(|s| s.contains("选择"))
+    );
+
+    for id in ["gpt-live-1.2", "gpt-6.1-terra"] {
+        let mut unknown = preferred_elsewhere.clone();
+        unknown.id = id.into();
+        let runtime = guard_runtime(vec![unknown], &[], &["openai"]);
+        let result = find_initial_model(&FindInitialModelOptions {
+            scoped_models: &[],
+            is_continuing: false,
+            default_provider: Some("openai"),
+            default_model_id: None,
+            default_thinking_level: None,
+            model_thinking_levels: None,
+            model_runtime: &runtime,
+        })
+        .await;
+        assert!(result.model.is_none(), "{id}");
+    }
+    let mut short = preferred_elsewhere;
+    short.context_window = Some(8192);
+    let runtime = guard_runtime(vec![short], &[], &["openai"]);
+    let result = find_initial_model(&FindInitialModelOptions {
+        default_provider: Some("openai"),
+        ..choose(&runtime)
+    })
+    .await;
+    assert!(result.model.is_none());
+
+    let runtime = guard_runtime(vec![], &["openai"], &["openai"]);
+    let result = find_initial_model(&FindInitialModelOptions {
+        default_provider: Some("openai"),
+        ..choose(&runtime)
+    })
+    .await;
+    assert!(result.model.is_none());
+    assert!(
+        result
+            .fallback_message
+            .as_deref()
+            .is_some_and(|s| s.contains("选择"))
+    );
+}
+
+#[tokio::test]
+async fn account_default_does_not_infer_capability_for_another_api() {
+    let mut model = builtin_chat("openai", "gpt-5.5");
+    model.api = "openai-completions".into();
+    let runtime = guard_runtime(vec![model], &["openai"], &["openai"]);
+    let result = find_initial_model(&FindInitialModelOptions {
+        scoped_models: &[],
+        is_continuing: false,
+        default_provider: Some("openai"),
+        default_model_id: None,
+        default_thinking_level: None,
+        model_thinking_levels: None,
+        model_runtime: &runtime,
+    })
+    .await;
+    assert!(result.model.is_none());
 }

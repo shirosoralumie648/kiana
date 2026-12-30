@@ -13,7 +13,7 @@
 //!    然后把 `params` 反序列化为 [`GrepToolInput`]；反序列化失败直接作为工具错误返回。
 //! 2. `run` 先调用 `ensure_tool_without_status("rg")` 解析可执行文件（本地没有时会尝试
 //!    下载）。返回 `None` → `ripgrep (rg) is not available and could not be downloaded`。
-//! 3. 解析搜索根：`ctx.cwd()` 优先（占位上下文或空 cwd 时回落到创建工具时的 `cwd`），
+//! 3. 解析搜索根：始终用创建工具时的 `cwd`（项目根），不跟随 `ctx.cwd()`；
 //!    `path` 缺省 `"."`，经 `resolve_to_cwd` 规范化；再用 [`GrepOperations::is_directory`]
 //!    判断它是目录还是单文件。该调用的**任何**错误都会变成 `Path not found: {path}`。
 //! 4. 拼 argv：固定 `--no-config --json --line-number --color=never --hidden --sort=path`，按需追加
@@ -26,7 +26,7 @@
 //!    这样通知里能写明还有多少条没给出。
 //! 6. 等待子进程退出：只接受 0（有匹配）与 1（无匹配），其余用 `errors::grep_error_message`
 //!    给出正则错误原因与改法，或在有 `path_filter` 时给出去除文件名的错误类别。
-//! 7. 匹配数为 0 → `No matches found`（成功结果）。否则格式化每条匹配，按 50 KiB 字节
+//! 7. 匹配数为 0 → `No matches found in {搜索目录}`（成功结果）。否则格式化每条匹配，按 50 KiB 字节
 //!    截断，最后拼 notices 与 `details`。
 //!
 //! # 输出契约
@@ -56,8 +56,10 @@
 //!   `ignore`/`globset` 重写这部分逻辑。
 
 mod errors;
+mod fragment;
 mod search;
 
+use fragment::{FragmentHints, SubmatchSpan, format_block};
 use search::{GrepMatches, run_remote_search};
 use std::collections::HashMap;
 use std::path::{Component as PathComponent, Path, PathBuf};
@@ -128,7 +130,7 @@ pub fn grep_parameters_schema() -> JsonValue {
         "required": ["pattern"],
         "properties": {
             "pattern": { "type": "string", "description": "Search pattern (regex or literal string)" },
-            "path": { "type": "string", "description": "Directory or file to search (default: current directory)" },
+            "path": { "type": "string", "description": "Directory or file to search (default: project root)" },
             "glob": { "type": "string", "description": "Filter files by glob pattern, e.g. '*.ts' or '**/*.spec.ts'" },
             "ignoreCase": { "type": "boolean", "description": "Case-insensitive search (default: false)" },
             "literal": { "type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)" },
@@ -182,11 +184,15 @@ impl GrepOperations for LocalGrepOperations {
         let bytes = tokio::fs::read(absolute_path)
             .await
             .map_err(|error| ToolOperationError::from_read_file_io(absolute_path, error))?;
-        // `fs.readFile(p, "utf-8")`：WHATWG UTF-8（非法序列替换为 U+FFFD），不剥 BOM。
-        Ok(encoding_rs::UTF_8
-            .decode_without_bom_handling(&bytes)
-            .0
-            .into_owned())
+        // 先按逐文件编码识别（GBK/UTF-16 等）；无法识别时保留 `fs.readFile(p, "utf-8")`
+        // 的 WHATWG UTF-8 行为（非法序列替换为 U+FFFD，不剥 BOM）。
+        match crate::encoding::decode(&bytes, None) {
+            Ok((text, _)) => Ok(text.into_owned()),
+            Err(_) => Ok(encoding_rs::UTF_8
+                .decode_without_bom_handling(&bytes)
+                .0
+                .into_owned()),
+        }
     }
 }
 
@@ -306,85 +312,6 @@ fn js_array_get(lines: &[String], index: f64) -> Option<&str> {
     lines.get(index as usize).map(String::as_str)
 }
 
-/// `formatBlock(filePath, lineNumber)`：匹配行与 context 行。
-///
-/// 参数数量与 TS 函数的自由变量一一对应；拆成结构体只会掩盖调用点。
-///
-/// 文件内容按路径缓存（键是 lossy 后的绝对路径），同一文件的多次匹配只读一次；读取
-/// 失败时缓存空内容并输出固定的 `路径:行号: (unable to read file)`。`lines_truncated`
-/// 是跨调用累加的「有行被截断」标志，最终变成 `linesTruncated` 通知与 details 字段。
-#[allow(clippy::too_many_arguments)]
-async fn format_block(
-    operations: &Arc<dyn GrepOperations>,
-    file_cache: &mut HashMap<String, Vec<String>>,
-    file_path: &Path,
-    line_number: f64,
-    context_value: f64,
-    search_path: &Path,
-    is_directory: bool,
-    lines_truncated: &mut bool,
-) -> Vec<String> {
-    let relative_path = format_path(file_path, search_path, is_directory);
-    // 同一文件可能出现在多条匹配里；缓存避免重复读盘，也让「读取失败」的结果保持一致。
-    let cache_key = file_path.to_string_lossy().into_owned();
-    let lines = if let Some(lines) = file_cache.get(&cache_key) {
-        lines.clone()
-    } else {
-        let lines = match operations.read_file(file_path).await {
-            Ok(content) => split_file_lines(&content),
-            Err(_) => Vec::new(),
-        };
-        file_cache.insert(cache_key, lines.clone());
-        lines
-    };
-    // 空 Vec 只可能来自读取失败：即使文件为空，`split_file_lines("")` 也会返回一个空行。
-    if lines.is_empty() {
-        return vec![format!(
-            "{relative_path}:{}: (unable to read file)",
-            js_number(line_number)
-        )];
-    }
-    let mut block: Vec<String> = Vec::new();
-    // TS 不取整：`context: 1.5` 会产生 2.5/3.5/… 的小数行号与空文本（`lines[1.5]` 是 undefined）。
-    let start = if context_value > 0.0 {
-        (line_number - context_value).max(1.0)
-    } else {
-        line_number
-    };
-    let end = if context_value > 0.0 {
-        (line_number + context_value).min(lines.len() as f64)
-    } else {
-        line_number
-    };
-    let mut current = start;
-    // 按 JS number 逐格递增（可能是小数）；非整数下标在 `js_array_get` 里返回 None，
-    // 文本退化为空串，对应 TS 的 `lines[current - 1] ?? ""`。
-    while current <= end {
-        let line_text = js_array_get(&lines, current - 1.0).unwrap_or_default();
-        let sanitized = line_text.replace('\r', "");
-        let truncated = truncate_line(&sanitized, GREP_MAX_LINE_LENGTH);
-        if truncated.was_truncated {
-            *lines_truncated = true;
-        }
-        // 匹配行用 `path:line: text`，上下文行用 `path-line- text`（TS 的两种模板）。
-        if current == line_number {
-            block.push(format!(
-                "{relative_path}:{}: {}",
-                js_number(current),
-                truncated.text
-            ));
-        } else {
-            block.push(format!(
-                "{relative_path}-{}- {}",
-                js_number(current),
-                truncated.text
-            ));
-        }
-        current += 1.0;
-    }
-    block
-}
-
 /// 一条 `rg --json` 匹配事件中可格式化的部分。
 struct RgMatch {
     /// `data.path.text`（非空；空串在 TS 里是假值，不会进入列表）。
@@ -395,6 +322,8 @@ struct RgMatch {
     ///
     /// 缺失时调用方会退回读文件渲染（即使 `context` 为 0）。
     line_text: Option<String>,
+    /// `data.submatches` 里每条命中的字节范围（相对去掉末尾换行后的行文本）。
+    submatches: Vec<SubmatchSpan>,
 }
 
 /// `rg --json` 事件流的一行。
@@ -402,6 +331,10 @@ enum RgEvent {
     /// `type === "match"`。`None` 表示缺少可用的 `path.text`/`line_number`
     /// （TS 仍会 `matchCount++`，只是不把匹配放进列表）。
     Match(Option<RgMatch>),
+    /// `type === "begin"`：ripgrep 开始搜索某个文件。
+    Begin,
+    /// `type === "summary"`：真实 ripgrep 在流末尾发出的事件。
+    Summary,
     /// 其它事件、空白行或无法解析的 JSON。
     Other,
 }
@@ -416,8 +349,11 @@ fn parse_event(line: &str) -> RgEvent {
     let Ok(event) = serde_json::from_str::<JsonValue>(line) else {
         return RgEvent::Other;
     };
-    if event.get("type").and_then(JsonValue::as_str) != Some("match") {
-        return RgEvent::Other;
+    match event.get("type").and_then(JsonValue::as_str) {
+        Some("summary") => return RgEvent::Summary,
+        Some("begin") => return RgEvent::Begin,
+        Some("match") => {}
+        _ => return RgEvent::Other,
     }
     let data = event.get("data");
     let file_path = data
@@ -436,16 +372,18 @@ fn parse_event(line: &str) -> RgEvent {
         .and_then(|lines| lines.get("text"))
         .and_then(JsonValue::as_str)
         .map(str::to_string);
+    let submatches = fragment::parse_submatches(data, line_text.as_deref());
     RgEvent::Match(Some(RgMatch {
         file_path: file_path.to_string(),
         line_number,
         line_text,
+        submatches,
     }))
 }
 
 /// `grep` 的 `execute` 实现。
 struct GrepExecute {
-    /// 创建工具时绑定的工作目录；占位上下文或 `ctx.cwd()` 为空时作为回退值。
+    /// 创建工具时绑定的项目根；相对路径始终相对它解析，不跟随 `ctx.cwd()`。
     cwd: String,
     /// 自定义操作；`None` 时在 `run` 里构造 `LocalGrepOperations`。
     operations: Option<Arc<dyn GrepOperations>>,
@@ -483,12 +421,12 @@ impl GrepExecute {
     /// 执行一次 `grep`：解析 rg、拼参数、spawn、消费事件流、格式化与截断。
     ///
     /// 错误都是 [`AgentToolError`]（`message` 即模型可见文本）。成功的「无匹配」是
-    /// `No matches found` 文本，而不是错误；`details` 只在有通知时非 `Null`。
+    /// `No matches found in {搜索目录}` 文本，而不是错误；`details` 只在有通知时非 `Null`。
     async fn run(
         &self,
         input: GrepToolInput,
         signal: Option<&CancellationToken>,
-        ctx: &Arc<dyn ExtensionToolContextApi>,
+        _ctx: &Arc<dyn ExtensionToolContextApi>,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
         // 阶段 1：解析 rg。`ensure_tool_without_status` 在工具缺失时会尝试下载，因此这里
         // 可能耗时；最终不可用只返回 None，统一映射成同一条错误。
@@ -509,15 +447,16 @@ impl GrepExecute {
             None
         };
         let path = input.path.as_deref().unwrap_or(".");
+        let cwd = self.cwd.clone();
         let search_path = if let Some(remote) = remote {
             remote
                 .resolve_path(path)
                 .await
                 .map_err(|error| tool_error(error.message))?
         } else {
-            let cwd = crate::read::effective_cwd(ctx, &self.cwd);
             resolve_to_cwd(path, &cwd)
         };
+        let search_display = crate::path_utils::display_path_relative_to(&search_path, &cwd);
         if self
             .path_filter
             .as_ref()
@@ -575,7 +514,7 @@ impl GrepExecute {
         args.push(input.pattern.clone());
         args.push(search_path_text.clone());
 
-        let search = match remote {
+        let mut search = match remote {
             Some(remote) => {
                 run_remote_search(
                     remote,
@@ -598,16 +537,34 @@ impl GrepExecute {
                 .await?
             }
         };
+        let skipped_files = if remote.is_none() {
+            search::supplement_non_utf8_files(
+                &mut search,
+                effective_limit,
+                rg_path.as_deref(),
+                &input,
+                &search_path,
+                is_directory,
+                result_root,
+                self.path_filter.as_ref(),
+                signal,
+            )
+            .await?
+        } else {
+            0
+        };
         let GrepMatches {
             matches,
             count: match_count,
             limited: match_limit_reached,
             total_count,
+            ..
         } = search;
         // 阶段 9：格式化。context 为 0 且事件自带 `lines.text` 时走快路径（不读文件）；
         // 否则读文件展开匹配行与上下文行，逐行截到 500 字符。
         let mut output_lines: Vec<String> = Vec::new();
         let mut lines_truncated = false;
+        let mut fragment_hints = FragmentHints::default();
         let mut file_cache: HashMap<String, Vec<String>> = HashMap::new();
         for entry in &matches {
             let file_path = if let Some(filter) = &self.path_filter {
@@ -629,6 +586,13 @@ impl GrepExecute {
                 let truncated = truncate_line(sanitized, GREP_MAX_LINE_LENGTH);
                 if truncated.was_truncated {
                     lines_truncated = true;
+                    fragment_hints.record(
+                        &file_path,
+                        &cwd,
+                        entry.line_number,
+                        sanitized,
+                        &entry.submatches,
+                    );
                 }
                 output_lines.push(format!(
                     "{relative_path}:{}: {}",
@@ -644,21 +608,17 @@ impl GrepExecute {
                     context_value,
                     &search_path,
                     is_directory,
+                    &cwd,
+                    &entry.submatches,
                     &mut lines_truncated,
+                    &mut fragment_hints,
                 )
                 .await;
                 output_lines.extend(block);
             }
         }
         if match_count == 0.0 || (self.path_filter.is_some() && output_lines.is_empty()) {
-            return Ok(AgentToolResult {
-                content: vec![text_block("No matches found")],
-                details: JsonValue::Null,
-                structured_content: None,
-                usage: None,
-                is_error: None,
-                terminate: None,
-            });
+            return Ok(search::no_matches_result(&search_display, skipped_files));
         }
 
         // 阶段 10：字节截断（行数上限用 MAX_SAFE_INTEGER，只为让
@@ -709,9 +669,13 @@ impl GrepExecute {
         }
         if lines_truncated {
             notices.push(format!(
-                "Some lines truncated to {GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines"
+                "Some lines truncated to {GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines{}",
+                fragment_hints.notice_suffix()
             ));
             details.insert("linesTruncated".to_string(), JsonValue::Bool(true));
+        }
+        if skipped_files > 0 {
+            notices.push(search::skipped_files_notice(skipped_files));
         }
         if !notices.is_empty() {
             output.push_str(&format!("\n\n[{}]", notices.join(". ")));

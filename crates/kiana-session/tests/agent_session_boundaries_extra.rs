@@ -207,6 +207,8 @@ fn assistant_with_usage(
         reasoning: None,
         total_tokens: input + output,
         cost: UsageCost::default(),
+        cache_read_evidence: None,
+        web_search_requests: 0,
     };
     assistant
 }

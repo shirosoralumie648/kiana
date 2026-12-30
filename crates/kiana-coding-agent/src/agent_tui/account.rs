@@ -28,6 +28,14 @@ impl Drop for Account {
 }
 
 impl Account {
+    pub(super) fn pending(&self) -> bool {
+        self.flow.is_some() || self.validation.is_some()
+    }
+
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.pending().then(|| now + Duration::from_millis(25))
+    }
+
     pub(super) fn update_key(&mut self, key: &str) -> Result<(), String> {
         if matches_key(key, "ctrl+u") {
             self.key = None;

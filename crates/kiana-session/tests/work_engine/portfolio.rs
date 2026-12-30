@@ -682,7 +682,7 @@ fn legacy_receipts_remain_readable_and_upgrade_on_the_next_mutation() {
     portfolio::enqueue(&base, "a", "check", vec!["file:fixture.txt exists".into()]).unwrap();
     let current: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(current["version"], 7);
+    assert_eq!(current["version"], 8);
     assert_eq!(current["tickets"][0], saved["tickets"][0]);
     let activity = &current["activity"][&id];
     assert_eq!(activity["reports"][0]["state"], "accepted");
@@ -857,7 +857,7 @@ fn a_project_change_invalidates_downstream_work_and_preserves_pending_decisions(
     revise().unwrap();
     let current: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(current["version"], 7);
+    assert_eq!(current["version"], 8);
     assert_eq!(current["tickets"], old["tickets"]);
     assert!(revise().is_err());
     let view = portfolio::inspect(&base).unwrap();
@@ -985,6 +985,14 @@ async fn a_personal_fact_cannot_enter_a_project_without_review_of_the_exact_brie
         pm::ask(&desk, "旅行前委托 gallery 检查说明", vec![task()]).await;
         let first = desk.session.preview_private_brief().unwrap();
         assert_eq!(first["objective"], "DRAFT_PRIVATE");
+        assert_eq!(first["origin"][0]["text"], "旅行前委托 gallery 检查说明");
+        assert!(
+            first["origin"][0]["source"]
+                .as_str()
+                .is_some_and(|source| !source.is_empty())
+        );
+        assert!(first["origin"][0]["atMs"].as_u64().unwrap() > 0);
+        assert!(first["origin"][0].get("excerpt").is_none());
         let previous = first["key"].as_str().unwrap();
         assert!(command("brief").await.unwrap().contains(previous));
         assert!(command("brief send incorrect").await.is_err());
@@ -1020,6 +1028,7 @@ async fn a_personal_fact_cannot_enter_a_project_without_review_of_the_exact_brie
         assert_eq!(portfolio::inspect(&base).unwrap()["tickets"], json!([]));
         pm::ask(&desk, "旅行前再让 gallery 检查一次", vec![task()]).await;
         let approved = desk.session.preview_private_brief().unwrap();
+        assert_eq!(approved["origin"][0]["text"], "旅行前再让 gallery 检查一次");
         let key = approved["key"].as_str().unwrap();
         let result = execute_work(&desk.session, &format!("brief send {key}"))
             .await
@@ -1029,6 +1038,7 @@ async fn a_personal_fact_cannot_enter_a_project_without_review_of_the_exact_brie
         assert_eq!(tickets.len(), 1);
         assert!(result.contains(tickets[0]["id"].as_str().unwrap()));
         assert_eq!(tickets[0]["objective"], "DRAFT_PRIVATE");
+        assert_eq!(tickets[0]["origin"][0]["text"], "旅行前再让 gallery 检查一次");
         assert_eq!(tickets[0]["state"], "queued");
         assert!(desk.session.resolve_private_brief(key, true).is_err());
         assert!(desk.session.work_headers().await.unwrap().is_empty());

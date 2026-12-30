@@ -1,5 +1,10 @@
 //! Appends typed entries to the active branch and schedules persistence.
 
+#[cfg(unix)]
+use std::path::Path;
+
+#[cfg(unix)]
+use crate::session_writer_lease::SessionWriterLease;
 use kiana_agent_core::AgentMessage;
 use kiana_ai::types::{JsonValue, Usage};
 
@@ -7,6 +12,8 @@ use crate::messages::convert_to_llm;
 
 use super::super::entry_ids::generate_id;
 use super::super::js::{now_epoch_millis, now_iso_string};
+#[cfg(unix)]
+use super::super::node_fs_error;
 use super::super::projection_messages::text_block_array;
 use super::super::stored_entry::StoredFileEntry;
 use super::super::{
@@ -25,21 +32,24 @@ impl SessionManager {
         entry: SessionEntry,
     ) -> Result<String, SessionManagerError> {
         let id = entry.id().to_string();
+        let extends_projection = matches!(&entry, SessionEntry::Message(_))
+            && matches!(&self.leaf_id, LeafPointer::Id(parent)
+                if !parent.is_empty() && entry.parent_id() == Some(parent.as_str())
+                    && self.by_id.contains_key(parent))
+            && !self.by_id.contains_key(&id);
         // TS `parentId: this.leafId`：leaf 为 `undefined` 时该键被 `JSON.stringify` 省略，
         // `null` 时写 `"parentId":null`。typed 视图两者都是 `None`，因此 undefined 情形
         // 保存一份去掉 `parentId` 的原始对象用于落盘。
-        let stored = match (
-            matches!(self.leaf_id, LeafPointer::Undefined | LeafPointer::Other(_)),
-            serde_json::to_value(&entry),
-        ) {
-            (true, Ok(JsonValue::Object(mut map))) => {
-                map.shift_remove("parentId");
-                StoredFileEntry {
-                    entry: FileEntry::Entry(entry.clone()),
-                    raw: Some(kiana_ai::utils::json_parse::json_object_from_map(map)),
-                }
+        let stored = if matches!(self.leaf_id, LeafPointer::Undefined | LeafPointer::Other(_))
+            && let Ok(JsonValue::Object(mut map)) = serde_json::to_value(&entry)
+        {
+            map.shift_remove("parentId");
+            StoredFileEntry {
+                entry: FileEntry::Entry(entry.clone()),
+                raw: Some(kiana_ai::utils::json_parse::json_object_from_map(map)),
             }
-            _ => StoredFileEntry::new(FileEntry::Entry(entry.clone())),
+        } else {
+            StoredFileEntry::new(FileEntry::Entry(entry.clone()))
         };
         let previous_leaf = self.leaf_id.clone();
         self.file_entries.push(stored);
@@ -49,8 +59,10 @@ impl SessionManager {
             self.by_id.shift_remove(&id);
             self.file_entries.pop();
             self.leaf_id = previous_leaf;
+            self.invalidate_projection();
             return Err(error);
         }
+        self.update_projection_after_append(extends_projection.then_some(id.as_str()));
         self.leaf_selected = false;
         Ok(id)
     }
@@ -300,10 +312,28 @@ impl SessionManager {
             if !check(manager) {
                 return Ok(None);
             }
+            #[cfg(unix)]
+            manager.sync_session_parent_before_append()?;
             manager
                 .append_custom_to_history(custom_type, Some(data))
                 .map(Some)
         })
+    }
+
+    /// Confirm the path of an already-published journal before promising
+    /// durability for a caller-guarded append.
+    #[cfg(unix)]
+    fn sync_session_parent_before_append(&self) -> Result<(), SessionManagerError> {
+        if let Some(path) = self.writer_lease.as_ref().map(SessionWriterLease::key) {
+            let parent = path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| node_fs_error(error, "fsync", &path.to_string_lossy()))?;
+        }
+        Ok(())
     }
 
     /// 在持锁并已校验历史的情况下追加自定义条目。
@@ -523,6 +553,7 @@ impl SessionManager {
         target_id: &str,
         message: AgentMessage,
     ) -> Result<(), SessionManagerError> {
+        self.invalidate_projection();
         self.with_refreshed_writer(|manager| {
             let Some(SessionEntry::Message(existing)) = manager.by_id.get(target_id) else {
                 return Err(SessionManagerError::EntryNotFound {

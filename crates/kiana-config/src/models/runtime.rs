@@ -63,7 +63,9 @@
 #![allow(clippy::result_large_err)]
 
 mod discovery;
+mod provider_epoch;
 mod registration;
+mod request;
 mod transport;
 
 use discovery::model_config_path;
@@ -1182,7 +1184,7 @@ impl ModelRuntime {
         signal: AbortScope,
     ) -> Result<Vec<(String, Option<AuthCheck>)>, AuthError> {
         let count = providers.len();
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(count.max(1));
         for (index, provider) in providers.into_iter().enumerate() {
             let models = Arc::clone(&models);
             let signal = signal.clone();
@@ -1197,7 +1199,7 @@ impl ModelRuntime {
                         },
                     )
                     .await;
-                let _ = sender.send((index, provider_id, result));
+                let _ = sender.send((index, provider_id, result)).await;
             });
         }
         drop(sender);
@@ -1444,14 +1446,6 @@ impl ModelRuntime {
     /// 返回底层 `Models` 当前登记的全部 provider；纯虚拟 provider 也在其中（包装后）。
     pub fn get_providers(&self) -> Vec<Arc<dyn Provider>> {
         self.inner.models.get_providers()
-    }
-
-    /// `getProvider(providerId)`。
-    ///
-    /// 取合成后的 provider（虚拟条目已由 `with_virtual_models` 包装在内）；未注册时为
-    /// `None`。
-    pub fn get_provider(&self, provider_id: &str) -> Option<Arc<dyn Provider>> {
-        self.inner.models.get_provider(provider_id)
     }
 
     /// `getModels(providerId?)`。
@@ -2176,7 +2170,7 @@ impl ModelRuntime {
             signal_reason,
         } = options;
         let mut prepared = self
-            .prepare_request_core(model, base, &transforms, signal_reason.as_ref())
+            .prepare_request_core(model, base, &transforms, signal_reason.as_ref(), None)
             .await?;
         let effective_reasoning = reasoning.or_else(|| {
             prepared
@@ -2193,143 +2187,6 @@ impl ModelRuntime {
                 .insert("reasoning".to_string(), JsonValue::String(reasoning));
         }
         Ok(prepared)
-    }
-
-    /// `prepareRequest` 的核心：所有选项形态共用。
-    async fn prepare_request_core(
-        &self,
-        model: &Model,
-        base: StreamOptions,
-        transforms: &kiana_ai::models::ModelsRequestTransforms,
-        signal_reason: Option<&AbortReason>,
-    ) -> Result<PreparedRequest, AiError> {
-        // 未知 provider 在这里就失败（错误码 provider），避免继续用空 auth 发请求。
-        let provider = self
-            .inner
-            .models
-            .get_provider(&model.provider)
-            .ok_or_else(|| {
-                models_error_ai(
-                    TsModelsErrorCode::Provider,
-                    &format!("Unknown provider: {}", model.provider),
-                )
-            })?;
-        // 请求选项里的 apiKey/env 作为 auth 覆盖传入；cancel 信号也来自请求选项。
-        let signal_scope = base.signal.clone().map(AbortScope::from);
-        let resolution = self
-            .get_auth_for_model(
-                model,
-                ModelRuntimeAuthOverrides {
-                    api_key: base.api_key.clone(),
-                    env: base.env.clone(),
-                    min_oauth_validity_ms: None,
-                    signal: signal_scope,
-                },
-            )
-            .await
-            .map_err(|error| normalize_request_abort_error(error, signal_reason))?;
-        let Some(resolution) = resolution else {
-            return Err(models_error_ai(
-                TsModelsErrorCode::Auth,
-                &format!("Provider is not configured: {}", model.provider),
-            ));
-        };
-        // auth 解析出的 baseUrl 只替换本次请求模型的 base_url，不回写目录。
-        let request_model = match &resolution.auth.base_url {
-            Some(base_url) if !base_url.is_empty() => Model {
-                base_url: base_url.clone(),
-                ..model.clone()
-            },
-            _ => model.clone(),
-        };
-        let target = ClientIdentityTarget::new(&request_model.provider, &request_model.base_url);
-        let session_id = base.session_id.as_deref();
-        // 合并次序（后者覆盖同名头）：session 头 → auth 头 → 请求选项头。
-        let mut headers = merge_headers(
-            merge_headers(
-                get_open_code_session_headers(&target, session_id),
-                resolution.auth.headers.clone(),
-            ),
-            base.headers.clone(),
-        );
-        // transform 只在本地应用一次；结果放进 options，不会交给 provider 再调用。
-        if let Some(transform) = &transforms.transform_headers {
-            headers = Some(transform(headers.unwrap_or_default()).await);
-        }
-        // env 同样是“请求级覆盖 auth 级”；两边都没有时保持 None。
-        let env = if resolution.env.is_some() || base.env.is_some() {
-            let mut merged = resolution.env.clone().unwrap_or_default();
-            if let Some(request_env) = base.env.clone() {
-                for (key, value) in request_env {
-                    merged.insert(key, value);
-                }
-            }
-            Some(merged)
-        } else {
-            None
-        };
-        // 调用方显式给的 apiKey 优先于 auth 解析结果。
-        let api_key = base
-            .api_key
-            .clone()
-            .or_else(|| resolution.auth.api_key.clone());
-        let mut options = base;
-        options.api_key = api_key;
-        options.headers = headers;
-        options.env = env;
-        // Google 适配器把任何显式 fetch 都视为自定义并拒绝，默认构造器已读取同一超时配置。
-        if options.fetch.is_none()
-            && !matches!(
-                request_model.api.as_str(),
-                "google-generative-ai" | "google-vertex"
-            )
-        {
-            options.fetch = Some(runtime_http_client(
-                request_model.api == "azure-openai-responses",
-            )?);
-        }
-        Ok(PreparedRequest {
-            provider,
-            model: request_model,
-            options,
-        })
-    }
-
-    /// `prepareRequest` 的 `SimpleStreamOptions` 形态。
-    ///
-    /// 复用 `prepare_request_core` 处理内层 `StreamOptions`，再把 `SimpleStreamOptions`
-    /// 独有的 `tool_choice`/`reasoning`/`deferred`/`thinking_budgets` 原样拼回。
-    async fn prepare_simple_request(
-        &self,
-        model: &Model,
-        options: ModelsSimpleStreamOptions,
-    ) -> Result<(Arc<dyn Provider>, Model, SimpleStreamOptions), AiError> {
-        let ModelsSimpleStreamOptions {
-            base,
-            transforms,
-            signal_reason,
-        } = options;
-        let SimpleStreamOptions {
-            base: stream_options,
-            tool_choice,
-            reasoning,
-            deferred,
-            thinking_budgets,
-        } = base;
-        let prepared = self
-            .prepare_request_core(model, stream_options, &transforms, signal_reason.as_ref())
-            .await?;
-        Ok((
-            prepared.provider,
-            prepared.model,
-            SimpleStreamOptions {
-                base: prepared.options,
-                tool_choice,
-                reasoning,
-                deferred,
-                thinking_budgets,
-            },
-        ))
     }
 
     /// 同步返回惰性流，首次 poll 就开始准备请求。准备失败时用错误消息结束流。
@@ -2521,6 +2378,7 @@ impl ModelRuntime {
                     base.base,
                     &transforms,
                     signal_reason.as_ref(),
+                    None,
                 )
                 .await?;
             if !prepared.provider.has_fetch_deferred() {
@@ -2586,7 +2444,7 @@ impl ModelRuntime {
             signal_reason,
         } = options;
         let prepared = self
-            .prepare_request_core(model, base, &transforms, signal_reason.as_ref())
+            .prepare_request_core(model, base, &transforms, signal_reason.as_ref(), None)
             .await?;
         if !prepared.provider.has_cancel_deferred() {
             return Err(models_error_ai(
@@ -2623,7 +2481,7 @@ impl ModelRuntime {
                 signal_reason,
             } = options;
             let prepared = self
-                .prepare_request_core(model, base, &transforms, signal_reason.as_ref())
+                .prepare_request_core(model, base, &transforms, signal_reason.as_ref(), None)
                 .await?;
             if !prepared.provider.has_generate_images() {
                 return Err(models_error_ai(
@@ -2673,7 +2531,7 @@ impl ModelRuntime {
                 signal_reason,
             } = options;
             let prepared = self
-                .prepare_request_core(model, base, &transforms, signal_reason.as_ref())
+                .prepare_request_core(model, base, &transforms, signal_reason.as_ref(), None)
                 .await?;
             if !prepared.provider.has_classify() {
                 return Err(models_error_ai(

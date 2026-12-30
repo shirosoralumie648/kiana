@@ -795,7 +795,7 @@ async fn watcher_reports_dropin_file_changes_and_doctor_attributes_layers() {
     );
     let manager = fixture.manager(Arc::new(FakeReader::default()));
     let cancel = CancellationToken::new();
-    let (sink, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let (sink, mut changes) = tokio::sync::mpsc::channel(64);
     let task = tokio::spawn(watcher.run(sink, cancel.clone()));
     fs::write(&dropin, r#"{"theme":"updated"}"#).unwrap();
     let change = tokio::time::timeout(Duration::from_secs(3), changes.recv())

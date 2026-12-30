@@ -19,7 +19,9 @@ use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelsPathOption}
 use kiana_config::settings::IdeSettings;
 use kiana_config::settings::SettingsManager;
 use kiana_ext_api::types::{ExtensionFactory, InlineExtension};
-use kiana_extensions::builtins::{McpExtensionOptions, create_mcp_extension};
+use kiana_extensions::builtins::{
+    McpExtensionOptions, XlsxFormGuard, create_mcp_extension, create_xlsx_form_extension_with_guard,
+};
 use kiana_resources::loader::DefaultResourceLoaderOptions;
 use kiana_session::agent_session::sandbox_config::SandboxEnvSnapshot;
 use kiana_session::agent_session_runtime::AgentSessionRuntimeError;
@@ -54,11 +56,12 @@ pub(super) async fn load_runtime_services(
     project: &mut RuntimeProject,
     cwd: &str,
     agent_dir: &str,
+    xlsx_guard: Option<XlsxFormGuard>,
 ) -> Result<(AgentSessionServices, RuntimeIntegrations), AgentSessionRuntimeError> {
     let runtime_settings_manager = project.settings_manager.clone();
     let should_resolve_project_trust = project.should_resolve_project_trust;
     let (extension_factories, integrations) =
-        runtime_extensions(captures, cwd, &runtime_settings_manager);
+        runtime_extensions(captures, cwd, &runtime_settings_manager, xlsx_guard);
     let credential_settings = runtime_settings_manager.clone();
     let credential_agent_dir = kiana_core::paths::resolve_path(
         agent_dir,
@@ -114,17 +117,20 @@ pub(super) async fn load_runtime_services(
     if let Some((sources, host)) = &extension_host {
         reload_options = sources.with_project_trust(host, reload_options);
     }
-    let create_services = create_agent_session_services(CreateAgentSessionServicesOptions {
-        cwd: cwd.to_owned(),
-        agent_dir: Some(agent_dir.to_owned()),
-        settings_manager: Some(runtime_settings_manager),
-        model_runtime,
-        model_runtime_signal: None,
-        model_runtime_signal_factory: Some(|| abort_scope_with_timeout(15_000)),
-        extension_flag_values: Some(captures.parsed.unknown_flags.clone()),
-        resource_loader_options: Some(runtime_resource_options(captures, extension_factories)),
-        resource_loader_reload_options: reload_options,
-    });
+    // Keep resource loading out of the credential scope's inline future state.
+    let create_services = Box::pin(create_agent_session_services(
+        CreateAgentSessionServicesOptions {
+            cwd: cwd.to_owned(),
+            agent_dir: Some(agent_dir.to_owned()),
+            settings_manager: Some(runtime_settings_manager),
+            model_runtime,
+            model_runtime_signal: None,
+            model_runtime_signal_factory: Some(|| abort_scope_with_timeout(15_000)),
+            extension_flag_values: Some(captures.parsed.unknown_flags.clone()),
+            resource_loader_options: Some(runtime_resource_options(captures, extension_factories)),
+            resource_loader_reload_options: reload_options,
+        },
+    ));
     let services = ModelRuntime::with_credential_settings(
         auth_path.clone(),
         credential_settings.clone(),
@@ -186,6 +192,7 @@ fn runtime_extensions(
     captures: &mut CreateRuntimeCaptures,
     cwd: &str,
     runtime_settings_manager: &SettingsManager,
+    mut xlsx_guard: Option<XlsxFormGuard>,
 ) -> (Vec<InlineExtension>, RuntimeIntegrations) {
     // 阶段 3：创建会话服务（设置、模型运行时、资源加载器）。CLI 的扩展/技能/提示词/
     // 主题路径在这一步并入资源加载；`--no-mcp` 通过禁用内置 `"mcp"` 扩展实现。
@@ -242,17 +249,22 @@ fn runtime_extensions(
                     );
                     extension
                 }
+                InlineExtension::Named {
+                    name,
+                    factory,
+                    builtin: Some(true),
+                    ..
+                } if name == "xlsx-form" => {
+                    *factory = create_xlsx_form_extension_with_guard(xlsx_guard.take());
+                    extension
+                }
                 InlineExtension::Named { name, .. } if name == "web-tools" => {
                     // Configure the first model request before loadout selection.
                     // Extension hosts can also provide settings at SessionStart.
                     let mut runtime = crate::web::WebToolRuntime::default_with_redirect_check(
                         Some(Arc::clone(&redirect_url_check)),
                     );
-                    if let Some(config) = runtime_settings_manager
-                        .get_settings()
-                        .web
-                        .and_then(|web| web.search)
-                    {
+                    if let Some(config) = runtime_settings_manager.get_web_search_settings() {
                         runtime.search_config = config.into();
                     }
                     runtime.remote_workspace = remote_workspace;

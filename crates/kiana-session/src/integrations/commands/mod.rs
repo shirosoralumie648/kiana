@@ -109,13 +109,27 @@ pub async fn execute_integration_command_with_options(
     match name {
         "ide" => {
             let runtime = session.ide_runtime();
-            ide::execute(
+            let outcome = ide::execute(
                 &args,
                 runtime.as_deref(),
                 settings.get_ide_settings().auto_connect,
                 cancel,
             )
-            .await
+            .await;
+            let toggles_connection = matches!(
+                args.first().copied(),
+                Some("connect" | "reconnect" | "disconnect")
+            );
+            if toggles_connection
+                && matches!(
+                    outcome,
+                    IntegrationCommandOutcome::Output { exit_code: 0, .. }
+                )
+                && !session.is_streaming()
+            {
+                let _ = session.reload(None).await;
+            }
+            outcome
         }
         "review" | "security-review" => {
             review::execute(session, cwd, name, &args, runner, cancel, options).await

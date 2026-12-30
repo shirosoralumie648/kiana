@@ -48,6 +48,12 @@ impl Ui {
     }
 
     fn mcp_menu(&mut self) {
+        if let Some(panel) = host::mcp_panel(&self.session) {
+            let ctx = self.session.extension_runner().create_command_context();
+            if let Err(error) = panel.refresh_project_configuration(ctx.as_ref()) {
+                self.notice = kiana_core::redact::redact(&error, &[]);
+            }
+        }
         self.manager.data = host::inventory(&self.session);
         self.resource_page(Page::Servers);
     }
@@ -80,6 +86,58 @@ impl Ui {
         self.manager.server = name.into();
         self.resource_page(Page::Server);
         self.resource_action(&choice)
+    }
+
+    fn review_project_mcp(&mut self, name: &str, automatic: bool) -> Result<(), String> {
+        let panel = host::mcp_panel(&self.session).ok_or("MCP 未启用。")?;
+        let review = panel
+            .approval_details(name)
+            .ok_or("此服务器无法批准或已经变化。")?;
+        self.manager.reviewed.insert(review.review_id.clone());
+        self.manager.server = name.to_owned();
+        self.manager.review = Some(review);
+        self.manager.review_offset = 0;
+        self.manager.review_history.clear();
+        self.manager.review_visible.set(0);
+        self.manager.automatic = automatic;
+        self.resource_page(Page::Approval);
+        Ok(())
+    }
+
+    fn auto_review_project_mcp(&mut self) -> bool {
+        if self.work
+            || self.overlay_open()
+            || self.idle().is_err()
+            || self.account.pending()
+            || !self.query.text.is_empty()
+            || !self.draft.text.is_empty()
+            || self.draft.rejected
+            || !self.images.is_empty()
+            || !self.references.is_empty()
+            || !self.queue.is_empty()
+            || self.pending_key.is_some()
+            || self.manager.job.is_some()
+            || !self.session.settings_manager().is_project_trusted()
+        {
+            return false;
+        }
+        let Some(panel) = host::mcp_panel(&self.session) else {
+            return false;
+        };
+        let name = self
+            .manager
+            .data
+            .mcp
+            .servers
+            .iter()
+            .filter(|s| s.state == "pending-approval")
+            .find_map(|s| {
+                panel
+                    .approval_details(&s.name)
+                    .filter(|d| d.auto_prompt && !self.manager.reviewed.contains(&d.review_id))
+                    .map(|_| s.name.clone())
+            });
+        name.is_some_and(|name| self.review_project_mcp(&name, true).is_ok())
     }
 
     fn refresh_mcp(&mut self) -> bool {
@@ -119,15 +177,19 @@ impl Ui {
             .as_ref()
             .is_some_and(|job| job.is_finished())
         {
-            if self
-                .manager
-                .last
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
+            let interval = if self.manager.job.is_some()
+                || matches!(self.picker, Some(Picker::Resources | Picker::Skills))
             {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_secs(3)
+            };
+            if self.manager.last.is_some_and(|at| at.elapsed() < interval) {
                 return false;
             }
             self.manager.last = Some(Instant::now());
-            return self.refresh_mcp();
+            let changed = self.refresh_mcp();
+            return self.auto_review_project_mcp() || changed;
         }
         self.manager.login = None;
         self.account.key = None;
@@ -141,6 +203,7 @@ impl Ui {
             .unwrap_or_else(|e| Err(e.to_string()));
         let skills =
             self.picker == Some(Picker::Skills) || self.manager.page == Page::ConfirmInstall;
+        let succeeded = result.is_ok();
         self.notice = match result {
             Ok(text) => text,
             Err(e) => {
@@ -160,6 +223,23 @@ impl Ui {
         } else {
             self.refresh_mcp();
             self.manager.address.clear();
+            if std::mem::take(&mut self.manager.login_after_approval)
+                && succeeded
+                && self
+                    .manager
+                    .current()
+                    .is_some_and(|s| s.state == "needs_auth")
+            {
+                self.resource_page(Page::Server);
+                if let Err(error) = self.resource_action(&Choice::new("login", "登录", "")) {
+                    self.notice = error;
+                }
+                return true;
+            }
+            if std::mem::take(&mut self.manager.automatic) {
+                self.close_picker();
+                return true;
+            }
             self.resource_page(if self.manager.current().is_some() {
                 Page::Server
             } else {
@@ -251,6 +331,14 @@ impl Ui {
     fn resource_back(&mut self) {
         match self.manager.page {
             Page::Servers => self.close_picker(),
+            Page::Approval => {
+                self.manager.review = None;
+                if std::mem::take(&mut self.manager.automatic) {
+                    self.close_picker();
+                } else {
+                    self.resource_page(Page::Server);
+                }
+            }
             Page::Install | Page::ConfirmInstall => {
                 self.manager.source.clear();
                 self.pick(Picker::Skills);
@@ -302,6 +390,58 @@ impl Ui {
                 self.resource_page(Page::Confirm);
                 return Ok(());
             }
+            "review" => {
+                let name = self.manager.server.clone();
+                self.review_project_mcp(&name, false)?;
+                return Ok(());
+            }
+            "later" => {
+                self.resource_back();
+                return Ok(());
+            }
+            "previous" | "next" => {
+                if choice.id == "previous" {
+                    if let Some(offset) = self.manager.review_history.pop() {
+                        self.manager.review_offset = offset;
+                    }
+                } else {
+                    let visible = self.manager.review_visible.get();
+                    let total = self.manager.review_text().chars().count();
+                    if visible > 0 && self.manager.review_offset + visible < total {
+                        self.manager.review_history.push(self.manager.review_offset);
+                        self.manager.review_offset += visible;
+                    }
+                }
+                self.manager.review_visible.set(0);
+                return Ok(());
+            }
+            "allow" | "deny" => {
+                let visible = self.manager.review_visible.get();
+                if choice.id == "allow"
+                    && (visible == 0
+                        || self.manager.review_offset + visible
+                            < self.manager.review_text().chars().count())
+                {
+                    return Err("请放大窗口并查看完整连接内容后再决定。".into());
+                }
+                self.idle()?;
+                host::can_edit(&self.session)?;
+                let review = self
+                    .manager
+                    .review
+                    .take()
+                    .ok_or("审批内容已失效，请重新核对。")?;
+                self.manager.login_after_approval = choice.id == "allow";
+                Some(Action::ProjectApproval {
+                    review,
+                    allow: choice.id == "allow",
+                })
+            }
+            "revoke" => {
+                self.idle()?;
+                host::can_edit(&self.session)?;
+                Some(Action::RevokeProjectApproval)
+            }
             "pause" => Some(Action::Pause),
             "resume" => Some(Action::Resume),
             "reconnect" => Some(Action::Reconnect),
@@ -317,6 +457,10 @@ impl Ui {
             "confirm" => None,
             _ => return Err("选择已失效。".into()),
         };
+        self.run_resource_action(action)
+    }
+
+    fn run_resource_action(&mut self, action: Option<Action>) -> Result<(), String> {
         self.idle()?;
         let session = self.session.clone();
         if self.manager.page == Page::ConfirmInstall {

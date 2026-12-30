@@ -2,7 +2,8 @@
 
 const renderPlanning = (() => {
   let controlsKey = '';
-  let dialogsKey = '';
+  let dialogScope = '';
+  const dialogCards = new Map();
   let editorKey = '';
   let comments = [];
 
@@ -211,14 +212,31 @@ const renderPlanning = (() => {
       }
       todo.replaceChildren(node('h2', '待办'), list);
     }
-    const key = JSON.stringify([state.scope, state.dialogs]);
-    if (key !== dialogsKey) {
-      dialogsKey = key;
-      dialogs.replaceChildren(
-        ...(state.dialogs || []).map((dialog) =>
-          dialog.method === 'ask_user' ? questionCard(dialog, post) : planCard(dialog, post),
-        ),
-      );
+    if (dialogScope !== state.scope) {
+      dialogScope = state.scope;
+      dialogCards.clear();
+      dialogs.replaceChildren();
+    }
+    const active = new Set();
+    for (const [index, dialog] of (state.dialogs || []).entries()) {
+      const signature = JSON.stringify(dialog);
+      let entry = dialogCards.get(dialog.request_id);
+      if (!entry || entry.signature !== signature) {
+        entry?.element.remove();
+        const element = dialog.method === 'ask_user' ? questionCard(dialog, post) : planCard(dialog, post);
+        entry = { signature, element };
+        dialogCards.set(dialog.request_id, entry);
+      }
+      active.add(dialog.request_id);
+      if (dialogs.children[index] !== entry.element) {
+        dialogs.insertBefore(entry.element, dialogs.children[index] || null);
+      }
+    }
+    for (const [id, entry] of dialogCards) {
+      if (!active.has(id)) {
+        entry.element.remove();
+        dialogCards.delete(id);
+      }
     }
   };
 })();

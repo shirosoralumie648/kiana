@@ -1525,6 +1525,7 @@ else:
                        block_binding: { prefix_mismatch_behavior: "drop_block" } };
    params.output_config = { effort: "low" };   // 顶层固定 low
    ```
+   顶层强度保持 `low`，当前强度由末尾 marker 传递，切换强度时保留已有请求缓存前缀。
 3. `model.reasoning && options?.thinkingEnabled`：
    - `display = options.thinkingDisplay ?? "summarized"`
    - `forceAdaptiveThinking === true`：`params.thinking = { type:"adaptive", display }`；

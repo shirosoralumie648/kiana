@@ -15,6 +15,7 @@ pub(super) enum Target {
     Menu(usize),
     Item(String),
     Unlocked(String, String),
+    PrWatch(String),
     BriefAnswer(usize),
     Ticket(String, &'static str),
     Member(String),
@@ -53,6 +54,7 @@ pub(super) fn shortcut(key: &str) -> Option<Target> {
         "D" => Target::Key("d"),
         "E" => Target::Key("e"),
         "F" => Target::Key("f"),
+        "I" => Target::Key("i"),
         "K" => Target::Key("k"),
         "M" => Target::Key("m"),
         "N" => Target::Key("n"),
@@ -163,6 +165,7 @@ impl Ui {
                 return self.key("\r").await;
             }
             Unlocked(id, event) => return self.open_unlock(&id, &event),
+            PrWatch(event) => return self.open_pr_watch(&event),
             Ticket(id, action) => {
                 self.go(Page::Ticket(id.clone()));
                 self.ticket_action(&id, action).await?;

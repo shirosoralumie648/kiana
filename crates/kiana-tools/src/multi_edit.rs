@@ -735,15 +735,13 @@ fn replacement_for_match(
         });
     }
     if matched.strategy != EditStrategy::Exact {
-        new_text = fuzzy::preserve_original_punctuation(&old_text, matched_text, &new_text);
-        new_text = fuzzy::align(matched_text, base, &old_text, &new_text).map_err(|_| {
-            EditError::NotFound {
+        new_text = fuzzy::align_preserving_punctuation(matched_text, base, &old_text, &new_text)
+            .map_err(|_| EditError::NotFound {
                 path: path.to_string(),
                 edit_index: index,
                 total_edits: total,
                 nearest: nearest_matches(base, &old_text, 3),
-            }
-        })?;
+            })?;
     }
     Ok(Replacement {
         edit_index: index,
@@ -1206,10 +1204,7 @@ mod tests {
     use super::*;
 
     fn edit(old: &str, new: &str) -> ReplaceEdit {
-        ReplaceEdit {
-            old_text: old.to_string(),
-            new_text: new.to_string(),
-        }
+        ReplaceEdit::new(old, new)
     }
 
     fn apply(content: &str, edits: &[ReplaceEdit]) -> FileEditPlan {

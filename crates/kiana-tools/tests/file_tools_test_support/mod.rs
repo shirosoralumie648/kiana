@@ -68,6 +68,21 @@ impl TestContext {
         })
     }
 
+    /// 带持久化会话目录的上下文：会话文件路径已确定但尚未写盘。
+    pub fn with_persistent_session(
+        cwd: &Path,
+        session_dir: &Path,
+    ) -> Arc<dyn ExtensionToolContextApi> {
+        let session_dir = session_dir.to_string_lossy().to_string();
+        let session =
+            SessionManager::create(&cwd.to_string_lossy(), Some(&session_dir), None).unwrap();
+        Arc::new(TestContext {
+            cwd: cwd.to_owned(),
+            model: None,
+            session: Some(session),
+        })
+    }
+
     /// 带模型的上下文。
     pub fn with_model(cwd: impl Into<PathBuf>, model: Model) -> Arc<dyn ExtensionToolContextApi> {
         Arc::new(TestContext {

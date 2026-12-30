@@ -14,6 +14,7 @@
 3. **验证与执行分离**：Worker 只能把 Work 置为 Submitted；Accepted 只能由独立
    Verifier 写入。
 4. **不可信证据不通过**：Worker 写入的日志、哈希、测试摘要不能单独作为通过依据。
+5. **私人内容外传需再确认**：任务读过工作区外/敏感文件、个人/项目记忆或邮件/聊天 MCP 后，联网或写外部服务必须再次询问；这次批准只对当前调用生效，不能持久记住，子代理与父会话共享标记。当前实现见 [`private_content.rs`](../../../../crates/kiana-session/src/agent_session/private_content.rs)，不构成逐字段的数据来源追踪。
 
 ## 2. Approval Broker
 
@@ -40,7 +41,7 @@
 2. Broker 创建 `approval.request`，Work/Run 置 `awaiting_approval`，emit
    `WorkEvent::ApprovalRequested` + `AgentSessionEvent::PermissionRequested`。
 3. 后台任务通过现有 notifier 通知父会话；RPC 客户端收到事件；TUI 显示审批卡。
-4. 用户 `/work approve <id>` / `/work deny <id>` 或 RPC `work.approve` 写 decision。
+4. 用户 `/work approve <id>` / `/work deny <id>` 或 RPC `work.approve` 写 decision。只读跟随窗口（同一会话正在另一窗口使用）不能提交审批，需先接手；原写者降级为只读后也拒绝新的审批写入。
 5. 批准 → **同一个 Run** 从 `AwaitingApproval` 回到 `Running`；执行前重新校验绑定，
    把决定作为该 `toolCallId` 的单次 permission token 注入工具执行，安全地板仍重新
    检查；工具结果写入 transcript 后继续 agent loop。**不创建 continuation Run**，

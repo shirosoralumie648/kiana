@@ -30,6 +30,12 @@ pub(super) struct Draft {
     can_apply: bool,
 }
 
+impl Draft {
+    pub(super) fn running(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
 impl Drop for Draft {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -215,6 +221,10 @@ impl Ui {
 }
 
 impl Draft {
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.job.as_ref().map(|_| now + Duration::from_millis(25))
+    }
+
     pub(super) async fn poll(&mut self) -> bool {
         if !self.job.as_ref().is_some_and(JoinHandle::is_finished) {
             return false;

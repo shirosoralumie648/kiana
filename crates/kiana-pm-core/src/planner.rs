@@ -4,6 +4,8 @@ use super::*;
 use crate::conversation::Draft;
 use std::collections::BTreeSet;
 
+const CONFIRM_START: &str = "请核对时间要求，确认开始条件已满足后再选择设备并手动派工。";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlanReview {
@@ -17,6 +19,7 @@ pub struct PlanReview {
 
 pub(super) fn explain(reason: &str) -> &'static str {
     match reason {
+        "choose_time" => "请先明确最早开始或交付截止时间及其时区。",
         "confirm_dispatch" => "请核对目标、权限和验收条件，确认后才会派工。",
         "choose_project" => "有多个项目符合要求，请选择项目和设备。",
         "needs_criteria" => {
@@ -103,7 +106,7 @@ fn proposed_device(
 }
 
 impl Draft {
-    fn subtask(&self, task: &WorkProposal) -> Self {
+    fn subtask(&self, task: &WorkProposal, waits_for_confirmation: bool) -> Self {
         let access = match (self.access, task.access.unwrap_or_default()) {
             (Access::Execute, _) | (_, Access::Execute) => Access::Execute,
             (Access::Write, _) | (_, Access::Write) => Access::Write,
@@ -115,6 +118,11 @@ impl Draft {
             access,
             network: self.network || task.network,
             timeout_seconds: self.timeout_seconds,
+            explicit_timeout: self.explicit_timeout,
+            time: self.time.clone(),
+            time_unresolved: self.time_unresolved
+                || waits_for_confirmation
+                || (self.time.is_none() && super::timing::has_time_words(&task.objective)),
             acceptance_criteria: task.acceptance_criteria.clone(),
         }
     }
@@ -187,6 +195,40 @@ impl Draft {
     }
 }
 
+impl PlanReview {
+    fn for_task(
+        task: WorkProposal,
+        part: &Draft,
+        selected: &Result<Choice, &'static str>,
+        candidates: Vec<String>,
+        waits_for_confirmation: bool,
+    ) -> Self {
+        let explanation = match selected {
+            Ok(choice)
+                if part.device.is_some()
+                    && task
+                        .device
+                        .as_deref()
+                        .is_some_and(|d| d != choice.device && d != choice.name) =>
+            {
+                "已忽略模型建议的设备，优先采用你指定的设备。".to_owned()
+            }
+            Ok(choice) => format!("已核对 {} 的项目登记和权限。", choice.name),
+            Err(code) => explain(code).to_owned(),
+        };
+        Self {
+            reason: task.reason.unwrap_or_default(),
+            candidate_projects: candidates,
+            routing_note: if waits_for_confirmation {
+                format!("{explanation} {CONFIRM_START}")
+            } else {
+                explanation
+            },
+            suggested_device: None,
+        }
+    }
+}
+
 impl Desk {
     pub(super) fn execute_plan(
         &mut self,
@@ -223,57 +265,74 @@ impl Desk {
             }],
         };
         let history = self.outcomes();
+        // A planner may omit the user's condition when rewriting the objective.
+        // If it identified dependent tasks, keep independent siblings dispatchable.
+        let unassigned_wait = timing::has_wait_condition(text)
+            && !tasks.iter().any(WorkProposal::waits_for_confirmation);
         for (index, task) in tasks.into_iter().enumerate() {
-            let mut part = draft.subtask(&task);
+            let waits_for_confirmation = unassigned_wait
+                || task.waits_for_confirmation()
+                || timing::has_wait_condition(&task.objective);
+            let mut part = draft.subtask(&task, waits_for_confirmation);
             let mut candidates = Vec::new();
             let selected = part.resolve(&task, text, devices, &mut candidates, &history);
             let task_id = format!("pm-{id}-{index}");
             let mut ticket = self.new_ticket(&task_id, &task.objective, &part, now)?;
-            let explanation = match &selected {
-                Ok(choice)
-                    if part.device.is_some()
-                        && task
-                            .device
-                            .as_deref()
-                            .is_some_and(|d| d != choice.device && d != choice.name) =>
-                {
-                    "已忽略模型建议的设备，优先采用你指定的设备。".to_owned()
-                }
-                Ok(choice) => format!("已核对 {} 的项目登记和权限。", choice.name),
-                Err(code) => explain(code).to_owned(),
-            };
-            let mut review = PlanReview {
-                reason: task.reason.unwrap_or_default(),
-                candidate_projects: candidates,
-                routing_note: explanation,
-                suggested_device: None,
-            };
+            let mut review =
+                PlanReview::for_task(task, &part, &selected, candidates, waits_for_confirmation);
             let message = match selected {
                 Ok(choice) => {
                     ticket.project = Some(choice.project.clone());
                     review.suggested_device = Some(choice.device.clone());
                     if self.preferences.auto_read
+                        && ticket.time.is_none()
+                        && !ticket.time_unresolved
                         && ticket.access == Access::Read
                         && !ticket.network
                     {
                         let message =
                             format!("已将 {} 的只读工单交给 {}。", choice.project, choice.name);
-                        out.push(ticket.dispatch(choice, now));
+                        out.push(ticket.dispatch(choice, now)?);
                         message
                     } else {
-                        ticket.attention = Some("confirm_dispatch".into());
+                        ticket.attention = Some(
+                            if ticket.time_unresolved {
+                                "choose_time"
+                            } else {
+                                "confirm_dispatch"
+                            }
+                            .into(),
+                        );
                         format!(
                             "{} · {} · {} {}",
                             choice.project,
                             choice.name,
                             ticket.objective,
-                            explain("confirm_dispatch")
+                            if waits_for_confirmation {
+                                CONFIRM_START
+                            } else if ticket.time_unresolved {
+                                explain("choose_time")
+                            } else if ticket.time.is_some() {
+                                "时间要求已保存；定点自动派发尚不可用，预算和耗时尚未证实，请到时间后手动确认。"
+                            } else {
+                                explain("confirm_dispatch")
+                            }
                         )
                     }
                 }
                 Err(reason) => {
-                    ticket.attention = Some(reason.into());
-                    format!("{} · {}", ticket.objective, explain(reason))
+                    let attention = if ticket.time_unresolved {
+                        "choose_time"
+                    } else {
+                        reason
+                    };
+                    ticket.attention = Some(attention.into());
+                    let notice = if waits_for_confirmation {
+                        &review.routing_note
+                    } else {
+                        explain(attention)
+                    };
+                    format!("{} · {notice}", ticket.objective)
                 }
             };
             ticket.plan = Some(review);

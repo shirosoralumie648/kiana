@@ -3,18 +3,24 @@
 //! the ledger, never repeats a possibly completed side effect.
 use super::*;
 use super::{
-    journal::{Entry, Files, Journal},
+    journal::{ApprovalOutbox, Entry, Files, Journal},
     link::Event,
     readiness::{self, Report},
     tickets::{self, Active},
 };
 use kiana_session::subagent::result::sha256_hex;
 
+mod approval;
+use approval::legacy_projection;
+
 pub(super) struct Supervisor {
     files: Files,
     config: Config,
     user: Arc<DeviceSession>,
     journal: Journal,
+    approvals: ApprovalOutbox,
+    approvals_due: u64,
+    approval_peers: std::collections::BTreeSet<String>,
     paused: bool,
     active: BTreeMap<String, Active>,
     socket: Option<mpsc::Sender<Frame>>,
@@ -37,6 +43,11 @@ impl Supervisor {
             format!("{}\0{}\0{}", user.origin, user.account_id, user.device_id).as_bytes(),
         );
         let mut journal = files.load()?;
+        let mut approvals = files.load_approvals(&owner).map_err(|e| e.to_string())?;
+        approvals.prune_expired(now_ms());
+        files
+            .save_approvals(&approvals)
+            .map_err(|e| e.to_string())?;
         if journal.owner != owner {
             journal = Journal {
                 owner,
@@ -71,6 +82,9 @@ impl Supervisor {
             config,
             user,
             journal,
+            approvals,
+            approvals_due: 0,
+            approval_peers: std::collections::BTreeSet::new(),
             paused,
             active: BTreeMap::new(),
             socket: None,
@@ -127,6 +141,7 @@ impl Supervisor {
                 event=input.recv()=>match event{
                     Some(Event::Offline)=>{
                         self.socket=None;
+                        self.approval_peers.clear();
                         self.journal.online=false;
                         self.journal.last_error=Some("relay_disconnected".into());
                         self.files.save(&mut self.journal)?;
@@ -138,12 +153,14 @@ impl Supervisor {
                     }
                     Some(Event::Online(tx))=>{
                         self.replay_at = None;
+                        self.approvals_due = 0;
+                        self.approval_peers.clear();
                         self.socket=Some(tx);
                         self.journal.online=true;
                         self.registration_due=0;
                         for entry in &mut self.journal.tasks{entry.sent_at=0;}
                         for (id,active) in &mut self.active{
-                            active.cards.clear();
+                            active.sent_cards.clear();
                             stream(&self.socket,id,active.running());
                         }
                         self.files.save(&mut self.journal)?;
@@ -164,12 +181,14 @@ impl Supervisor {
 
     fn verify_user(&self) -> Result<(), String> {
         if self.user.expires_at_ms <= now_ms()
-            || !load_device_session()?.is_some_and(|s| {
-                s.device_id == self.user.device_id
-                    && s.origin == self.user.origin
-                    && s.account_id == self.user.account_id
-                    && s.access_token() == self.user.access_token()
-            })
+            || !load_device_session()
+                .map_err(|e| e.to_string())?
+                .is_some_and(|s| {
+                    s.device_id == self.user.device_id
+                        && s.origin == self.user.origin
+                        && s.account_id == self.user.account_id
+                        && s.access_token() == self.user.access_token()
+                })
         {
             return Err("登录信息已变更，本机执行者已停止。".into());
         }
@@ -213,6 +232,7 @@ impl Supervisor {
 
     async fn tick(&mut self) -> Result<(), String> {
         let now = now_ms();
+        self.prune_approvals(now)?;
         if now >= self.identity_due {
             self.verify_user()?;
             self.identity_due = now + 3000;
@@ -268,7 +288,7 @@ impl Supervisor {
             self.replay_at = None;
             for (id, active) in &mut self.active {
                 stream(&self.socket, id, active.running());
-                active.cards.clear();
+                active.sent_cards.clear();
             }
             kiana_core::tracing::info!(
                 target: "kiana::executor",
@@ -283,7 +303,8 @@ impl Supervisor {
                 Err(_) => done.push((id.clone(), Some("worker_wait_failed"))),
                 Ok(None) if now >= active.expires => done.push((id.clone(), Some("expired"))),
                 Ok(None) if self.socket.is_some() => {
-                    for update in active.approvals().await {
+                    for mut update in active.approvals().await {
+                        legacy_projection(&mut update, self.approval_peers.contains(id));
                         stream(&self.socket, id, update);
                     }
                 }
@@ -318,12 +339,37 @@ impl Supervisor {
                         );
                     }
                 }
+                Ok(
+                    message @ (WorkMessage::ApprovalCapabilityProbeV2 {}
+                    | WorkMessage::ApprovalReceiptAckV2 { .. }
+                    | WorkMessage::ApprovalDecisionV2 { .. }),
+                ) => {
+                    self.approval_message(&task_id, message).await?;
+                }
                 Ok(WorkMessage::ApprovalDecision {
                     request_id,
                     decision,
                     reason,
                 }) => {
                     self.verify_user()?;
+                    if self
+                        .journal
+                        .tasks
+                        .iter()
+                        .find(|e| e.task_id == task_id)
+                        .is_none_or(|e| e.expires_at <= self.approvals.watermark)
+                    {
+                        return Ok(());
+                    }
+                    // A downgrade or delayed legacy frame must not bypass a recorded V2 decision.
+                    if self
+                        .approvals
+                        .receipts
+                        .iter()
+                        .any(|r| r.task_id == task_id && r.request_id == request_id)
+                    {
+                        return Ok(());
+                    }
                     match self.active.get(&task_id) {
                         Some(active) => {
                             if active.decide(&request_id, decision, reason).await {
@@ -514,8 +560,9 @@ impl Supervisor {
     }
 
     fn flush(&mut self) {
-        let Some(tx) = &self.socket else { return };
         let now = now_ms();
+        self.flush_approvals(now);
+        let Some(tx) = &self.socket else { return };
         let mut resent = 0usize;
         for entry in &mut self.journal.tasks {
             if entry.waiting()

@@ -71,14 +71,15 @@ const USAGE_ROWS: &str = "
 WITH metered AS (
     SELECT day,model,api,device,source,api_key,requests,succeeded,input_tokens,output_tokens,
            cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_micros,unknown_cost,
-           search_uses,search_cost_micros,unknown_search
+           search_uses,search_cost_micros,unknown_search,unknown_search_cost,unverified_search_cost
     FROM model_usage_daily WHERE account_id=?1 AND day>=?4 AND day<?5
     UNION ALL
     SELECT started_ms/86400000*86400000,model,api,coalesce(device_id,''),source,coalesce(api_key_id,''),count(*),sum(status=200),
            sum(coalesce(input_tokens,0)),sum(coalesce(output_tokens,0)),sum(coalesce(cache_read_tokens,0)),
            sum(coalesce(cache_write_tokens,0)),sum(coalesce(reasoning_tokens,0)),sum(coalesce(cost_micros,0)),sum(cost_micros IS NULL),
            sum(coalesce(search_uses,0)),sum(coalesce(search_cost_micros,0)),
-           sum(search_requested=1 AND search_uses IS NULL)
+           sum(search_requested=1 AND search_uses IS NULL),
+           sum(search_requested=1 AND search_cost_micros IS NULL),0
     FROM (
         SELECT started_ms,model,api,device_id,source,api_key_id,status,input_tokens,output_tokens,
                cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_micros,search_uses,search_cost_micros,
@@ -98,7 +99,9 @@ SELECT day,model,api,device,source,sum(requests) AS requests,sum(succeeded) AS s
     sum(cache_write_tokens) AS cacheWriteTokens,sum(reasoning_tokens) AS reasoningTokens,
     sum(cost_micros) AS costMicros,sum(unknown_cost) AS unknownCost,
     sum(search_uses) AS searchUses,sum(search_cost_micros) AS searchCostMicros,
-    sum(unknown_search) AS unknownSearch,api_key AS apiKey
+    sum(unknown_search) AS unknownSearch,api_key AS apiKey,
+    sum(coalesce(unknown_search_cost,0)) AS unknownSearchCost,
+    sum(unverified_search_cost) AS unverifiedSearchCost
 FROM metered GROUP BY day,model,api,device,source,api_key ORDER BY day,model,api,device,source,api_key";
 
 async fn usage_rows(db: &D1Database, account: &str, start: u64, end: u64) -> Api<Vec<Value>> {
@@ -124,6 +127,7 @@ fn totals(rows: &[Value]) -> Value {
     Value::Object(
         METRICS
             .iter()
+            .chain(["unknownSearchCost", "unverifiedSearchCost"].iter())
             .map(|field| {
                 (
                     (*field).to_owned(),
@@ -227,7 +231,9 @@ const LOG_FIELDS: &str = "
     CASE WHEN finish IS NULL AND started_ms<?2 THEN 'unfinished' ELSE error_class END AS errorClass,
     elapsed_ms AS elapsedMs,first_output_ms AS firstOutputMs,streamed,admitted,
     input_tokens AS inputTokens,output_tokens AS outputTokens,cache_read_tokens AS cacheReadTokens,
-    cache_write_tokens AS cacheWriteTokens,reasoning_tokens AS reasoningTokens,cost_micros AS costMicros,
+    cache_write_tokens AS cacheWriteTokens,cache_write_5m_tokens AS cacheWrite5mTokens,
+    cache_write_1h_tokens AS cacheWrite1hTokens,reasoning_tokens AS reasoningTokens,
+    cost_micros AS costMicros,cost_estimated AS costEstimated,
     search_requested AS searchRequested,search_uses AS searchUses,search_cost_micros AS searchCostMicros,
     price_version AS priceVersion";
 

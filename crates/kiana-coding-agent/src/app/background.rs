@@ -38,15 +38,10 @@ pub(super) fn collect_startup_doctor_checks(agent_dir: String, session_cwd: Stri
         ));
         checks.extend(crate::doctor::collect_config_checks(agent));
         let summary = kiana_core::doctor::summarize(&checks);
-        kiana_config::logging::log(
-            kiana_config::logging::LogLevel::Info,
-            "kiana::doctor",
-            &format!(
-                "checks={} warnings={} failures={}",
-                checks.len(),
-                summary.warn,
-                summary.fail
-            ),
+        kiana_core::tracing::info!(
+            target: "kiana::doctor",
+            "checks={} warnings={} failures={}",
+            checks.len(), summary.warn, summary.fail
         );
     });
 }
@@ -121,7 +116,8 @@ pub(super) fn connect_startup_ide(
         .and_then(|(_, runtime)| runtime.upgrade())?;
     let project_trusted = settings_manager.is_project_trusted();
     let output = output.clone();
-    Some(tokio::spawn(async move {
+    let session = session.clone();
+    Some(tokio::task::spawn_local(async move {
         match ide_runtime.auto_connect(&cancel).await {
             Ok(Some(_)) => {
                 if let Err(error) = ide_runtime
@@ -132,6 +128,9 @@ pub(super) fn connect_startup_ide(
                     output.write_line_stderr(&format!(
                         "Warning: failed to send IDE context update: {error}"
                     ));
+                }
+                if !session.is_streaming() {
+                    let _ = session.reload(None).await;
                 }
             }
             Ok(None) => {}
@@ -248,13 +247,16 @@ async fn start_cron_background(
         &services.settings_manager.get_global_settings(),
         sandbox,
     )
-    .with_settings_source(&services.settings_manager);
+    .with_settings_source(&services.settings_manager)
+    .with_ledger_root(root.clone());
 
+    let state_root = root.join("state");
     let (runner, receiver) = cron_turn_channel();
     let dispatcher = Arc::new(
         SessionJobDispatcher::new(runner, Some(root.join("scripts")))
             .with_sandbox_layers(layers)
-            .with_default_workdir(PathBuf::from(&services.cwd)),
+            .with_default_workdir(PathBuf::from(&services.cwd))
+            .with_state_root(state_root),
     );
     let scheduler = build_cron_scheduler_async(root, dispatcher)
         .await
@@ -266,24 +268,38 @@ async fn start_cron_background(
         scheduler,
         interval,
         shutdown_rx,
-        move |report| match report {
-            Ok(report)
-                if !report.dispatched.is_empty()
-                    || !report.failed.is_empty()
-                    || !report.recovered.is_empty() =>
+        move |report| report_cron_tick(report, &output),
+    ));
+    Ok(shutdown_tx)
+}
+
+fn report_cron_tick(
+    report: Result<crate::cron::TickReport, crate::cron::CronError>,
+    output: &Output,
+) {
+    match report {
+        Ok(report) => {
+            for warning in &report.warnings {
+                output.write_line_stderr(&format!("cron warning: {warning}"));
+            }
+            for notice in &report.notices {
+                output.write_line_stderr(&format!(
+                    "cron notice: {} ({:?})",
+                    notice.message, notice.reason
+                ));
+            }
+            if !report.dispatched.is_empty()
+                || !report.failed.is_empty()
+                || !report.recovered.is_empty()
             {
                 output.write_line_stderr(&format!(
                     "cron tick: dispatched {:?}, failed {:?}, recovered {:?}",
                     report.dispatched, report.failed, report.recovered
                 ));
             }
-            Ok(_) => {}
-            Err(error) => {
-                output.write_line_stderr(&format!("cron tick failed: {error}"));
-            }
-        },
-    ));
-    Ok(shutdown_tx)
+        }
+        Err(error) => output.write_line_stderr(&format!("cron tick failed: {error}")),
+    }
 }
 
 /// `--serve`：把 `AgentSessionEvent` 暴露成 daemon 事件服务。

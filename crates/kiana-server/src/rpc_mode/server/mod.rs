@@ -9,7 +9,7 @@ mod shutdown;
 mod transport;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use kiana_session::agent_session::AgentSessionUnsubscribe;
@@ -61,6 +61,11 @@ pub struct RpcServer {
     unsubscribe_backpressure: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// 待响应的扩展 UI 请求。
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    /// Ordinary questions have their own opt-in and reply registry.
+    question_enabled: Arc<Mutex<bool>>,
+    question_epoch: AtomicU64,
+    question_generation: Arc<AtomicU64>,
+    question_pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     /// 仅客户端的显式协商可开启 Work 交互审批。
     interactive_work_approval: AtomicBool,
     /// RPC 决定和无交互拒绝共用同一把锁，覆盖读取绑定与提交的整个过程。
@@ -85,6 +90,7 @@ pub struct RpcServer {
     /// 信号处理器只注册一次。
     signals_registered: AtomicBool,
     /// 让信号监听任务退出（清理时与 `sigaction` 还原一起触发）。
+    #[cfg(unix)]
     signals_stop: CancellationToken,
     /// `process.off` 的等价物：还原注册前的 `sigaction` 并取消监听任务。
     ///
@@ -107,6 +113,9 @@ pub struct RpcServer {
     raw_settings: RawSessionSettings,
     /// Last `/undo` or `/rewind` restore that can itself be undone.
     checkpoint_undo: CheckpointUndoSlot,
+    /// `/side` 旁路会话（只存在内存里；换会话/关停时关闭）。
+    side: Mutex<Option<commands::SideState>>,
+    side_epoch: AtomicU64,
 }
 
 /// `get_state` 回显用的原始 settings 值。
@@ -159,6 +168,10 @@ impl RpcServer {
             unsubscribe: Mutex::new(None),
             unsubscribe_backpressure: Mutex::new(None),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            question_enabled: Arc::new(Mutex::new(false)),
+            question_epoch: AtomicU64::new(0),
+            question_generation: Arc::new(AtomicU64::new(0)),
+            question_pending: Arc::new(Mutex::new(HashMap::new())),
             interactive_work_approval: AtomicBool::new(false),
             work_approval_decision: tokio::sync::Mutex::new(()),
             headless_work_approvals: Mutex::new(HashSet::new()),
@@ -169,6 +182,7 @@ impl RpcServer {
             force_exit_code: AtomicI32::new(NO_FORCE_EXIT),
             input_stop: CancellationToken::new(),
             signals_registered: AtomicBool::new(false),
+            #[cfg(unix)]
             signals_stop: CancellationToken::new(),
             signal_cleanups: Mutex::new(Vec::new()),
             signal_tasks: Mutex::new(Vec::new()),
@@ -176,6 +190,8 @@ impl RpcServer {
             projection_failed: AtomicBool::new(false),
             raw_settings: RawSessionSettings::default(),
             checkpoint_undo: CheckpointUndoSlot::default(),
+            side: Mutex::new(None),
+            side_epoch: AtomicU64::new(0),
         });
         // TS 在 `runRpcMode` 开头注册（早于第一次 `rebindSession()`）；放在 `new` 里
         // 让直接驱动 `rebind_session()` 的测试也拿到与生产一致的装配。

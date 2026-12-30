@@ -1,6 +1,7 @@
 import {ConsoleError, describe, loginHref, request} from './console-api.js';
 import {dataTable, showState} from './console-components.js';
 import {streamTrial} from './model-trial.js';
+import {priceText} from './model-price.js';
 
 const id = key => document.getElementById(key);
 const text = (zh,en) => document.documentElement.lang === 'en' ? en : zh;
@@ -19,10 +20,7 @@ const cash = value => new Intl.NumberFormat(document.documentElement.lang,
   {style:'currency',currency:'USD',maximumFractionDigits:6}).format(value);
 
 function price(model) {
-  if (model.pricing === 'free') return text('免费','Free');
-  if (model.pricing === 'unlisted' || !Number.isFinite(model.cost?.input) || !Number.isFinite(model.cost?.output))
-    return text('未提供价格','Price not listed');
-  return cash(model.cost.input) + ' / ' + cash(model.cost.output) + text(' 每百万输入 / 输出 token',' per million input / output tokens');
+  return priceText(model, cash, text);
 }
 
 function searchPrice(model) {

@@ -1,6 +1,10 @@
-import { workProjection } from './work_projection';
+import { hasUnreadFailure, workProjection } from './work_projection';
+import { buildRecordView, emptyRecord, lastAssistantText, type RecordView } from './record';
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
+import { join, sep } from 'node:path';
+import { composePrompt, isSensitivePath, parseTags, type ComposerTag } from './composer';
 import type { Panel } from './extension';
 import { modelPatch, providerId, providerPatch, publicCatalog, type Catalog } from './providers';
 import {
@@ -19,11 +23,13 @@ import type {
   Active,
   Approval,
   Cursor,
+  Entry,
   Frame,
   Message,
   ProjectEnvironment,
   RecoverResult,
   SessionModelInfo,
+  SessionStats,
   Snapshot,
   Settings,
 } from './host';
@@ -35,10 +41,77 @@ import { conversationAction } from './conversation_actions';
 import { restoreCheckpoint, undoCheckpoint } from './review_checkpoints';
 import { ConversationTerminal } from './conversation_terminal';
 import { planningAction, type Dialog } from './planning';
+import {
+  DEFAULT_TITLE,
+  addTab,
+  autoTitle,
+  closeTab,
+  emptyStore,
+  ensureConversation,
+  findConversation,
+  mergeHostSessions,
+  parseStore,
+  removeConversation as removeRecord,
+  renameConversation as renameRecord,
+  serializeStore,
+  setArchived,
+  type ConversationRecord,
+  type ConversationStatus,
+  type ConversationStore,
+} from './conversations';
+
+type ModelRequest = { host: Host; version: number; sessionId: string; again: boolean; done: Promise<void> };
 
 // `entry` is the end of the conversation when the message was sent, `seq` the
 // Host's receipt. Together they tell whether the turn left any trace.
-type Waiting = { text: string; entry: string | undefined; seq?: number };
+type Waiting = { text: string; entry: string | undefined; seq?: number; tags?: ComposerTag[] };
+
+type CandidateItem = {
+  kind: string;
+  label: string;
+  token?: string;
+  path?: string;
+  line?: number;
+  text?: string;
+};
+
+// 入队时的对话去向：模型或计划模式变了，就取回核对，不自动发出。
+type QueueDestination = { model: string; planning: string };
+
+type QueueItem = { id: number; text: string; tags?: ComposerTag[]; destination: QueueDestination };
+
+// 每个对话各自保存草稿、审批、待审改动和滚动所需的现场，切走再切回来不丢。
+type ConversationState = {
+  messages: Message[];
+  approvals: Approval[];
+  busy: boolean;
+  partial: string;
+  tool: string;
+  toolOutput: string;
+  reviewPath: string | undefined;
+  pending: Baseline | undefined;
+  unsent: { id: number; mode: 'agent' | 'work'; text: string; tags?: ComposerTag[] } | undefined;
+  failure: string;
+  error: string;
+  fallbackNotice: string;
+  planningDialogs: Dialog[];
+  snapshot: Snapshot | undefined;
+  lastEntry: string | undefined;
+  waiting: Waiting | undefined;
+  notifiedInterruption: string | undefined;
+  stats: SessionStats | undefined;
+  record: RecordView | undefined;
+};
+
+type ConversationItem = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  changedFiles: number;
+  status: ConversationStatus;
+  archived: boolean;
+  source: 'ide' | 'terminal';
+};
 
 const command = vscode.commands.executeCommand;
 const isText = (value: unknown): value is string => typeof value === 'string';
@@ -46,6 +119,7 @@ const reason = (err: unknown) =>
   err instanceof HostError ? err.message : '操作未完成，请核对当前项目和 Host 状态。';
 
 export class Project {
+  private static readonly cursorWrites = new Map<string, Promise<void>>();
   readonly scope = randomBytes(12).toString('hex');
   readonly storageKey: string;
   private disposables: vscode.Disposable[] = [];
@@ -57,7 +131,7 @@ export class Project {
   private snapshot: Snapshot | undefined;
   private planningDialogs: Dialog[] = [];
   private planningPoll: NodeJS.Timeout | undefined;
-  private review: Review | undefined;
+  private reviews = new Map<string, Review>();
   private editor: EditorReview | undefined;
   private terminal: ApprovalTerminal | undefined;
   private approvals: Approval[] = [];
@@ -73,9 +147,7 @@ export class Project {
   private sessionModel: SessionModelInfo | undefined;
   private modelSessionId: string | undefined;
   private modelHost: Host | undefined;
-  private modelRpcInflight:
-    | { host: Host; sessionId: string; again: boolean; done: Promise<void> }
-    | undefined;
+  private modelRpcInflight: ModelRequest | undefined;
   private previousSessionModel: { provider: string; id: string } | undefined;
   private modelSwitchError = '';
   private modelSwitching = false;
@@ -98,9 +170,25 @@ export class Project {
   private error = '';
   // Why the last message did not run. Reconnecting must not hide it.
   private failure = '';
+  // The model that actually answered was a fallback, and why.
+  private fallbackNotice = '';
   // A message that never ran. The panel puts it back into the input box.
-  private unsent: { id: number; mode: 'agent' | 'work'; text: string } | undefined;
+  private unsent: { id: number; mode: 'agent' | 'work'; text: string; tags?: ComposerTag[] } | undefined;
   private unsentCount = 0;
+  private activeFile: string | undefined;
+  private queues = new Map<string, QueueItem[]>();
+  private queueSeq = 0;
+  private queuePaused = new Map<string, string>();
+  private queueAdvancing = false;
+  private readonly editingQueues = new Set<string>();
+  private sentHistory = new Map<string, string[]>();
+  private composerNotices = new Map<string, string>();
+  private modelChoices: { provider: string; id: string; label: string }[] = [];
+  private modelChoicesSource: { host: Host; version: number } | undefined;
+  private candidateCache: { at: number; paths: string[] } | undefined;
+  private candidateRequest = 0;
+  private candidateCancel: vscode.CancellationTokenSource | undefined;
+  private pendingSelection: ComposerTag | undefined;
   private notifiedInterruption: string | undefined;
   // Handed to the Host, which has not started the turn yet.
   private waiting: Waiting | undefined;
@@ -113,6 +201,42 @@ export class Project {
   private toolOutput = '';
   private readonly outputTerminal = new ConversationTerminal();
   private mode: 'agent' | 'work' = 'agent';
+  private modeRevision = 0;
+  private readonly returnedQueues = new Map<string, NonNullable<ConversationState['unsent']>>();
+
+  private readonly storeKey: string;
+  private store: ConversationStore = emptyStore();
+  private states = new Map<string, ConversationState>();
+  private stats: SessionStats | undefined;
+  private record: RecordView | undefined;
+  private recordLoad = 0;
+  private recordOpen = false;
+  private recordPending: Promise<void> | undefined;
+  private recordPendingSeq = -1;
+  private compacting = false;
+  private switching = false;
+  private sessionUncertain = false;
+  private restoreChecked = false;
+  // 每次主动切会话递增；旧的 watch 回调看到 generation 变了就不再用过期快照覆盖。
+  private sessionGeneration = 0;
+  private refreshWait: Promise<void> | undefined;
+  private pendingView: Snapshot | undefined;
+  private postedConversationsKey = '';
+  private postedConversations: ConversationItem[] = [];
+
+  private noticeKey(): string {
+    return this.mode + ':' + (this.snapshot?.session_id ?? '');
+  }
+
+  private get composerNotice(): string {
+    return this.composerNotices.get(this.noticeKey()) ?? '';
+  }
+
+  private set composerNotice(value: string) {
+    const key = this.noticeKey();
+    if (value) this.composerNotices.set(key, value);
+    else this.composerNotices.delete(key);
+  }
 
   constructor(
     private panel: Panel,
@@ -120,13 +244,31 @@ export class Project {
     public name: string,
   ) {
     this.storageKey = 'foreground.' + createHash('sha256').update(root).digest('hex');
+    this.storeKey = this.storageKey + '.conversations';
     this.cursor = this.context.workspaceState.get<Cursor>(this.storageKey);
+    this.store = parseStore(this.context.workspaceState.get(this.storeKey));
     this.environmentStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 19);
     this.environmentStatus.command = 'kiana.projectEnvironment';
     this.disposables.push(
       this.environmentStatus,
       vscode.window.onDidChangeActiveTextEditor(() => {
-        if (this.selected) void this.refreshEnvironment();
+        if (this.selected) {
+          void this.refreshEnvironment();
+          this.updateActiveFile();
+        }
+      }),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        this.candidateCache = undefined;
+      }),
+    );
+    const watcher = vscode.workspace.createFileSystemWatcher('**/*');
+    this.disposables.push(
+      watcher,
+      watcher.onDidCreate(() => {
+        this.candidateCache = undefined;
+      }),
+      watcher.onDidDelete(() => {
+        this.candidateCache = undefined;
       }),
     );
   }
@@ -141,6 +283,22 @@ export class Project {
   }
   private get view() {
     return this.selected ? this.panel.view : undefined;
+  }
+  private get review(): Review | undefined {
+    const host = this.host;
+    const id = this.snapshot?.session_id || this.store.active;
+    if (!host || !id) return undefined;
+    let review = this.reviews.get(id);
+    if (!review) {
+      const root = host.root;
+      review = new Review(host, (path) =>
+        vscode.workspace.textDocuments.some(
+          (d) => d.isDirty && d.uri.scheme === 'file' && projectPath(root, d.fileName) === path,
+        ),
+      );
+      this.reviews.set(id, review);
+    }
+    return review;
   }
   visible(visible: boolean) {
     this.work?.show(this.mode === 'work' && visible);
@@ -174,12 +332,7 @@ export class Project {
     this.status = '正在连接 Host';
     const root = this.root;
     const host = (this.host = new Host(this.context.asAbsolutePath('bin'), root));
-    this.review = new Review(host, (path) =>
-      vscode.workspace.textDocuments.some(
-        (d) => d.isDirty && d.uri.scheme === 'file' && projectPath(root, d.fileName) === path,
-      ),
-    );
-    this.editor = new EditorReview(root, this.review, this.scope);
+    this.editor = new EditorReview(root, () => this.review, this.scope);
     this.work = new Work(host, () => this.render());
     try {
       await host.start();
@@ -194,27 +347,69 @@ export class Project {
       await host.stop();
       return;
     }
+    let verifyingStream = false;
     void host.watch(
       this.cursor,
       async (view) => {
+        const generation = this.sessionGeneration;
+        const version = host.syncVersion;
+        const current = () =>
+          this.host === host &&
+          host.readable &&
+          host.syncVersion === version &&
+          this.sessionGeneration === generation &&
+          !this.disposed;
         this.error = '';
-        this.status = '已连接';
-        this.settings = await host.settings();
-        this.active = await host.active().catch(() => undefined);
+        this.status = '正在同步';
+        const settings = await host.settings();
+        if (!current()) return;
+        const active = await host.active().catch(() => undefined);
+        if (!current()) return;
+        this.settings = settings;
+        this.active = active;
         await this.refresh(view);
-        void this.refreshEnvironment();
+        if (!current()) return;
       },
-      (frame, cursor) => this.event(frame, cursor),
+      (frame, cursor) => {
+        if (this.host === host && !this.disposed && cursor.session === this.snapshot?.session_id)
+          this.event(frame, cursor);
+      },
       () => {
         this.status = '正在重新连接';
         this.planningDialogs = [];
         this.partial = '';
         this.approvals = [];
+        this.busy = false;
         this.settings = undefined;
         this.active = undefined;
         this.environment = undefined;
         this.terminal?.refresh();
         this.render();
+      },
+      (checking, lastSync) => {
+        if (this.host !== host || this.disposed) return;
+        const initialized = this.status === '正在同步' && !checking;
+        const recovered = verifyingStream && !checking;
+        verifyingStream = checking;
+        this.status = `${checking ? '正在核对' : '已连接'}，最后同步于 ${new Date(lastSync).toLocaleTimeString()}`;
+        this.render();
+        if (initialized) {
+          const version = host.syncVersion;
+          void this.restoreActive().then(() => {
+            if (this.host !== host || !host.ready || host.syncVersion !== version || this.disposed) return;
+            // The initial snapshot is readable before the subscription is ready.
+            // Start model reads only after the first event and tab restoration.
+            this.syncSessionModel();
+            void this.loadModelChoices();
+            void this.pollPlanning();
+            void this.refreshEnvironment();
+            if (!this.busy && !this.failure && !this.snapshot?.interruption) void this.advanceQueue();
+          });
+        } else if (recovered && host.ready) {
+          // A silent stream that caught up has a new syncVersion but no new snapshot callback.
+          this.syncSessionModel();
+          void this.loadModelChoices();
+        }
       },
     );
   }
@@ -235,6 +430,448 @@ export class Project {
     await this.host.restart();
   }
 
+  private async persistCursor(view: Snapshot, current: () => boolean): Promise<void> {
+    const previous = Project.cursorWrites.get(this.storageKey) ?? Promise.resolve();
+    const write = previous
+      .catch(() => {})
+      .then(() => {
+        if (!current()) return Promise.resolve();
+        return Promise.resolve(
+          this.context.workspaceState.update(this.storageKey, {
+            session: view.session_id,
+            seq: view.watermark_seq,
+          }),
+        );
+      });
+    Project.cursorWrites.set(this.storageKey, write);
+    try {
+      await write;
+    } finally {
+      if (Project.cursorWrites.get(this.storageKey) === write) Project.cursorWrites.delete(this.storageKey);
+    }
+  }
+
+  private persistStore(): Promise<void> {
+    this.store.version = 1;
+    return Promise.resolve(this.context.workspaceState.update(this.storeKey, serializeStore(this.store)));
+  }
+
+  private saveCurrentState() {
+    const id = this.snapshot?.session_id || this.store.active;
+    if (!id) return;
+    this.states.set(id, {
+      messages: this.messages,
+      approvals: this.approvals,
+      busy: this.busy,
+      partial: this.partial,
+      tool: this.tool,
+      toolOutput: this.toolOutput,
+      reviewPath: this.reviewPath,
+      pending: this.pending,
+      unsent: this.unsent,
+      failure: this.failure,
+      error: this.error,
+      fallbackNotice: this.fallbackNotice,
+      planningDialogs: this.planningDialogs,
+      snapshot: this.snapshot,
+      lastEntry: this.lastEntry,
+      waiting: this.waiting,
+      notifiedInterruption: this.notifiedInterruption,
+      stats: this.stats,
+      record: this.record,
+    });
+  }
+
+  private loadState(id: string) {
+    const saved = this.states.get(id);
+    if (saved) {
+      this.messages = saved.messages;
+      this.approvals = saved.approvals;
+      this.busy = saved.busy;
+      this.partial = saved.partial;
+      this.tool = saved.tool;
+      this.toolOutput = saved.toolOutput;
+      this.reviewPath = saved.reviewPath;
+      this.pending = saved.pending;
+      this.unsent = saved.unsent;
+      this.failure = saved.failure;
+      this.error = saved.error;
+      this.fallbackNotice = saved.fallbackNotice ?? '';
+      this.planningDialogs = saved.planningDialogs;
+      this.snapshot = saved.snapshot;
+      this.lastEntry = saved.lastEntry;
+      this.waiting = saved.waiting;
+      this.notifiedInterruption = saved.notifiedInterruption;
+      this.stats = saved.stats;
+      this.record = saved.record && !saved.record.loading ? saved.record : undefined;
+    } else {
+      this.messages = [];
+      this.approvals = [];
+      this.busy = false;
+      this.partial = '';
+      this.tool = '';
+      this.toolOutput = '';
+      this.reviewPath = undefined;
+      this.pending = undefined;
+      this.unsent = undefined;
+      this.failure = '';
+      this.error = '';
+      this.fallbackNotice = '';
+      this.planningDialogs = [];
+      this.snapshot = undefined;
+      this.lastEntry = undefined;
+      this.waiting = undefined;
+      this.notifiedInterruption = undefined;
+      this.stats = undefined;
+      this.record = undefined;
+    }
+    if (this.planningPoll) {
+      clearTimeout(this.planningPoll);
+      this.planningPoll = undefined;
+    }
+  }
+
+  /** 采纳 Host 当前会话；返回 true 表示首次连接时先保留上次持久化的活动标签，等 restoreActive 切换。 */
+  private adoptSession(view: Snapshot): boolean {
+    const previous = this.snapshot?.session_id;
+    const persisted = this.store.active;
+    const keepActive =
+      previous === undefined &&
+      persisted !== '' &&
+      persisted !== view.session_id &&
+      findConversation(this.store, persisted) !== undefined;
+    if (previous !== undefined && previous !== view.session_id) {
+      this.recordLoad++;
+      this.saveCurrentState();
+      this.loadState(view.session_id);
+      this.snapshot = view;
+      ensureConversation(this.store, view.session_id, Date.now(), { source: 'ide' });
+      addTab(this.store, view.session_id);
+      this.store.active = view.session_id;
+      this.editor?.changed();
+      return false;
+    }
+    if (previous === undefined && !keepActive) {
+      this.loadState(view.session_id);
+      this.snapshot = view;
+      ensureConversation(this.store, view.session_id, Date.now(), { source: 'ide' });
+      addTab(this.store, view.session_id);
+      this.store.active = view.session_id;
+      return false;
+    }
+    this.snapshot = view;
+    ensureConversation(this.store, view.session_id, Date.now(), { source: 'ide' });
+    if (keepActive) return true;
+    if (!this.store.tabs.includes(view.session_id)) addTab(this.store, view.session_id);
+    this.store.active = view.session_id;
+    return false;
+  }
+
+  private updateActiveRecord(view: Snapshot, history: Entry[], setActive: boolean) {
+    const record = ensureConversation(this.store, view.session_id, Date.now(), { source: 'ide' });
+    if (!record.customTitle) {
+      const firstUser = history.flatMap(asMessage).find((m) => m.role === 'user' && m.text.trim());
+      if (firstUser) record.title = autoTitle(firstUser.text);
+    }
+    const review = this.reviews.get(view.session_id);
+    if (review) {
+      record.changedFiles = new Set(review.turns.flatMap((turn) => [...turn.changes.keys()])).size;
+    }
+    record.status = record.archived
+      ? 'archived'
+      : this.busy
+        ? 'running'
+        : this.approvals.length
+          ? 'waiting'
+          : 'idle';
+    record.contextTokens = this.stats?.contextUsage?.tokens ?? record.contextTokens;
+    record.updatedAt = Math.max(record.updatedAt, Date.now());
+    if (setActive) this.store.active = view.session_id;
+  }
+
+  private async restoreActive() {
+    if (this.restoreChecked || this.disposed) return;
+    this.restoreChecked = true;
+    const host = this.host;
+    const active = this.store.active;
+    if (!host?.ready || !active || active === this.snapshot?.session_id) return;
+    if (!findConversation(this.store, active)) return;
+    const switched = await this.selectConversation(active);
+    if (!switched && this.snapshot?.session_id) {
+      this.store.active = this.snapshot.session_id;
+      await this.persistStore();
+      this.render();
+    }
+  }
+
+  private async resubscribe(host: Host, accepts: (session: string) => boolean) {
+    const ready = await host.resync(accepts);
+    if (
+      !ready ||
+      this.disposed ||
+      this.host !== host ||
+      !host.ready ||
+      !this.snapshot ||
+      !accepts(this.snapshot.session_id)
+    )
+      throw new HostError('E_UNAVAILABLE');
+  }
+
+  private finishSwitch() {
+    this.switching = false;
+    this.render();
+    if (!this.error && !this.busy && !this.failure && !this.snapshot?.interruption)
+      void this.advanceQueue();
+  }
+
+  /** 新开一个空白对话；当前任务在跑时也允许，旧对话的状态先保存。 */
+  async newConversation() {
+    if (this.switching) return;
+    const host = this.host;
+    if (!host?.ready) {
+      this.error = '还没连上 Host，无法新开对话。';
+      this.render();
+      return;
+    }
+    this.switching = true;
+    this.render();
+    try {
+      this.error = '';
+      this.failure = '';
+      this.fallbackNotice = '';
+      this.sessionGeneration++;
+      const previous = this.snapshot?.session_id;
+      await host.newSession();
+      await this.resubscribe(host, (id) => !!id && id !== previous);
+      this.editor?.changed();
+      this.render();
+    } catch (err) {
+      this.sessionUncertain = true;
+      this.error = '无法确认当前对话，请等待重新读取：' + reason(err);
+      this.schedule();
+    } finally {
+      this.finishSwitch();
+    }
+  }
+
+  private async selectConversation(id: string): Promise<boolean> {
+    if (this.switching) return false;
+    const record = findConversation(this.store, id);
+    if (!record) return false;
+    const host = this.host;
+    if (!host?.ready) {
+      this.error = '还没连上 Host，无法切换对话。';
+      this.render();
+      return false;
+    }
+    if (record.archived) {
+      record.archived = false;
+      record.status = 'idle';
+      record.updatedAt = Date.now();
+    }
+    if (this.snapshot?.session_id === id) {
+      addTab(this.store, id);
+      this.store.active = id;
+      await this.persistStore();
+      this.render();
+      return true;
+    }
+    this.switching = true;
+    this.render();
+    let switched = false;
+    try {
+      this.error = '';
+      this.sessionGeneration++;
+      await host.switchSession(record.sessionPath || record.id);
+      switched = true;
+      await this.resubscribe(host, (current) => current === id);
+      addTab(this.store, id);
+      await this.persistStore();
+      this.render();
+      return true;
+    } catch (err) {
+      if (
+        !switched &&
+        err instanceof HostError &&
+        ['E_SESSION_BUSY', 'E_CONFLICT', 'E_BUSY'].includes(err.code)
+      ) {
+        this.error = '这个对话正在终端或其他窗口打开，不能在这里切换；当前对话没有改动。';
+      } else {
+        this.sessionUncertain = true;
+        this.error = '无法确认当前对话，请等待重新读取：' + reason(err);
+        this.schedule();
+      }
+      return false;
+    } finally {
+      this.finishSwitch();
+    }
+  }
+
+  private async closeConversation(id: string) {
+    const index = this.store.tabs.indexOf(id);
+    if (index < 0 || this.switching) return;
+    if (this.store.active === id && this.store.tabs.length > 1) {
+      const remaining = this.store.tabs.filter((tab) => tab !== id);
+      const target = remaining[Math.min(index, remaining.length - 1)];
+      const switched = await this.selectConversation(target);
+      // A failed or superseded switch must leave the old tab and its state intact.
+      if (!switched || this.snapshot?.session_id !== target || this.store.active !== target) return;
+    }
+    closeTab(this.store, id);
+    await this.persistStore();
+    this.render();
+  }
+
+  private async renameConversation(id: string, name: string) {
+    const title = name.replace(/\s+/g, ' ').trim();
+    if (!title) {
+      this.error = '对话标题不能为空。';
+      this.render();
+      return;
+    }
+    if (!renameRecord(this.store, id, title, Date.now())) return;
+    await this.persistStore();
+    const host = this.host;
+    if (host?.ready && this.snapshot?.session_id === id) {
+      await host.setSessionName(title).catch(() => undefined);
+    }
+    this.error = '';
+    this.render();
+  }
+
+  private async archiveConversation(id: string, archived: boolean) {
+    if (!setArchived(this.store, id, archived, Date.now())) return;
+    await this.persistStore();
+    if (archived && this.snapshot?.session_id === id) {
+      const next = this.store.tabs[0] ?? this.store.items.find((c) => !c.archived && c.id !== id)?.id;
+      if (next) await this.selectConversation(next);
+      else await this.newConversation();
+    } else {
+      this.render();
+    }
+  }
+
+  private async deleteConversation(id: string) {
+    const wasActive = this.snapshot?.session_id === id || this.store.active === id;
+    removeRecord(this.store, id);
+    this.states.delete(id);
+    this.returnedQueues.delete(id);
+    this.reviews.delete(id);
+    await this.persistStore();
+    if (wasActive) {
+      const next = this.store.tabs[0] ?? this.store.items.find((c) => !c.archived)?.id;
+      if (next) await this.selectConversation(next);
+      else await this.newConversation();
+    } else {
+      this.render();
+    }
+  }
+
+  private async forkConversation(entry: string) {
+    if (this.switching) return;
+    const host = this.host;
+    const parent = this.snapshot?.session_id;
+    if (!host?.ready || !parent) {
+      this.error = '还没连上 Host，无法从这条消息分支。';
+      this.render();
+      return;
+    }
+    if (this.busy || this.submitting) {
+      this.error = '当前任务还没结束，结束后再分支。';
+      this.render();
+      return;
+    }
+    this.switching = true;
+    this.render();
+    try {
+      this.error = '';
+      this.sessionGeneration++;
+      const result = await host.fork(entry);
+      await this.resubscribe(host, (id) => !!id && id !== parent);
+      const id = this.snapshot?.session_id;
+      if (id && id !== parent) {
+        const record = ensureConversation(this.store, id, Date.now(), { source: 'ide', parentId: parent });
+        record.parentId = parent;
+        if (!record.customTitle && record.title === DEFAULT_TITLE && result.text) {
+          record.title = autoTitle(result.text);
+        }
+        addTab(this.store, id);
+        this.store.active = id;
+        await this.persistStore();
+      }
+      this.editor?.changed();
+      this.render();
+    } catch (err) {
+      this.sessionUncertain = true;
+      this.error = '无法确认分支后的对话，请等待重新读取：' + reason(err);
+      this.schedule();
+    } finally {
+      this.finishSwitch();
+    }
+  }
+
+  private async compactConversation() {
+    const host = this.host;
+    const view = this.snapshot;
+    if (!host?.ready || !view) {
+      this.error = '还没连上 Host，无法压缩上下文。';
+      this.render();
+      return;
+    }
+    if (this.busy || this.submitting || this.compacting) return;
+    this.compacting = true;
+    this.render();
+    try {
+      await host.compact(view);
+      this.error = '';
+      await this.refresh();
+    } catch (err) {
+      this.error = '压缩没有完成：' + reason(err);
+    } finally {
+      this.compacting = false;
+      this.render();
+    }
+  }
+
+  private summaryDraft(): string {
+    const rows = this.messages.filter((m) => m.role === 'user' || m.role === 'assistant').slice(-12);
+    if (!rows.length) return '';
+    const lines = rows.map(
+      (m) => (m.role === 'user' ? '用户：' : '助手：') + m.text.replace(/\s+/g, ' ').trim().slice(0, 300),
+    );
+    return ('以下是上一个对话的摘要，请在此基础上继续：\n' + lines.join('\n')).slice(0, 2400);
+  }
+
+  private async newConversationWithSummary() {
+    const before = this.snapshot?.session_id;
+    const summary = this.summaryDraft();
+    await this.newConversation();
+    if (this.disposed) return;
+    const id = this.snapshot?.session_id;
+    if (!id || id === before || !summary || !this.host?.ready || this.sessionUncertain) return;
+    this.unsent = { id: ++this.unsentCount, mode: 'agent', text: summary };
+    const record = ensureConversation(this.store, id, Date.now(), { source: 'ide' });
+    if (!record.customTitle) record.title = '续：' + autoTitle(summary.split('\n')[1] ?? '');
+    await this.persistStore();
+    this.render();
+  }
+
+  /** Webview 重新加载后要求下一次渲染带上完整历史列表。 */
+  webviewReady() {
+    this.panel.readyView = this.view;
+    this.postedConversationsKey = '';
+    this.render();
+    if (this.pendingSelection) {
+      const tag = this.pendingSelection;
+      this.pendingSelection = undefined;
+      void this.view?.webview.postMessage({ action: 'addTag', scope: this.scope, tag, focus: true });
+    }
+  }
+
+  private webviewIsReady(): boolean {
+    return !!this.view && this.panel.readyView === this.view;
+  }
+
   private event(frame: Frame, cursor: Cursor) {
     this.cursor = cursor;
     const p = frame.payload;
@@ -242,8 +879,20 @@ export class Project {
     const started = !this.waiting;
     if (frame.type === 'run.started' || frame.type === 'run.finished' || settledCommand(code))
       this.waiting = undefined;
+    if (frame.type === 'run.started') this.fallbackNotice = '';
+    if (frame.type === 'run.model_switched') {
+      const warning = typeof p?.warning === 'string' ? p.warning : '';
+      const to = typeof p?.to === 'string' ? p.to : '';
+      this.fallbackNotice =
+        warning && to
+          ? `${warning}（实际模型：${to}）`
+          : warning || (to ? `这次由备用模型 ${to} 回答` : '');
+      if (this.fallbackNotice) this.render();
+    }
     // A failed model request already has its own row in the conversation.
     if (frame.type === 'run.failed' && code !== 'provider_error') this.notRun(runFailure(code, started));
+    if (frame.type === 'run.failed' && code === 'provider_error')
+      this.pauseQueue('这一轮失败了，排队消息已暂停。请核对后继续。');
     // The user pressed stop before the turn began.
     if (frame.type === 'run.settled' && p?.aborted && this.waiting)
       this.notRun('已停止。这条消息还没有开始处理。');
@@ -328,13 +977,27 @@ export class Project {
   /** Explains a failed turn. A message that never started goes back to the user. */
   private notRun(why: string) {
     this.failure = why;
-    if (this.waiting) this.giveBack(this.waiting.text, 'agent');
+    if (this.waiting) this.giveBack(this.waiting.text, 'agent', this.waiting.tags);
     this.waiting = undefined;
+    this.pauseQueue('这一轮没有正常结束，排队消息已暂停。请核对后继续。');
     this.render();
   }
 
-  private giveBack(text: string, mode: 'agent' | 'work') {
-    this.unsent = { id: ++this.unsentCount, mode, text };
+  private giveBack(text: string, mode: 'agent' | 'work', tags?: ComposerTag[], sessionId?: string) {
+    const returned = { id: ++this.unsentCount, mode, text, ...(tags?.length ? { tags } : {}) };
+    if (mode === 'agent' && sessionId && sessionId !== this.snapshot?.session_id) {
+      const saved = this.states.get(sessionId);
+      if (saved) saved.unsent = returned;
+      else {
+        // The panel can retain a return for an inactive conversation without changing its visible draft.
+        void this.view?.webview.postMessage({
+          action: 'returnDraft',
+          scope: this.scope,
+          conversationId: sessionId,
+          ...returned,
+        });
+      }
+    } else this.unsent = returned;
     this.render();
   }
 
@@ -434,15 +1097,21 @@ export class Project {
   }
 
   // The panel empties its input box as soon as the user presses send.
-  private async submit(text: string) {
-    if (!text.trim()) return;
-    const mode = this.mode;
+  private async submit(
+    text: string,
+    tags: ComposerTag[] = [],
+    confirmSensitive = false,
+    originMode = this.mode,
+    sessionId = this.snapshot?.session_id,
+  ): Promise<boolean> {
+    if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return false;
     let taken = false;
     try {
-      taken = await this.send(text);
+      taken = await this.send(text, tags, confirmSensitive, originMode, sessionId);
     } finally {
-      if (!taken) this.giveBack(text, mode);
+      if (!taken) this.giveBack(text, originMode, tags, sessionId);
     }
+    return taken;
   }
 
   private refuse(why: string) {
@@ -451,58 +1120,116 @@ export class Project {
     return false;
   }
 
-  private async refresh(initial?: Snapshot) {
+  private refresh(initial?: Snapshot): Promise<void> {
     const host = this.host;
-    if (!host?.ready || this.disposed) return;
+    if (!host?.readable || this.disposed) return Promise.resolve();
     if (this.refreshing) {
       this.requested = true;
-      return;
+      if (initial) this.pendingView = initial;
+      return this.refreshWait ?? Promise.resolve();
     }
     this.refreshing = true;
+    const run = this.refreshLoop(initial);
+    this.refreshWait = run;
+    return run;
+  }
+
+  private async refreshLoop(initial?: Snapshot) {
+    let next = initial;
     try {
-      const view = initial ?? (await host.snapshot());
-      const cards = await host.approvals(view);
-      const history = await host.history(view.session_id);
-      this.messages = withTurnUsage(history.flatMap(asMessage));
-      this.snapshot = view;
-      this.syncSessionModel();
-      await this.pollPlanning();
-      this.approvals = cards;
-      this.terminal?.refresh();
-      this.scheduleThumbnails();
-      this.busy = Boolean(view.active_turn);
-      if (this.error === this.rereadError) this.error = '';
-      this.rereadError = '';
-      this.lastEntry = history.at(-1)?.entry_id;
-      this.checkStarted(view);
-      if (!this.busy) {
-        this.partial = '';
-        this.tool = '';
-        const start = this.pending;
-        if (start && !this.submitting && this.review) {
-          this.pending = undefined;
-          if (start.session === view.session_id) {
-            const result = await this.review.collect(start).catch(() => undefined);
-            if (!result) this.error = '没有读到本轮的文件改动，请手动核对。';
-            if (result?.skipped) this.error = '扫描未覆盖全部文件。已列出的改动可以查看，本轮回退已停用。';
-            if (result?.open) this.reviewPath = result.open;
-            this.editor?.changed();
-          }
-        }
+      for (;;) {
+        await this.refreshOnce(next);
+        next = undefined;
+        if (this.disposed || !this.requested) break;
+        this.requested = false;
+        next = this.pendingView;
+        this.pendingView = undefined;
       }
-      await this.context.workspaceState.update(this.storageKey, {
-        session: view.session_id,
-        seq: view.watermark_seq,
-      });
-      this.render();
-      this.notifyInterruption(view);
     } finally {
       this.refreshing = false;
+      this.refreshWait = undefined;
       if (this.requested) {
         this.requested = false;
+        this.pendingView = undefined;
         this.schedule();
       }
     }
+  }
+
+  private async refreshOnce(initial?: Snapshot) {
+    const host = this.host;
+    if (!host?.readable || this.disposed) return;
+    const version = host.syncVersion;
+    const current = () =>
+      this.host === host && host.readable && host.syncVersion === version && !this.disposed;
+    const view = initial ?? (await host.snapshot());
+    if (!current()) return;
+    const previousSession = this.snapshot?.session_id;
+    const keepActive = this.adoptSession(view);
+    const switched = previousSession !== undefined && previousSession !== view.session_id;
+    const cards = await host.approvals(view);
+    const history = await host.history(view.session_id);
+    if (!current() || this.snapshot?.session_id !== view.session_id) {
+      this.requested = true;
+      return;
+    }
+    const headers = await host.sessions().catch(() => []);
+    const stats = await host.sessionStats();
+    if (!current() || this.snapshot?.session_id !== view.session_id) {
+      this.requested = true;
+      return;
+    }
+    mergeHostSessions(this.store, headers, Date.now());
+    this.messages = withTurnUsage(history.flatMap(asMessage));
+    this.snapshot = view;
+    this.stats = stats;
+    this.syncSessionModel();
+    this.updateActiveFile();
+    await this.pollPlanning();
+    if (!current()) return;
+    this.checkQueueDestination();
+    this.approvals = cards;
+    this.terminal?.refresh();
+    this.scheduleThumbnails();
+    const wasBusy = this.busy;
+    this.busy = Boolean(view.active_turn);
+    if (this.error === this.rereadError) this.error = '';
+    this.rereadError = '';
+    this.lastEntry = history.at(-1)?.entry_id;
+    this.checkStarted(view);
+    if (!this.busy) {
+      this.partial = '';
+      this.tool = '';
+      const start = this.pending;
+      const review = this.review;
+      if (start && !this.submitting && review) {
+        this.pending = undefined;
+        if (start.session === view.session_id) {
+          const result = await review.collect(start).catch(() => undefined);
+          if (!current()) return;
+          if (!result) this.error = '没有读到本轮的文件改动，请手动核对。';
+          if (result?.skipped) this.error = '扫描未覆盖全部文件。已列出的改动可以查看，本轮回退已停用。';
+          if (result?.open) this.reviewPath = result.open;
+          this.editor?.changed();
+        }
+      }
+    }
+    this.updateActiveRecord(view, history, !keepActive);
+    if (this.recordOpen) await this.loadRecord();
+    if (!current()) return;
+    await this.persistStore();
+    if (!current()) return;
+    await this.persistCursor(view, current);
+    if (!current()) return;
+    this.sessionUncertain = false;
+    this.render();
+    this.notifyInterruption(view);
+    if (wasBusy && !this.busy) {
+      if (switched) this.pauseQueue('这一轮在你离开期间结束了，排队消息已暂停。请核对后继续。');
+      else if (!this.failure && !view.interruption) void this.advanceQueue();
+      else if (view.interruption) this.pauseQueue('这一轮被中断，排队消息已暂停。请核对后继续。');
+    }
+    void this.loadModelChoices();
   }
 
   // A snapshot drops events the stream has not delivered yet, and so does a
@@ -524,9 +1251,19 @@ export class Project {
     const host = this.host;
     const view = this.snapshot;
     if (!host?.ready || !view?.planning || this.disposed) return;
+    const version = host.syncVersion;
+    const generation = this.sessionGeneration;
     try {
       const dialogs = await host.planningDialogs(view.session_id);
-      if (this.snapshot !== view || !host.ready || this.disposed) return;
+      if (
+        this.host !== host ||
+        host.syncVersion !== version ||
+        this.sessionGeneration !== generation ||
+        this.snapshot !== view ||
+        !host.ready ||
+        this.disposed
+      )
+        return;
       if (JSON.stringify(dialogs) !== JSON.stringify(this.planningDialogs)) {
         this.planningDialogs = dialogs;
         this.terminal?.refresh();
@@ -546,7 +1283,9 @@ export class Project {
     const view = this.snapshot;
     if (this.mode !== 'agent' || !host?.ready || !view) return false;
     try {
-      await planningAction(host, view, this.planningDialogs, message);
+      const updated = await planningAction(host, view, this.planningDialogs, message);
+      if (updated && this.snapshot === view) this.snapshot = { ...view, planning: updated };
+      this.checkQueueDestination();
       await this.pollPlanning();
       return true;
     } catch (error) {
@@ -561,44 +1300,93 @@ export class Project {
   }
 
   /** True once the Host, or the assistant in Work mode, has the message. */
-  private async send(text: string): Promise<boolean> {
+  private async send(
+    text: string,
+    tags: ComposerTag[] = [],
+    confirmSensitive = false,
+    originMode = this.mode,
+    sessionId = this.snapshot?.session_id,
+  ): Promise<boolean> {
     const host = this.host;
-    if (!text.trim()) return false;
+    if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return false;
+    if (this.switching || this.sessionUncertain) return this.refuse('正在确认当前对话，消息没有发出。');
+    if (
+      originMode !== this.mode ||
+      (originMode === 'agent' && (!sessionId || this.snapshot?.session_id !== sessionId))
+    )
+      return this.refuse('对话已切换，消息没有发出；请回到原对话核对草稿。');
     this.error = '';
     this.failure = '';
+    this.fallbackNotice = '';
+    this.composerNotice = '';
     this.unsent = undefined;
     if (!host?.ready) return this.refuse('还没连上 Host，消息没有发出。连上后再发一次。');
     if (text.length > 32000) return this.refuse('消息超过 32000 个字符，没有发出。请分成几条发。');
-    if (this.mode === 'work') return (await this.work?.send(text.trim())) === true;
+    if (this.mode === 'work') {
+      if (tags.length) return this.refuse('Work 模式暂不支持引用和图片，请切回 Agent 模式再发。');
+      return (await this.work?.send(text.trim())) === true;
+    }
     if (/^\/plan(?:\s|$)/.test(text.trim()) && this.snapshot?.planning) {
       const action = { '/plan': 'enter', '/plan off': 'leave' }[text.trim()];
       if (!action) return this.refuse('使用顶部计划控件查看、编辑或批准计划。');
       await this.planning({ action: 'planningMode', value: action });
       return true;
     }
+    const sensitive = tags.find((tag) => tag.path && isSensitivePath(tag.path));
+    if (sensitive && !confirmSensitive)
+      return this.refuse('引用里包含疑似密钥文件（' + sensitive.path + '），请确认后再发送。');
+    const composed = composePrompt(text, tags, (path) => this.readProjectFile(path));
+    if (!composed.ok) return this.refuse(composed.error);
     if (this.submitting || this.busy || !this.review)
       return this.refuse('当前任务还没结束，消息没有发出。结束后再发一次。');
+    if (tags.some((tag) => tag.kind === 'image') && !this.imageCapable()) {
+      this.composerNotice = this.visionNotice();
+      this.render();
+      return false;
+    }
     this.submitting = true;
     this.render();
     let sent: Waiting | undefined;
     try {
       const view = await host.snapshot();
+      if (
+        this.switching ||
+        this.sessionUncertain ||
+        view.session_id !== sessionId ||
+        this.snapshot?.session_id !== sessionId
+      )
+        return this.refuse('对话已切换，消息没有发出；请回到原对话核对草稿。');
       const start = await this.captureBaseline(host, view.session_id);
+      if (this.switching || this.sessionUncertain || this.snapshot?.session_id !== sessionId)
+        return this.refuse('对话已切换，消息没有发出；请回到原对话核对草稿。');
       this.pending = start;
       // The turn can start or fail before this request returns.
-      this.waiting = sent = { text: text.trim(), entry: this.lastEntry };
-      sent.seq = (await host.prompt(view, text.trim())).accepted_seq;
-      this.busy = true;
+      this.waiting = sent = { text: text.trim(), entry: this.lastEntry, ...(tags.length ? { tags } : {}) };
+      sent.seq = (await host.prompt(view, composed.text, composed.attachments)).accepted_seq;
+      if (this.snapshot?.session_id === sessionId) this.busy = true;
+      else {
+        const saved = sessionId ? this.states.get(sessionId) : undefined;
+        if (saved) saved.busy = true;
+      }
+      this.recordSent(view.session_id, text.trim());
       if (!start) this.error = '当前无法记录轮前文件状态，请手动审查改动。';
       return true;
     } catch (err) {
       // Only the reply was lost. The turn's events already told what became of it.
-      if (sent && this.waiting !== sent && !(err instanceof HostError)) {
-        this.busy = true;
+      const saved = sessionId ? this.states.get(sessionId) : undefined;
+      const current = this.snapshot?.session_id === sessionId;
+      if (sent && (current ? this.waiting : saved?.waiting) !== sent && !(err instanceof HostError)) {
+        if (current) this.busy = true;
+        else if (saved) saved.busy = true;
         return true;
       }
-      this.pending = undefined;
-      this.waiting = undefined;
+      if (current) {
+        this.pending = undefined;
+        this.waiting = undefined;
+      } else if (saved) {
+        saved.pending = undefined;
+        saved.waiting = undefined;
+      }
       return this.refuse(
         err instanceof HostError
           ? '消息没有发出。' + err.message
@@ -611,9 +1399,605 @@ export class Project {
     }
   }
 
+  private readProjectFile(path: string): string | undefined {
+    const root = this.host?.root;
+    if (!root) return undefined;
+    try {
+      const base = realpathSync(root);
+      const real = realpathSync(join(root, path));
+      if (real !== base && !real.startsWith(base + sep)) return undefined;
+      return readFileSync(real, 'utf8');
+    } catch {
+      return undefined;
+    }
+  }
+
+  private recordSent(sessionId: string, text: string) {
+    const list = this.sentHistory.get(sessionId) ?? [];
+    if (list.at(-1) !== text) list.push(text);
+    if (list.length > 20) list.splice(0, list.length - 20);
+    this.sentHistory.set(sessionId, list);
+  }
+
+  private changeMode(mode: 'agent' | 'work') {
+    if (mode !== this.mode) this.modeRevision++;
+    this.mode = mode;
+  }
+
+  private queueRevision(): string {
+    return [
+      this.scope,
+      this.panel.selectionRevision,
+      this.modeRevision,
+      this.sessionGeneration,
+      this.host?.syncVersion,
+    ].join('/');
+  }
+
+  private queueKey(): string {
+    return this.snapshot?.session_id ?? '';
+  }
+
+  private queueDestination(): QueueDestination {
+    const model = this.sessionModel?.model;
+    return {
+      model: model ? model.provider + '/' + model.id : '',
+      planning: this.snapshot?.planning?.mode ?? '',
+    };
+  }
+
+  private destinationChanged(was: QueueDestination, now: QueueDestination): boolean {
+    if (was.model && now.model && was.model !== now.model) return true;
+    if (was.planning && now.planning && was.planning !== now.planning) return true;
+    return false;
+  }
+
+  private checkQueueDestination(): void {
+    const key = this.queueKey();
+    const list = this.queues.get(key);
+    if (!list?.length) return;
+    if (this.destinationChanged(list[0].destination, this.queueDestination()))
+      this.pauseQueue('对话、模型或计划模式已改变。请取回消息，核对后再发送。');
+  }
+
+  private queueState(): { id: number; text: string; images?: number }[] {
+    return (this.queues.get(this.queueKey()) ?? []).map((item) => {
+      const images = item.tags?.filter((tag) => tag.kind === 'image').length ?? 0;
+      return { id: item.id, text: item.text, ...(images ? { images } : {}) };
+    });
+  }
+
+  private returnAgentQueue(text: string, tags: ComposerTag[], session: string) {
+    const previous = this.returnedQueues.get(session);
+    const draft = {
+      id: ++this.unsentCount,
+      mode: 'agent' as const,
+      text: previous ? previous.text + '\n\n' + text : text,
+      tags: [...(previous?.tags ?? []), ...tags],
+    };
+    this.returnedQueues.set(session, draft);
+    if (session !== this.snapshot?.session_id) {
+      const saved = this.states.get(session);
+      if (saved && saved.unsent?.mode !== 'work') saved.unsent = draft;
+    }
+    this.render();
+  }
+
+  private enqueue(text: string, tags: ComposerTag[]) {
+    if (!this.snapshot) {
+      this.composerNotice = '还没有连上会话，排队没有加入。消息已放回输入框。';
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return;
+    const key = this.queueKey();
+    const list = this.queues.get(key) ?? [];
+    if (list.length >= 16) {
+      this.composerNotice = '排队已满（最多 16 条）。消息已放回输入框。';
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    const paused = this.queuePaused.has(key);
+    const wasEmpty = list.length === 0;
+    list.push({
+      id: ++this.queueSeq,
+      text: text.trim(),
+      ...(tags.length ? { tags } : {}),
+      destination: this.queueDestination(),
+    });
+    this.queues.set(key, list);
+    if (paused) {
+      this.composerNotice = '已加入排队；队列处于暂停，请核对后继续。';
+      this.render();
+      return;
+    }
+    if (!wasEmpty) {
+      this.render();
+      return;
+    }
+    this.composerNotice = '';
+    this.render();
+    if (!this.busy && !this.submitting) void this.advanceQueue();
+  }
+
+  private currentQueue(m: Record<string, unknown>) {
+    return (
+      this.webviewIsReady() &&
+      this.mode === 'agent' &&
+      m.mode === 'agent' &&
+      !this.switching &&
+      !this.sessionUncertain &&
+      this.host?.ready &&
+      !!this.snapshot &&
+      m.conversationId === this.snapshot.session_id &&
+      m.queueRevision === this.queueRevision()
+    );
+  }
+
+  private async queueEdit(id: number) {
+    const view = this.view;
+    const key = this.queueKey();
+    const list = this.queues.get(key);
+    const item = list?.find((entry) => entry.id === id);
+    if (!view || !list || !item || this.editingQueues.has(key)) return;
+    const revision = this.queueRevision();
+    this.editingQueues.add(key);
+    try {
+      const delivered = await view.webview.postMessage({
+        action: 'queueEdit',
+        scope: this.scope,
+        mode: 'agent',
+        conversationId: key,
+        queueRevision: revision,
+        id: ++this.unsentCount,
+        text: item.text,
+        tags: item.tags ?? [],
+      });
+      if (delivered === false || this.panel.view !== view) return;
+      if (this.queues.get(key) !== list) return;
+      const index = list.indexOf(item);
+      if (index < 0) return;
+      list.splice(index, 1);
+      if (!list.length) this.queues.delete(key);
+      if (this.queueKey() === key && this.queueRevision() === revision) this.composerNotice = '';
+    } finally {
+      this.editingQueues.delete(key);
+      const current = this.selected && this.queueKey() === key && this.queueRevision() === revision;
+      if (this.queues.get(key)?.length && !this.queuePaused.has(key)) {
+        if (this.queues.get(key)?.includes(item))
+          this.queuePaused.set(key, '编辑器未收到排队消息，请重新编辑或继续排队。');
+        else if (!current) this.queuePaused.set(key, '编辑期间切换了对话或入口，请核对后继续排队。');
+      }
+      this.render();
+      if (current) void this.advanceQueue();
+    }
+  }
+
+  private queueDelete(id: number) {
+    const key = this.queueKey();
+    const list = this.queues.get(key) ?? [];
+    const index = list.findIndex((item) => item.id === id);
+    if (index < 0) return;
+    list.splice(index, 1);
+    if (!list.length) this.queues.delete(key);
+    this.render();
+  }
+
+  private queueMove(id: number, delta: number) {
+    const list = this.queues.get(this.queueKey()) ?? [];
+    const index = list.findIndex((item) => item.id === id);
+    const next = index + delta;
+    if (index < 0 || next < 0 || next >= list.length) return;
+    [list[index], list[next]] = [list[next], list[index]];
+    this.render();
+  }
+
+  private queueResume() {
+    const key = this.queueKey();
+    const list = this.queues.get(key);
+    if (!list?.length) return;
+    if (this.destinationChanged(list[0].destination, this.queueDestination())) {
+      this.pauseQueue('对话、模型或计划模式已改变。请取回消息，核对后再发送。');
+      return;
+    }
+    this.queuePaused.delete(key);
+    this.composerNotice = '';
+    this.render();
+    if (!this.busy && !this.submitting) void this.advanceQueue();
+  }
+
+  private pauseQueue(why: string) {
+    const key = this.queueKey();
+    if (!this.queues.get(key)?.length) return;
+    this.queuePaused.set(key, why);
+    this.composerNotice = why;
+    this.render();
+  }
+
+  private async advanceQueue(): Promise<void> {
+    if (this.switching || this.sessionUncertain) return;
+    if (this.queueAdvancing || this.disposed || this.mode !== 'agent' || !this.host?.ready) return;
+    const key = this.queueKey();
+    const list = this.queues.get(key);
+    if (!list?.length || this.queuePaused.has(key) || this.editingQueues.has(key)) return;
+    if (this.busy || this.submitting) return;
+    if (this.destinationChanged(list[0].destination, this.queueDestination())) {
+      this.pauseQueue('对话、模型或计划模式已改变。请取回消息，核对后再发送。');
+      return;
+    }
+    this.queueAdvancing = true;
+    try {
+      const next = list.shift();
+      if (!list.length) this.queues.delete(key);
+      this.render();
+      if (next) {
+        const taken = await this.submit(next.text, next.tags ?? []);
+        if (!taken) this.pauseQueue('排队消息没有发出，排队已暂停。请核对后继续。');
+      }
+    } finally {
+      this.queueAdvancing = false;
+    }
+  }
+
+  private async steer(text: string, tags: ComposerTag[], confirmSensitive = false): Promise<void> {
+    const host = this.host;
+    const view = this.snapshot;
+    if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return;
+    this.composerNotice = '';
+    if (this.mode !== 'agent') {
+      this.composerNotice = 'Work 模式暂不支持插话，消息已放回输入框。';
+      this.giveBack(text, this.mode, tags);
+      return;
+    }
+    if (!host?.ready || !view?.active_turn) {
+      this.composerNotice = '当前没有正在执行的轮次，插话没有发出。消息已放回输入框。';
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    if (tags.some((tag) => tag.kind === 'image')) {
+      this.composerNotice = '插话不支持图片，图片可以等这一轮结束后再发。消息已放回输入框。';
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    const sensitive = tags.find((tag) => tag.path && isSensitivePath(tag.path));
+    if (sensitive && !confirmSensitive) {
+      this.composerNotice = '引用里包含疑似密钥文件（' + sensitive.path + '），请确认后再发送。';
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    const composed = composePrompt(text, tags, (path) => this.readProjectFile(path));
+    if (!composed.ok) {
+      this.composerNotice = composed.error;
+      this.giveBack(text, 'agent', tags);
+      return;
+    }
+    try {
+      const result = await host.steer(
+        view.session_id,
+        composed.text,
+        view.active_turn.turn_id,
+        view.active_turn.conversation_scope,
+      );
+      this.composerNotice = result.queued ? '已加入当前任务的下一步。' : '已插话。';
+      this.error = '';
+      this.failure = '';
+      this.recordSent(view.session_id, text.trim());
+      this.render();
+    } catch (err) {
+      this.composerNotice = '';
+      this.giveBack(text, 'agent', tags);
+      this.failure =
+        err instanceof HostError && err.code === 'E_CONFLICT'
+          ? '这一轮已经结束，插话没有发出。消息已放回输入框，请重新发送。'
+          : '插话没有发出。' + reason(err);
+      this.render();
+    }
+  }
+
+  private async switchSessionModel(provider: string, id: string): Promise<void> {
+    if (this.busy || this.submitting) {
+      this.modelSwitchError = '当前仍有任务正在处理，模型未切换。';
+      this.render();
+      return;
+    }
+    await this.performModelSwitch({ provider, id }, false);
+  }
+
+  private async loadModelChoices(): Promise<void> {
+    const host = this.host;
+    if (!host?.ready || this.disposed) return;
+    const version = host.syncVersion;
+    if (this.modelChoicesSource?.host === host && this.modelChoicesSource.version === version) return;
+    this.modelChoicesSource = { host, version };
+    const current = () =>
+      !this.disposed && this.host === host && host.ready && host.syncVersion === version;
+    try {
+      const models = await host.models();
+      if (!current()) return;
+      this.modelChoices = models.map((model) => ({
+        provider: model.provider,
+        id: model.id,
+        label: model.label,
+      }));
+      this.render();
+    } catch {
+      if (!current()) return;
+      this.modelChoices = [];
+      this.modelChoicesSource = undefined;
+    }
+  }
+
+  private updateActiveFile(): void {
+    const host = this.host;
+    const document = vscode.window.activeTextEditor?.document;
+    let next: string | undefined;
+    if (host && document && document.uri?.scheme === 'file') {
+      next = projectPath(host.root, document.fileName) || undefined;
+    }
+    if (next !== this.activeFile) {
+      this.activeFile = next;
+      this.render();
+    }
+  }
+
+  async addSelection(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    const document = editor?.document;
+    if (!editor || !document) return;
+    if (document.uri.scheme !== 'file') {
+      void vscode.window.showInformationMessage('只能引用本地工作区内的文件。');
+      return;
+    }
+    const root = this.host?.root ?? this.root;
+    const path = projectPath(root, document.fileName);
+    if (!path) {
+      void vscode.window.showInformationMessage('只能引用当前工作区内的文件。');
+      return;
+    }
+    const selection = editor.selection;
+    const start = selection.start.line + 1;
+    let end = selection.end.line + 1;
+    if (selection.end.character === 0 && selection.end.line > selection.start.line)
+      end = selection.end.line;
+    const content = this.readProjectFile(path);
+    const chars = content
+      ? content
+          .split(/\r?\n/)
+          .slice(start - 1, end)
+          .join('\n').length
+      : undefined;
+    const tag: ComposerTag = {
+      id: 'selection:' + path + ':' + start + '-' + end,
+      kind: 'selection',
+      label: path + ':' + start + '-' + end,
+      path,
+      start,
+      end,
+      ...(chars !== undefined ? { chars } : {}),
+    };
+    if (!this.webviewIsReady()) {
+      this.pendingSelection = tag;
+      await vscode.commands.executeCommand('kiana.chat.focus');
+      if (!this.webviewIsReady()) return;
+      if (this.pendingSelection === tag) this.pendingSelection = undefined;
+    }
+    void this.view?.webview.postMessage({ action: 'addTag', scope: this.scope, tag, focus: true });
+    this.view?.show?.(true);
+  }
+
+  private async candidateFiles(token: vscode.CancellationToken): Promise<string[]> {
+    if (this.candidateCache && Date.now() - this.candidateCache.at < 30_000)
+      return this.candidateCache.paths;
+    const uris = await vscode.workspace.findFiles('**/*', undefined, undefined, token);
+    if (token.isCancellationRequested) return [];
+    const paths: string[] = [];
+    if (Array.isArray(uris)) {
+      for (const uri of uris) {
+        const path = projectPath(this.host?.root ?? this.root, uri.fsPath);
+        if (path) paths.push(path);
+      }
+    }
+    this.candidateCache = { at: Date.now(), paths };
+    return paths;
+  }
+
+  async gitStatus() {
+    const host = this.host;
+    if (!host?.ready || !this.selected) return;
+    const selection = this.panel.selectionRevision;
+    const version = host.syncVersion;
+    const live = () =>
+      this.selected &&
+      this.host === host &&
+      host.ready &&
+      host.syncVersion === version &&
+      this.panel.selectionRevision === selection;
+    const status = await host.project<{
+      changelists: { label: string; files: { path: string; status: string }[] }[];
+      submodules?: {
+        path: string;
+        pointer_changed: boolean;
+        tracked_modified: boolean;
+        untracked: boolean;
+        scope: string;
+      }[];
+    }>('git/status?submodules=1');
+    if (!live()) return;
+    const subpaths = new Set((status.submodules ?? []).map((sub) => sub.path));
+    const items = status.changelists.flatMap((group) =>
+      group.files.map((file) => ({
+        label: file.path,
+        description: `${group.label} · ${file.status}`,
+        path: file.path,
+      })),
+    );
+    for (const sub of status.submodules ?? []) {
+      const flags = [
+        sub.pointer_changed && '指针变更',
+        sub.tracked_modified && '内部修改',
+        sub.untracked && '内部未跟踪',
+      ].filter(Boolean);
+      const contents = flags.join('、') || (sub.scope === 'checked' ? '内部干净' : '无已报告变更');
+      const scope = sub.scope === 'checked' ? '已检查' : '内部检查范围未知';
+      items.push({ label: sub.path, description: `子模块 · ${contents} · ${scope}`, path: sub.path });
+    }
+    const picked = await vscode.window.showQuickPick(items, {
+      title: `Git 状态（只读） · ${this.name}`,
+      placeHolder: items.length ? '选择文件或打开子模块' : '没有已报告的变更',
+    });
+    if (!picked || !live()) return;
+    const target = vscode.Uri.file(join(this.root, picked.path));
+    await vscode.commands.executeCommand(
+      subpaths.has(picked.path) ? 'vscode.openFolder' : 'vscode.open',
+      target,
+      ...(subpaths.has(picked.path) ? [true] : []),
+    );
+  }
+
+  private async candidates(m: Record<string, unknown>): Promise<void> {
+    if (this.mode !== 'agent') return;
+    const seq = typeof m.seq === 'number' ? m.seq : 0;
+    const query = isText(m.query) ? m.query.trim().toLowerCase() : '';
+    const request = ++this.candidateRequest;
+    this.candidateCancel?.cancel();
+    this.candidateCancel?.dispose();
+    const cancel = new vscode.CancellationTokenSource();
+    this.candidateCancel = cancel;
+    const live = () => request === this.candidateRequest && !cancel.token.isCancellationRequested;
+    const items: CandidateItem[] = [];
+    const limits: Record<string, number> = {
+      current: 1,
+      file: 30,
+      folder: 10,
+      symbol: 20,
+      diagnostic: 20,
+      diff: 20,
+      history: 10,
+    };
+    const counts = new Map<string, number>();
+    const add = (item: CandidateItem) => {
+      const count = counts.get(item.kind) ?? 0;
+      if (count >= (limits[item.kind] ?? 0)) return;
+      counts.set(item.kind, count + 1);
+      items.push(item);
+    };
+    try {
+      if (this.activeFile && this.activeFile.toLowerCase().includes(query))
+        add({
+          kind: 'current',
+          label: this.activeFile,
+          token: '@' + this.activeFile,
+          path: this.activeFile,
+        });
+      if (!live()) return;
+      const paths = await this.candidateFiles(cancel.token);
+      if (!live()) return;
+      const scored = paths
+        .filter((path) => path.toLowerCase().includes(query))
+        .map((path) => {
+          const lower = path.toLowerCase();
+          const base = lower.slice(lower.lastIndexOf('/') + 1);
+          return { path, rank: base.startsWith(query) ? 0 : lower.startsWith(query) ? 1 : 2 };
+        })
+        .sort((a, b) => a.rank - b.rank || a.path.length - b.path.length || a.path.localeCompare(b.path));
+      for (const item of scored.slice(0, 30))
+        add({ kind: 'file', label: item.path, token: '@' + item.path, path: item.path });
+      const dirs = new Set<string>();
+      for (const item of scored) {
+        const index = item.path.lastIndexOf('/');
+        if (index > 0) dirs.add(item.path.slice(0, index));
+      }
+      for (const dir of [...dirs].slice(0, 10))
+        add({ kind: 'folder', label: dir + '/', token: '@' + dir + '/', path: dir });
+    } catch {
+      // 搜索不可用时少给候选，不影响输入。
+    }
+    if (!live()) return;
+    try {
+      const symbols = await vscode.commands.executeCommand<unknown>(
+        'vscode.executeWorkspaceSymbolProvider',
+        query,
+      );
+      if (!live()) return;
+      if (Array.isArray(symbols)) {
+        for (const symbol of symbols.slice(0, 20)) {
+          const info = symbol as {
+            name?: string;
+            location?: { uri?: { fsPath?: string }; range?: { start?: { line?: number } } };
+          };
+          const path = info.location?.uri?.fsPath
+            ? projectPath(this.host?.root ?? this.root, info.location.uri.fsPath)
+            : '';
+          const line = (info.location?.range?.start?.line ?? 0) + 1;
+          if (path)
+            add({
+              kind: 'symbol',
+              label: (info.name ?? path) + ' · ' + path + ':' + line,
+              token: '@' + path + ':' + line,
+              path,
+              line,
+            });
+        }
+      }
+    } catch {
+      // 符号搜索不可用。
+    }
+    if (!live()) return;
+    try {
+      const diagnostics = vscode.languages.getDiagnostics();
+      if (Array.isArray(diagnostics)) {
+        for (const [uri, list] of diagnostics) {
+          const path = projectPath(this.host?.root ?? this.root, uri.fsPath);
+          if (!path || !Array.isArray(list)) continue;
+          for (const diagnostic of list) {
+            if ((diagnostic.severity ?? 2) > 1) continue;
+            const line = diagnostic.range.start.line + 1;
+            const text = (diagnostic.message ?? '').slice(0, 80);
+            if (!path.toLowerCase().includes(query) && !text.toLowerCase().includes(query)) continue;
+            add({
+              kind: 'diagnostic',
+              label: path + ':' + line + ' ' + text,
+              token: '@' + path + ':' + line,
+              path,
+              line,
+              text,
+            });
+          }
+        }
+      }
+    } catch {
+      // 诊断不可用。
+    }
+    if (!live()) return;
+    try {
+      const status = await this.host?.project<{ changelists?: { files?: { path?: string }[] }[] }>(
+        'git/status',
+      );
+      if (!live()) return;
+      const files = (status?.changelists ?? []).flatMap((list) => list.files ?? []);
+      for (const file of files.slice(0, 20)) {
+        const path = file.path ?? '';
+        if (path && path.toLowerCase().includes(query))
+          add({ kind: 'diff', label: path, token: '@' + path, path });
+      }
+    } catch {
+      // 改动列表不可用。
+    }
+    for (const message of this.messages
+      .filter((row) => row.role === 'user')
+      .slice(-20)
+      .reverse()) {
+      if (query && !message.text.toLowerCase().includes(query)) continue;
+      add({ kind: 'history', label: message.text.slice(0, 80), text: message.text });
+    }
+    if (!live()) return;
+    void this.view?.webview.postMessage({ action: 'candidates', scope: this.scope, seq, items });
+  }
+
   private async decide(card: Approval, allow: boolean) {
     try {
-      if (!this.host || !this.approvals.includes(card)) throw new HostError('E_CONFLICT');
+      if (!this.host || this.switching || this.sessionUncertain || !this.approvals.includes(card))
+        throw new HostError('E_CONFLICT');
       await this.host.decide(card, allow);
       this.error = '';
       return true;
@@ -638,6 +2022,21 @@ export class Project {
       '确认',
     );
     if (this.selected && ok === '确认') await work.decide(choice);
+  }
+
+  focusWorkTicket(taskId: string) {
+    const ticket = this.work?.tickets.find((item) => item.taskId === taskId);
+    if (!ticket) return;
+    this.changeMode('work');
+    this.recordOpen = false;
+    this.view?.show?.(true);
+    this.work?.show(true);
+    this.render();
+    void this.view?.webview.postMessage({
+      action: 'focusWorkTicket',
+      scope: this.scope,
+      id: taskId,
+    });
   }
 
   private async chooseModel(level = false) {
@@ -712,8 +2111,8 @@ export class Project {
       this.thumbnailRequested.clear();
       this.thumbnailEvicted.clear();
     }
-    // Only conversations with image references need the current model's modalities.
-    if (this.messages.some((row) => row.images?.length)) this.scheduleSessionModelSync();
+    // 每个会话都要知道当前模型的能力（能否看图片、下拉里选中哪个）。
+    this.scheduleSessionModelSync();
     this.scheduleThumbnails();
   }
 
@@ -721,47 +2120,39 @@ export class Project {
     if (this.disposed || !this.host?.ready || !this.modelSessionId) return;
     const host = this.host;
     const sessionId = this.modelSessionId;
-    if (this.modelRpcInflight) {
-      if (this.modelRpcInflight.host === host && this.modelRpcInflight.sessionId === sessionId) {
-        this.modelRpcInflight.again = true;
-        return;
-      }
-      // A previous session's slow request must not block the current session.
-      this.modelRpcInflight = undefined;
+    const version = host.syncVersion;
+    const pending = this.modelRpcInflight;
+    if (pending?.host === host && pending.version === version && pending.sessionId === sessionId) {
+      pending.again = true;
+      return;
     }
-    const entry: { host: Host; sessionId: string; again: boolean; done: Promise<void> } = {
-      host,
-      sessionId,
-      again: false,
-      done: Promise.resolve(),
-    };
-    entry.done = this.fetchSessionModelLoop(entry)
-      .catch(() => undefined)
-      .finally(() => {
-        if (this.modelRpcInflight === entry) this.modelRpcInflight = undefined;
-      });
+    // A slow response from an earlier subscription must not block this one.
+    const entry = { host, version, sessionId, again: false, done: Promise.resolve() };
     this.modelRpcInflight = entry;
+    entry.done = this.fetchSessionModelLoop(entry).finally(() => {
+      if (this.modelRpcInflight === entry) this.modelRpcInflight = undefined;
+    });
   }
 
-  private async fetchSessionModelLoop(entry: {
-    host: Host;
-    sessionId: string;
-    again: boolean;
-  }): Promise<void> {
+  private async fetchSessionModelLoop(entry: ModelRequest): Promise<void> {
+    const current = () =>
+      !this.disposed &&
+      this.modelRpcInflight === entry &&
+      this.host === entry.host &&
+      entry.host.ready &&
+      entry.host.syncVersion === entry.version &&
+      this.modelSessionId === entry.sessionId &&
+      this.snapshot?.session_id === entry.sessionId;
     do {
       entry.again = false;
-      if (!entry.host.ready || this.disposed) break;
+      if (!current()) break;
       try {
         const res = await entry.host.sessionModel(entry.sessionId);
-        if (
-          !this.disposed &&
-          this.host === entry.host &&
-          this.modelSessionId === entry.sessionId &&
-          this.snapshot?.session_id === entry.sessionId
-        ) {
+        if (current() && !entry.again) {
           this.sessionModel = res;
           this.render();
           this.scheduleThumbnails();
+          this.checkQueueDestination();
         }
       } catch {
         // Background model lookup failure stays out of modelSwitchError and state.error.
@@ -771,7 +2162,21 @@ export class Project {
 
   private visionAvailableFlag(): boolean {
     const sm = this.sessionModel;
-    return !!sm?.model && !sm.model.input?.includes('image');
+    return !!sm?.model && !sm.model.input?.includes('image') && (sm.visionModels?.length ?? 0) > 0;
+  }
+
+  private hasVisionModels(): boolean {
+    return (this.sessionModel?.visionModels?.length ?? 0) > 0;
+  }
+
+  private imageCapable(): boolean {
+    return this.sessionModel?.model?.input?.includes('image') ?? false;
+  }
+
+  private visionNotice(): string {
+    return this.hasVisionModels()
+      ? '当前模型看不到图片，可以先点「换一个能看图的模型」再发。'
+      : '当前模型看不到图片，且没有可用的图片模型，请先在设置中配置支持图片的模型。';
   }
 
   private decoratedMessages(): Message[] {
@@ -894,17 +2299,25 @@ export class Project {
   }
 
   private async switchToVisionModel(): Promise<void> {
-    if (this.modelSwitching || this.disposed) return;
-    if (!this.sessionModel && this.host?.ready && this.modelSessionId) {
-      const host = this.host;
-      const sid = this.modelSessionId;
+    const host = this.host;
+    const sid = this.modelSessionId;
+    if (this.modelSwitching || this.disposed || !host?.ready || !sid) return;
+    const version = host.syncVersion;
+    const current = () =>
+      this.selected &&
+      this.host === host &&
+      host.ready &&
+      host.syncVersion === version &&
+      this.modelSessionId === sid;
+    if (!this.sessionModel) {
       try {
         const res = await host.sessionModel(sid);
-        if (!this.disposed && this.host === host && this.modelSessionId === sid) this.sessionModel = res;
+        if (current()) this.sessionModel = res;
       } catch {
         // Fall through to candidates check below.
       }
     }
+    if (!current()) return;
     const candidates = this.sessionModel?.visionModels ?? [];
     if (candidates.length === 0) {
       this.modelSwitchError = '没有可用的图片模型，请先在设置中配置支持图片的模型。';
@@ -922,7 +2335,7 @@ export class Project {
         })),
         { title: '换一个能看图的模型（仅当前会话）' },
       );
-      if (!picked || this.disposed) return;
+      if (!picked || !current()) return;
       target = candidates.find((m) => m.provider === picked.provider && m.id === picked.id) ?? {
         provider: picked.provider,
         id: picked.id,
@@ -944,6 +2357,7 @@ export class Project {
     if (this.modelSwitching || !this.host?.ready || !this.modelSessionId || this.disposed) return;
     const host = this.host;
     const sessionId = this.modelSessionId;
+    const version = host.syncVersion;
     const before = this.sessionModel?.model
       ? { provider: this.sessionModel.model.provider, id: this.sessionModel.model.id }
       : undefined;
@@ -973,6 +2387,11 @@ export class Project {
       this.modelSwitching = false;
     }
     if (this.disposed || this.host !== host || this.modelSessionId !== sessionId) return;
+    if (!host.ready || host.syncVersion !== version) {
+      this.scheduleSessionModelSync();
+      this.render();
+      return;
+    }
     if (switched) {
       this.previousSessionModel = isBack ? undefined : confirmedPrevious;
       if (confirmedModel)
@@ -983,6 +2402,7 @@ export class Project {
     }
     this.render();
     this.scheduleThumbnails();
+    if (switched) this.checkQueueDestination();
     if (switched || uncertain) {
       try {
         await this.refresh();
@@ -1393,6 +2813,8 @@ export class Project {
           if (m.activate === true) {
             this.active = await host.selectModel(id, model);
             this.settings = await host.settings();
+            this.previousSessionModel = undefined;
+            this.scheduleSessionModelSync();
             notice = '已保存并设为默认模型。';
           }
         } else throw new HostError('E_CONFLICT');
@@ -1439,7 +2861,8 @@ export class Project {
         return this.reconnect();
       case 'mode':
         if (m.value !== 'agent' && m.value !== 'work') return;
-        this.mode = m.value;
+        this.changeMode(m.value);
+        if (this.mode === 'work') this.recordOpen = false;
         this.work?.show(this.mode === 'work');
         this.render();
         return;
@@ -1449,6 +2872,30 @@ export class Project {
       case 'returnToCheckpoint':
         if (isText(m.entry)) await this.returnToCheckpoint(m.entry);
         return;
+      case 'newConversation':
+        return this.newConversation();
+      case 'selectConversation':
+        if (isText(m.id)) await this.selectConversation(m.id);
+        return;
+      case 'closeConversation':
+        if (isText(m.id)) await this.closeConversation(m.id);
+        return;
+      case 'renameConversation':
+        if (isText(m.id) && isText(m.name)) await this.renameConversation(m.id, m.name);
+        return;
+      case 'archiveConversation':
+        if (isText(m.id)) await this.archiveConversation(m.id, m.archived !== false);
+        return;
+      case 'deleteConversation':
+        if (isText(m.id)) await this.deleteConversation(m.id);
+        return;
+      case 'forkConversation':
+        if (isText(m.entry)) await this.forkConversation(m.entry);
+        return;
+      case 'compactConversation':
+        return this.compactConversation();
+      case 'newConversationWithSummary':
+        return this.newConversationWithSummary();
       case 'conversationAction':
         return conversationAction(
           m,
@@ -1460,15 +2907,82 @@ export class Project {
           },
         );
       case 'send':
-        if (isText(m.text)) await this.submit(m.text);
+        if (isText(m.text) || Array.isArray(m.tags))
+          await this.submit(
+            isText(m.text) ? m.text : '',
+            parseTags(m.tags),
+            m.confirmSensitive === true,
+            m.mode === 'agent' || m.mode === 'work' ? m.mode : this.mode,
+            isText(m.conversationId) ? m.conversationId : this.snapshot?.session_id,
+          );
+        return;
+      case 'steer':
+        if (isText(m.text)) await this.steer(m.text, parseTags(m.tags), m.confirmSensitive === true);
+        return;
+      case 'queue':
+        if (!isText(m.text)) return;
+        if (m.mode === 'work') {
+          if (
+            !this.selected ||
+            this.mode !== 'work' ||
+            m.queueRevision !== this.queueRevision() ||
+            m.conversationId !== this.snapshot?.session_id
+          )
+            return;
+          this.composerNotice = 'Work 模式暂不支持排队，消息已放回输入框。';
+          this.giveBack(m.text, 'work', parseTags(m.tags));
+          return;
+        }
+        if (
+          this.mode !== 'agent' ||
+          !this.selected ||
+          this.switching ||
+          this.sessionUncertain ||
+          !this.host?.ready ||
+          !isText(m.conversationId) ||
+          m.conversationId !== this.snapshot?.session_id ||
+          m.queueRevision !== this.queueRevision()
+        ) {
+          this.returnAgentQueue(
+            m.text,
+            parseTags(m.tags),
+            isText(m.conversationId) ? m.conversationId : this.queueKey(),
+          );
+          return;
+        }
+        this.enqueue(m.text, parseTags(m.tags));
+        return;
+      case 'queueEdit':
+        if (this.currentQueue(m) && typeof m.id === 'number') await this.queueEdit(m.id);
+        return;
+      case 'queueDelete':
+        if (typeof m.id === 'number') this.queueDelete(m.id);
+        return;
+      case 'queueMove':
+        if (typeof m.id === 'number' && (m.delta === -1 || m.delta === 1)) this.queueMove(m.id, m.delta);
+        return;
+      case 'queueResume':
+        if (
+          this.currentQueue(m) &&
+          m.id === this.queues.get(this.queueKey())?.[0]?.id &&
+          !this.editingQueues.has(this.queueKey())
+        )
+          this.queueResume();
+        return;
+      case 'candidates':
+        return this.candidates(m);
+      case 'sessionModel':
+        if (isText(m.provider) && isText(m.id)) await this.switchSessionModel(m.provider, m.id);
         return;
       case 'stop':
         if (
           this.mode === 'agent' &&
           this.snapshot?.active_turn &&
           m.id === this.snapshot.active_turn.turn_id
-        )
+        ) {
           await this.host?.interrupt(this.snapshot);
+          this.pauseQueue('已停止，排队消息已暂停。请核对后继续。');
+        }
         return;
       case 'refreshSettings':
         if (this.host?.ready) {
@@ -1528,6 +3042,92 @@ export class Project {
       case 'save':
         if (isText(m.key) && typeof m.version === 'number') await this.save(m.key, m.value, m.version);
         return;
+      case 'record':
+        return this.loadRecord();
+      case 'recordOpen':
+        this.recordOpen = m.open === true;
+        if (!this.recordOpen) this.recordLoad++;
+        return;
+      case 'recordStep':
+        if (isText(m.entryId)) await this.recordStep(m.entryId);
+        return;
+    }
+  }
+
+  private async loadRecord() {
+    if (this.mode !== 'agent') return;
+    if (this.recordPending && this.recordPendingSeq === this.recordLoad) return this.recordPending;
+    const seq = ++this.recordLoad;
+    const pending = this.loadRecordNow(seq);
+    this.recordPending = pending;
+    this.recordPendingSeq = seq;
+    try {
+      await pending;
+    } finally {
+      if (this.recordPending === pending) this.recordPending = undefined;
+    }
+  }
+
+  private async loadRecordNow(seq: number) {
+    const host = this.host;
+    const id = this.snapshot?.session_id || this.store.active;
+    if (!host || !id) {
+      this.record = { ...emptyRecord(), error: '记录暂不可用' };
+      this.render();
+      return;
+    }
+    this.record = { ...(this.record ?? emptyRecord()), loading: true, error: '' };
+    this.render();
+    try {
+      const [page, provenance] = await Promise.all([
+        host.record(id),
+        host.provenance().catch(() => undefined),
+      ]);
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      const reply = lastAssistantText(
+        this.partial.trim() ? [...this.messages, { role: 'assistant', text: this.partial }] : this.messages,
+      );
+      const view = buildRecordView(page.entries, reply, provenance, id);
+      this.record = {
+        ...view,
+        generatedAtMs: page.generated_at_ms,
+        skippedLines: page.skipped_lines,
+      };
+    } catch {
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      this.record = { ...(this.record ?? emptyRecord()), loading: false, error: '记录暂不可用' };
+    }
+    this.render();
+  }
+
+  private async recordStep(entryId: string) {
+    const host = this.host;
+    const id = this.snapshot?.session_id || this.store.active;
+    if (!host || !id) return;
+    const seq = this.recordLoad;
+    try {
+      const step = await host.recordStep(id, entryId);
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      void this.view?.webview.postMessage({
+        action: 'recordStep',
+        scope: this.scope,
+        entryId,
+        content: step.content,
+        totalLines: step.content_total_lines,
+        truncated: step.content_truncated,
+        error: '',
+      });
+    } catch {
+      if (seq !== this.recordLoad || id !== (this.snapshot?.session_id || this.store.active)) return;
+      void this.view?.webview.postMessage({
+        action: 'recordStep',
+        scope: this.scope,
+        entryId,
+        content: '',
+        totalLines: 0,
+        truncated: false,
+        error: '原文暂不可用',
+      });
     }
   }
 
@@ -1544,17 +3144,65 @@ export class Project {
     const work = this.work;
     const running = this.busy || this.submitting;
     const changes = [...(this.review?.changes.values() ?? [])];
+    const conversationId = this.snapshot?.session_id || this.store.active;
+    const activeRecord = findConversation(this.store, conversationId);
+    const convKey =
+      this.store.items
+        .map((c) =>
+          [c.id, c.title, c.updatedAt, c.changedFiles, c.status, c.archived ? 1 : 0, c.source].join(':'),
+        )
+        .join('|') +
+      '#' +
+      this.store.tabs.join(',') +
+      '#' +
+      this.store.active;
+    let conversations: ConversationItem[] | undefined;
+    if (convKey !== this.postedConversationsKey) {
+      this.postedConversationsKey = convKey;
+      this.postedConversations = this.store.items.map((c) => ({
+        id: c.id,
+        title: c.title,
+        updatedAt: c.updatedAt,
+        changedFiles: c.changedFiles,
+        status: c.status,
+        archived: c.archived,
+        source: c.source,
+      }));
+      conversations = this.postedConversations;
+    }
+    const tabs = this.store.tabs
+      .map((id) => findConversation(this.store, id))
+      .filter((item): item is ConversationRecord => item !== undefined)
+      .map((item) => ({ id: item.id, title: item.title, status: item.status }));
+    const usage = this.stats?.contextUsage;
+    const contextUsage = usage
+      ? {
+          tokens: usage.tokens ?? 0,
+          contextWindow: usage.context_window ?? usage.contextWindow ?? 0,
+          percent: usage.percent ?? 0,
+        }
+      : undefined;
     this.panel.activity.render([
       ...(running ? [{ icon: 'sync~spin', label: 'Agent', detail: this.tool || '处理中' }] : []),
       ...this.approvals.map((a) => ({ icon: 'shield', label: '等待审批', detail: a.risk })),
       ...(work?.busy ? [{ icon: 'sync~spin', label: 'Work', detail: '管家正在处理' }] : []),
       ...(work?.activity ?? []).map((t) => {
         const info = workProjection(t);
+        const unreadFailure = hasUnreadFailure(t);
         return {
           icon: 'tasklist',
-          label: t.objective,
-          detail: `${t.state} · ${info.route} · ${info.result}`,
+          label: unreadFailure ? `失败 · ${t.objective}` : t.objective,
+          detail: `${unreadFailure ? '查看工单 · ' : ''}${t.state} · ${info.route} · ${info.result}`,
           tooltip: `${info.routeDetail}\n${info.resultDetail}`,
+          ...(unreadFailure
+            ? {
+                command: {
+                  title: '在 Work 中查看失败工单',
+                  command: 'kiana.workTicket',
+                  arguments: [t.taskId],
+                },
+              }
+            : {}),
         };
       }),
       ...(work && !work.activity.length
@@ -1572,26 +3220,47 @@ export class Project {
         detail: file.disposition ? '已处理' : '待审查',
       })),
     ]);
+    // Deliver only to the active Agent session, never to the Work composer.
+    const returned = agent && this.webviewIsReady() && this.returnedQueues.get(conversationId);
+    if (returned) {
+      this.unsent = returned;
+      this.returnedQueues.delete(conversationId);
+    }
     void this.view?.webview.postMessage({
       action: 'state',
       mode: this.mode,
-      ready: this.host?.ready === true,
+      ready: this.host?.ready === true && !this.switching && !this.sessionUncertain,
       status: this.status,
       canConnect: !!this.host,
       trusted: vscode.workspace.isTrusted,
       folder: this.name,
       scope: this.scope,
       projects: this.panel.projects,
+      conversationId,
+      conversationTitle: activeRecord?.title ?? DEFAULT_TITLE,
+      activeConversation: this.store.active,
+      conversationTabs: tabs,
+      ...(conversations ? { conversations } : {}),
+      contextUsage: agent ? contextUsage : undefined,
+      compacting: this.compacting,
       busy: agent ? running : work?.busy,
       planning: agent ? this.snapshot?.planning : undefined,
       dialogs: agent ? this.planningDialogs : [],
       turnId: agent ? this.snapshot?.active_turn?.turn_id : undefined,
       error: [this.error, this.failure].filter(Boolean).join(' ') || (!agent ? work?.warning : ''),
-      unsent: this.unsent?.mode === this.mode ? { id: this.unsent.id, text: this.unsent.text } : undefined,
+      unsent:
+        this.unsent?.mode === this.mode
+          ? {
+              id: this.unsent.id,
+              text: this.unsent.text,
+              ...(this.unsent.tags?.length ? { tags: this.unsent.tags } : {}),
+            }
+          : undefined,
       partial: agent ? this.partial : '',
       tool: agent ? this.tool : '',
       toolOutput: agent ? this.toolOutput : '',
       messages: agent ? this.decoratedMessages() : (work?.messages ?? []),
+      record: agent ? this.record : undefined,
       approvals: agent
         ? this.approvals.map((a) => ({
             id: a.approval_id,
@@ -1632,10 +3301,21 @@ export class Project {
           ? this.active.model_id
           : '',
       visionAvailable: this.visionAvailableFlag(),
+      hasVisionModels: agent ? this.hasVisionModels() : false,
       canSwitchBack: !!this.previousSessionModel,
       modelSwitching: this.modelSwitching,
       modelSwitchError: this.modelSwitchError,
+      fallbackNotice: agent ? this.fallbackNotice : '',
       sessionModelId: this.sessionModel?.model?.id ?? '',
+      sessionModelProvider: this.sessionModel?.model?.provider ?? '',
+      imageCapable: agent ? this.imageCapable() : false,
+      modelChoices: agent ? this.modelChoices : [],
+      activeFile: agent ? this.activeFile : undefined,
+      queueRevision: this.queueRevision(),
+      queue: agent ? this.queueState() : [],
+      queuePaused: agent ? (this.queuePaused.get(this.snapshot?.session_id ?? '') ?? '') : '',
+      history: agent ? (this.sentHistory.get(this.snapshot?.session_id ?? '') ?? []) : [],
+      composerNotice: this.composerNotice,
       thinking: this.active?.effective_thinking,
       hasLevels: (this.active?.supported_thinking_levels?.length ?? 0) > 1,
       settings: this.settings?.values.editor,
@@ -1662,6 +3342,8 @@ export class Project {
     if (this.rereadTimer) clearTimeout(this.rereadTimer);
     if (this.paint) clearTimeout(this.paint);
     if (this.planningPoll) clearTimeout(this.planningPoll);
+    this.candidateCancel?.cancel();
+    this.candidateCancel?.dispose();
     this.work?.dispose();
     this.editor?.dispose();
     this.outputTerminal.dispose();

@@ -49,7 +49,9 @@ pub fn normalize_request_id_aliases(value: &mut Value) {
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
 #[schemars(with = "ControlRequestWire")]
 pub struct ControlRequest {
+    /// 客户端为这次控制请求选的关联 ID；响应和取消消息必须原样回显它，才能对上在途请求。
     pub request_id: String,
+    /// 控制请求的具体操作与参数；按 `subtype` 判别，未知操作也会保留下来供上层忽略。
     pub request: ControlRequestPayload,
 }
 
@@ -57,12 +59,23 @@ pub struct ControlRequest {
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
 #[schemars(with = "ControlRequestPayloadWire")]
 pub enum ControlRequestPayload {
+    /// 请求宿主就一次工具调用做权限确认；在拿到回答前该工具调用会阻塞。
     CanUseTool(PermissionPromptRequest),
+    /// 要求宿主代为执行一个宿主侧工具；参数由宿主工具自己的协议定义。
     CallHostTool(HostToolCall),
+    /// 会话开始时的能力协商请求，决定协议版本与可用特性。
     Initialize(InitializeRequest),
+    /// 打断当前正在进行的回合，不终止会话。
     Interrupt,
+    /// 要求结束当前会话，之后不再接收新的用户输入。
     EndSession,
-    Unknown { subtype: String, raw: Value },
+    /// 客户端发来但本版本不认识的 `subtype`；保留原文以便透传或诊断。
+    Unknown {
+        /// 未识别到的控制请求 subtype 原值。
+        subtype: String,
+        /// 这条未知请求的原始 JSON，留作透传或诊断。
+        raw: Value,
+    },
 }
 
 impl ControlRequest {
@@ -176,12 +189,18 @@ impl ControlRequest {
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
 #[schemars(with = "ControlResponseWire")]
 pub enum ControlResponse {
+    /// 请求已成功处理；`response` 可以带操作特定的结果载荷。
     Success {
+        /// 这条响应所对应的控制请求 ID。
         request_id: String,
+        /// 成功时的响应载荷；没有附加数据时为 `None`。
         response: Option<Value>,
     },
+    /// 请求被拒绝或处理失败；`error` 是给调用方看的文字说明。
     Error {
+        /// 这条错误所对应的控制请求 ID。
         request_id: String,
+        /// 错误文字说明。
         error: String,
     },
 }
@@ -247,6 +266,7 @@ impl ControlResponse {
 #[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
 #[schemars(with = "ControlCancelRequestWire")]
 pub struct ControlCancelRequest {
+    /// 要取消的那条控制请求的 ID；没有匹配的在途请求时接收方应忽略。
     pub request_id: String,
 }
 

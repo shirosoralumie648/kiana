@@ -6,7 +6,7 @@ use super::{
     quota,
 };
 use crate::{
-    catalog::{Meter, Model, Reject},
+    catalog::{Meter, Model, Reject, estimate_tokens},
     domain::{digest, loopback, nonce},
 };
 mod logging;
@@ -22,6 +22,69 @@ const DAY: u64 = 86_400_000;
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const UNAVAILABLE: Fault = Fault(503, "models_not_configured");
 const PROVIDER: Fault = Fault(502, "model_upstream_error");
+
+// Accept only HTTP delay-seconds or one of the three HTTP-date forms.
+// Reconstruct numeric values so no unrelated upstream header content can escape.
+fn validated_retry_after(value: &str) -> Option<String> {
+    validated_retry_after_at(
+        value,
+        chrono::DateTime::from_timestamp_millis(now() as i64)?,
+    )
+}
+
+fn validated_retry_after_at(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    use chrono::Datelike;
+
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        let seconds = value.trim_start_matches('0');
+        return Some(if seconds.is_empty() { "0" } else { seconds }.to_owned());
+    }
+    if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value) {
+        let utc = date.with_timezone(&chrono::Utc);
+        if utc.format("%a, %d %b %Y %H:%M:%S GMT").to_string() == value {
+            return Some(value.to_owned());
+        }
+    }
+    if let Ok(date) = chrono::NaiveDateTime::parse_from_str(value, "%a %b %e %H:%M:%S %Y")
+        && date.format("%a %b %e %H:%M:%S %Y").to_string() == value
+    {
+        return Some(value.to_owned());
+    }
+    // RFC 850 has a two-digit year. Resolve its century relative to the
+    // current date before checking the weekday; chrono's fixed 1970 pivot
+    // would reject valid future dates after 2069.
+    let (weekday, rest) = value.split_once(", ")?;
+    if rest.len() != 22 || !rest.is_ascii() || &rest[6..7] != "-" {
+        return None;
+    }
+    let year = rest[7..9].parse::<i32>().ok()?;
+    let mut full_year = now.year().div_euclid(100) * 100 + year;
+    let parse_year = |year: i32| {
+        chrono::NaiveDateTime::parse_from_str(
+            &format!("{}{:04}{}", &rest[..7], year, &rest[9..]),
+            "%d-%b-%Y %H:%M:%S GMT",
+        )
+        .ok()
+    };
+    let mut date = parse_year(full_year)?;
+    let lower = now
+        .checked_sub_months(chrono::Months::new(600))?
+        .naive_utc();
+    let upper = now
+        .checked_add_months(chrono::Months::new(600))?
+        .naive_utc();
+    if date < lower {
+        full_year += 100;
+        date = parse_year(full_year)?;
+    }
+    if date > upper {
+        date = parse_year(full_year - 100)?;
+    }
+    (date.format("%A").to_string() == weekday
+        && date.format("%d-%b-%y %H:%M:%S GMT").to_string() == rest)
+        .then(|| value.to_owned())
+}
 
 fn local(origin: &str) -> bool {
     Url::parse(origin).is_ok_and(|u| loopback(&u))
@@ -206,7 +269,7 @@ async fn reserve(
         search_requested,
         max_searches,
     } = request;
-    let snapshot = logging::price_snapshot(model);
+    let snapshot = model.price_snapshot();
     let price = digest(&snapshot);
     let reserved = model.reserve_cost_micros(max_searches);
     let null = |amount: Option<u64>| amount.map_or(wasm_bindgen::JsValue::NULL, ms);
@@ -280,7 +343,7 @@ fn prepare(
     route: Route<'_>,
     payload: Value,
     search_limit: Option<u32>,
-) -> Api<(Request, bool, Option<u32>)> {
+) -> Api<(Request, bool, Option<u32>, u32)> {
     let prepared = model
         .prepare(route, payload, search_limit)
         .map_err(|reject| match reject {
@@ -291,10 +354,12 @@ fn prepare(
         })?;
     let stream = prepared.stream;
     let search = prepared.search.map(|plan| plan.max_uses);
+    let body = stringify(&prepared.payload);
+    let input_estimate = estimate_tokens(body.len());
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_redirect(RequestRedirect::Manual)
-        .with_body(Some(stringify(&prepared.payload).into()));
+        .with_body(Some(body.into()));
     let mut upstream = Request::new_with_init(&prepared.endpoint, &init)?;
     let secret = env
         .secret(&model.secret)
@@ -327,7 +392,7 @@ fn prepare(
     } else {
         headers.set("Authorization", &format!("Bearer {secret}"))?;
     }
-    Ok((upstream, stream, search))
+    Ok((upstream, stream, search, input_estimate))
 }
 
 pub(super) async fn infer(
@@ -354,7 +419,8 @@ pub(super) async fn infer(
     } else {
         None
     };
-    let (upstream, stream, search) = prepare(env, origin, &model, route, payload, search_limit)?;
+    let (upstream, stream, search, input_estimate) =
+        prepare(env, origin, &model, route, payload, search_limit)?;
     if search.is_some() {
         if super::console_preferences::web_search_disabled(&db, caller.account).await? {
             return Err(Fault(403, "web_search_user_disabled"));
@@ -467,7 +533,16 @@ pub(super) async fn infer(
                             .eq_ignore_ascii_case(mime)
                     }) =>
         {
-            logging::outgoing(log, model, response.stream()?, stream, mime, timeout)
+            logging::outgoing(
+                log,
+                model,
+                response.stream()?,
+                stream,
+                mime,
+                timeout,
+                input_estimate,
+            )
+            .await
         }
         Some(Ok(response)) => {
             let upstream = response.status_code();
@@ -480,7 +555,19 @@ pub(super) async fn infer(
                 _ => ("upstream_error", "upstream_response"),
             };
             let fault = if upstream == 429 { LIMIT } else { PROVIDER };
-            logging::failure_unknown(log, upstream, finish, reason, fault)
+            let retry_after = if upstream == 429 {
+                response
+                    .headers()
+                    .get("Retry-After")?
+                    .and_then(|value| validated_retry_after(&value))
+            } else {
+                None
+            };
+            let mut failure = logging::failure_unknown(log, upstream, finish, reason, fault)?;
+            if let Some(retry_after) = retry_after {
+                failure.headers_mut().set("Retry-After", &retry_after)?;
+            }
+            Ok(failure)
         }
         Some(Err(_)) => {
             logging::failure_unknown(log, 502, "upstream_error", "upstream_connection", PROVIDER)
@@ -499,4 +586,27 @@ pub(super) async fn infer(
             .set("X-Kiana-Quota-Notice", &notice)?;
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod retry_after_tests {
+    use super::validated_retry_after_at;
+
+    #[test]
+    fn rfc850_year_uses_rolling_fifty_year_boundary() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for value in [
+            "Wednesday, 01-Jan-70 00:00:00 GMT",
+            "Wednesday, 01-Jan-76 00:00:00 GMT",
+            "Thursday, 01-Jan-76 00:00:01 GMT",
+        ] {
+            assert_eq!(validated_retry_after_at(value, now).as_deref(), Some(value));
+        }
+        assert_eq!(
+            validated_retry_after_at("Thursday, 01-Jan-70 00:00:00 GMT", now),
+            None
+        );
+    }
 }

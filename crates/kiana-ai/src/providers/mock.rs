@@ -234,14 +234,14 @@ pub type MockResponder = Arc<dyn Fn(&MockRequestRecord) -> MockResponse + Send +
 #[derive(Clone)]
 pub enum MockStep {
     /// 固定响应。
-    Respond(MockResponse),
+    Respond(Box<MockResponse>),
     /// 按请求动态生成响应。
     Dynamic(MockResponder),
 }
 
 impl From<MockResponse> for MockStep {
     fn from(response: MockResponse) -> Self {
-        MockStep::Respond(response)
+        MockStep::Respond(Box::new(response))
     }
 }
 
@@ -281,7 +281,7 @@ impl MockTrajectory {
 
     /// 追加一条文本响应。
     pub fn then_text(self, text: impl Into<String>) -> Self {
-        self.push(MockStep::Respond(MockResponse::text(text)))
+        self.push(MockResponse::text(text))
     }
 }
 
@@ -706,7 +706,7 @@ impl MockLlm {
             .and_then(|options| options.base.signal.clone());
         spawn_forward(async move {
             let response = match step {
-                Some(MockStep::Respond(response)) => response,
+                Some(MockStep::Respond(response)) => *response,
                 Some(MockStep::Dynamic(responder)) => responder(&record),
                 None => MockResponse::text(format!(
                     "No more mock responses queued for trajectory \"{}\"",
@@ -785,15 +785,9 @@ impl MockLlm {
         response: MockResponse,
         signal: Option<&CancellationToken>,
     ) {
-        let mut message = self.build_message(model, context, response);
+        let message = self.build_message(model, context, response);
         if signal.is_some_and(CancellationToken::is_cancelled) {
-            message.stop_reason = StopReason::Aborted;
-            message.error_message = Some("Request aborted".to_string());
-            let _ = stream.push(AssistantMessageEvent::Error {
-                reason: ErrorReason::Aborted,
-                error: Box::new(message.clone()),
-            });
-            stream.end(message);
+            abort_mock_stream(stream, message);
             return;
         }
         let reason = done_reason(message.stop_reason);
@@ -807,14 +801,7 @@ impl MockLlm {
         });
         for (index, block) in message.content.iter().enumerate() {
             if signal.is_some_and(CancellationToken::is_cancelled) {
-                let mut aborted = message.clone();
-                aborted.stop_reason = StopReason::Aborted;
-                aborted.error_message = Some("Request aborted".to_string());
-                let _ = stream.push(AssistantMessageEvent::Error {
-                    reason: ErrorReason::Aborted,
-                    error: Box::new(aborted.clone()),
-                });
-                stream.end(aborted);
+                abort_mock_stream(stream, message.clone());
                 return;
             }
             match block {
@@ -878,6 +865,7 @@ impl MockLlm {
                         partial: Box::new(partial.clone()),
                     });
                 }
+                _ => partial.content.push(block.clone()),
             }
         }
         if message.stop_reason == StopReason::Error {
@@ -1033,6 +1021,17 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// 以取消错误结束 mock 事件流，供请求前与内容块之间的取消检查复用。
+fn abort_mock_stream(stream: &AssistantMessageEventStream, mut message: AssistantMessage) {
+    message.stop_reason = StopReason::Aborted;
+    message.error_message = Some("Request aborted".to_string());
+    let _ = stream.push(AssistantMessageEvent::Error {
+        reason: ErrorReason::Aborted,
+        error: Box::new(message.clone()),
+    });
+    stream.end(message);
 }
 
 fn done_reason(reason: StopReason) -> DoneReason {
@@ -1215,7 +1214,7 @@ mod tests {
         admin.register(
             "dynamic",
             MockTrajectory::new()
-                .push(MockStep::Respond(MockResponse::text("start")))
+                .push(MockResponse::text("start"))
                 .push(MockStep::dynamic(|request: &MockRequestRecord| {
                     if request.last_user_text().contains("FAILED") {
                         MockResponse::text("fixed")
@@ -1442,18 +1441,16 @@ mod tests {
         let admin = MockLlmAdmin::new();
         admin.register(
             "explicit",
-            MockTrajectory::new().push(MockStep::Respond(MockResponse::text("ok").with_usage(
-                Usage {
-                    input: 10,
-                    output: 5,
-                    total_tokens: 15,
-                    cost: UsageCost {
-                        total: 0.25,
-                        ..Default::default()
-                    },
-                    ..Usage::default()
+            MockTrajectory::new().push(MockResponse::text("ok").with_usage(Usage {
+                input: 10,
+                output: 5,
+                total_tokens: 15,
+                cost: UsageCost {
+                    total: 0.25,
+                    ..Default::default()
                 },
-            ))),
+                ..Usage::default()
+            })),
         );
         let handle = admin
             .provider("explicit", MockModelOptions::default())

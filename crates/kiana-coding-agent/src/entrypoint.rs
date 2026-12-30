@@ -1,12 +1,17 @@
 //! Shared process startup for the ordinary executable and the developer RPC
 //! target. The installer creates aliases of the first one in production.
 
+use std::future::Future;
 use std::process::ExitCode;
 
 use kiana_coding_agent::Output;
 use kiana_coding_agent::cli::args::{print_full_help, print_help};
 use kiana_core::config::VERSION;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "启动最早期、尚未起线程/运行时，按 R09 环境注册表设置一次性进程环境；Linux 的 /proc/self/comm 是 procfs 伪文件，不能用临时文件加 rename 原子替换"
+)]
 pub(super) fn run(args: impl Iterator<Item = std::ffi::OsString>, rpc: bool) -> ExitCode {
     let mut args: Vec<String> = args
         .map(|argument| argument.to_string_lossy().into_owned())
@@ -80,14 +85,21 @@ pub(super) fn run(args: impl Iterator<Item = std::ffi::OsString>, rpc: bool) -> 
         .build()
         .expect("failed to build tokio runtime");
     let local = tokio::task::LocalSet::new();
-    let code = local.block_on(&runtime, async move {
-        let code = kiana_coding_agent::main(args, None).await;
-        Output::process().flush().await;
-        code
-    });
+    let code = local.block_on(&runtime, application(args));
 
     drop(local);
     // A protocol client can leave stdin open after cancelling the session.
     runtime.shutdown_background();
     ExitCode::from(code as u8)
+}
+
+fn application(args: Vec<String>) -> impl Future<Output = i32> {
+    // Pin the application before it passes by value through LocalSet and
+    // Runtime::block_on. The latter only auto-boxes after receiving the future.
+    let main = Box::pin(kiana_coding_agent::main(args, None));
+    async move {
+        let code = main.await;
+        Output::process().flush().await;
+        code
+    }
 }

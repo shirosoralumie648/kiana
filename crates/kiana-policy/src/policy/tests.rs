@@ -361,6 +361,45 @@ fn tilde_path_rules_are_expanded_against_the_workspace_root() {
 }
 
 #[test]
+fn find_roots_after_option_terminator_are_checked_against_path_rules() {
+    let engine =
+        PermissionEngine::new(PermissionPolicy::new(PermissionMode::Default, "/workspace"));
+    let rule = parse_cli_rule("path:/workspace/secret", RuleDecision::Deny).expect("rule");
+    engine.add_rules([rule]);
+    let delete = PermissionRequest::from_tool_call(
+        "bash",
+        &serde_json::json!({ "command": "find -- secret -delete" }),
+        "/workspace",
+    );
+    assert!(
+        delete.paths.iter().any(|path| path.ends_with("secret")),
+        "{:?}",
+        delete.paths
+    );
+    assert!(
+        engine.evaluate(&delete).is_deny(),
+        "`find -- secret -delete` 的根操作数必须命中 Deny 路径规则"
+    );
+    let read = PermissionRequest::from_tool_call(
+        "bash",
+        &serde_json::json!({ "command": "find -- secret -name x" }),
+        "/workspace",
+    );
+    assert!(
+        engine.evaluate(&read).is_deny(),
+        "`find -- secret -name x` 的根操作数必须按读取路径命中 Deny 路径规则"
+    );
+    let workspace = PermissionEngine::new(PermissionPolicy::new(
+        PermissionMode::Workspace,
+        "/workspace",
+    ));
+    assert!(
+        workspace.evaluate(&delete).is_ask(),
+        "workspace 模式下 `find -- secret -delete` 必须询问"
+    );
+}
+
+#[test]
 fn configuration_disables_only_recognizes_explicit_off() {
     assert!(PermissionEngine::configuration_disables(
         "/workspace",
@@ -1443,4 +1482,34 @@ fn path_scope_restriction_matches_rules_against_scope() {
             .path_scope_restriction(&diff, &workspace, whole)
             .is_some_and(|decision| decision.is_deny())
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_to_outside_file_requires_approval_for_writes() {
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let outside = tempfile::TempDir::new().expect("outside");
+    let target = outside.path().join("secret.txt");
+    std::fs::write(&target, "secret").expect("write target");
+    let link = workspace.path().join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+    let engine = PermissionEngine::new(PermissionPolicy::new(
+        PermissionMode::Workspace,
+        workspace.path().to_path_buf(),
+    ));
+    let request = PermissionRequest::from_tool_call(
+        "write",
+        &serde_json::json!({ "path": link.to_string_lossy(), "content": "changed" }),
+        workspace.path().to_path_buf(),
+    );
+    match engine.evaluate(&request) {
+        PermissionDecision::Ask { reason, .. } => {
+            assert!(
+                reason.contains("write is outside the workspace"),
+                "symlink 指向工作区外必须按区外权限询问: {reason}"
+            );
+        }
+        other => panic!("expected Ask for symlink escape, got {other:?}"),
+    }
 }

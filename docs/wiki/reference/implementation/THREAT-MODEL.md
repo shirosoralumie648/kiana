@@ -52,6 +52,7 @@
 | T18 | Verifier 执行 Worker 修改过的测试/CI | 虚假通过 | criteria 冻结、受保护测试来源、base revision 对比、artifact digest | verification tamper tests |
 | T19 | 批准后模型替换命令/路径 | 越权执行 | approval 绑定 toolCallId/argsDigest/resourceScope/policyVersion/profileHash；执行前重验 | approval binding tests |
 | T20 | 两个会话各自修改同一 work_uid | 权威状态分裂 | 单一 owner 账本；非 owner 只读；fork 默认新 uid | work ownership tests |
+| T21 | 任务读过私人内容后被网页/文档诱导外传 | 数据外泄 | 读过工作区外/敏感文件、个人/项目记忆或邮件/聊天 MCP 后，联网/MCP 写入强制再确认；不提供持久授权；子代理共享标记；`bypass` 仍跳过 | `private_content.rs` tests、`subagent/permissions/tests.rs` |
 
 ## 4. 授权 Broker 的安全要求
 
@@ -60,6 +61,7 @@
 - 审批显示最小必要信息；不记录凭据正文；日志脱敏。
 - 审批请求/决定必须可审计（谁、何时、哪个 Work/Run/toolCall、理由）。
 - 过期/重启后 pending 状态可见；不得静默丢弃或自动批准。
+- 读过私人内容的任务，联网或写外部服务只可单次批准，不得写入会话/项目持久范围。
 
 ## 5. 残余风险（必须记录）
 

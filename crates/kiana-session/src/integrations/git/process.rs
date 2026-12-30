@@ -161,6 +161,10 @@ impl SystemGitRunner {
         self
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "git 集成子进程需保留 program、参数与环境语义"
+    )]
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
         command

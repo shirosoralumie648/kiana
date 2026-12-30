@@ -78,6 +78,7 @@ fn request(work_id: WorkId, workdir: &Path) -> WorkRequest {
 fn success_result(request: &WorkRequest, evidence: Vec<WorkEvidence>) -> WorkResult {
     WorkResult {
         protocol: request.protocol,
+        execution: None,
         work_id: request.work_id,
         run_id: Some(request.run_id.clone()),
         terminal: WorkTerminal::Success { output: None },
@@ -107,6 +108,7 @@ fn verified_evidence(path: &str) -> WorkEvidence {
         args_artifact: None,
         output_artifact: None,
         status: "succeeded".to_string(),
+        failure_stage: None,
         host_builtin: Some(true),
         signed_receipt: None,
     }
@@ -692,49 +694,8 @@ async fn a_failed_run_cannot_be_accepted() {
     .await;
 }
 
-#[tokio::test]
-async fn a_user_override_is_recorded_as_unverified_not_accepted() {
-    run(async {
-        let state = tempfile::tempdir().expect("state");
-        let workdir = tempfile::tempdir().expect("workdir");
-        init_git_repo(workdir.path(), "artifact.txt");
-        let harness = create_harness(HarnessOptions {
-            continuity: Some(work_continuity(&state.path().join("continuity"))),
-            ..Default::default()
-        })
-        .await;
-        let work_id = submitted_work(&harness, workdir.path(), Vec::new()).await;
-
-        let header = harness
-            .session
-            .force_accept_work(work_id, "user inspected the artifact manually")
-            .await
-            .expect("force accept");
-        assert_eq!(header.state, WorkLifecycle::UserAcceptedUnverified);
-        assert_ne!(header.state, WorkLifecycle::Accepted);
-        let audit = harness
-            .session
-            .session_manager()
-            .get_entries()
-            .into_iter()
-            .find(|entry| {
-                matches!(
-                    entry,
-                    kiana_session_core::session_manager::SessionEntry::Custom(custom)
-                        if custom.custom_type == "kiana.work.user_acceptance"
-                )
-            })
-            .expect("user acceptance audit entry");
-        let json = common::json_text(&audit).expect("audit json");
-        assert!(json.contains("user_accepted_unverified"), "{json}");
-        assert!(
-            json.contains("user inspected the artifact manually"),
-            "{json}"
-        );
-        harness.cleanup();
-    })
-    .await;
-}
+#[path = "verify_gate/manual_review.rs"]
+mod manual_review;
 
 #[tokio::test]
 async fn only_tests_on_the_final_authenticated_checkout_prove_acceptance() {
@@ -793,6 +754,7 @@ async fn only_tests_on_the_final_authenticated_checkout_prove_acceptance() {
                 &id,
                 &json!("test result: ok. 1 passed; 0 failed"),
                 ReceiptStatus::Succeeded,
+                None,
                 Some((&signer, &context)),
             );
             scopes.push(WorkReceiptScope {

@@ -1,4 +1,4 @@
-//! 面板命令注册表与 headless 文本回退（`/permissions`、`/sandbox`、`/tasks`、`/work`、`/restore`、`/todos`、`/agents`、`/context`）。
+//! 面板命令注册表与 headless 文本回退（`/permissions`、`/sandbox`、`/tasks`、`/work`、`/fleet`、`/workflow`、`/flow`、`/charter`、`/restore`、`/todos`、`/agents`、`/requirements`、`/context`）。
 //!
 //! 将面板命令的名字/描述与
 //! headless 文本集中到 `kiana-session`：
@@ -10,7 +10,7 @@
 //! 当前终端入口和 headless 边界见 `docs/wiki/09-terminal-ui.md` 与 `docs/wiki/user/headless.md`。
 //!
 //! 注册表**不包含** `/mcp`：它由内建扩展注册（`kiana-extensions/src/builtins/mcp`），
-//! 面板与扩展命令的所有权不同，不能在这里同名遮蔽。28 个内置命令同样不在表内
+//! 面板与扩展命令的所有权不同，不能在这里同名遮蔽。47 个内置命令同样不在表内
 //! （`kiana-core::slash_commands::BUILTIN_SLASH_COMMANDS` 是稳定契约，其中 `diff` 为
 //! Kiana 原生新增项）。
 //!
@@ -58,14 +58,19 @@
 //! - 所有来自任务记录的自由文本先经 [`sanitize_status_text`] 去 ANSI/控制字符并折叠成
 //!   单行，避免终端注入。
 
+mod closeout;
+mod external_events;
 mod tasks;
+mod text;
 mod work;
 mod work_format;
 
 pub use work::WORK_COMMAND_USAGE;
 use work::execute_work_read;
 
+pub(crate) use closeout::sanitize_closeout_notice;
 pub use tasks::{format_task_records, format_tasks};
+pub use text::sanitize_status_text;
 pub use work_format::format_run_details;
 use work_format::{format_work_approvals, format_work_verification};
 
@@ -81,6 +86,7 @@ use crate::agent_definition::{
 use crate::agent_session::sandbox_config::{SandboxBackend, SandboxMode, SandboxStatus};
 use crate::agent_session::{PlanStep, PlanStepStatus};
 use crate::command_registry::HeadlessPolicy;
+use tokio_util::sync::CancellationToken;
 
 /// 面板命令的元数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,9 +142,19 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
     },
     PanelCommandInfo {
         name: "workflow",
-        description: "Inspect, start, resume, or cancel workflow runs",
-        argument_hint: Some("list | status <id> | start <definition> | resume <id> | cancel <id>"),
-        tui: false,
+        description: "运行项目里的流程：列表、预览、运行、状态、继续、人工确认",
+        argument_hint: Some(
+            "list | preview <name> | run [--yes] <name> | status [run] | resume <run> | approve <run> | stop <run>",
+        ),
+        tui: true,
+    },
+    PanelCommandInfo {
+        name: "flow",
+        description: "运行项目里的流程：列表、预览、运行、状态、继续、人工确认",
+        argument_hint: Some(
+            "list | preview <name> | run [--yes] <name> | status [run] | resume <run> | approve <run> | stop <run>",
+        ),
+        tui: true,
     },
     PanelCommandInfo {
         name: "charter",
@@ -162,6 +178,12 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         name: "agents",
         description: "List available subagent definitions, sources, and trust status",
         argument_hint: None,
+        tui: false,
+    },
+    PanelCommandInfo {
+        name: "requirements",
+        description: "Show and correct the session requirement list",
+        argument_hint: Some("[--json] | correct <id> <text>"),
         tui: false,
     },
     PanelCommandInfo {
@@ -209,10 +231,19 @@ pub fn panel_command_names() -> impl Iterator<Item = &'static str> {
 /// 返回 `None` 表示这条文本不是面板命令（调用方继续原有的 `prompt` 流程）；
 /// `Some(Ok(text))` 是可直接写入 stdout 的文本，`Some(Err(message))` 是命令错误。
 ///
-/// 输入接受首尾空白。`/sandbox`、`/work`、`/restore` 和 `/context` 接受参数。
+/// 输入接受首尾空白。`/sandbox`、`/work`、`/restore`、`/requirements` 和 `/context` 接受参数。
 pub async fn execute_headless(
     session: &AgentSession,
     text: &str,
+) -> Option<Result<String, String>> {
+    execute_headless_with_cancel(session, text, &CancellationToken::new()).await
+}
+
+/// 同 [`execute_headless`]，另接受取消令牌：`/flow run` 的节点执行可被中断。
+pub async fn execute_headless_with_cancel(
+    session: &AgentSession,
+    text: &str,
+    cancel: &CancellationToken,
 ) -> Option<Result<String, String>> {
     let text = text.trim();
     let (name, args) = match text.split_once(char::is_whitespace) {
@@ -240,19 +271,33 @@ pub async fn execute_headless(
         session.refresh_context_edit_scope().await;
         return Some(crate::context_command::execute_context(session, args));
     }
+    if name == "requirements" {
+        return Some(crate::requirements::execute_command(session, args));
+    }
     if let Some(result) = crate::readonly_commands::execute_named(session, name, args) {
         return Some(result);
     }
     if !is_panel_command(name) {
         return None;
     }
-    if matches!(name, "fleet" | "workflow" | "charter") {
+    if matches!(name, "flow" | "workflow") {
+        return Some(
+            Box::pin(crate::work_engine::user_flow::execute_with_cancel(
+                session, args, cancel,
+            ))
+            .await,
+        );
+    }
+    if matches!(name, "fleet" | "charter") {
         return Some(Err(format!("/{name} is available in interactive mode.")));
     }
     if name == "sandbox" {
         return Some(execute_sandbox(session, args));
     }
     if name == "work" {
+        if args.split_whitespace().next() == Some("event") {
+            return Some(Err("/work event is available only interactively.".into()));
+        }
         let settings = session.settings_manager();
         if settings
             .resolved()
@@ -267,10 +312,13 @@ pub async fn execute_headless(
                     .map_err(|error| error.to_string()),
             );
         }
-        return Some(execute_work(session, args).await);
+        return Some(Box::pin(execute_work(session, args)).await);
     }
     if name == "restore" {
         return Some(execute_restore(session, args));
+    }
+    if name == "tasks" && (args == "closeout" || args.starts_with("closeout ")) {
+        return Some(closeout::execute_closeout(session, args).await);
     }
     if name == "tasks" && !args.is_empty() {
         return Some(tasks::execute_tasks_args(session, args).await);
@@ -487,7 +535,7 @@ enum WorkDispatch {
 fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
     match subcommand {
         "run-log" | "run-original" | "rework-brief" | "run-compare" => Some(WorkDispatch::Read),
-        "run-annotate" => Some(WorkDispatch::Write),
+        "run-annotate" | "review-delivery" | "accept-reviewed" => Some(WorkDispatch::Write),
         "focus" if has_args => Some(WorkDispatch::Write),
         "profile" | "memory" | "personal" | "agenda" | "team" | "incoming" | "outbox"
             if !has_args =>
@@ -506,7 +554,7 @@ fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
         | "offer" | "receive" | "share-result" | "personal" | "agenda" | "schedule" | "profile"
         | "workspace" | "grants" | "recovery" | "connector" | "audit" | "model" | "integration"
         | "clear" | "legacy" | "skills" | "set-budget" | "unprotect" | "watch" | "unwatch"
-        | "watches" | "observe" | "paired" => Some(WorkDispatch::Write),
+        | "watches" | "observe" | "paired" | "batch" | "event" => Some(WorkDispatch::Write),
         _ => None,
     }
 }
@@ -580,6 +628,14 @@ pub async fn execute_work_headless(
 
 /// Interactive and legacy Work dispatch. The strict headless path only calls the read handler.
 pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, String> {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if let ["event", rest @ ..] = parts.as_slice() {
+        return external_events::execute(&session.work_engine(), rest).await;
+    }
+    execute_work_inner(session, args).await
+}
+
+async fn execute_work_inner(session: &AgentSession, args: &str) -> Result<String, String> {
     let engine = session.work_engine();
     let parts: Vec<&str> = args.split_whitespace().collect();
     if matches!(parts.first().copied(), Some("run-compare" | "run-annotate")) {
@@ -589,9 +645,9 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
         work_dispatch(parts.first().copied().unwrap_or("status"), parts.len() > 1),
         Some(WorkDispatch::Read)
     ) {
-        return execute_work_read(session, &parts).await;
+        return Box::pin(execute_work_read(session, &parts)).await;
     }
-    if let Some(result) = work::execute_desk_command(session, args, &parts).await {
+    if let Some(result) = Box::pin(work::execute_desk_command(session, args, &parts)).await {
         return result;
     }
     match parts.as_slice() {
@@ -1090,68 +1146,6 @@ pub fn format_permissions(session: &AgentSession) -> String {
 /// 规则的稳定展示文本。
 fn display_rule_text(rule: &PermissionRule) -> String {
     rule.display_text()
-}
-
-/// 去掉 ANSI 转义与 C0/C1 控制字符，把换行/制表折叠成单个空格。
-///
-/// 任务描述、工具名与输出路径都来自进程/用户输入，直接拼进终端会允许注入转义序列。
-/// 与 `/tasks` 面板的 `sanitize_task_text` 语义一致（面板版本在 interactive crate，
-/// 这里不能反向依赖它）。
-pub fn sanitize_status_text(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut pending_space = false;
-    while let Some(character) = chars.next() {
-        if character == '\x1b' {
-            match chars.peek() {
-                // CSI：ESC [ ... 终止字节（@..~）。
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                // OSC/APC/PM：ESC ] | _ | ^ ... BEL 或 ST。
-                Some(']') | Some('_') | Some('^') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\x07' {
-                            break;
-                        }
-                        if next == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-            continue;
-        }
-        if character.is_control() {
-            if matches!(character, '\n' | '\r' | '\t' | '\u{000b}' | '\u{000c}')
-                || character.is_whitespace()
-            {
-                pending_space = !output.is_empty();
-            }
-            continue;
-        }
-        if character.is_whitespace() {
-            pending_space = !output.is_empty();
-            continue;
-        }
-        if pending_space {
-            output.push(' ');
-            pending_space = false;
-        }
-        output.push(character);
-    }
-    output.trim().to_string()
 }
 
 #[cfg(test)]

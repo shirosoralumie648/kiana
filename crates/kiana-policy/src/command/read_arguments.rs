@@ -188,16 +188,29 @@ pub(crate) fn read_operands(words: &[String]) -> Vec<&str> {
 
 fn find_operands(args: &[String]) -> Vec<&str> {
     let mut args = args.iter().map(String::as_str).peekable();
-    while args
-        .peek()
-        .is_some_and(|arg| matches!(*arg, "-H" | "-L" | "-P"))
-    {
-        args.next();
+    while let Some(arg) = args.peek().copied() {
+        match arg {
+            "-H" | "-L" | "-P" => {
+                args.next();
+            }
+            "-D" => {
+                args.next();
+                args.next();
+            }
+            _ if arg.starts_with("-D") || arg.starts_with("-O") => {
+                args.next();
+            }
+            "--" => {
+                args.next();
+                break;
+            }
+            _ => break,
+        }
     }
     let mut roots = Vec::new();
     while args
         .peek()
-        .is_some_and(|arg| !arg.starts_with(['-', '!', '(', ')']))
+        .is_some_and(|arg| !arg.starts_with(['-', '!', '(', ')', ',']))
     {
         roots.extend(args.next());
     }

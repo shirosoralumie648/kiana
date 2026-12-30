@@ -23,8 +23,11 @@ export interface RequestRow {
   outputTokens: number|null;
   cacheReadTokens: number|null;
   cacheWriteTokens: number|null;
+  cacheWrite5mTokens: number|null;
+  cacheWrite1hTokens: number|null;
   reasoningTokens: number|null;
   costMicros: number|null;
+  costEstimated: number;
   searchRequested: number;
   searchUses: number|null;
   searchCostMicros: number|null;

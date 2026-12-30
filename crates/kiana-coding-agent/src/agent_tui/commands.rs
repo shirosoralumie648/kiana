@@ -50,6 +50,7 @@ impl Ui {
             panel_commands::parse_plan_command(command).ok_or("用 /plan 进入计划模式。")??;
         match action {
             PlanCommand::Enter | PlanCommand::Prompt(_) => {
+                self.ensure_writable()?;
                 if !self.session.plan_state().plan_mode {
                     self.session.enter_plan_mode().map_err(|e| e.to_string())?
                 }
@@ -59,6 +60,7 @@ impl Ui {
                 }
             }
             PlanCommand::Off => {
+                self.ensure_writable()?;
                 self.session
                     .leave_plan_mode_off()
                     .map_err(|e| e.to_string())?;
@@ -158,6 +160,15 @@ impl Ui {
             .split_once(char::is_whitespace)
             .unwrap_or((command, ""));
         let args = args.trim();
+        if name == "/takeover" {
+            if !args.is_empty() {
+                return Err("用法 /takeover".into());
+            }
+            return self.takeover().await;
+        }
+        if name == "/side" {
+            return self.side.command(rpc, args).await;
+        }
         if self.other_tab(name, args, command) {
             return Ok(());
         }
@@ -201,10 +212,14 @@ impl Ui {
             Action::Quit if args.is_empty() => self.exit = Some(Exit::Quit),
             Action::Help => self.show_help(),
             Action::Init if args.is_empty() => return self.init_project(),
+            Action::SetupGithub if args.is_empty() => return self.setup_github(),
             Action::Trust if args.is_empty() => return self.trust_panel(),
             Action::Login => return self.provider_panel(name == "/logout", args).await,
             Action::Compact => return self.compact(args),
             Action::Rewind if args.is_empty() => {
+                if name == "/redo" {
+                    return self.redo_checkpoint(rpc).await;
+                }
                 return self.rewind_menu(rpc, name == "/undo").await;
             }
             Action::New if args.is_empty() => return Box::pin(self.switch_to(rpc, None)).await,
@@ -224,7 +239,10 @@ impl Ui {
             Action::Model => return self.model(args).await,
             Action::Effort => return self.effort(args),
             Action::Plan => return Box::pin(self.plan(rpc, command)).await,
+            Action::Flow => return self.flow_command(args).await,
+            Action::Goal => return Box::pin(self.goal(rpc, args)).await,
             Action::Rename => {
+                self.ensure_writable()?;
                 if args.is_empty() || args.contains('\n') {
                     return Err("请用 /rename 新名称 命名会话。".into());
                 }
@@ -239,12 +257,8 @@ impl Ui {
                 .feed
                 .note(false, "请在终端运行 kiana work 打开私人管家和团队。"),
             Action::Ultra => {
-                if self.ultra.resume() {
-                    return Ok(());
-                }
-                self.idle()?;
-                let project = crate::terminal_ui::ultra::Project::agent(self.session.clone());
-                return self.ultra.open(project, args).await;
+                self.ultra_task(args).await?;
+                return Ok(());
             }
             Action::LocalReport
                 if name == "/worktree"
@@ -292,9 +306,11 @@ impl Ui {
                     .map_err(|e| e.to_string())?;
                 self.notice = "已复制最近一次回复".into()
             }
+            Action::Phone => return self.phone_command(args).await,
             Action::Config => return Box::pin(self.configure(rpc, name, args)).await,
             Action::Quit
             | Action::Init
+            | Action::SetupGithub
             | Action::Trust
             | Action::Rewind
             | Action::New
@@ -390,3 +406,6 @@ impl Ui {
 }
 
 use super::routes::Action;
+
+#[cfg(test)]
+mod tests;

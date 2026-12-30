@@ -26,9 +26,15 @@ use kiana_tools::write::{WriteToolOptions, create_write_tool};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::fleet::batch_read::BatchReadOperations;
+use crate::fleet::batch_read::{ReadEvidence, with_call_id};
 use crate::fleet::{AgentConfiguration, scope};
 use crate::subagent::runtime::remap_unreadable_path;
 use crate::subagent::{SubagentParentContext, ToolPool};
+
+pub(super) fn is_read_tool(name: &str) -> bool {
+    matches!(name, "read" | "grep" | "find" | "ls")
+}
 
 pub(super) async fn scoped_pool(
     parent: &SubagentParentContext,
@@ -36,9 +42,12 @@ pub(super) async fn scoped_pool(
     root: &Path,
     parent_policy: &ExecutionPolicy,
     configuration: &AgentConfiguration,
+    batch: Option<Arc<ReadEvidence>>,
+    workflow_read_only: bool,
 ) -> ToolPool {
     let policy = scoped_policy(parent_policy, source, root, vec![root.into()]);
-    let writable = configuration.permission_mode != PermissionMode::ReadOnly
+    let writable = !workflow_read_only
+        && configuration.permission_mode != PermissionMode::ReadOnly
         && parent.permission_mode != PermissionMode::ReadOnly
         && !policy.writable_roots().is_empty()
         && !configuration.write_scope.is_empty();
@@ -48,21 +57,44 @@ pub(super) async fn scoped_pool(
         scope: configuration.write_scope.clone(),
     });
     let read_state = Arc::new(ReadStateRegistry::new());
-    let path_filter = scoped_read_path_filter(parent, &boundary, root, configuration);
+    let path_filter = scoped_read_path_filter(parent, &boundary, root, configuration, false);
+    let shell_filter = scoped_read_path_filter(parent, &boundary, root, configuration, true);
 
     let mut tools = Vec::new();
     for tool in parent.tools.iter() {
-        if parent.custom_tools.contains(&tool.name) || !configuration.tools.contains(&tool.name) {
+        if parent.custom_tools.contains(&tool.name)
+            || !configuration.tools.contains(&tool.name)
+            || (batch.is_some() && tool.name != "read")
+        {
             continue;
         }
         let scoped = match tool.name.as_str() {
             "grep" | "find" | "ls" => Some(scoped_search_tool(&tool.name, &boundary, &path_filter)),
-            "read" => Some(scoped_file_tool(&tool.name, &boundary, &read_state)),
-            "write" | "edit" | "apply_patch" if writable => {
-                Some(scoped_file_tool(&tool.name, &boundary, &read_state))
-            }
+            "read" => Some(scoped_file_tool(
+                &tool.name,
+                &boundary,
+                &read_state,
+                Some(&path_filter),
+                batch.clone(),
+            )),
+            "write" | "edit" | "apply_patch" if writable => Some(scoped_file_tool(
+                &tool.name,
+                &boundary,
+                &read_state,
+                None,
+                None,
+            )),
             "bash" if writable => {
-                scoped_shell(parent, source, root, parent_policy, configuration).await
+                scoped_shell(
+                    parent,
+                    source,
+                    root,
+                    parent_policy,
+                    configuration,
+                    &read_state,
+                    &shell_filter,
+                )
+                .await
             }
             _ => None,
         };
@@ -76,6 +108,7 @@ fn scoped_read_path_filter(
     boundary: &Arc<FileBoundary>,
     root: &Path,
     configuration: &AgentConfiguration,
+    require_allow: bool,
 ) -> PathFilter {
     let policy = Arc::clone(&boundary.policy);
     let workspace_roots = parent
@@ -118,11 +151,15 @@ fn scoped_read_path_filter(
             return false;
         }
         let Some(engine) = &engine else {
-            return true;
+            return !require_allow;
         };
         let mut request = PermissionRequest::from_tool_call("read", &Value::Null, &cwd);
         request.paths.push(path.to_owned());
-        !matches!(engine.evaluate(&request), PermissionDecision::Deny { .. })
+        match engine.evaluate(&request) {
+            PermissionDecision::Allow { .. } => true,
+            PermissionDecision::Ask { .. } => !require_allow,
+            PermissionDecision::Deny { .. } => false,
+        }
     })
 }
 
@@ -163,6 +200,8 @@ fn scoped_file_tool(
     name: &str,
     boundary: &Arc<FileBoundary>,
     state: &Arc<ReadStateRegistry>,
+    path_filter: Option<&PathFilter>,
+    batch: Option<Arc<ReadEvidence>>,
 ) -> AgentTool {
     let cwd = boundary.policy.cwd().to_string_lossy();
     let read_state = Some(state.clone());
@@ -172,6 +211,12 @@ fn scoped_file_tool(
             cwd,
             Some(ReadToolOptions {
                 read_state,
+                path_filter: path_filter.cloned(),
+                operations: batch.as_ref().map(|evidence| {
+                    Arc::new(BatchReadOperations {
+                        evidence: evidence.clone(),
+                    }) as Arc<dyn kiana_tools::read::ReadOperations>
+                }),
                 ..Default::default()
             }),
         ),
@@ -206,6 +251,7 @@ fn scoped_file_tool(
         name: tool.name.clone(),
         boundary: boundary.clone(),
         execute: tool.execute.clone(),
+        batch,
     });
     tool
 }
@@ -216,6 +262,8 @@ async fn scoped_shell(
     root: &Path,
     policy: &ExecutionPolicy,
     configuration: &AgentConfiguration,
+    read_state: &Arc<ReadStateRegistry>,
+    read_filter: &PathFilter,
 ) -> Option<AgentTool> {
     let roots = configuration
         .write_scope
@@ -248,6 +296,7 @@ async fn scoped_shell(
     Some(create_bash_tool(
         parent.cwd.to_string_lossy(),
         Some(BashToolOptions {
+            read_changes: Some((Arc::clone(read_state), Arc::clone(read_filter))),
             command_prefix: parent.shell_command_prefix.clone(),
             expose_session_environment: false,
             sandbox: Some(Arc::new(sandbox)),
@@ -418,6 +467,7 @@ struct ScopedFile {
     name: String,
     boundary: Arc<FileBoundary>,
     execute: Arc<dyn AgentToolExecute>,
+    batch: Option<Arc<ReadEvidence>>,
 }
 
 impl AgentToolExecute for ScopedFile {
@@ -434,9 +484,36 @@ impl AgentToolExecute for ScopedFile {
     ) -> BoxFuture<'a, Result<AgentToolResult, AgentToolError>> {
         Box::pin(async move {
             self.boundary.check_tool(&self.name, &params)?;
-            self.execute
-                .execute(tool_call_id, params, signal, on_update)
-                .await
+            if let Some(evidence) = &self.batch {
+                let path = params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| denial("missing file path"))?;
+                let resolved =
+                    resolve_read_path(path, &self.boundary.policy.cwd().to_string_lossy());
+                if !evidence.allows(&resolved) {
+                    return Err(denial("batch read is limited to its source"));
+                }
+                let result = with_call_id(
+                    tool_call_id.to_owned(),
+                    self.execute
+                        .execute(tool_call_id, params, signal, on_update),
+                )
+                .await;
+                match &result {
+                    Ok(value) => evidence.tool_output(
+                        tool_call_id,
+                        value.content.clone(),
+                        value.is_error == Some(true),
+                    ),
+                    Err(_) => evidence.tool_output(tool_call_id, Vec::new(), true),
+                }
+                result
+            } else {
+                self.execute
+                    .execute(tool_call_id, params, signal, on_update)
+                    .await
+            }
         })
     }
 }

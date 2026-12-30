@@ -2,7 +2,7 @@
 use super::{
     locale::Locale,
     mouse::Hits,
-    style::{Hint, Ink, Mint, Peach, Rule, Strong, Theme, fill, right_start},
+    style::{Hint, Ink, Peach, Rule, Strong, Theme, fill, permission_badge, right_start},
 };
 use kiana_tui::text::visible_width;
 
@@ -77,15 +77,28 @@ pub(crate) fn session_status(
     locale: Locale,
     session: &kiana_session::AgentSession,
 ) -> Vec<StatusItem> {
-    let model = kiana_session::readonly_commands::selected_model_id(session);
+    let routed = session.routed_model();
+    let effective_model = kiana_session::readonly_commands::selected_model(session)
+        .and_then(|_| session.display_model())
+        .map(|model| {
+            session
+                .model_runtime()
+                .get_model(&model.provider, &model.id)
+                .unwrap_or(model)
+        });
     let mut status = Vec::new();
-    if let Some(model) = model {
-        status.push(StatusItem::new(model, Strong, "model"));
-        status.push(StatusItem::new(
-            locale.effort(session.thinking_level()),
-            Hint,
-            "effort",
-        ));
+    if let Some(model) = effective_model {
+        let requested = routed
+            .as_ref()
+            .and_then(|routed| routed.thinking_level)
+            .unwrap_or_else(|| session.thinking_level());
+        let effective = kiana_ai::models::clamp_thinking_level(&model, requested);
+        let mut effort = locale.effort_for(Some(&model), effective);
+        status.push(StatusItem::new(model.id, Strong, "model"));
+        if effective != requested {
+            effort.push_str(" · 这个型号没有按你选的强度发");
+        }
+        status.push(StatusItem::new(effort, Hint, "effort"));
     } else {
         status.push(StatusItem::new(
             format!("{} · /model", locale.text("shell.no_model")),
@@ -93,9 +106,10 @@ pub(crate) fn session_status(
             "model",
         ));
     }
+    let (symbol, ink) = permission_badge(session.permission_mode());
     status.push(StatusItem::new(
-        locale.permission(session.permission_mode()),
-        Mint,
+        format!("{symbol} {}", locale.permission(session.permission_mode())),
+        ink,
         "permissions",
     ));
     status
@@ -122,7 +136,12 @@ pub(crate) fn draw<A: Clone + PartialEq>(
     let width_of_core_hints = || {
         let mut width = 0;
         let mut count = 0usize;
-        for hint in hints.iter().filter(|hint| !hint.is_pointer()).take(2) {
+        for hint in hints
+            .iter()
+            .filter(|hint| !hint.is_pointer())
+            .take_while(|hint| !matches!(hint.key, Some("Ctrl+P" | "/")))
+            .take(2)
+        {
             width += hint.width();
             count += 1;
         }
@@ -154,28 +173,7 @@ pub(crate) fn draw<A: Clone + PartialEq>(
     }
     let space =
         width.saturating_sub(width_of_status(&status) + if status.is_empty() { 0 } else { 2 });
-    let mut x = 0;
-    let mut labels: Vec<String> = Vec::new();
-    let mut clickable = 0usize;
-    for hint in hints {
-        let n = hint.width();
-        if hint.key.is_some() && clickable == 4 {
-            continue;
-        }
-        if x + n > space {
-            continue;
-        }
-        if let Some(key) = hint.key {
-            let group = format!("{key} {}", hint.label);
-            hits.shortcuts(x, row, &group, bind_hint);
-            labels.push(theme.key(key, &hint.label));
-            clickable += 1;
-        } else {
-            labels.push(theme.ink(Hint, &hint.label));
-        }
-        x += n + KEY_GAP.len();
-    }
-    let left = labels.join(KEY_GAP);
+    let left = draw_shortcuts(theme, (space, row), hits, hints, 4, bind_hint);
     let right = status
         .iter()
         .map(|item| theme.ink(item.color, &item.label))
@@ -195,11 +193,43 @@ pub(crate) fn draw<A: Clone + PartialEq>(
     text
 }
 
+pub(crate) fn draw_shortcuts<A: Clone + PartialEq>(
+    theme: Theme,
+    (space, row): (usize, usize),
+    hits: &mut Hits<A>,
+    hints: &[Shortcut<'_>],
+    limit: usize,
+    bind_hint: fn(&str) -> Option<A>,
+) -> String {
+    let mut x = 0;
+    let mut labels: Vec<String> = Vec::new();
+    let mut clickable = 0usize;
+    for hint in hints {
+        let n = hint.width();
+        if hint.key.is_some() && clickable == limit {
+            continue;
+        }
+        if x + n > space {
+            continue;
+        }
+        if let Some(key) = hint.key {
+            let group = format!("{key} {}", hint.label);
+            hits.shortcuts(x, row, &group, bind_hint);
+            labels.push(theme.key(key, &hint.label));
+            clickable += 1;
+        } else {
+            labels.push(theme.ink(Hint, &hint.label));
+        }
+        x += n + KEY_GAP.len();
+    }
+    labels.join(KEY_GAP)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::terminal_ui::mouse::{Gesture, Pointer};
-
+    use crate::terminal_ui::style::Blue;
     #[test]
     fn footer_keeps_only_whole_visible_shortcuts_and_reserves_permission() {
         let hints = [
@@ -213,7 +243,7 @@ mod tests {
             vec![
                 StatusItem::new("fixture-model-with-a-long-label".into(), Strong, "model"),
                 StatusItem::new("关闭思考".into(), Hint, "effort"),
-                StatusItem::new("工作区权限".into(), Mint, "permissions"),
+                StatusItem::new("+ 工作区内自动".into(), Blue, "permissions"),
             ]
         };
         let bind: fn(&str) -> Option<&'static str> = |key| match key {
@@ -224,10 +254,10 @@ mod tests {
             "Ctrl+S" => Some("stash"),
             _ => None,
         };
-        let mut narrow = Hits::new(34, 2);
+        let mut narrow = Hits::new(37, 2);
         let row = draw(
             Theme::Plain,
-            (34, 1),
+            (37, 1),
             &mut narrow,
             &hints,
             statuses(),
@@ -236,9 +266,9 @@ mod tests {
         );
         assert!(row.contains("Enter 发送"));
         assert!(row.contains("Esc 取消"));
-        assert!(row.ends_with("工作区权限"));
+        assert!(row.ends_with("+ 工作区内自动"));
         assert!(!row.contains("Ctrl+T"));
-        assert!(visible_width(&row) <= 34);
+        assert!(visible_width(&row) <= 37);
         let target = |hits: &Hits<&'static str>, x| {
             hits.target(Pointer {
                 x,
@@ -248,7 +278,7 @@ mod tests {
             .map(|(target, _)| *target)
         };
         assert_eq!(target(&narrow, 1), Some("send"));
-        assert_eq!(target(&narrow, 33), Some("permissions"));
+        assert_eq!(target(&narrow, 36), Some("permissions"));
         let mut wide = Hits::new(200, 2);
         let row = draw(
             Theme::Plain,
@@ -341,3 +371,7 @@ mod tests {
         assert_eq!(at(&hits, 0), Some("hit"));
     }
 }
+
+#[cfg(test)]
+#[path = "footer/priority_tests.rs"]
+mod priority_tests;

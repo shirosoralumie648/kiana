@@ -12,7 +12,8 @@ let detailVersion = 0;
 
 const labels = {
   revoked:'已撤销', expired:'已过期', active:'已登记',
-  running:'执行中', queued:'排队中', accepted:'已验收', failed:'失败',
+  running:'执行中', queued:'排队中', accepted:'已验收', accepted_manual:'已验收（人工）',
+  reworked:'已退回返工', failed:'失败',
   needs_review:'待确认', cancelled:'已取消'
 };
 
@@ -37,6 +38,10 @@ export function acceptLabel(device) {
   return device.canAccept ? '可接单' : '不可接单';
 }
 
+export function ceilingLabel(values) {
+  return Array.isArray(values) && values.length ? values.join('、') : '未登记';
+}
+
 export function deviceRows(items) {
   return items.map(device => {
     const button = document.createElement('button');
@@ -44,9 +49,10 @@ export function deviceRows(items) {
     button.textContent = device.name;
     button.addEventListener('click', () => void openDevice(device.id));
     return [
-      button, device.os, labels[device.status],
+      button, device.os, labels[device.status] ?? device.status,
       device.online ? '在线' : '离线', time(device.lastSeenAt),
-      time(device.enrolledAt), time(device.expiresAt), acceptLabel(device)
+      time(device.enrolledAt), time(device.expiresAt),
+      ceilingLabel(device.ceiling?.projects), ceilingLabel(device.ceiling?.capabilities), acceptLabel(device)
     ];
   });
 }
@@ -62,13 +68,13 @@ async function load() {
     const live = data.devices.filter(device => device.status === 'active');
     const inactive = data.devices.filter(device => device.status !== 'active');
     const soon = live.filter(device => device.expiresSoon);
-    const fields = ['名称','系统','状态','连接','最近在线','登记时间','到期时间','派工'];
+    const fields = ['名称','系统','状态','连接','最近在线','登记时间','到期时间','已登记项目','权限上限','派工'];
     if (!data.devices.length) {
       showState(state, 'empty', '没有设备。可在终端登录 Kiana 并完成配对。');
       return;
     }
     showState(state, 'ready', soon.length
-      ? `${soon.length} 台设备将在 14 天内到期。请在对应设备的终端重新登录 Kiana。`
+      ? `${soon.length} 台设备将在 14 天内到期。请在对应设备的终端运行 kiana login 重新登录 Kiana。`
       : `${live.length} 台已登记设备`);
     if (live.length) active.append(dataTable('已登记设备', fields, deviceRows(live)));
     if (inactive.length) history.append(dataTable('最近 90 天过期或撤销', fields, deviceRows(inactive)));
@@ -100,7 +106,7 @@ async function openDevice(id, focus = true) {
       {label:'连接',value:device.online ? '在线' : '离线'},
       {label:'就绪状态',value:readinessReason(device) ? `未就绪：${readinessReason(device)}` : '已就绪'},
       {label:'最近在线',value:time(device.lastSeenAt)},
-      {label:'权限上限',value:device.ceiling.capabilities.join('、') || '未登记'},
+      {label:'权限上限',value:ceilingLabel(device.ceiling?.capabilities)},
       {label:'到期时间',value:time(device.expiresAt)}
     ]);
     if (projects.length) detail.append(dataTable('登记项目',['别名','简介'],projects));

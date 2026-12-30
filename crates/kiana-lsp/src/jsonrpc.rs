@@ -12,14 +12,22 @@ pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Failure to read, validate, or encode a JSON-RPC stdio frame.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
+    /// 读写的底层 I/O 错误。
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// Content-Length 头部超过 `MAX_HEADER_BYTES` 上限。
     #[error("LSP header exceeds {MAX_HEADER_BYTES} bytes")]
     HeaderTooLarge,
+    /// Content-Length 缺失、重复或不是合法数字。
     #[error("invalid or repeated LSP Content-Length")]
     InvalidContentLength,
+    /// JSON-RPC body 超过 `MAX_FRAME_BYTES` 上限。
     #[error("LSP body of {length} bytes exceeds {MAX_FRAME_BYTES} bytes")]
-    FrameTooLarge { length: usize },
+    FrameTooLarge {
+        /// 声明或实际读到的 body 字节数，超过 `MAX_FRAME_BYTES` 时拒绝。
+        length: usize,
+    },
+    /// JSON body 解析失败。
     #[error("invalid JSON in LSP body: {0}")]
     Json(#[from] serde_json::Error),
 }

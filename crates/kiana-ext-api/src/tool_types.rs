@@ -21,6 +21,9 @@
 //! 但仍可能影响会话行为（例如 `exposure`/`defaultActive`/`prepareLoadout` 决定声明与激活）；
 //! 若要新增会影响模型声明的字段，必须同时修改那个包装函数。
 //!
+//! 除了类型化字段，各工具输入把其它参数保留在 `extra`，以原名在同一层序列化。
+//! 工具新增参数时，Rust 和 JS 扩展都可以读取它们。
+//!
 //! # 键序与数字
 //!
 //! 各 `*ToolInput`/`*ToolDetails`/`TruncationResult` 的字段顺序就是 TS schema 与
@@ -34,7 +37,7 @@ use std::sync::Arc;
 use kiana_agent_core::{
     AgentToolError, AgentToolResult, AgentToolUpdateCallback, ConcurrencySafety, ToolExecutionMode,
 };
-use kiana_ai::types::{ConstrainedSampling, JsonValue};
+use kiana_ai::types::{ConstrainedSampling, JsonObject, JsonValue};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -421,6 +424,9 @@ pub struct BashToolInput {
         serialize_with = "js_number::serialize_option"
     )]
     pub timeout: Option<f64>,
+    /// 其余参数按原名保留，序列化时仍与上面的字段同级。
+    #[serde(default, flatten)]
+    pub extra: JsonObject,
 }
 
 /// PowerShell 工具的输入：TS 的 `PowerShellToolInput` 是 `BashToolInput` 的别名。
@@ -502,6 +508,9 @@ pub struct ReadToolInput {
         serialize_with = "js_number::serialize_option"
     )]
     pub limit: Option<f64>,
+    /// 其余参数按原名保留，序列化时仍与上面的字段同级。
+    #[serde(default, flatten)]
+    pub extra: JsonObject,
 }
 
 /// `read` 工具的结果详情。TS: `core/tools/read.ts#ReadToolDetails`。
@@ -511,32 +520,13 @@ pub struct ReadToolDetails {
     /// 截断结果。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncation: Option<TruncationResult>,
+    /// PDF 资料记录摘要（页码、片段编号、未读/失败页和 stale 提示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<JsonValue>,
 }
 
-/// `edit` 工具的输入。
-///
-/// TS: `core/tools/edit.ts#EditToolInput`（`{ path: string; edits: {oldText,newText}[] }`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EditToolInput {
-    /// 要编辑的文件路径（相对或绝对）。
-    pub path: String,
-    /// 一处或多处定向替换（都针对原文件匹配）。
-    pub edits: Vec<ReplaceEdit>,
-}
-
-/// [`EditToolInput`] 的一处替换。
-///
-/// TS: `core/tools/edit.ts` 的 TypeBox `replaceEditSchema` 内联对象
-/// `{ oldText: string; newText: string }`（Rust-only helper，字段顺序即键顺序）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReplaceEdit {
-    /// 必须唯一且不与其它 `edits[].oldText` 重叠的原文。
-    pub old_text: String,
-    /// 该处替换后的文本。
-    pub new_text: String,
-}
+mod edit;
+pub use edit::{EditToolInput, ReplaceEdit};
 
 /// `edit` 工具的结果详情。TS: `core/tools/edit.ts#EditToolDetails`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +551,9 @@ pub struct WriteToolInput {
     pub path: String,
     /// 写入内容。
     pub content: String,
+    /// 其余参数按原名保留，序列化时仍与上面的字段同级。
+    #[serde(default, flatten)]
+    pub extra: JsonObject,
 }
 
 /// `grep` 工具的输入。
@@ -600,6 +593,9 @@ pub struct GrepToolInput {
         serialize_with = "js_number::serialize_option"
     )]
     pub limit: Option<f64>,
+    /// 其余参数按原名保留，序列化时仍与上面的字段同级。
+    #[serde(default, flatten)]
+    pub extra: JsonObject,
 }
 
 /// `grep` 工具的结果详情。TS: `core/tools/grep.ts#GrepToolDetails`。
@@ -643,6 +639,9 @@ pub struct FindToolInput {
         serialize_with = "js_number::serialize_option"
     )]
     pub limit: Option<f64>,
+    /// 其余参数按原名保留，序列化时仍与上面的字段同级。
+    #[serde(default, flatten)]
+    pub extra: JsonObject,
 }
 
 /// `find` 工具的结果详情。TS: `core/tools/find.ts#FindToolDetails`。
@@ -681,6 +680,9 @@ pub struct LsToolInput {
         serialize_with = "js_number::serialize_option"
     )]
     pub limit: Option<f64>,
+    /// 其余参数按原名保留，序列化时仍与上面的字段同级。
+    #[serde(default, flatten)]
+    pub extra: JsonObject,
 }
 
 /// `ls` 工具的结果详情。TS: `core/tools/ls.ts#LsToolDetails`。

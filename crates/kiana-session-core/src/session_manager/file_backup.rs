@@ -1,12 +1,10 @@
 //! Creates and prunes file backups and publishes atomic session-file rewrites.
 
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 
 use super::js::now_iso_string;
 use super::paths::{path_basename, path_dirname, path_join};
-use super::{MAX_SESSION_FILE_BACKUPS, NEXT_SESSION_TEMP_FILE, SessionManagerError};
+use super::{MAX_SESSION_FILE_BACKUPS, SessionManagerError};
 
 // ---------------------------------------------------------------------------
 // 迁移前备份
@@ -78,36 +76,11 @@ fn prune_session_backups(session_file: &str) {
     }
 }
 
-/// 同目录临时文件 + `rename` 的原子写盘。
-///
-/// 临时文件用 `create_new` 打开，失败时尽力删除残留临时文件；`rename` 在 Unix 上覆盖
-/// 已存在的目标文件（修复场景），在同一目录内是原子的。
+/// 同目录临时文件落盘后 `rename` 的原子写盘，保留已有目标的权限。
 pub(super) fn write_bytes_atomically(path: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path_dirname(path);
-    let temp_name = format!(
-        ".{}.tmp-{}-{}",
-        path_basename(path),
-        std::process::id(),
-        NEXT_SESSION_TEMP_FILE.fetch_add(1, Ordering::SeqCst)
-    );
-    let temp_path = path_join(&[&dir, &temp_name]);
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(bytes)?;
-        // rename 不会继承目标文件权限：修复/备份不能放宽原会话的 0600 等限制。
-        if let Ok(metadata) = std::fs::metadata(path) {
-            std::fs::set_permissions(&temp_path, metadata.permissions())?;
-        }
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp_path, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
-    }
-    result
+    kiana_core::atomic_file::write_atomic(
+        Path::new(path),
+        bytes,
+        kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+    )
 }

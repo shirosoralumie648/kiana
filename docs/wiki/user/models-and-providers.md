@@ -6,16 +6,24 @@
 
 ## 模型请求失败时
 
-会话内切换模型（如 `/model vision`、IDE 或 Desk 的「换一个能看图的模型」）使用 `persist: false`，只改当前会话，不改全局默认 `settings.json`。模型请求失败按真实原因分类说明下一步：401/403 为密钥无效或权限不足（含 Google 风格 JSON `error.code` 与 Bedrock `AccessDeniedException`/`UnrecognizedClientException` 等错误码识别），429 为限流或额度不足，模型不支持图片（排除图片尺寸/像素超限类报错）提示换用支持图片的模型，图片被 400/415/422 拒绝时提示「当前模型或上游拒绝了图片输入」并可调整尺寸/格式或换模型重试（不指引去掉图片），声音或文件等附件类型不支持（`file` 按独立单词匹配，`file_id` 不误判）提示换模型或改用文字，网络连接失败或超时提示检查网络与代理。分类文案本身不含 `/login` 或 `/model`；TUI 会按场景额外附上「输入 `/login` 重新填写」（401/403）、「输入 `/model` 换一个」（404）或「输入 `/model vision` 换一个能看图的模型」（图片能力错误/图片拒绝），Kiana Cloud 额度与带 `Target endpoint` 的网络错误保留查看用量命令、origin 与代理环境变量细节；`-p` 文本模式不附 `/login`/`/model`。TUI 与 `-p` 回放历史错误时对未分类原文做脱敏兜底，TUI 实时未分类本地错误详情行保留原文以便排查。脱敏覆盖 `sk-`、`api_key=`、`token=`、`password=`、`Bearer`、`ghp_`/`gho_`/`ghs_`、`AIzaSy`、`xoxb-` 等形态并截断 JSON 响应体。
+会话内切换模型（如 `/model vision`、IDE 或 Desk 的「换一个能看图的模型」）使用 `persist: false`，只改当前会话，不改全局默认 `settings.json`。模型请求失败按真实原因给出一句中文说明和一个能执行的下一步，不直接显示 JSON 或英文错误；原始信息经脱敏并截断到 120 字符后收进折叠的「错误详情」。分类覆盖余额不足、额度用完、上下文太长、内容被拦截、地区限制、模型下线、401/403 密钥无效或权限不足（含 Google 风格 JSON `error.code` 与 Bedrock `AccessDeniedException`/`UnrecognizedClientException` 等错误码识别）、图片能力不支持（排除图片尺寸/像素超限类报错）、图片被 400/415/422 拒绝、声音或文件等附件类型不支持（`file` 按独立单词匹配，`file_id` 不误判）、429 限流、529/过载、5xx 服务出错、网络连接失败或超时。分类文案本身不含 `/login` 或 `/model`；TUI 会按场景额外附上「输入 `/login` 重新填写」（401/403）、「输入 `/model` 换一个」（余额/额度/404/5xx/限流等）、「输入 `/compact` 压缩上下文」（上下文太长）或「输入 `/model vision` 换一个能看图的模型」（图片能力错误/图片拒绝）；Kiana Cloud 额度提示运行 `kiana devices usage` 查看用量或换用自己的上游；`-p` 文本模式不附 `/login`/`/model`。脱敏覆盖 `sk-`、`api_key=`、`token=`、`password=`、`Bearer`、`ghp_`/`gho_`/`ghs_`、`AIzaSy`、`xoxb-` 等形态并截断 JSON 响应体。
 
-Agent 显示中文建议。按 Ctrl+O 展开错误详情，复制前检查服务端原文里是否有敏感信息。`kiana -p` 的文本模式把重试进度、最终建议和原文写到标准错误，保留标准输出给脚本。JSON 模式继续输出原有结构。
+等一会儿就好和等也没用的错误分开处理：429 限流或网络断开在重试时显示当前次数和预计等待时间；余额不足、额度用完、模型下线等直接给出充值或换模型的建议，不反复重试。断线重试时只保留一份半截回答，重试进度和后续内容在原处更新，提示「连接断开，正在重试第 2 次，约 X 秒后再请求」；屏幕和会话文件里都只有一份内容。
 
-| 提示 | 下一步 |
+Agent、Work 窗口和 VS Code 扩展使用同一套中文说明与下一步，错误详情可展开查看。连续 20 秒没有新内容时，Agent 显示「已经 20 秒没有新内容」并提供「继续等」「重试」「换模型」三个动作，Work 在进度行提示可继续等或按 Esc 停止后重试、换模型；不会自动中断请求，`httpIdleTimeoutMs` 默认值保持不变。`kiana -p` 的文本模式把重试进度和最终中文说明写到标准错误，保留标准输出给脚本，退出码保持原有约定（失败仍为 1）；JSON 模式继续输出原有结构。复制错误详情前检查服务端原文里是否有敏感信息。
+
+| 情况 | 说明与下一步 |
 | --- | --- |
+| 余额不足 | 提示充值或换用其他模型，不重试 |
+| 额度用完 | 提示等待额度重置或换用其他模型；Kiana Cloud 额度附查看用量命令，不重试 |
+| 上下文太长 | 提示压缩上下文或换用上下文更大的模型，不重试 |
+| 内容被拦截 | 提示修改内容后重试或换用其他模型 |
+| 地区限制 | 提示换用其他模型或服务地址 |
+| 模型下线 | 提示换用其他模型，可立即切换备用模型 |
 | 401 或 403 | 用 `/login` 核对密钥及该模型的访问权限 |
-| 404 | 用 `/model` 换模型并检查接口地址 |
-| 429 或 5xx | 重试时查看当前次数和预计等待时间。仍失败时稍后再试或切换渠道 |
-| 网络、代理或 TLS 出错 | 检查提示中的服务地址、代理和证书。连接时间与等待模型输出的时间分开计算 |
+| 429 限流 | 显示第几次重试和预计等待时间；仍失败时稍后再试或换模型 |
+| 529 或 5xx | 可重试，连续失败后可切换备用模型 |
+| 网络、代理或 TLS 出错 | 检查提示中的服务地址、代理和证书；连接时间与等待模型输出的时间分开计算 |
 
 ## 模型目录的来源
 
@@ -64,7 +72,11 @@ kiana devices usage --json
 
 在 Agent 输入 `/model` 默认只列可用渠道的模型，最近用过的三款排在前面。选择「显示全部」或在筛选框输入 `all` 切换到完整目录。未配置的模型会标出渠道，先用 `/model add` 配好连接再切换。选中模型后可以按左右方向键一步步调整思考强度，也可以按 `Home` 或 `End` 选最低或最高档。
 
+没有设置默认模型时，优先按配置顺序使用你在 `models.json` 或 `models.d` 里定义的可用对话模型。多个可用时会提示选中了哪一个，指定思考强度也会显示。窗口未知时会提示补填 `contextWindow`。内置渠道改用自己的地址后仍可使用推荐型号。账号返回的列表顺序不决定默认模型。没有合适的默认项时，终端和 `-p` 会提示可选数量和选择方法。
+
 常规会话在解析默认模型和 `--model` 前尝试读取账号目录，默认最多等 2.5 秒。直接打开 Agent 或 Work 时，五分钟内验证过的账号目录可立即复用。新增渠道、切换凭据、缓存过期或启动参数带有任务、模型或模型范围时，会重新查询相应渠道。指定单一渠道时优先查该渠道。`kiana --list-models` 会主动查询已配置的渠道，最多等 15 秒。首次显式指定渠道和本地尚无资料的模型时，也使用 15 秒的查询时限。自动发现支持 OpenAI 兼容的 Chat Completions 和 Responses、Anthropic Messages 以及 Google Generative AI。需要 OAuth、凭据命令或扩展自管的渠道沿用原本的认证和目录流程。无鉴权的本地服务要显式设置 `"auth": {"kind":"none"}`。OpenRouter 使用 [按账号偏好过滤的模型列表](https://openrouter.ai/docs/client-sdks/typescript/api-reference/models/models)。明确标注为嵌入、语音或其他非对话用途的条目不会作为新对话模型导入。
+
+启动时，运行时目录中已有的显式型号直接使用，不因缺少账号目录而提示“未能核对这个型号”；`models.json` 和 `models.d` 中已配置且已找到的型号都按此规则处理。运行时目录中没有的显式型号仍按用户提供的 ID 发送，并只提示一次“未能核对这个型号”。帮助和版本只展示信息，不做这项型号核对；不支持所选思考强度的提醒保持不变。默认思考强度由程序选择时，如果用户没有显式设置强度，即使模型不支持该默认档位也不提示；用户通过命令行、设置或会话操作明确选择不支持的强度时仍会提示。
 
 临时提供 `--api-key` 或 `--api-key-stdin` 时，建议同时指定 `--provider 渠道 --model 型号`。这样即使本机还没有这个型号，也能先用该密钥读取指定渠道的列表。如果还不知道型号，可使用 `kiana --provider 渠道 --api-key-stdin --list-models`，从标准输入读取临时密钥。指定 `--provider` 后只查询和展示该渠道。若 `渠道/型号` 同时是另一已配置渠道上的完整模型 ID，临时密钥请求会在发出前停止，请分别传入 `--provider` 和 `--model`。`--ephemeral` 跳过启动时的联网发现。
 
@@ -83,9 +95,19 @@ Agent 的 `/model` 面板按 `↑↓` 选模型，按 `←→` 选该模型支�
 
 打开选择器会先显示本地快照，后台检查过期目录或本次启动从磁盘恢复的账号目录。同一运行时成功后五分钟内复用结果，失败后等 30 秒再自动尝试。强制刷新可跳过等待。选中一行并确认，可以让当前会话采用刷新后的参数。刷新不会替你切换到其他型号，也不会修改已保存的偏好。`/model info` 会显示尚未应用的变更提示。如果手动值与服务端声明不同，详情会同时列出生效值和远端原值。
 
+### 按任务选择模型（省钱 / 均衡 / 最好）
+
+Agent 和 Work 工作台的 `/model` 列表最前面都有三档：**省钱**、**均衡**、**最好**。它们不绑定具体模型，而是按当前任务（最后一条用户消息的文本和图片数、会话消息数、是否在长任务中）从当前可用模型里挑一个，并复用切换模型前的费用区间与影响提示。确认后会提示选择原因，例如任务判断、候选数量、价格与上下文和工具能力。
+
+- 三档只在当前会话生效：按 `Tab` 切到「设为默认」后选择三档会被拒绝，要设默认模型请直接选具体模型。
+- 推荐是启发式的：按图片输入、工具调用和上下文窗口筛，不保证成功率或费用最优；没有满足条件的候选时保留当前模型并提示。
+- 运行中不能切换（会提示本轮仍在运行）；选中后先给出费用区间与影响提示，确认后才换。
+
+暂未提供：启动默认用自动档并跨会话记住档位、回答旁逐条显示实际模型和花费、长任务开始前按历史同类任务估计花费范围、每周省钱小结、本地模型（Ollama / LM Studio）的自动发现和硬件推荐及一键下载、新接模型自动跑 5 个小测试、「只用本地」开关。见 #265 后续。
+
 **如何理解能力数据**
 
-- [OpenAI 的模型列表](https://developers.openai.com/api/reference/resources/models/methods/list/)只提供 ID 等基础信息，[Anthropic 的列表](https://platform.claude.com/docs/en/api/models/list)还可以提供输入、输出限制和能力。Kiana 不按 ID 前缀推断推理能力。远端和本地资料都没有数值时，暂用 8,192 个上下文 token 和 4,096 个输出 token 作为预算，详情会标为本地参考。`--list-models` 在账号目录中用 `~` 标出这类参考数值，用 `?` 标出未确认的能力。
+- [OpenAI 的模型列表](https://developers.openai.com/api/reference/resources/models/methods/list/)只提供 ID 等基础信息，[Anthropic 的列表](https://platform.claude.com/docs/en/api/models/list)还可以提供输入、输出限制和能力。Kiana 不按 ID 前缀推断推理能力。账号目录只返回 ID，且用户配置、公共目录和内置资料都没有提供窗口时，`/runtime --json` 的 `model.contextWindow` 为 `null`，`model.profile.origins.contextWindow` 为 `unknown`。如果最大输出也未知，暂用 4,096 个 token 作为本地输出预算。
 - `/runtime --json` 的 `model.profile.gateway.declared` 保存渠道声明，`origins` 说明各字段的生效来源，`thinkingLevels` 是当前可选档位。接口优先使用手动设置。只有在未指定接口时，兼容网关才可用明确的协议声明在 Chat Completions 和 Responses 之间选择。目录里的地址、密钥、请求头和请求体不会成为请求配置。
 - `model.profile.observed` 记录本次运行成功请求的输入和输出峰值、是否出现过推理内容或工具调用、请求过的思考档位。输入包含缓存命中和写入。请求成功无法证明服务端执行了指定档位，峰值也无法推导最大窗口。观测值不修改模型参数。
 - 该统计只存在本地运行时内存中，重载渠道配置、切换凭据或退出会清空相关统计。模型目录刷新只请求列表，不自动发起生成或预检请求。统计不包含提示词、回答、工具参数或密钥，无需打开遥测导出。
@@ -288,6 +310,8 @@ provider 源码中核对。`--help` 清单本身可以在 `kiana --help` 中复�
 | `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`、`AWS_CONTAINER_CREDENTIALS_FULL_URI`、`AWS_WEB_IDENTITY_TOKEN_FILE` | Amazon Bedrock ambient 凭据链 |
 | `ANTHROPIC_FEDERATION_RULE_ID`、`ANTHROPIC_ORGANIZATION_ID`、`ANTHROPIC_SERVICE_ACCOUNT_ID`、`ANTHROPIC_IDENTITY_TOKEN_FILE`、`ANTHROPIC_WORKSPACE_ID` | Anthropic workload identity federation；`FEDERATION_RULE_ID`、`ORGANIZATION_ID`、`IDENTITY_TOKEN_FILE` 必须同时非空，`SERVICE_ACCOUNT_ID` / `WORKSPACE_ID` 可选 |
 
+官方 `anthropic` 渠道（Anthropic Messages 接口）和官方 `openai` 渠道（Responses 接口）默认附带模型服务自带的联网搜索工具，`web.search` 配置了本地搜索引擎凭据或当前会话已有本地 `web_search` 工具时不附带；搜索词会发给对应的模型服务商，不经过本机搜索引擎和权限审批。其它渠道和其它厂商不附带，详见 [Web 工具指南](web.md#模型自带的联网搜索)。
+
 ### 渠道登录方式
 
 输入 `/login`，用渠道名筛选后按 Enter，或直接输入 `/login openai`。首次启动的「添加上游」里，选择 OpenAI 或 OpenRouter 也能直接登录。保留预设的名称、协议和服务地址时才显示账号按钮，修改后的私有网关需要自己的凭据。
@@ -358,7 +382,7 @@ provider 源码中核对。`--help` 清单本身可以在 `kiana --help` 中复�
   提示可能是 `--api-key does not choose a provider.`、
   `No matching provider is authenticated.` 或 `More than one matching provider is authenticated.`
 - 已获取账号模型目录时，显式指定渠道但仍找不到型号会报错。可用 `--list-models` 核对 ID，或在配置中定义私有型号。
-- 渠道没有提供账号目录时，显式指定的自定义 ID 仍可沿用该渠道的请求参数，CLI 会打印 `Using custom model id.`。
+- 渠道没有提供账号目录时，显式指定的自定义 ID 仍可沿用该渠道的请求参数，CLI 会打印 `Using custom model id.`。Claude 型号按同族最新已知型号继承请求参数，警告会写明基座型号（例如按 `claude-opus-5-5` 的规则处理）。
 - 裸模型 id 在任何 provider 都找不到：报
   `Model "<x>" not found. Use --list-models to see available models.`
 
@@ -393,7 +417,7 @@ kiana --provider openai --list-models
 
 - 列出**当前认证就绪**的模型。要查看编译目录里的渠道列表，见[支持的 provider](#支持的-provider)。
 - 六列：`provider`、`model`、`context`、`max-out`、`thinking`、`images`；上下文/输出用
-  `K`/`M` 缩写。账号目录中 `~` 表示本地参考预算，`?` 表示缺少明确的能力声明。
+  `K`/`M` 缩写。账号目录中 `~` 表示本地参考值，`?` 表示未知的窗口或能力。窗口只有估算值时会标出 `(estimated)`，该值仅供参考。
 - 可选搜索词按 `"<provider> <id>"` 做模糊匹配；空白或 `/` 分隔的多个 token 必须全部命中。
   搜索词只有不以 `-` 或 `@` 开头时才会被消费。
 - 没有可用模型时，CLI 提示 `kiana auth login --provider PROVIDER`。用真实的渠道名代替 `PROVIDER`，登录后重新查询。用同一行前两列拼成 `--model PROVIDER/MODEL_ID`。若只想整理个人待办，见[无模型时可用的操作](personal-desk-web.md#选择对话模型)。
@@ -423,9 +447,7 @@ kiana --provider openai --list-models
 
 ## 模型过载与请求选项
 
-`fallbackModels` 接受按优先顺序排列的 `provider/model` 引用。模型连续三次报告过载（HTTP 529
-或 `overloaded_error`）后，Kiana 从列表选择下一个已认证模型。不可解析、重复或缺少凭据的候选会被跳过。
-本回合结束后，下一回合从原模型开始。用重复的 `--fallback-model` 可为本次启动替换整个候选列表。
+`fallbackModels` 接受按优先顺序排列的 `provider/model` 引用。主模型遇到余额不足、额度用完、服务持续出错、连不上、模型下线，或连续三次报告过载（HTTP 529 或 `overloaded_error`）时，Kiana 从列表选择下一个已认证模型；短期 429 限流只重试、不切换。不可解析、重复、缺少凭据，或当前对话带图片但候选不支持图片输入、上下文窗口不够的候选会被跳过并给出中文提示。`fallbackDisabled` 可按原因单独关闭切换，支持 `insufficient_balance`、`quota_exhausted`、`service_error`、`network_error`、`model_offline`、`overloaded`。已经执行过的工具结果不会在切换后重复执行。切换后回答旁和底栏都会写明实际使用的备用模型及原因（如「主模型余额不足，这次由备用模型回答」），花费按实际回答的模型计算。本回合结束后，下一回合从原模型开始。用重复的 `--fallback-model` 可为本次启动替换整个候选列表。
 
 ```bash
 kiana --model anthropic/claude-sonnet-4-6 \
@@ -468,6 +490,7 @@ kiana --model anthropic/claude-sonnet-4-6 \
 
 - 具体可用等级由模型目录的 `reasoning`、`thinkingLevelMap` 与适配器能力共同决定；非 reasoning 模型只支持 `off`。
 - 当请求档位超出当前模型或适配器支持范围时，运行时按能力上限保守收窄。Agent 会话的选择器根据当前模型目录展示可用等级。
+- 不能关闭思考的模型（`off` 映射为空）不提供「关闭思考」；最低档在界面和选择器中显示「最少思考」，请求发送最低支持的思考强度，而不是 `disabled`。
 - 相反，对于原生支持 `xhigh` 或 `max` 的模型（含自定义 `compat.thinkingBudgets` 覆写），Kiana 会真实下发对应的推理档位或独立预算，不再统一压回 `high`。
 - `--thinking` 的值非法时只打印警告 `Invalid thinking level "<x>". Valid values: off, minimal, low, medium, high, xhigh, max`，该值被忽略（不是致命错误）。
 
@@ -606,10 +629,12 @@ kiana --model anthropic/claude-sonnet-4-6 \
 
 解析与叠加规则：
 
-- 支持 JSONC：`//` 行注释和尾逗号会被去掉；**不支持** `/* ... */` 块注释。
+- 支持 JSONC：`//` 行注释和尾逗号会被去掉；**不支持** `/* ... */` 块注释。语法错误和字段校验错误都会指出 `models.json`（或对应文件）的路径与行列，`kiana doctor` 显示同一错误。
 - `$NAME`、`${NAME}`、`$$`→`$`、`$!`→`!`；裸 `$`、未闭合 `${` 按字面保留。任一变量取不到非空值，整个模板解析失败。
 - `!command` 指定凭据辅助程序。仅在受信任的配置来源和允许执行的情况下，按绝对路径和字面参数调用，超时为 10 秒。自动发现会跳过使用这类密钥或请求头的渠道。
-- **运行期条目级容错与诊断**：运行期（`ModelConfig::load_overlays`）按顺序合并 `models.json` 与 `models.d/*.json`，同时支持数组与映射覆写；单个损坏条目会被记录为带文件、provider、model 与位置信息的诊断并跳过，**不再拖垮其余有效模型**。`kiana doctor` 与 `--list-models` 均会汇报这些诊断条目。
+- **运行期条目级容错与诊断**：运行期（`ModelConfig::load_overlays`）按顺序合并 `models.json` 与 `models.d/*.json`，同时支持数组与映射覆写；单个损坏条目会被记录为带文件、provider、model 与位置信息的诊断并跳过，**不再拖垮其余有效模型**。`kiana doctor` 使用相同的模型条目校验规则，接受数组与按 ID 映射，并在字段错误或 JSONC 语法错误时指出文件和行列；`--list-models` 也会汇报条目诊断。
+- 没有可用模型且叠加配置有错误时，启动入口优先显示配置文件、字段和可定位的位置，引导修复配置；仍保留其他有效模型的条目级容错。
+- **在做**（#863 follow-up，最后核对 2026-12-29）：doctor 报字段错误时根据具体字段路径定位行列，不只指出 provider 或 model 条目的起始位置。
 - 同 id 的 provider 会覆盖/合并内置 provider；`models` 与 `modelOverrides` 可叠加作用于内置目录和 `/v1/models` 发现的模型。
 - `oauth: "radius"` 缺 `baseUrl` 时，加载阶段能通过，合成 provider 时报错。
 
@@ -795,6 +820,7 @@ settings 的分层与写入方式见 [设置（settings）](settings.md)。
 | `Unknown thinking level "<x>". Available levels: ...` | 传入的 thinking 等级不受当前模型支持 | 使用模型目录中声明的等级；非 reasoning 模型只有 `off` |
 | `Current model does not support thinking` | 为非 reasoning 模型设置了思考等级 | 换支持 thinking 的模型，或使用 `off` |
 | `Warning: errors loading models.json:` | `models.json` 解析/校验失败 | 修正 JSON/字段；`models.json` 是整份拒绝 |
+| `Failed to parse models.json: ... (line L column C)` / `Invalid models.json schema: ... (line L column C)` | `models.json` 语法或字段错误 | 按报错中的 `File:` 与行列修正；`kiana doctor` 也会报告同一问题 |
 | `Error: Failed to resolve credential` | 凭据存储读取、OAuth 刷新或网络失败 | 检查 `auth.json` 与网络；或 `--no-refresh` 避免刷新 |
 | `auth check` 退出 `1` | `not_ready`：provider 未注册或没凭据 | 看 `--json` 的 `reason` 字段 |
 | `auth check` 退出 `2` | `invalid`：运行时/读取失败，或执行期参数错误 | 检查 agent 目录权限、models.json 与参数 |

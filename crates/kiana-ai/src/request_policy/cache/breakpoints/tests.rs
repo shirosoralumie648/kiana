@@ -4,8 +4,9 @@ use super::*;
 use crate::api::{anthropic_messages, openai_completions};
 use crate::http::{BoxFuture, HttpClient, HttpError, HttpRequest, HttpResponse};
 use crate::types::{
-    AssistantContentBlock, AssistantMessage, Context, Message, StopReason, TextContent, Tool,
-    ToolCall, ToolResultMessage, TranscriptContext, UserContent, UserContentBlock, UserMessage,
+    AssistantContentBlock, AssistantMessage, Context, Message, Model, StopReason, TextContent,
+    Tool, ToolCall, ToolResultMessage, TranscriptContext, UserContent, UserContentBlock,
+    UserMessage,
 };
 use crate::utils::transcript::normalize_context;
 
@@ -244,4 +245,33 @@ async fn openrouter_anthropic_completions_does_not_duplicate_tool_markers() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn long_cache_retention_is_gated_by_api_and_compat() {
+    let with_api = |api: &str| {
+        let mut m = Model::default();
+        m.api = api.into();
+        m
+    };
+    assert!(supports_long_cache_retention(&with_api(
+        "anthropic-messages"
+    )));
+    assert!(supports_long_cache_retention(&with_api("openai-responses")));
+    assert!(supports_long_cache_retention(&with_api(
+        "bedrock-converse-stream"
+    )));
+    assert!(supports_long_cache_retention(&with_api("kiana-messages")));
+    let mut completions = with_api("openai-completions");
+    completions.compat = Some(json!({ "supportsLongCacheRetention": true }));
+    assert!(supports_long_cache_retention(&completions));
+    for api in ["mistral-conversations", "google-generative-ai"] {
+        assert!(!supports_long_cache_retention(&with_api(api)), "{api}");
+    }
+    let mut anthropic_off = with_api("anthropic-messages");
+    anthropic_off.compat = Some(json!({ "supportsLongCacheRetention": false }));
+    assert!(!supports_long_cache_retention(&anthropic_off));
+    let mut responses_off = with_api("openai-responses");
+    responses_off.compat = Some(json!({ "supportsLongCacheRetention": false }));
+    assert!(!supports_long_cache_retention(&responses_off));
 }

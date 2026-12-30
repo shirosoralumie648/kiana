@@ -3,17 +3,24 @@
 use super::*;
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 
+mod archive;
 mod check;
+mod commands;
 mod display;
+mod goals;
+use goals::ReplyGoal;
+mod human;
 mod source;
-pub(super) use check::command;
+mod version;
+pub(crate) use check::poll_replies;
+pub(super) use commands::command;
 pub(super) use display::list;
 
 const FILE: &str = "personal-reply-waits.json";
 const BYTES: u64 = 256 * 1024;
 const LIMIT: usize = 64;
 
-pub(super) const USAGE: &str = "用法 :work agenda wait add <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明] | change <编号> <YYYY-MM-DD> <HH:MM> <时区> | cancel <编号> | check [编号] | prefer notify|recheck | help。时区用 +08:00、-05:00 或 UTC；来源是只读的本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限。";
+pub(super) const USAGE: &str = "用法 :work agenda wait add <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明] | change <编号> <YYYY-MM-DD> <HH:MM> <时区> | add-human <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明] | confirm <编号> | goal add <编号> <事项> | goal done|reopen <编号> <事项编号> | cancel <编号> | archive [编号] | history <编号> | check [编号] | prefer notify|recheck | help。时区用 +08:00、-05:00 或 UTC；来源是只读的本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限。";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,11 +34,28 @@ struct Waits {
     waits: Vec<ReplyWait>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReplyMode {
+    #[default]
+    Any,
+    Human,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn any_mode(mode: &ReplyMode) -> bool {
+    *mode == ReplyMode::Any
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ReplyWaitStatus {
     Waiting,
     Answered,
+    Completed,
     Cancelled,
 }
 
@@ -46,6 +70,7 @@ enum ReplyWaitOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ReplyNoticeKind {
+    GoalsDue,
     NoReply,
     Inconclusive,
 }
@@ -74,9 +99,25 @@ struct ReplyWait {
     timezone: String,
     deadline_at: i64,
     since: i64,
+    #[serde(default, skip_serializing_if = "any_mode")]
+    mode: ReplyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_reply: Option<ReplyEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uncertain_reply: Option<ReplyEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_uncertain: Vec<ReplyEvidence>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    manually_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    goals: Vec<ReplyGoal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goal_reply: Option<ReplyEvidence>,
     status: ReplyWaitStatus,
     outcome: Option<ReplyWaitOutcome>,
     evidence: Option<ReplyEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_evidence: Vec<ReplyEvidence>,
     reminder: Option<ReplyReminder>,
     last_checked_at: Option<i64>,
     last_success_at: Option<i64>,
@@ -122,6 +163,7 @@ struct ReplyCorrection {
 #[derive(Clone, Debug)]
 struct ReplyWaitNotice {
     id: u32,
+    mode: ReplyMode,
     kind: ReplyNoticeKind,
     account: String,
     thread_id: String,
@@ -134,6 +176,7 @@ struct ReplyWaitNotice {
     timezone: String,
     last_verified_at: Option<i64>,
     reason: Option<String>,
+    pending_goals: Vec<String>,
 }
 
 struct CheckReport {
@@ -277,10 +320,40 @@ fn last_verified_at(wait: &ReplyWait) -> Option<i64> {
     }
 }
 
+fn precise_time(raw: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(raw.trim()).ok()
+}
+
+fn is_late(raw: &str, deadline: i64) -> bool {
+    precise_time(raw)
+        .is_some_and(|at| DateTime::<Utc>::from_timestamp(deadline, 0).is_some_and(|end| at > end))
+}
+
 fn parse_rfc3339(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
         .map(|dt| dt.timestamp())
+}
+
+fn resolve_source(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("来源路径不能为空。".into());
+    }
+    let path = Path::new(raw);
+    let resolved = if path.is_absolute() {
+        raw.to_owned()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| "无法解析来源路径。")?
+            .join(path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    if !valid_source(&resolved) {
+        return Err("来源路径过长或包含控制字符。".into());
+    }
+    Ok(resolved)
 }
 
 impl ReplyWait {
@@ -320,12 +393,32 @@ impl ReplyWait {
                 self.evidence.is_some()
                     && self.outcome == Some(ReplyWaitOutcome::Answered)
                     && self.next_check_at.is_none()
-                    && self.last_reason.is_none()
+            }
+            ReplyWaitStatus::Completed => {
+                !self.goals.is_empty()
+                    && self.goals.iter().all(ReplyGoal::confirmed)
+                    && self.evidence.is_none()
+                    && self.outcome.is_none()
+                    && self.next_check_at.is_none()
             }
             ReplyWaitStatus::Cancelled => self.evidence.is_none() && self.next_check_at.is_none(),
         };
         state
+            && goals::valid(self)
+            && (self.mode == ReplyMode::Human
+                || (self.automatic_reply.is_none()
+                    && self.uncertain_reply.is_none()
+                    && self.prior_uncertain.is_empty()
+                    && !self.manually_confirmed))
+            && (!self.manually_confirmed || self.status == ReplyWaitStatus::Answered)
+            && self.goal_reply.as_ref().is_none_or(|e| e.valid(self))
+            && self.automatic_reply.as_ref().is_none_or(|e| e.valid(self))
+            && self.uncertain_reply.as_ref().is_none_or(|e| e.valid(self))
+            && self.prior_uncertain.len() <= 64
+            && self.prior_uncertain.iter().all(|e| e.valid(self))
             && self.evidence.as_ref().is_none_or(|e| e.valid(self))
+            && self.prior_evidence.len() <= 64
+            && self.prior_evidence.iter().all(|e| e.valid(self))
             && self.reminder.as_ref().is_none_or(|r| r.valid(self))
             && self.correction.as_ref().is_none_or(|c| c.valid())
     }
@@ -339,7 +432,8 @@ impl ReplyEvidence {
             && self.sent_at.len() <= 64
             && parse_rfc3339(&self.sent_at) == Some(self.sent_at_unix)
             && self.sent_at_unix >= wait.since
-            && self.late == (self.sent_at_unix > wait.deadline_at)
+            && (self.late == (self.sent_at_unix > wait.deadline_at)
+                || self.late == is_late(&self.sent_at, wait.deadline_at))
             && self.subject.as_deref().is_none_or(valid_text)
     }
 }
@@ -395,7 +489,18 @@ impl Waits {
             Err(_) => return Err("无法读取回信等待。".into()),
         };
         let mut ids = BTreeSet::new();
-        if data.schema_version != 1
+        let required = data.required_schema();
+        // #1120: only the observed v3 downgrade of a v4 document is recoverable.
+        let legacy_fraction = data.schema_version == 1
+            && required == 2
+            && data.waits.iter().all(|w| {
+                w.prior_evidence.is_empty()
+                    && !(w.status == ReplyWaitStatus::Answered && w.last_reason.is_some())
+            });
+        if !matches!(data.schema_version, 1..=4)
+            || (data.schema_version < required
+                && !(data.schema_version == 3 && required == 4)
+                && !legacy_fraction)
             || data.profile != owner.profile_id
             || data.waits.len() > LIMIT
             || data
@@ -404,6 +509,24 @@ impl Waits {
                 .any(|w| !ids.insert(w.id) || !w.valid(&data))
         {
             return Err("回信等待与当前档案不符或数据有误。".into());
+        }
+        if data.schema_version == 3 && required == 4 {
+            data.schema_version = 4;
+        }
+        if data.schema_version == 1 {
+            let mut corrected = false;
+            for wait in &mut data.waits {
+                if let Some(evidence) = &mut wait.evidence {
+                    let late = is_late(&evidence.sent_at, wait.deadline_at);
+                    if evidence.late != late {
+                        evidence.late = late;
+                        corrected = true;
+                    }
+                }
+            }
+            if corrected {
+                data.schema_version = 2;
+            }
         }
         data.waits.sort_by_key(|w| w.id);
         Ok(data)
@@ -424,7 +547,43 @@ impl Waits {
 }
 
 fn save(root: &Path, data: &Waits) -> Result<(), String> {
-    let bytes = private_json(data).map_err(|_| "无法保存回信等待。")?;
+    let schema = data.schema_version.max(data.required_schema());
+    if schema >= 2 {
+        let path = directory(root).join(FILE);
+
+        match private_bytes(&path, BYTES) {
+            Ok(old) => {
+                let version = serde_json::from_slice::<Value>(&old)
+                    .ok()
+                    .and_then(|v| v.get("schema_version").and_then(Value::as_u64));
+                if let Some(version @ 1..=3) = version.filter(|v| *v < u64::from(schema)) {
+                    let recovered = version == 3
+                        && serde_json::from_slice::<Waits>(&old)
+                            .is_ok_and(|old_data| old_data.required_schema() == 4);
+                    let name = if recovered {
+                        "personal-reply-waits.v3.regressed.backup.json".to_owned()
+                    } else {
+                        format!("personal-reply-waits.v{version}.backup.json")
+                    };
+                    let backup = directory(root).join(name);
+                    match private_bytes(&backup, BYTES) {
+                        Ok(saved) if saved == old => {}
+                        Ok(_) => return Err("旧版备份已存在且内容不同，请先保管备份。".into()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            write_atomic(&backup, &old, AtomicWriteMode::Private)
+                                .map_err(|_| "无法备份旧版回信等待。")?;
+                        }
+                        Err(_) => return Err("无法读取旧版回信等待备份。".into()),
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("无法备份旧版回信等待。".into()),
+        }
+    }
+    let mut value = serde_json::to_value(data).map_err(|_| "无法保存回信等待。")?;
+    value["schema_version"] = Value::from(schema);
+    let bytes = kiana_json::stringify_native(&value).into_bytes();
     if bytes.len() as u64 > BYTES {
         return Err("回信等待文件已满。".into());
     }

@@ -223,6 +223,9 @@ impl Preview {
 }
 
 impl Local {
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.task.as_ref().map(|_| now + Duration::from_millis(25))
+    }
     pub(super) fn busy(&self) -> bool {
         self.task.is_some()
     }

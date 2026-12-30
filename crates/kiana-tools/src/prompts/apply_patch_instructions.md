@@ -20,7 +20,7 @@ Every call must contain exactly one patch. The patch is plain text (not JSON):
 
 Rules:
 
-- Paths are relative to the working directory unless absolute.
+- Paths are relative to the project root unless absolute.
 - `*** Add File:` lines are prefixed with `+`; every added line becomes part of the file.
 - `*** Delete File:` removes the file; it is an error if the file does not exist.
 - `*** Update File:` is followed by one or more `@@` chunks. A chunk contains context

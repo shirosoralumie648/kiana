@@ -22,54 +22,44 @@
 //! 字段）。只比较 pid 无法区分 PID 复用；start-time 不同即判定旧 owner 已死亡。非
 //! Linux 没有 `/proc` 时退回 `kill(pid, 0)`（精度较低，文档中标注）。
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use kiana_core::storage::record_store::JsonRecordStoreError;
 
+pub use super::job_state::{
+    CronJobReason, CronJobStatus, DispatchOutcome, ExecutionOutcome, JobNotice,
+};
+use super::job_state::{
+    deserialize_optional_deadline, is_active_status, is_false, is_zero_u32, is_zero_u64,
+};
 use super::schedule::{CompiledSchedule, ScheduleError, ScheduleSpec};
 use super::time::now_secs;
 
-mod file;
-pub use file::FileCronStore;
+mod catch_up;
+pub use catch_up::{CatchUpMode, CatchUpV1, ScheduledOriginV1};
 
-/// cron 错误。
-#[derive(Debug, Error)]
-pub enum CronError {
-    /// 调度表达式错误。
-    #[error("schedule error: {0}")]
-    Schedule(#[from] ScheduleError),
-    /// 持久化错误。
-    #[error("cron store error: {0}")]
-    Store(#[from] CronStoreError),
-    /// job 字段不合法。
-    #[error("invalid cron job: {0}")]
-    InvalidJob(String),
-    /// job 不存在。
-    #[error("cron job {0:?} does not exist")]
-    JobNotFound(String),
-    /// execution 不存在。
-    #[error("cron execution {0:?} does not exist")]
-    ExecutionNotFound(String),
-    /// 同一行 delivery 已被 claim。
-    #[error("delivery for execution {0:?} was already claimed")]
-    DeliveryAlreadyClaimed(String),
-    /// delivery 的 owner 已死亡，结果永久 unknown。
-    #[error("delivery for execution {0:?} is permanently unknown")]
-    DeliveryUnknown(String),
-    /// delivery claim token 不匹配。
-    #[error("delivery claim token mismatch for execution {0:?}")]
-    DeliveryTokenMismatch(String),
-    /// 脚本逃逸受管目录。
-    #[error("script {0:?} escapes the managed script directory")]
-    ScriptEscape(String),
-}
+mod context_evidence;
+mod error;
+mod execution;
+mod file;
+mod history;
+mod local;
+mod settlement;
+mod validation;
+pub use context_evidence::ContextEvidence;
+pub use error::CronError;
+pub use file::FileCronStore;
+pub use history::{
+    HistoryError, HistoryInterval, ScheduleHistoryV1, ScheduleRevision, query_history,
+};
+pub use local::LocalScheduleV1;
+pub use settlement::ExecutionSettlement;
+use validation::{schedule_changed, schedule_needs_validation, validate_schedule_for_store};
 
 /// store 错误。
 #[derive(Debug, Error)]
@@ -191,9 +181,46 @@ pub struct CronJob {
     /// 严格按槽位，晚一秒启动就记 `missed`。
     #[serde(default)]
     pub grace_minutes: u64,
+    /// 截止时间（epoch 秒或 ISO 8601 字符串）；到期后任务停止。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_deadline"
+    )]
+    pub deadline: Option<i64>,
+    /// 运行次数上限（含脚本跳过和失败）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u64>,
+    /// 已运行次数。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub run_count: u64,
+    /// 连续失败次数；成功一次清零。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_failures: u32,
+    /// 生命周期状态。
+    #[serde(default, skip_serializing_if = "is_active_status")]
+    pub status: CronJobStatus,
+    /// 暂停、结束或失败的原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<CronJobReason>,
+    /// 最近一次失败的错误。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// 是否已经通知过本次停止。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_notified: bool,
     /// 下一次计划时间（epoch 秒）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<i64>,
+    /// 显式启用的网格计划错过策略；旧记录缺失时保留原有行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catch_up: Option<CatchUpV1>,
+    /// Local cron 槽位的偏移快照；缺失表示旧记录需要人工复核。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_schedule: Option<LocalScheduleV1>,
+    /// 版本化的计划变更记录；旧账本缺失时不能倒推。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_history: Option<ScheduleHistoryV1>,
     /// 已推进但尚未 dispatch 的槽位。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_slot: Option<i64>,
@@ -220,7 +247,7 @@ fn default_timezone() -> String {
 }
 
 impl CronJob {
-    /// 新建 job（`next_run_at = None`，由 scheduler 初始化）。
+    /// 新建 job（保存时按生效时刻初始化 `next_run_at`）。
     pub fn new(id: impl Into<String>, prompt: impl Into<String>, schedule: ScheduleSpec) -> Self {
         Self {
             id: id.into(),
@@ -234,7 +261,18 @@ impl CronJob {
             workdir: None,
             timezone: default_timezone(),
             grace_minutes: 0,
+            deadline: None,
+            max_runs: None,
+            run_count: 0,
+            consecutive_failures: 0,
+            status: CronJobStatus::Active,
+            status_reason: None,
+            last_error: None,
+            stop_notified: false,
             next_run_at: None,
+            catch_up: None,
+            local_schedule: None,
+            schedule_history: None,
             pending_slot: None,
             pending_owner: None,
             last_run_at: None,
@@ -253,6 +291,7 @@ impl CronJob {
         if self.next_run_at.is_none() {
             let compiled = self.compile()?;
             self.next_run_at = compiled.initial_next(now);
+            self.local_schedule = self.local_snapshot(&compiled);
         }
         Ok(())
     }
@@ -260,6 +299,11 @@ impl CronJob {
     /// 校验 job 字段、受管脚本和会话引用。
     pub fn validate(&self, managed_script_dir: Option<&Path>) -> Result<(), CronError> {
         self.validate_identity()?;
+        if self.max_runs == Some(0) {
+            return Err(CronError::InvalidJob(
+                "max_runs must be greater than zero".to_string(),
+            ));
+        }
         super::context::validate_context_sources(&self.context_from)
             .map_err(CronError::InvalidJob)?;
         self.compile()?;
@@ -358,6 +402,9 @@ pub struct CronExecution {
     pub job_id: String,
     /// 计划槽位（epoch 秒）。
     pub slot: i64,
+    /// Versioned trusted original schedule identity, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_schedule: Option<ScheduledOriginV1>,
     /// 状态。
     pub status: ExecutionStatus,
     /// 占有者指纹。
@@ -373,6 +420,18 @@ pub struct CronExecution {
     /// 失败原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 成功执行的实际结果（调用模型或脚本跳过）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ExecutionOutcome>,
+    /// 跳过或结束原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Versioned terminal settlement; absent on legacy or uncertain executions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<ExecutionSettlement>,
+    /// Context selection evidence; absent for older or undispatched runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_evidence: Option<ContextEvidence>,
     /// delivery 记录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryRecord>,
@@ -381,35 +440,68 @@ pub struct CronExecution {
     pub attempts: u32,
 }
 
-impl CronExecution {
-    /// 新建 claimed 记录。
-    pub fn claimed(
-        id: impl Into<String>,
-        job: &CronJob,
-        slot: i64,
-        owner: ProcessFingerprint,
-        now: i64,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            job_id: job.id.clone(),
-            slot,
-            status: ExecutionStatus::Claimed,
-            owner,
-            claimed_at: now,
-            started_at: None,
-            finished_at: None,
-            error: None,
-            delivery: None,
-            attempts: 0,
+fn prepare_saved_job(job: &CronJob, previous: Option<&CronJob>, now: i64) -> Option<CronJob> {
+    let mut saved = job.clone();
+    if previous
+        .and_then(|old| old.schedule_history.as_ref())
+        .is_some_and(|history| {
+            !history::valid_history(history) || history.next_sequence == u64::MAX
+        })
+    {
+        return None;
+    }
+    if previous.is_some_and(|old| old.version != job.version) {
+        return None;
+    }
+    let schedule_changed = previous
+        .is_some_and(|old| old.schedule != saved.schedule || old.timezone != saved.timezone);
+    // Do not abandon an already reserved slot when the configuration changes.
+    if schedule_changed && previous.is_some_and(|old| old.pending_slot.is_some()) {
+        return None;
+    }
+    let newly_enabled = previous.map_or(saved.enabled, |old| !old.enabled && saved.enabled);
+    if (schedule_changed || newly_enabled) && catch_up::is_unknown(previous) {
+        return None;
+    }
+    if newly_enabled && previous.is_some() {
+        saved.pending_slot = None;
+        saved.pending_owner = None;
+    }
+    if (newly_enabled && (previous.is_some() || saved.next_run_at.is_none()))
+        || (schedule_changed && saved.enabled)
+    {
+        if let Ok(schedule) = saved.compile() {
+            saved.next_run_at = schedule
+                .initial_next(now)
+                .filter(|slot| !schedule.is_one_shot() || *slot >= now);
+            saved.local_schedule = saved.local_snapshot(&schedule);
+            catch_up::reanchor(&mut saved, &schedule);
+        } else {
+            saved.next_run_at = None;
+            saved.local_schedule = None;
         }
+    }
+    if let Some(old) = previous {
+        saved.version = old.version.checked_add(1)?;
+    }
+    history::record_revision(&mut saved, previous, now);
+    Some(saved)
+}
+
+fn stale_job_error(id: &str) -> CronStoreError {
+    CronStoreError::Io {
+        path: PathBuf::from("jobs").join(id),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stale or exhausted job version",
+        ),
     }
 }
 
 /// cron 持久化契约。
 ///
-/// `compare_and_swap_job` 是跨进程唯一的 job 写入口：只有 `job.version == expected`
-/// 时才写入并把版本 +1，否则返回 `false`。
+/// 已有 job 的保存与 CAS 都在锁内检查版本并递增；不匹配时拒绝写入。
+/// 新 job 首次保存时初始化计划，重新启用时以生效时刻重新计算。
 pub trait CronStore: Send + Sync {
     /// Run a store operation from async code. Disk-backed stores handle lock waiting off-thread.
     fn run_async<T, F>(&self, action: F) -> impl Future<Output = Result<T, CronStoreError>> + Send
@@ -425,12 +517,71 @@ pub trait CronStore: Send + Sync {
     fn list_jobs(&self) -> Result<Vec<CronJob>, CronStoreError>;
     /// 读取单个 job。
     fn get_job(&self, id: &str) -> Result<Option<CronJob>, CronStoreError>;
-    /// 管理员写入（覆盖）；不参与并发争用。
+    /// 保存新 job 或按版本更新现有 job；首次保存和重新启用时固定首个计划。
     fn save_job(&self, job: &CronJob) -> Result<(), CronStoreError>;
     /// 乐观并发写；成功时把 `job.version` 设为 `expected + 1`。
     fn compare_and_swap_job(&self, expected: u64, job: &CronJob) -> Result<bool, CronStoreError>;
+    /// 用户复核后按所确认版本重建旧 Local cron 的未来计划；版本冲突返回 false，
+    /// 不自动重试。存在 pending、活跃 execution 或快照时拒绝。
+    fn confirm_legacy_local_schedule(
+        &self,
+        id: &str,
+        expected_version: u64,
+    ) -> Result<bool, CronError> {
+        local::confirm_legacy_local(self, id, expected_version, now_secs())
+    }
+
+    /// Set a reviewed grid policy and establish a future anchor; never infer legacy slots.
+    fn configure_catch_up(
+        &self,
+        id: &str,
+        expected_version: u64,
+        mode: CatchUpMode,
+        reason: Option<String>,
+    ) -> Result<bool, CronError> {
+        catch_up::configure(self, id, expected_version, mode, reason, now_secs())
+    }
+
+    /// Whether execution creation can be fenced against the current job.
+    fn supports_fenced_execution_start(&self) -> bool {
+        false
+    }
+    /// Create an execution only while the job version, owner and slot still match.
+    fn start_execution_if_current(
+        &self,
+        _job: &CronJob,
+        _execution: &CronExecution,
+    ) -> Result<bool, CronStoreError> {
+        Err(CronStoreError::Io {
+            path: PathBuf::from("executions"),
+            source: std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "fenced execution start is not implemented",
+            ),
+        })
+    }
     /// 写入 execution（覆盖）。
     fn save_execution(&self, execution: &CronExecution) -> Result<(), CronStoreError>;
+    /// Whether atomic execution updates are supported.
+    fn supports_atomic_execution_updates(&self) -> bool {
+        false
+    }
+    /// Atomically modify the current execution under the store lock. Returning `None`
+    /// discards all changes; `Some` commits them.
+    /// Implementations must override this and the capability method to support scheduling;
+    /// the default fails closed.
+    fn update_execution<R, F>(&self, _id: &str, _update: F) -> Result<Option<R>, CronStoreError>
+    where
+        F: FnOnce(&mut CronExecution) -> Option<R>,
+    {
+        Err(CronStoreError::Io {
+            path: PathBuf::from("executions"),
+            source: std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "atomic execution update is not implemented",
+            ),
+        })
+    }
     /// 读取 execution。
     fn get_execution(&self, id: &str) -> Result<Option<CronExecution>, CronStoreError>;
     /// 所有 execution。
@@ -444,94 +595,8 @@ pub trait CronStore: Send + Sync {
     ) -> Result<Option<DeliveryRecord>, CronStoreError>;
 }
 
-/// 内存实现（测试/嵌入参考）。
-#[derive(Default)]
-pub struct MemoryCronStore {
-    jobs: Mutex<BTreeMap<String, CronJob>>,
-    executions: Mutex<BTreeMap<String, CronExecution>>,
-}
-
-impl MemoryCronStore {
-    /// 空 store。
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl CronStore for MemoryCronStore {
-    fn list_jobs(&self) -> Result<Vec<CronJob>, CronStoreError> {
-        Ok(self.jobs.lock().expect("jobs").values().cloned().collect())
-    }
-
-    fn get_job(&self, id: &str) -> Result<Option<CronJob>, CronStoreError> {
-        Ok(self.jobs.lock().expect("jobs").get(id).cloned())
-    }
-
-    fn save_job(&self, job: &CronJob) -> Result<(), CronStoreError> {
-        self.jobs
-            .lock()
-            .expect("jobs")
-            .insert(job.id.clone(), job.clone());
-        Ok(())
-    }
-
-    fn compare_and_swap_job(&self, expected: u64, job: &CronJob) -> Result<bool, CronStoreError> {
-        let mut jobs = self.jobs.lock().expect("jobs");
-        let current = jobs.get(&job.id).map(|job| job.version).unwrap_or(0);
-        if current != expected {
-            return Ok(false);
-        }
-        let mut updated = job.clone();
-        updated.version = expected + 1;
-        jobs.insert(job.id.clone(), updated);
-        Ok(true)
-    }
-
-    fn save_execution(&self, execution: &CronExecution) -> Result<(), CronStoreError> {
-        self.executions
-            .lock()
-            .expect("executions")
-            .insert(execution.id.clone(), execution.clone());
-        Ok(())
-    }
-
-    fn get_execution(&self, id: &str) -> Result<Option<CronExecution>, CronStoreError> {
-        Ok(self.executions.lock().expect("executions").get(id).cloned())
-    }
-
-    fn list_executions(&self) -> Result<Vec<CronExecution>, CronStoreError> {
-        Ok(self
-            .executions
-            .lock()
-            .expect("executions")
-            .values()
-            .cloned()
-            .collect())
-    }
-
-    fn claim_delivery(
-        &self,
-        execution_id: &str,
-        token: &str,
-        now: i64,
-    ) -> Result<Option<DeliveryRecord>, CronStoreError> {
-        let mut executions = self.executions.lock().expect("executions");
-        let Some(execution) = executions.get_mut(execution_id) else {
-            return Ok(None);
-        };
-        if execution.delivery.is_some() {
-            return Ok(None);
-        }
-        let record = DeliveryRecord {
-            claim_token: token.to_string(),
-            claimed_at: now,
-            delivered_at: None,
-            unknown: false,
-        };
-        execution.delivery = Some(record.clone());
-        Ok(Some(record))
-    }
-}
+mod memory;
+pub use memory::MemoryCronStore;
 
 #[cfg(test)]
 mod tests;

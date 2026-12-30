@@ -48,6 +48,8 @@ pub struct HookListingEntry {
     pub condition: Option<String>,
     /// Configuration error for a rejected row, if available.
     pub rejection: Option<String>,
+    /// 来自技能附带 hooks 时的技能名。
+    pub skill: Option<String>,
     /// Current content hash of a valid configuration.
     pub hash: Option<String>,
     /// Eligibility gate that excluded this row, if any.
@@ -85,6 +87,7 @@ impl HookListingSnapshot {
         layers: &ConfigLayers,
         effective: &MergedConfig,
         project_trusted: bool,
+        skill_hooks: &[(String, Value)],
     ) -> Self {
         let disable_all_hooks = effective.value()["disableAllHooks"] == true;
         let disable_all_hooks_origin = effective.origin("disableAllHooks");
@@ -97,14 +100,18 @@ impl HookListingSnapshot {
             .rev()
             .find(|layer| layer.source == ConfigLayerSource::User)
             .is_some_and(|layer| layer.value["disableAllHooks"] == true);
+        let approved_hashes: Vec<&str> = effective.value()["hookTrust"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
         let trust = HookTrust::new(
             effective.value()["hooksRequireApproval"] == true,
-            effective.value()["hookTrust"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str),
+            approved_hashes.iter().copied(),
         );
+        // 技能附带的 hooks 始终要求用户按内容哈希逐条同意，与 hooksRequireApproval 无关。
+        let skill_trust = HookTrust::new(true, approved_hashes.iter().copied());
 
         let mut sources: Vec<_> = layers
             .layers()
@@ -131,6 +138,25 @@ impl HookListingSnapshot {
             policy_disables_all: disable_all_hooks_read_only,
             disable_non_managed: disable_all_hooks,
         };
+        let skill_gates = HookListingGates {
+            trust: &skill_trust,
+            project_trusted: true,
+            policy_disables_all: disable_all_hooks_read_only,
+            disable_non_managed: disable_all_hooks,
+        };
+        let skill_layers: Vec<(String, ConfigLayer, Value)> = if allow_managed_hooks_only {
+            Vec::new()
+        } else {
+            skill_hooks
+                .iter()
+                .filter(|(_, hooks)| hooks.is_object())
+                .map(|(name, hooks)| {
+                    let layer =
+                        ConfigLayer::new(ConfigLayerSource::User, json!({ "hooks": hooks }));
+                    (name.clone(), layer, hooks.clone())
+                })
+                .collect()
+        };
         let events = HookEvent::ALL
             .into_iter()
             .map(|event| {
@@ -138,7 +164,23 @@ impl HookListingSnapshot {
                 for (layer, source, hooks) in &sources {
                     for (name, groups) in *hooks {
                         if HookEvent::from_name(name) == Some(event) {
-                            entries.extend(list_event(event, groups, layer, *source, &gates));
+                            entries.extend(list_event(event, groups, layer, *source, &gates, None));
+                        }
+                    }
+                }
+                for (skill, layer, hooks) in &skill_layers {
+                    if let Some(groups) = hooks.as_object() {
+                        for (name, groups) in groups {
+                            if HookEvent::from_name(name) == Some(event) {
+                                entries.extend(list_event(
+                                    event,
+                                    groups,
+                                    layer,
+                                    HookSource::User,
+                                    &skill_gates,
+                                    Some(skill),
+                                ));
+                            }
                         }
                     }
                 }
@@ -170,6 +212,7 @@ fn list_event(
     layer: &ConfigLayer,
     source: HookSource,
     gates: &HookListingGates<'_>,
+    skill: Option<&str>,
 ) -> Vec<HookListingEntry> {
     // Parse each event key independently because legacy aliases can share canonical diagnostic paths.
     let load = HooksConfig::from_value(&json!({ (event.as_str()): groups }));
@@ -264,6 +307,7 @@ fn list_event(
                 display_text,
                 payload,
                 condition: handler.get("if").and_then(Value::as_str).map(str::to_owned),
+                skill: skill.map(str::to_owned),
                 rejection,
                 hash,
                 disabled_reason,

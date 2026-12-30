@@ -200,6 +200,12 @@ impl Core {
 
     /// 从会话启动目录和当前权限配置收集 bash cwd 可以停留的根目录。
     pub(super) fn bash_cwd_roots(&self) -> Vec<PathBuf> {
+        if let Some(root) = crate::workspace_confinement::current_workspace_root_override() {
+            return vec![root];
+        }
+        if let Some(root) = crate::workspace_confinement::current_tool_root_override() {
+            return vec![root];
+        }
         let mut roots = vec![PathBuf::from(self.workspace_execution_cwd())];
         roots.extend(lock(&self.additional_writable_roots).iter().cloned());
         if let Some(engine) = lock(&self.permissions).as_ref() {
@@ -217,52 +223,6 @@ impl Core {
         } else {
             PathBuf::from(self.workspace_execution_cwd())
         }
-    }
-
-    /// 对枚举得到的实际路径应用当前会话的凭据地板与读取规则。
-    fn builtin_read_path_filter(&self) -> PathFilter {
-        self.read_path_filter(false)
-    }
-
-    /// Listing preserves the existing discovery policy. A new content
-    /// lookup without an interactive file prompt must already have Allow.
-    pub(super) fn read_path_filter(&self, require_allow: bool) -> PathFilter {
-        let core = lock(&self.self_ref).clone();
-        Arc::new(move |path| {
-            let Some(core) = core.upgrade() else {
-                return false;
-            };
-            if lock(&core.workspace_confinement)
-                .as_ref()
-                .is_some_and(|confinement| !confinement.contains(path))
-            {
-                return false;
-            }
-            let engine = lock(&core.permissions).clone();
-            let allow_bypass = engine
-                .as_ref()
-                .is_some_and(|engine| engine.mode().is_bypass());
-            if !allow_bypass
-                && kiana_policy::sensitive_path_reason(path, &core.bash_cwd_roots()).is_some()
-            {
-                return false;
-            }
-            let Some(engine) = engine else {
-                return true;
-            };
-            // 保留扫描器返回的路径，避免再次按模型输入的路径语法变换文件名。
-            let mut request = PermissionRequest::from_tool_call(
-                "read",
-                &JsonValue::Null,
-                core.workspace_execution_cwd(),
-            );
-            request.paths.push(path.to_owned());
-            match engine.evaluate(&request) {
-                PermissionDecision::Allow { .. } => true,
-                PermissionDecision::Ask { .. } => !require_allow,
-                PermissionDecision::Deny { .. } => false,
-            }
-        })
     }
 
     /// 内建工具的构造选项：read/write/edit 共用会话读记录表，write/edit/bash 共用
@@ -448,7 +408,7 @@ impl Core {
         }
         for mut definition in self
             .plan_session_tool_definitions(&planning)
-            .chain(std::iter::once(self.ask_user_tool_definition()))
+            .chain(self.pending_question_tool_definitions())
         {
             if matches!(definition.name.as_str(), "EnterPlanMode" | "ExitPlanMode") {
                 // 子代理工具池从父会话的 callable 工具构造，计划开关只供父模型调用。
@@ -457,6 +417,28 @@ impl Core {
             // 启动时工具表从基础工具名单激活；按计划设置把会话工具加入该名单。
             self.queue_default_tool(&definition.name);
             definitions.insert(definition.name.clone(), definition);
+        }
+        if self.background_available()
+            && let Some(manager) = self
+                .continuity
+                .as_ref()
+                .and_then(|continuity| continuity.background_manager())
+                .cloned()
+        {
+            let parent_session_id = self.session_id();
+            for definition in [
+                crate::background::model_tools::background_task_definition(
+                    std::sync::Arc::clone(&manager),
+                    parent_session_id.clone(),
+                ),
+                crate::background::model_tools::cancel_background_task_definition(
+                    manager,
+                    parent_session_id,
+                ),
+            ] {
+                self.queue_default_tool(&definition.name);
+                definitions.insert(definition.name.clone(), definition);
+            }
         }
         definitions
     }
@@ -536,7 +518,7 @@ impl Core {
             return Vec::new();
         };
         let configured = self.settings_manager.get_default_tools();
-        create_task_tool_family(delegator)
+        create_task_tool_family(delegator, self.is_pm(), self.background_available())
             .map(|definition| {
                 let name = definition.name.clone();
                 // The SDK has already applied explicit defaultTools to its initial selection.

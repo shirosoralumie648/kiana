@@ -8,19 +8,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers};
-use kiana_policy::PermissionMode;
+use kiana_config::settings::layers::ConfigLayers;
 use kiana_sandbox::SandboxManager;
-use kiana_session::agent_session::sandbox_config::{
-    SandboxResolveInputs, SandboxResolveSource, resolve_sandbox,
-};
 use tokio::sync::{mpsc, oneshot};
 
 use super::scheduler::{CronConfig, CronScheduler, DispatchRequest, JobDispatcher, TickReport};
+use super::script_protocol::{ScriptDecision, ScriptProtocol};
+pub(super) use super::script_sandbox::resolve_cron_script_sandbox;
+pub(crate) use super::script_sandbox::restrict_sandbox_layers;
+#[cfg(all(test, unix))]
+pub(super) use super::script_sandbox::spawn_managed_script;
+use super::script_sandbox::spawn_managed_script_with_env;
 use super::store::{
-    CronError, CronJob, CronStore, CronStoreError, FileCronStore, resolve_script_path,
+    CronError, CronJob, CronStore, CronStoreError, DispatchOutcome, FileCronStore,
+    resolve_script_path,
 };
 use super::time::now_secs;
+mod prompt;
+use prompt::cron_run_prompt_with_job;
+mod script_output;
+use script_output::{ScriptOutput, drain_script_streams, stdout_read_error};
 
 /// 默认 tick 间隔（秒）。
 pub const DEFAULT_TICK_INTERVAL_SECS: u64 = 30;
@@ -157,10 +164,12 @@ impl CronTurnRunner for ChannelTurnRunner {
 pub struct SessionJobDispatcher {
     runner: Arc<dyn CronTurnRunner>,
     managed_script_dir: Option<PathBuf>,
+    state_root: Option<PathBuf>,
     sandbox_layers: ConfigLayers,
     default_workdir: Option<PathBuf>,
     script_timeout_secs: u64,
     max_script_output_bytes: usize,
+    turn_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl std::fmt::Debug for SessionJobDispatcher {
@@ -176,14 +185,34 @@ impl std::fmt::Debug for SessionJobDispatcher {
 impl SessionJobDispatcher {
     /// 新建。`managed_script_dir` 必须与 `CronConfig::managed_script_dir` 一致。
     pub fn new(runner: Arc<dyn CronTurnRunner>, managed_script_dir: Option<PathBuf>) -> Self {
+        let state_root = managed_script_dir
+            .as_ref()
+            .and_then(|directory| directory.parent())
+            .map(|root| root.join("state"));
         Self {
             runner,
             managed_script_dir,
+            state_root,
             sandbox_layers: restrict_sandbox_layers(ConfigLayers::new()),
             default_workdir: None,
             script_timeout_secs: DEFAULT_SCRIPT_TIMEOUT_SECS,
             max_script_output_bytes: DEFAULT_MAX_SCRIPT_OUTPUT_BYTES,
+            turn_clock: Arc::new(now_secs),
         }
+    }
+
+    /// 覆盖任务状态目录根路径（默认是受管脚本目录旁边的 `state`）。
+    pub(crate) fn with_state_root(mut self, state_root: PathBuf) -> Self {
+        self.state_root = Some(state_root);
+        self
+    }
+
+    pub(super) fn managed_script_dir(&self) -> Option<&Path> {
+        self.managed_script_dir.as_deref()
+    }
+
+    pub(super) fn state_root(&self) -> Option<&Path> {
+        self.state_root.as_deref()
     }
 
     /// Set the trusted settings and CLI sandbox layers for unattended runs.
@@ -210,49 +239,13 @@ impl SessionJobDispatcher {
         self
     }
 
-    async fn run_script(&self, job: &CronJob, workdir: &Path) -> Result<Option<String>, String> {
-        let Some(script) = job.script.as_deref() else {
-            return Ok(None);
-        };
-        let Some(directory) = self.managed_script_dir.as_deref() else {
-            return Err("script is set but no managed script directory is configured".to_string());
-        };
-        let path = resolve_script_path(directory, script).map_err(|error| error.to_string())?;
-        let layers = self.sandbox_layers.clone();
-        let workdir = workdir.to_owned();
-        let manager =
-            tokio::task::spawn_blocking(move || resolve_cron_script_sandbox(&layers, &workdir))
-                .await
-                .map_err(|error| format!("cannot probe the cron sandbox: {error}"))??;
-        let output = run_script_with_cap(
-            &manager,
-            &path,
-            self.script_timeout_secs,
-            self.max_script_output_bytes,
-        )
-        .await?;
-        if output.status_success {
-            Ok(Some(output.text))
-        } else {
-            Err(format!(
-                "managed script {} failed with {}: {}",
-                path.display(),
-                output
-                    .exit_code
-                    .map(|code| code.to_string())
-                    .unwrap_or_else(|| "signal".to_string()),
-                output.text
-            ))
-        }
+    #[cfg(test)]
+    pub(super) fn with_turn_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.turn_clock = clock;
+        self
     }
-}
 
-#[async_trait]
-impl JobDispatcher for SessionJobDispatcher {
-    async fn dispatch(&self, request: DispatchRequest) -> Result<(), String> {
-        let job = &request.job;
-        job.validate(self.managed_script_dir.as_deref())
-            .map_err(|error| error.to_string())?;
+    pub(super) fn resolve_workdir(&self, job: &CronJob) -> Result<PathBuf, String> {
         let workdir = match (&job.workdir, &self.default_workdir) {
             (Some(workdir), _) => PathBuf::from(workdir),
             (None, Some(workdir)) => workdir.clone(),
@@ -268,11 +261,162 @@ impl JobDispatcher for SessionJobDispatcher {
                 workdir.display()
             ));
         }
-        let script_output = self.run_script(job, &workdir).await?;
+        Ok(workdir)
+    }
+
+    async fn run_script(&self, job: &CronJob, workdir: &Path) -> Result<Option<ScriptRun>, String> {
+        self.run_script_in(job, workdir, None, &[]).await
+    }
+
+    /// 执行受管脚本；`state_dir_override` 用于试跑，`extra_env` 追加到脚本环境。
+    pub(super) async fn run_script_in(
+        &self,
+        job: &CronJob,
+        workdir: &Path,
+        state_dir_override: Option<&Path>,
+        extra_env: &[(String, String)],
+    ) -> Result<Option<ScriptRun>, String> {
+        let Some(script) = job.script.as_deref() else {
+            return Ok(None);
+        };
+        let Some(directory) = self.managed_script_dir.as_deref() else {
+            return Err("script is set but no managed script directory is configured".to_string());
+        };
+        let path = resolve_script_path(directory, script).map_err(|error| error.to_string())?;
+        let state_dir = match state_dir_override {
+            Some(directory) => {
+                super::security_fs::ensure_private_directory(directory).map_err(|error| {
+                    format!(
+                        "cannot prepare cron state directory {}: {error}",
+                        directory.display()
+                    )
+                })?;
+                directory.canonicalize().map_err(|error| {
+                    format!(
+                        "cannot resolve cron state directory {}: {error}",
+                        directory.display()
+                    )
+                })?
+            }
+            None => {
+                let root = self
+                    .state_root
+                    .as_deref()
+                    .ok_or("script is set but no cron state directory is configured")?;
+                super::security_fs::ensure_job_state_directory(root, &job.id)
+                    .map_err(|error| format!("cannot prepare cron state directory: {error}"))?
+            }
+        };
+        let layers = self.sandbox_layers.clone();
+        let workdir = workdir.to_owned();
+        let manager = tokio::task::spawn_blocking(move || {
+            resolve_cron_script_sandbox(&layers, &workdir, &state_dir)
+        })
+        .await
+        .map_err(|error| format!("cannot probe the cron sandbox: {error}"))??;
+        let output = run_script_with_cap_env(
+            &manager,
+            &path,
+            self.script_timeout_secs,
+            self.max_script_output_bytes,
+            extra_env,
+        )
+        .await?;
+        log_script_output_limits(&path, &output);
+        if output.status_success {
+            let protocol = output.protocol();
+            Ok(Some(ScriptRun {
+                text: output.text,
+                protocol,
+            }))
+        } else {
+            Err(format!(
+                "managed script {} failed with {}: {}",
+                path.display(),
+                output
+                    .exit_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "signal".to_string()),
+                output.text
+            ))
+        }
+    }
+}
+
+/// 一次脚本执行结果：原始展示文本和解析出的约定（非约定输出为 `None`）。
+pub(super) struct ScriptRun {
+    pub(super) text: String,
+    pub(super) protocol: Option<ScriptProtocol>,
+}
+
+fn log_script_output_limits(path: &Path, output: &ScriptOutput) {
+    if output.stderr_truncated || output.text_truncated {
+        kiana_core::tracing::warn!(
+            script = %path.display(),
+            stderr_truncated = output.stderr_truncated,
+            text_truncated = output.text_truncated,
+            "managed script diagnostics exceeded the display limit"
+        );
+    }
+}
+
+/// 把脚本结果转成给模型的 `script_output` 和调度结果。
+fn script_turn_input(script: Option<ScriptRun>) -> (Option<String>, DispatchOutcome) {
+    let Some(run) = script else {
+        return (None, DispatchOutcome::default());
+    };
+    let Some(protocol) = run.protocol else {
+        return (Some(run.text), DispatchOutcome::default());
+    };
+    match protocol.decision {
+        ScriptDecision::Skip => (
+            None,
+            DispatchOutcome {
+                skipped: true,
+                finish: protocol.finish,
+                reason: protocol.reason,
+            },
+        ),
+        ScriptDecision::Wake => (
+            protocol.payload_text(),
+            DispatchOutcome {
+                skipped: false,
+                finish: protocol.finish,
+                reason: protocol.reason,
+            },
+        ),
+    }
+}
+
+#[async_trait]
+impl JobDispatcher for SessionJobDispatcher {
+    async fn dispatch(&self, request: DispatchRequest) -> Result<(), String> {
+        self.dispatch_with_outcome(request).await.map(|_| ())
+    }
+
+    async fn dispatch_with_outcome(
+        &self,
+        request: DispatchRequest,
+    ) -> Result<DispatchOutcome, String> {
+        let job = &request.job;
+        job.validate(self.managed_script_dir.as_deref())
+            .map_err(|error| error.to_string())?;
+        let workdir = self.resolve_workdir(job)?;
+        let script = self.run_script(job, &workdir).await?;
+        let (script_output, outcome) = script_turn_input(script);
+        if outcome.skipped {
+            return Ok(outcome);
+        }
+        let turn_started_at = (self.turn_clock)();
+        let prompt = if job.catch_up.is_none() {
+            cron_run_prompt(&job.prompt, request.slot, turn_started_at, &job.timezone)
+        } else {
+            cron_run_prompt_with_job(job, request.slot, turn_started_at)
+        };
         self.runner
             .run_turn(CronTurnRequest {
                 job_id: job.id.clone(),
-                prompt: job.prompt.clone(),
+                prompt,
                 skills: job.skills.clone(),
                 model: job.model.clone(),
                 context_from: job.context_from.clone(),
@@ -281,82 +425,38 @@ impl JobDispatcher for SessionJobDispatcher {
                 execution_id: request.execution_id,
                 slot: request.slot,
             })
-            .await
+            .await?;
+        Ok(outcome)
     }
 }
 
-#[derive(Debug)]
-struct ScriptOutput {
-    status_success: bool,
-    exit_code: Option<i32>,
-    text: String,
+pub(super) fn cron_run_prompt(prompt: &str, slot: i64, started: i64, timezone: &str) -> String {
+    prompt::cron_run_prompt(prompt, slot, started, timezone)
 }
 
-async fn drain_capped<R>(reader: &mut Option<R>, max_bytes: usize) -> Vec<u8>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-    let mut kept = Vec::new();
-    let mut chunk = [0u8; 8192];
-    if let Some(reader) = reader {
-        loop {
-            match reader.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    if kept.len() < max_bytes {
-                        let take = (max_bytes - kept.len()).min(read);
-                        kept.extend_from_slice(&chunk[..take]);
-                    }
-                }
-            }
-        }
-    }
-    kept
-}
-
-pub(crate) fn restrict_sandbox_layers(layers: ConfigLayers) -> ConfigLayers {
-    layers.with_layer(ConfigLayer::new(
-        ConfigLayerSource::Session,
-        serde_json::json!({"sandbox": {"network": {"enabled": false}}}),
-    ))
-}
-
-fn resolve_cron_script_sandbox(
-    layers: &ConfigLayers,
-    workdir: &Path,
-) -> Result<SandboxManager, String> {
-    let inputs = SandboxResolveInputs {
-        cwd: workdir.to_owned(),
-        workspace_roots: vec![workdir.to_owned()],
-        additional_roots: Vec::new(),
-        session_override: Default::default(),
-        env: Default::default(),
-        platform: kiana_session::agent_session::sandbox_config::SandboxPlatform::current(),
-        probe: Default::default(),
-    };
-    let resolution = resolve_sandbox(
-        layers,
-        PermissionMode::ReadOnly,
-        SandboxResolveSource::Host(&inputs),
-    );
-    resolution
-        .manager
-        .native_manager()
-        .map_err(|error| error.to_string())
-}
-
-/// Run a managed script under a resolved sandbox and drain both output streams within its deadline.
+/// 兼容旧调用：不附加额外环境变量。
+#[cfg(test)]
 async fn run_script_with_cap(
     manager: &SandboxManager,
     script: &Path,
     timeout_secs: u64,
     max_bytes: usize,
 ) -> Result<ScriptOutput, String> {
+    run_script_with_cap_env(manager, script, timeout_secs, max_bytes, &[]).await
+}
+
+/// Run a managed script under a resolved sandbox and drain both output streams within its deadline.
+async fn run_script_with_cap_env(
+    manager: &SandboxManager,
+    script: &Path,
+    timeout_secs: u64,
+    max_bytes: usize,
+    extra_env: &[(String, String)],
+) -> Result<ScriptOutput, String> {
     use tokio::time::timeout;
 
     let mut child = ManagedScriptChild(
-        spawn_managed_script(manager, script)
+        spawn_managed_script_with_env(manager, script, extra_env)
             .map_err(|error| format!("cannot start managed script: {error}"))?,
     );
 
@@ -366,15 +466,12 @@ async fn run_script_with_cap(
     // 写端。**read 与 wait 必须在同一个 timeout 内**：脚本关闭 stdout/stderr 后继续运行
     // 时排空会立即 EOF，若 wait 在超时之外，一个静默长跑脚本会永久挂住 tick 循环。
     let wait_and_read = async {
-        let (out, err) = tokio::join!(
-            drain_capped(&mut stdout, max_bytes),
-            drain_capped(&mut stderr, max_bytes),
-        );
+        let drained = drain_script_streams(&mut stdout, &mut stderr, max_bytes).await;
         let status = child.0.wait().await;
-        (out, err, status)
+        (drained, status)
     };
-    let (out, err, status) = match timeout(Duration::from_secs(timeout_secs), wait_and_read).await {
-        Ok((out, err, status)) => (out, err, status),
+    let (drained, status) = match timeout(Duration::from_secs(timeout_secs), wait_and_read).await {
+        Ok(result) => result,
         Err(_) => {
             child.terminate();
             let _ = child.0.wait().await;
@@ -385,27 +482,17 @@ async fn run_script_with_cap(
         }
     };
     let status = status.map_err(|error| format!("cannot wait for managed script: {error}"))?;
-    let mut text = String::from_utf8_lossy(&out).into_owned();
-    let stderr_text = String::from_utf8_lossy(&err);
-    if !stderr_text.trim().is_empty() {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&stderr_text);
-    }
-    if text.len() > max_bytes {
-        let mut cut = max_bytes;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        text.push_str("\n[script output truncated]");
-    }
-    Ok(ScriptOutput {
-        status_success: status.success(),
-        exit_code: status.code(),
-        text,
-    })
+    let (out, out_truncated, err, err_truncated, _stderr_error) =
+        drained.map_err(|error| stdout_read_error(script, error))?;
+    Ok(ScriptOutput::from_streams(
+        status.success(),
+        status.code(),
+        out,
+        out_truncated,
+        err,
+        err_truncated,
+        max_bytes,
+    ))
 }
 
 struct ManagedScriptChild(tokio::process::Child);
@@ -432,43 +519,6 @@ impl Drop for ManagedScriptChild {
             self.terminate();
         }
     }
-}
-
-fn spawn_managed_script(
-    manager: &SandboxManager,
-    script: &Path,
-) -> Result<tokio::process::Child, String> {
-    use kiana_sandbox::{SpawnOptions, StdioMode};
-
-    if !manager.sandbox_type().is_sandboxed()
-        || !manager.policy().requires_sandbox()
-        || manager.policy().network_access()
-        || !manager.policy().writable_roots().is_empty()
-    {
-        return Err(
-            "managed Cron scripts require a read-only sandbox without network access".to_owned(),
-        );
-    }
-    let script_arg = script.to_str().ok_or("managed script path must be UTF-8")?;
-    let metadata = std::fs::symlink_metadata(script).map_err(|error| error.to_string())?;
-    super::security_fs::validate_file(&metadata)
-        .and_then(|()| super::security_fs::validate_trusted_permissions(&metadata))
-        .map_err(|error| error.to_string())?;
-    let options = SpawnOptions {
-        cwd: Some(manager.cwd().to_owned()),
-        detached: cfg!(unix),
-        stdin: StdioMode::Ignore,
-        stdout: StdioMode::Pipe,
-        stderr: StdioMode::Pipe,
-        env: Some(vec![(
-            "PATH".into(),
-            "/usr/bin:/bin:/usr/sbin:/sbin".into(),
-        )]),
-        ..Default::default()
-    };
-    manager
-        .spawn("/bin/sh", &[script_arg.to_owned()], &options)
-        .map_err(|error| error.to_string())
 }
 
 /// 启动 cron 调度循环：立即 tick 一次，之后每 `interval` tick 一次，直到
@@ -535,6 +585,7 @@ fn validate_cron_directories(root: &Path) -> Result<(), CronStoreError> {
         &root.join("jobs"),
         &root.join("executions"),
         &root.join("scripts"),
+        &root.join("state"),
     ] {
         super::security_fs::ensure_private_directory(directory)
             .map_err(|error| CronStoreError::io(directory, error))?;

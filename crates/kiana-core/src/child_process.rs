@@ -352,6 +352,10 @@ fn errno_name(error: &io::Error) -> Option<&'static str> {
 /// `command` 为空时不创建进程，返回 `InvalidInput`，文本为
 /// `The argument 'file' cannot be empty. Received ''`；创建失败时消息为
 /// `spawn <command> <errno>`（如 `spawn foo ENOENT`），错误类型沿用底层 `io::ErrorKind`。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "child_process 入口自身实现，统一在此封装 tokio 子进程构造"
+)]
 pub fn spawn_process(
     command: &str,
     args: &[String],
@@ -441,6 +445,10 @@ pub fn spawn_process(
 /// 结束（可能晚于进程退出）或超时；需要截断的调用方必须自己控制——`kiana-config` 的
 /// `resolve_config_value` 就是因此自行实现了带 1 MiB 上限的 `spawnSync` 等价物
 /// （`spawn_sync_command`）。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "child_process 同步入口自身实现，统一在此封装 std 子进程构造"
+)]
 pub fn spawn_process_sync_bytes(
     command: &str,
     args: &[String],
@@ -728,7 +736,6 @@ impl<R: ReadPipe> PipePump<R> {
         }
         #[cfg(not(unix))]
         {
-            let mut ended = false;
             loop {
                 let next = match self.receiver.as_ref() {
                     Some(receiver) => receiver.try_recv(),
@@ -738,15 +745,11 @@ impl<R: ReadPipe> PipePump<R> {
                     Ok(chunk) => on_data(&chunk),
                     Err(std::sync::mpsc::TryRecvError::Empty) => return false,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        ended = true;
-                        break;
+                        self.receiver = None;
+                        return true;
                     }
                 }
             }
-            if ended {
-                self.receiver = None;
-            }
-            ended
         }
     }
 

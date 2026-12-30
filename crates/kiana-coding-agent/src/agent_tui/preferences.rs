@@ -1,6 +1,7 @@
 //! A small common editor. Keep high-risk choices (bypass, shell commands) in
 //! the existing dedicated confirmation and user configuration flows.
 use super::*;
+use crate::terminal_ui::style::permission_badge;
 use kiana_ai::models::thinking::get_supported_thinking_levels;
 use kiana_config::settings::schema::{NotifyMode, ThinkingDisplay, ToolDisplay};
 use kiana_policy::PermissionMode;
@@ -103,6 +104,7 @@ impl Ui {
             ToolDisplay::Detailed => 2,
         };
         let locale = self.locale;
+        let badge = permission_badge(Some(permission)).0;
         let notify = notify_label(ui.notify.unwrap_or_default());
         let toggle = |on| {
             locale.text(if on {
@@ -128,13 +130,13 @@ impl Ui {
             row(
                 "effort",
                 "native.settings.effort",
-                locale.effort(level),
+                locale.effort_for(self.session.model().as_ref(), level),
                 settings.get_default_thinking_level() == Some(level),
             ),
             row(
                 "mode",
                 "native.settings.permission",
-                locale.permission(Some(permission)),
+                format!("{badge} {}", locale.permission(Some(permission))),
                 default_permission,
             ),
             row(
@@ -185,7 +187,32 @@ impl Ui {
                 toggle(crate::product::preference(&settings)),
                 true,
             ),
+            self.bash_follow_up_choice(),
         ]
+    }
+
+    fn bash_follow_up_choice(&self) -> Choice {
+        let locale = self.locale;
+        let label = if locale == Locale::English {
+            "Continue with model after command"
+        } else {
+            "命令结束后让模型继续"
+        };
+        let on = if self.bash.follow_up {
+            "native.settings.on"
+        } else {
+            "native.settings.off"
+        };
+        let scope = if locale == Locale::English {
+            "This run only"
+        } else {
+            "仅本次运行"
+        };
+        Choice::new(
+            "bash.followUp",
+            label,
+            &format!("{scope} · {}", locale.text(on)),
+        )
     }
 
     pub(super) async fn preferences_key(&mut self, key: &str) -> Result<(), String> {
@@ -227,6 +254,15 @@ impl Ui {
         forward: bool,
         enter: bool,
     ) -> Result<(), String> {
+        if id == "bash.followUp" {
+            self.bash.follow_up = !self.bash.follow_up;
+            self.notice = if self.bash.follow_up {
+                "已开启：命令结束后让模型继续处理（仅本次运行有效）。".into()
+            } else {
+                "已关闭：命令和结果只记进对话，等你的下一句（仅本次运行有效）。".into()
+            };
+            return Ok(());
+        }
         let settings = self.local_settings()?;
         let options = ModelMutationOptions {
             persist: Some(true),

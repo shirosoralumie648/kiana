@@ -21,7 +21,7 @@
 //! | `mcpServers` | 已配置的服务器名称引用 | 空 |
 //! | `hooks` | 原样保留为 JSON，由 hook 运行器解释 | 无 |
 //! | `skills` | 预加载技能名 | 空 |
-//! | `maxTurns` | 正整数 | 无 |
+//! | `maxTurns` | 正整数 | 30（运行时轮数上限） |
 //! | `memory` | `user`/`project`/`local` | 无 |
 //! | `background` | bool（也接受 `"true"`/`"false"`） | `false` |
 //! | `isolation` | `shared`/`worktree`/`cow-clone` | `shared` |

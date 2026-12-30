@@ -106,6 +106,7 @@ impl WorkWorkflowHost {
                 "failed"
             }
             .into(),
+            failure_stage: None,
             host_builtin: Some(true),
             signed_receipt: None,
         };

@@ -78,6 +78,7 @@
 //! [`parse_package_command`]（参数模型）→ [`handle_package_command`]（主流程）→
 //! `run_package_action`（四个动作）→ `run_managed_self_update`（managed 自更新状态机）。
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -569,33 +570,47 @@ fn now_millis() -> u128 {
 
 /// `activateManagedRelease(managedRoot, version)`。
 fn activate_managed_release(managed_root: &str, version: &str) -> Result<(), String> {
+    activate_managed_release_with_sync(managed_root, version, |file| file.sync_all())
+}
+
+fn activate_managed_release_with_sync(
+    managed_root: &str,
+    version: &str,
+    sync_file: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     let current_path = join_path(&[managed_root, "current-version"]);
-    let temporary_path = join_path(&[
-        managed_root,
-        &format!(
-            "current-version.tmp.{}-{}",
-            std::process::id(),
-            now_millis()
+    let bytes = format!("{version}\n");
+    let map_error = |phase: kiana_core::atomic_file::WritePhase, error: std::io::Error| match phase
+    {
+        kiana_core::atomic_file::WritePhase::Open => {
+            node_fs_error_message(&error, "open", Some(Path::new(&current_path)), None)
+        }
+        kiana_core::atomic_file::WritePhase::Write => node_fs_error_message(
+            &error,
+            "rename",
+            Some(Path::new(&current_path)),
+            Some(Path::new(&current_path)),
         ),
-    ]);
-    let result = (|| {
-        // 先写临时文件再 rename（而不是原地覆写）：避免 current-version 被读到写了一半的
-        // 内容。临时名带 pid 与毫秒时间戳，避免重入时互相覆盖。
-        std::fs::write(&temporary_path, format!("{version}\n")).map_err(|error| {
-            node_fs_error_message(&error, "open", Some(Path::new(&temporary_path)), None)
-        })?;
-        std::fs::rename(&temporary_path, &current_path).map_err(|error| {
-            node_fs_error_message(
-                &error,
-                "rename",
-                Some(Path::new(&temporary_path)),
-                Some(Path::new(&current_path)),
-            )
-        })
-    })();
-    // 失败也要清掉临时文件；清理错误与 `rmSync(..., {force:true})` 一样忽略。
-    let _ = std::fs::remove_file(&temporary_path);
-    result
+    };
+    match kiana_core::atomic_file::replace_atomic_with(
+        Path::new(&current_path),
+        bytes.as_bytes(),
+        kiana_core::atomic_file::WritePolicy::Mode(
+            kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+        ),
+        || Ok(()),
+        map_error,
+        sync_file,
+    ) {
+        Err(message) => Err(message),
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(node_fs_error_message(
+            &error,
+            "rename",
+            Some(Path::new(&current_path)),
+            Some(Path::new(&current_path)),
+        )),
+    }
 }
 
 /// 递归删除（`rmSync(..., {force:true, recursive:true})`），错误忽略。
@@ -899,6 +914,10 @@ fn mkdtemp_update(staging_root: &str) -> std::io::Result<String> {
 ///
 /// 下载地址是 `{installer_api_base}/{encode_uri_component(version)}/...`；未配置 API base
 /// 时在第 3 步之后立即失败。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "在临时 stage 目录写 package.json/package-lock.json，错误经 node_fs_error_message(..., \"open\", ...) 精确映射为 Node 错误文本与 syscall；write_atomic 会改变错误与临时文件路径语义"
+)]
 async fn run_managed_self_update(managed_root: &str, version: &str) -> Result<(), String> {
     if !MANAGED_RELEASE_VERSION_RE.is_match(version) {
         return Err(format!("Invalid managed release version: {version}"));
@@ -1483,25 +1502,15 @@ pub fn parse_package_command(args: &[String]) -> Option<PackageCommandOptions> {
             show_extensions_skipped_note = true;
         }
     }
-
     if native_update.has_flags() {
-        if !self_flag || update_target != Some(UpdateTarget::SelfOnly) || force {
-            conflicting_options.get_or_insert_with(|| "Standalone update options require --self and cannot be combined with --force or other update targets".to_string());
-        }
-        for (conflict, message) in [
-            (
-                native_update.check && native_update.yes,
-                "--check cannot be combined with --yes",
-            ),
-            (
-                native_update.dry_run && native_update.yes,
-                "--dry-run cannot be combined with --yes",
-            ),
-        ] {
-            if conflict {
-                conflicting_options.get_or_insert_with(|| message.to_string());
-            }
-        }
+        validate_native_update_flags(
+            &native_update,
+            self_flag,
+            &update_target,
+            force,
+            &mut show_extensions_skipped_note,
+            &mut conflicting_options,
+        );
     }
     Some(PackageCommandOptions {
         command,
@@ -1518,6 +1527,46 @@ pub fn parse_package_command(args: &[String]) -> Option<PackageCommandOptions> {
         missing_option_value,
         conflicting_options,
     })
+}
+
+fn validate_native_update_flags(
+    native_update: &crate::self_update::SelfUpdateOptions,
+    self_flag: bool,
+    update_target: &Option<UpdateTarget>,
+    force: bool,
+    show_extensions_skipped_note: &mut bool,
+    conflicting_options: &mut Option<String>,
+) {
+    // 裸 `--check` 不要求 `--self`：独立安装走原生检查，其他安装方式由
+    // `update_check` 查询版本并提示对应更新命令。带其它独立版开关时仍要求 `--self`。
+    let bare_check = native_update.check
+        && !native_update.yes
+        && !native_update.dry_run
+        && !native_update.json
+        && !native_update.is_explicitly_native()
+        && !self_flag
+        && *update_target == Some(UpdateTarget::SelfOnly)
+        && !force;
+    if bare_check {
+        *show_extensions_skipped_note = false;
+    }
+    if (!self_flag && !bare_check) || *update_target != Some(UpdateTarget::SelfOnly) || force {
+        conflicting_options.get_or_insert_with(|| "Standalone update options require --self and cannot be combined with --force or other update targets".to_string());
+    }
+    for (conflict, message) in [
+        (
+            native_update.check && native_update.yes,
+            "--check cannot be combined with --yes",
+        ),
+        (
+            native_update.dry_run && native_update.yes,
+            "--dry-run cannot be combined with --yes",
+        ),
+    ] {
+        if conflict {
+            conflicting_options.get_or_insert_with(|| message.to_string());
+        }
+    }
 }
 
 fn update_target_includes_self(target: &UpdateTarget) -> bool {
@@ -2195,6 +2244,14 @@ async fn handle_config_command_inner(
     };
     let project_mode_available = settings_manager.is_project_trusted();
 
+    // stdout 不是终端（或测试捕获输出）时打不开配置 TUI，改输出纯文字清单，避免把
+    // 屏幕控制序列写进管道、日志或协议通道。
+    if output.is_capture() || !std::io::stdout().is_terminal() {
+        let listing = crate::config_listing::render(&resolved_paths, project_mode_available);
+        output.write_line_stdout(&listing);
+        return Ok(PackageCommandOutcome::HANDLED);
+    }
+
     // TS 的 SettingsStorage 在 `selectConfig` 返回前同步写盘；Rust 的写队列由异步 worker
     // 消费，调用方可能在同一次 stdin 批次里完成“切换设置 + 退出选择器”（`process.exit(0)`
     // 会终止进程）。返回前 flush，保证配置 TUI 里改过的设置已经落盘。
@@ -2338,6 +2395,19 @@ pub(crate) async fn handle_package_command_with_policy(
         };
     }
     if options.native_update.has_flags() {
+        if options.native_update.check
+            && !options.native_update.json
+            && !options.native_update.dry_run
+            && !options.native_update.yes
+            && !options.native_update.is_explicitly_native()
+        {
+            let managed = matches!(get_active_managed_install_root(), Ok(Some(_)));
+            let exit_code = crate::update_check::run(managed, &output).await;
+            return PackageCommandOutcome {
+                handled: true,
+                exit_code,
+            };
+        }
         output.write_line_stderr("Standalone update options require a standalone installation.");
         return PackageCommandOutcome::FAILED;
     }
@@ -3213,3 +3283,6 @@ mod tests {
         assert_eq!(signal_name(34), "SIG34");
     }
 }
+#[cfg(test)]
+#[path = "package_manager_cli/tests/atomic_release.rs"]
+mod atomic_release_tests;

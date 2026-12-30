@@ -151,15 +151,19 @@ pub fn inspect_filtered(root: &Path, only: Option<&str>) -> Result<Value> {
                 "objective": t.objective,
                 "acceptanceCriteria": t.acceptance_criteria,
                 "coverage":coverage::for_ticket(&state,t),
+                "opinions":t.opinions,
                 "activity": state.activity.get(&t.id),
                 "createdAtMs": t.created_at_ms,
                 "updatedAtMs": t.updated_at_ms,
                 "siteCheck": t.site_check, "assignment": t.assignment,
-                "receipt": t.receipt,
+                "receipt": t.receipt, "receiptHistory": t.receipt_history,
             });
             if let Some(plan) = &t.delivery {
                 // `delivery` already names the delivery state in desk clients.
                 value["deliverySpec"] = json!(plan);
+            }
+            if !t.origin.is_empty() {
+                value["origin"] = json!(t.origin);
             }
             if let Some(report) = tool_progress::view(root, t, timestamp()) {
                 value["toolProgress"] = report;
@@ -486,7 +490,11 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
             "sourceProjects": sources::aliases(&state, ticket),
             "checks": ticket.acceptance_criteria,
             "coverage":coverage::for_ticket(&state,ticket),
+            "opinions":ticket.opinions,
             });
+            if !ticket.origin.is_empty() {
+                row["origin"] = json!(ticket.origin);
+            }
             if let Some(report) = tool_progress::view(root, ticket, timestamp()) {
                 row["toolProgress"] = report;
             }

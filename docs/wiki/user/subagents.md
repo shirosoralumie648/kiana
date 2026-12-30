@@ -10,9 +10,11 @@
 
 版本说明：`kiana --version` 输出 workspace 包版本，由 `crates/kiana-core/src/config.rs` 的 `VERSION` 在编译期取自 `CARGO_PKG_VERSION`。
 
+验收策略按调用角色区分。普通 Agent 委派使用 `AllowUnverified`：`explore`、`plan`、`reviewer` 等只读助手和没有可自动检查条件的任务可以省略 `acceptance_criteria`，结果记为 `Unverified`，不算失败；只有明确失败的检查才会判失败。Project PM 派工仍使用 `RequirePassed`，`acceptance_criteria` 必须非空且全部通过，Work 的独立验收要求不变。`task` 的参数 schema 也会按当前角色裁剪：普通 Agent 不显示 Work 专用的 `work_id`、`final_submission`、`sub_pm`，没有后台任务管理器时不显示 `run_in_background`。
+
 ## Work 中的 Fleet、RoleCharter 与工作流
 
-WorkEngine 的 [Fleet 实现](../../../crates/kiana-session/src/fleet/mod.rs)维护代理树、派工与回执。各个子代理持有独立的运行身份、记录和结束状态。旧版面板的 `/fleet`、`/charter`、`/workflow` 在交互会话和无头模式中均不可用。VS Code 扩展只负责启动终端。
+WorkEngine 的 [Fleet 实现](../../../crates/kiana-session/src/fleet/mod.rs)维护代理树、派工与回执。各个子代理持有独立的运行身份、记录和结束状态。`/flow` 在交互会话和 `kiana -p` 里都能用（命令行是 `kiana flow ...`，见[用 /flow 运行项目里的流程](agent-and-work.md#用-flow-运行项目里的流程)）；旧版面板的 `/fleet`、`/charter` 在交互会话和无头模式中均不可用。VS Code 扩展只负责启动终端。
 
 `RoleCharter` 是为单次委派提供的角色授权书。它记录签发者、基础角色模板、专业领域、任务、项目规范、风险、冻结接口及交付和验收要求。可选覆盖项收窄工具、写入范围、权限模式和预算，也可在授权范围内选择模型及思考级别。接收方先验证授权上限和验收 ID，再把通过验证的指令加入子代理的动态上下文。正文有 400 token 估算上限。 [授权书](../../../crates/kiana-session/src/role_charter.rs) · [Fleet 授权边界](../../../crates/kiana-session/src/fleet/authority.rs)
 
@@ -109,10 +111,10 @@ let outcome = session
 
 | 内置助手 | 默认工具与权限 | 默认项目指令 | 说明 |
 | --- | --- | --- | --- |
-| `general-purpose` | 继承父工具表；继承父权限模式 | 继承 | 完成完整委派任务（调研或实现），按验收标准自检后交结果 |
-| `explore` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读查代码。委派时用 `task` 的可选参数 `thoroughness`（`quick`/`medium`/`thorough`，默认 `medium`）指定快速、中等或彻底三档细致程度；只在 `subagent_type` 为 `explore`（或省略）时可传，传给其他类型会报错 |
-| `plan` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读做实施计划，计划要求与主会话 plan mode 一致，并包含目标与范围、要改的文件（带 `文件:行号` 依据）、有序步骤、验证方式和风险/未决问题 |
-| `reviewer` | `read`、`ls`、`grep`、`find`、`git_status`、`git_diff`；只读 | 继承 | 用 `git_status`/`git_diff` 和只读工具审查改动，审查重点与严重程度与 `/review` 一致；默认按结论 + 带严重程度的依据汇报，任务要求 JSON 时返回 `/review` 可解析的 findings JSON。仍在允许列表内且确认来自内置 `git-tools` 扩展的只读 git 工具按子代理当前工作目录受限放行（见“权限继承与收窄”），写文件和执行 shell 仍被拒绝。若父会话未激活 `git_status`/`git_diff`（如 `--tools` 限制、非 Git 目录无 `git_status` 或远端会话），则退回只用文件只读工具审查 |
+| `general-purpose` | 继承父工具表；继承父权限模式 | 继承 | 完成完整委派任务（调研或实现）；有验收标准时按标准自检，没有自动检查条件时可省略并记为 `Unverified` |
+| `explore` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读查代码，可省略 `acceptance_criteria`。委派时用 `task` 的可选参数 `thoroughness`（`quick`/`medium`/`thorough`，默认 `medium`）指定快速、中等或彻底三档细致程度；只在 `subagent_type` 为 `explore`（或省略）时可传，传给其他类型会报错 |
+| `plan` | `read`、`ls`、`grep`、`find`；只读 | 省略 | 只读做实施计划（可省略 `acceptance_criteria`），与主会话 plan mode 共用基础计划要求，并包含目标与范围、要改的文件（带 `文件:行号` 依据）、有序步骤、验证方式和风险/未决问题 |
+| `reviewer` | `read`、`ls`、`grep`、`find`、`git_status`、`git_diff`；只读 | 继承 | 可省略 `acceptance_criteria`。用 `git_status`/`git_diff` 和只读工具审查改动，审查重点与严重程度与 `/review` 一致；默认按结论 + 带严重程度的依据汇报，任务要求 JSON 时返回 `/review` 可解析的 findings JSON。仍在允许列表内且确认来自内置 `git-tools` 扩展的只读 git 工具按子代理当前工作目录受限放行（见“权限继承与收窄”），写文件和执行 shell 仍被拒绝。若父会话未激活 `git_status`/`git_diff`（如 `--tools` 限制、非 Git 目录无 `git_status` 或远端会话），则退回只用文件只读工具审查 |
 
 ## 定义子代理
 
@@ -180,7 +182,7 @@ You are a read-only code review subagent. Report concrete problems with file pat
 | `mcpServers` | string 或数组 | 空 | 已解析保存，子代理运行时不挂载 |
 | `hooks` | JSON | 无 | 已原样保存，子代理运行时不执行 |
 | `skills` | string 或 string[] | 空 | 只在 system prompt 里列出技能名，**不加载技能正文** |
-| `maxTurns` | 正整数 | 无 | 超过后写 `failed` + `turn_capped` 并中止 |
+| `maxTurns` | 正整数 | 30 | 超过后写 `failed` + `turn_capped` 并中止；快到上限（剩余约 2 轮）时提醒一次收尾，错误里附最后一条非空结论 |
 | `memory` | `user`/`project`/`local` | 无 | 已解析，子代理运行时不消费记忆 |
 | `background` | bool | `false` | 已解析，但不会自动转成后台任务（见“后台任务与通知”） |
 | `isolation` | `shared`/`worktree`/`cow-clone` | `shared` | 工作区隔离模式 |
@@ -242,6 +244,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - `model`：父会话当前模型；`model: inherit` 使用它。
 - `project_context` 是父会话系统提示指令的快照。所有子代理（包括自定义助手）的 system prompt 开头都会先注入 `<environment>` 段（当前工作目录、日期 `YYYY-MM-DD`、操作系统与架构），再接原助手提示词，原内容不改动。子代理默认将 `project_context` 追加到自己的系统提示，`omitClaudeMd: true` 时跳过整段。按需子目录指令保留在父会话的请求 overlay 中。[项目指令](project-instructions.md#子目录与子代理)
 - `provider_capabilities`：默认全 false；`AgentSession` 当前没有声明 prompt cache 能力。
+- `loop_guard`：父会话当前防死循环配置的快照；子助手据此新建独立 `LoopGuard`，父会话没有配置时用默认配置，显式 `enabled=false` 时保持关闭。
 
 ### 入口方法
 
@@ -285,9 +288,9 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 
 `stop_reason` 说明提前结束的原因，可取 `token_capped`、`turn_capped`、`cost_capped`、`time_capped`、`loop_capped`、`model_length_capped`、`permission_denied` 或 `error`。例如 token 预算耗尽时终态是 `failed`，`stop_reason` 是 `token_capped`。工作流运行明细另有诊断值 `budget_declined`，表示执行者失败且最近一次请求被预算准入检查拒绝。
 
-成功结果的文本按以下优先级产生：yield 装配输出的 JSON 字符串 → 最后一条 assistant 文本 → `"completed"`。
+成功结果的文本按以下优先级产生：yield 装配输出的 JSON 字符串 → 最后一条 assistant 文本。两者都没有时不会兜底成 `"completed"`：运行时会追问一次结论，仍为空则写 `failed` + `error`，错误文本包含“没有给出结果”、执行步数与读过的文件。
 
-`acceptance` 支持 `file:<path> exists`、`file:<path> non-empty`、`file:<path> json-valid`、[`file:<path> json-exact:<JSON>`](agent-and-work.md#让验收检查-json-内容)、`file:<path> csv-columns:[...]`、`file_written:<path>`、`tests_passed:<command>` 等 criterion；无法用代码判定的条目会记为 `unverified`，criteria 为空时报告也是显式的 `unverified`，不会静默通过。
+`acceptance` 支持 `file:<path> exists`、`file:<path> non-empty`、`file:<path> json-valid`、[`file:<path> json-exact:<JSON>`](agent-and-work.md#让验收检查-json-内容)、`file:<path> csv-columns:[...]`、`file_written:<path>`、`tests_passed:<command>` 等 criterion；无法用代码判定的条目会记为 `unverified`，criteria 为空时报告也是显式的 `unverified`，不会静默通过。普通 Agent 委派（`AllowUnverified`）下 `unverified` 不使运行失败；Project PM 派工（`RequirePassed`）要求非空 criteria，未通过或无法验证都不能算通过。
 
 终态槽只允许写入一次（`TerminalCell::try_set_terminal`）：完成、超时、取消同时发生时先到者赢，后到者不会覆盖，`seq` 从 1 开始。
 
@@ -305,6 +308,14 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - 模型结束回合时 runner 会调用最终校验（`finish()`）：`required` 字段缺失或 schema 不合法时子代理终态为 `failed`，不会把半成品当成功。只区分“从未调用 yield”（回退到最后一条 assistant 文本）与“调用过但结果不完整”（判失败）。
 - 最终装配结果放入 `SubagentRunOutcome.output`，并序列化进 `terminal.result`（文本走 `kiana-json`，与 `JSON.stringify` 的数字/键序一致）。
 
+## 防死循环、轮数上限与结果收尾
+
+- **继承防死循环**：子助手使用和主对话相同的 loop guard 规则，启动时从父会话继承 `LoopGuardConfig`；父会话没有配置时使用默认配置，父会话显式关闭（`enabled=false`）时保持关闭。每个子助手创建独立的 `LoopGuard` 实例，不与父会话共享计数。
+- **轮数上限**：`maxTurns` 缺省为 30，助手定义里可以覆盖。剩余约 2 轮且尚未提醒过时，运行时会提醒助手收尾并交回已查到的内容；`maxTurns=1` 不会因此多发一轮。超过上限时终态为 `failed`、`stop_reason` 为 `turn_capped`，错误文本保留 `maxTurns limit (N) exceeded` 前缀并附最后一条非空 assistant 结论（没有留下文字时明确说明）。
+- **空结果不写成功**：最后一条 assistant 文本为空时，运行时会追问一次结论；仍然为空则终态为 `failed`、`stop_reason` 为 `error`，错误文本包含“没有给出结果”、执行步数/轮数以及读过的文件（按读取工具参数里的路径去重并限量）。不再用 `"completed"` 兜底。
+- **四种未完成情况可区分**：被防死循环硬停写 `failed` + `loop_capped`，到达轮数上限写 `failed` + `turn_capped`，空结果写 `failed` + `error` 并带“没有给出结果”，超时写 `timed_out`。都不写成成功。
+- **父会话收到失败回执**：`task` 工具返回的结果 `is_error=true` 时，在原有 `task failed: ... (stop reason: ...)` 之后追加“结果不完整：可以自己接着做，或者缩小范围后重新派一次。”，并保留 `status`/`terminal` 等 details。
+
 ## 权限继承与收窄
 
 子代理的权限在三个层次上做“只能收窄”的投影：
@@ -320,7 +331,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - 交互模式（`SubagentApprovalMode::Interactive`）遇到 `Ask` 时，[运行时](../../../crates/kiana-session/src/subagent/runtime.rs)通过审批代理等待决定。批准只对发起请求的那次工具调用有效。执行前会再次核对参数摘要、授权范围和策略。缺少审批代理或有效绑定时不会执行。
 - 隔离模式下，权限策略的 `workspace_roots` 会被替换为子代理工作区；相对路径规则按子代理 cwd 重新解析，依赖绝对路径的规则不受影响。
 - 父会话工具注册表里的 MCP annotations 会随父上下文快照传给子代理：`destructiveHint`/`openWorldHint` 仍强制 `Ask`（headless 下转 `Deny`），`readOnlyHint` 只收紧、不放行；显式 deny 规则优先于任何 hint。
-- 子代理调用 `git_status`/`git_diff` 时，只有确认来自内置 `git-tools` 扩展的工具才获得临时 `Allow`。结果范围限定在子代理当前工作目录内（Git 只输出该目录的改动），并检查覆盖该范围的路径 Deny/Ask 规则；`git_diff` 的 `path` 必须是工作目录内的字面相对路径，不接受通配符、`..` 或绝对路径。SDK 或其它扩展注册的同名工具按普通 `Other` 工具处理；父策略显式 Deny/Ask 规则仍优先，headless 下 `Ask` 仍转 `Deny`。
+- 子代理调用 `git_status`/`git_diff` 时，临时 `Allow` 只适用于工具池里最终生效的宿主 Git 执行器，以及授权目录内当前工作目录下的普通 Git 管理目录。Git 链接工作树、从仓库子目录发现的上级仓库以及使用外部对象目录的仓库先按普通权限判断；原判断允许但管理目录无法确认时拒绝。路径 Deny/Ask 规则检查已识别的 Git 管理目录和可能包含在结果中的路径；无法识别的管理目录不在该范围检查内，Git 配置和环境也可能引入其他读取；`git_diff` 的 `path` 必须是工作目录内的字面相对路径，不接受通配符、`..` 或绝对路径。SDK 或其它扩展注册的同名工具按普通 `Other` 工具处理；父策略显式 Deny/Ask 规则仍优先，headless 下 `Ask` 仍转 `Deny`。
 - 扩展在子代理中通过 `ctx.executeTool` 或 `ctx.tools[i].execute` 发起嵌套调用时，[嵌套调用检查](../../../crates/kiana-session/src/subagent/nested_scope/execute.rs)仍使用该子代理的工具范围和权限。即使父会话能执行某个工具，子代理也可能被拒绝。
 
 ## 并发、取消与队列
@@ -328,7 +339,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - Kiana **没有**为子代理提供内建并发上限、排队、重试或公平调度。每个 `SubagentRuntime` 是独立实例，宿主可以并发驱动多个；`sidechain_id` 用来区分同一父会话下的并行子代理。
 - `SubagentRuntimeOptions.depth` 是元数据，直接子代理为 1；代码没有强制最大嵌套深度，也没有把子代理创建能力放进子代理工具池，因此运行时不会自动产生“孙代理”。
 - 取消通过 `CancellationToken` 传入 `spawn_subagent` / `run_subagent`；触发后中止当前 run，终态为 `cancelled`。
-- `maxTurns` 在每个 turn 开始时计数，超过后写 `failed` + `turn_capped` 并中止。
+- `maxTurns` 缺省为 30，在每个 turn 开始时计数；快到上限时提醒一次收尾，超过后写 `failed` + `turn_capped` 并中止，错误保留 `maxTurns limit (N) exceeded` 前缀并附最后一条非空 assistant 结论。
 - token 预算按输入、输出、缓存读、缓存写四项累计；预算耗尽写 `failed` + `token_capped`，并中止 run。
 - 没有自动超时定时器：`SubagentRuntime::timeout()` 和 `timed_out` / `polling_timed_out` 终态存在，但需要宿主或后台任务层显式调用。
 - `fork` 字段当前只参与 prompt cache 共享判定，不会把父 transcript 前缀复制进子会话。prompt cache 共享还要求显式 `share_prompt_cache=true` 且 provider 声明 `prompt_cache=true`；`AgentSession` 构造的父上下文没有声明该能力，因此通过 `spawn_subagent` 实际不会开启。
@@ -338,15 +349,15 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 
 - `worktree` 使用 `git worktree add --detach` 创建独立工作树；如果父 cwd 位于仓库子目录，子代理工作区会映射到 worktree 内对应的相对子目录。
 - `cow-clone` 先尝试逐文件 `FICLONE`（btrfs/XFS reflink），失败后尝试 overlayfs。两者都不可用时显式返回 `Unsupported`。克隆目录位于仓库内时，父 cwd 必须是 git 仓库顶层：子目录克隆里没有 `.git`，子代理的 git 命令会向上发现原仓库并改写父 checkout，因此显式拒绝（改用 `worktree` 或从仓库根运行）。linked worktree / submodule 的 `.git` 是 `gitdir:` 指针文件，克隆无法把它物化成独立仓库，同样显式拒绝。
-- 隔离能力还包括 baseline/delta：`capture_baseline` 记录 HEAD、staged、unstaged、untracked 与 nested repo；`capture_delta` 先在临时 index 上重建 baseline 快照（HEAD + staged + unstaged + untracked），再以 index→worktree 生成可被 `git apply --binary` 重放的补丁（untracked 文件的 mode-only 变化也会生成 mode 补丁，应用后按 `new mode` 复核权限）。因此脏父工作区的既有改动不会混进子代理的 delta，baseline 时的 untracked 文件被修改/删除或 `git add` 成 tracked 都表现为修改/删除，而不是“新建”；`apply_delta` 负责应用，且要求传入的根就是 delta 捕获时的仓库根（在子目录应用会被拒绝，避免 `git apply` 静默跳过目录外路径）。`create_workspace` 不会自动把父工作区的未提交改动 seed 进 worktree。baseline 会序列化成 JSON，无法表示非 UTF-8 文件名：这类路径在 baseline 里以 `skipped` 报告，delta 遇到时显式返回 `DeltaUnsupported`，不会静默漏掉改动；因大小/类型被 baseline 跳过的路径同样无法生成可应用到 baseline 快照的补丁，delta 会显式失败。delta 只覆盖 git 跟踪与 untracked（非 ignored）文件：写进 `.gitignore` 的交付物要靠保留工作区取回，不会出现在 `capture_delta` 里。
-- 生产入口 `spawn_subagent` 的收尾策略：终态后**有改动（或保留必要）就保留**独立副本（ownership 记录标记 `retained`），**无改动才自动清理**。保留时把创建/运行前的 baseline 快照和验收标准写入 `<state_dir>/changes/<id>.json`（`version: 1`，JSON 经 `kiana-json` 读写），因此关掉程序再打开，`/tasks` 依然能找到这些副本并重新计算最新差异（副本后来 `resume_subagent` 继续改过、或子代理在副本里 `git commit` 过，也会重新捕获）。`retained` 记录不会被启动 sweep 回收；有改动但 ownership 记录写入失败时，`outcome.isolation.retain_error` 会携带错误且 `retained=false`：本进程仍靠 `Drop` 守卫保住工作区，但下一个进程的 sweep 可能回收它。`cow-clone`/`overlayfs` 复制的是父工作区当前状态，无法区分父改动与子代理改动，因此一律按“有改动”保留。
+- 隔离能力还包括 baseline/delta：`capture_baseline` 记录 HEAD、staged、unstaged、untracked 与 nested repo；`capture_delta` 先在临时 index 上重建 baseline 快照（HEAD + staged + unstaged + untracked），再以 index→worktree 生成可被 `git apply --binary` 重放的补丁（untracked 文件的 mode-only 变化也会生成 mode 补丁，应用后按 `new mode` 复核权限）。因此脏父工作区的既有改动不会混进子代理的 delta，baseline 时的 untracked 文件被修改/删除或 `git add` 成 tracked 都表现为修改/删除，而不是“新建”；`apply_delta` 负责应用，且要求传入的根就是 delta 捕获时的仓库根（在子目录应用会被拒绝，避免 `git apply` 静默跳过目录外路径）。`create_workspace` 不会自动把父工作区的未提交改动 seed 进 worktree。baseline 会序列化成 JSON，无法表示非 UTF-8 文件名：这类路径在 baseline 里以 `skipped` 报告，delta 遇到时显式返回 `DeltaUnsupported`，不会静默漏掉改动；因大小/类型被 baseline 跳过的路径同样无法生成可应用到 baseline 快照的补丁，delta 会显式失败。delta 只覆盖 git 跟踪与 untracked（非 ignored）文件：写进 `.gitignore` 的交付物不会出现在 `capture_delta` 里，`/tasks apply` 会在写盘前检查副本里的 ignored 改动（根仓库和 nested 仓库都比对），发现补丁合不进去的交付物时拒绝合入并保留副本，需要把它们移到未忽略路径或显式 `/tasks discard <编号>`，不会出现“补丁合上了但文件丢了”。
+- 生产入口 `spawn_subagent` 的收尾策略：终态后**有改动（或保留必要）就保留**独立副本（ownership 记录标记 `retained`），**无改动才自动清理**。保留时把创建/运行前的 baseline 快照和验收标准写入 `<state_dir>/changes/<id>.json`（`version: 1`，JSON 经 `kiana-json` 读写），因此关掉程序再打开，`/tasks` 依然能找到这些副本并重新计算最新差异（副本后来 `resume_subagent` 继续改过、或子代理在副本里 `git commit` 过，也会重新捕获）。同一副本恢复后再次结束不会用新 baseline 覆盖最早记录，新旧验收标准按出现顺序合并保留，所以续跑前一轮的改动不会从补丁里消失；没有改动的续跑也不会把仍有旧改动的副本当成无改动清理。`retained` 记录不会被启动 sweep 回收；有改动但 ownership 记录写入失败时，`outcome.isolation.retain_error` 会携带错误且 `retained=false`：本进程仍靠 `Drop` 守卫保住工作区，但下一个进程的 sweep 可能回收它。`cow-clone`/`overlayfs` 复制的是父工作区当前状态，无法区分父改动与子代理改动，因此一律按“有改动”保留。
 - 副本改动不会悄悄留在 `.kiana/subagents` 里让任务显示“完成”就算交付。`task` 工具回执在副本保留时会明确写出「改了 N 个文件，还没有放进你的项目」、副本编号/目录和三个选择（放入、看差异、丢掉）。默认状态目录 `<root>/.kiana/subagents` 在创建隔离工作区时会被幂等追加进 git common dir 的 `info/exclude`（`.kiana/subagents/`），不修改用户跟踪的 `.gitignore`，因此 `git status` 不会列出这批副本目录；调用方自定义了 `state_dir` 时不改动全局排除文件。
 - 用户在终端（经典/headless `-p` 的 `/tasks` 文本入口同样支持）可以用 `/tasks` 处理副本：
   - `/tasks`：列出后台任务，并在下方列出「未放进项目的隔离副本」：每个副本的文件改动数、目录、占用磁盘空间，以及 `apply` / `diff` / `discard` 提示。没有后台任务管理器时也会显示这一段；完全没有副本时输出保持原样。
   - `/tasks diff <编号>`：重新捕获该副本相对 baseline 的最新 delta，输出改动文件清单和补丁 diff（超长补丁截断展示）。
-  - `/tasks apply <编号>...`（支持编号唯一前缀，或 `--all` 全部合入）：先把每个副本的最新 delta 在用户真实仓库里做 `git apply --check` 预检；只要与用户未提交的改动或当前文件内容冲突，就拒绝写入并列出冲突文件位置（原始未提交改动一行不少，副本保留），提示可以把冲突交给助手解决。预检通过后，在临时 git worktree 中重建「用户当前未提交状态 + 各副本补丁」并逐个 `git apply`：若两份副本文本合不来，报错明确指出是哪两份副本（编号）和冲突文件。补丁合并后，在临时 worktree 中运行合并后检查命令（优先用 `--check "<命令>"` 显式传入的若干条命令；未指定时自动收集各副本验收标准里的 `tests_passed:<命令>`，单条超时 180 秒）。任一命令非零退出即返回「合并后没有通过」并列出参与的副本编号，用户项目完全不变、所有副本保留（对应 ADR-W08：合并后把整体当新版本重新检查，不把合并前各自通过当成整体完成）。检查期间还会比对一个项目状态指纹，若用户在验证期间又改了文件则中止写入。只有全部检查通过后才把补丁写回用户仓库（先全量 check 再 apply），写回成功后删除已合入副本的 worktree/克隆目录、ownership 记录和交接 sidecar；若连 `--check` 和 `tests_passed:` 都没有，会明确说明「未配置合并后检查命令」而不是谎称测过。目前合并检查针对 git 根仓库与 nested 补丁路径；没有 nested 仓库改动的常规项目直接可用。
+  - `/tasks apply <编号>...`（支持编号唯一前缀，或 `--all` 全部合入，可与 `--check` 组合）：先把每个副本的最新 delta 在用户真实仓库里做 `git apply --check` 预检；只要与用户未提交的改动或当前文件内容冲突，就拒绝写入并列出冲突文件位置（原始未提交改动一行不少，副本保留），提示可以把冲突交给助手解决。预检通过后，在临时 git worktree 中重建「用户当前未提交状态 + 各副本补丁」并逐个 `git apply`：若两份副本文本合不来，报错明确指出是哪两份副本（编号）和冲突文件。补丁涉及的 nested 仓库会先按各自当前快照重建到临时树（复制 tracked 与非 ignored untracked 文件，不复制 nested `.git`），因此被 `.gitignore` 忽略的 nested checkout 也能接收补丁。补丁合并后，在临时 worktree 中运行合并后检查命令（优先用 `--check "<命令>"` 显式传入的若干条命令；未指定时自动收集各副本验收标准里的 `tests_passed:<命令>`，单条超时 180 秒）。每条检查保留发起它的副本原目录（相对 git 顶层），在临时合并树的对应目录运行，去重按“目录 + 命令”而不是只看命令文本。检查走当前会话的权限、审批与沙箱执行路径：工作区根、不可读路径和空间边界都重映射到临时合并树，原始 git 根用于权限规则换算，验收命令本身不会额外授予权限；需要审批但未获批准、权限拒绝或沙箱不可用时检查不会执行。任一命令非零退出即返回「合并后没有通过」并列出参与的副本编号，用户项目完全不变、所有副本保留（对应 ADR-W08：合并后把整体当新版本重新检查，不把合并前各自通过当成整体完成）。检查期间还会比对一个项目状态指纹，若用户在验证期间又改了文件则中止写入。合回入口接收调用方的 `CancellationToken`：准备阶段、每条检查前后和写回前都会检查，取消后不写项目、副本保留（没有配置检查命令时同样生效）。只有全部检查通过后才把补丁写回用户仓库（先全量 check 再 apply），写回成功后删除已合入副本的 worktree/克隆目录、ownership 记录和交接 sidecar；若连 `--check` 和 `tests_passed:` 都没有，会明确说明「未配置合并后检查命令」而不是谎称测过。
   - `/tasks discard <编号>...`：删除副本工作区、`git worktree` 登记、ownership 记录和交接 sidecar，不改动用户项目。
-  - 设置 `workbench.subagentAutoApply: true`（放在 `workbench` 下是因为其 schema 允许扩展键，不触发未知顶层字段报错；当前尚未提升为独立的严格类型化 settings 字段）可开启「没有冲突就自动放进项目」：前台 `task` 工具完成且副本被保留时自动执行同一套冲突预检 + 临时 worktree 合并 + 合并后检查流程；成功则在回执里写明已放进项目，失败则写明原因并保留副本。合并后检查命令失败会把回执标记为未全部完成（`is_error = true`），不会显示成全部完成。
+  - 设置 `workbench.subagentAutoApply: true`（放在 `workbench` 下是因为其 schema 允许扩展键，不触发未知顶层字段报错；当前尚未提升为独立的严格类型化 settings 字段）可开启「没有冲突就自动放进项目」：前台 `task` 工具完成且副本被保留时自动执行同一套冲突预检 + 临时 worktree 合并 + 合并后检查流程；成功则在回执里写明已放进项目，失败则写明原因并保留副本。前台调用被取消时取消令牌会一路传给自动合入，检查被拒绝或取消都不会写项目；含 ignored 交付物时同样拒绝合入并保留副本。合并后检查命令失败会把回执标记为未全部完成（`is_error = true`），不会显示成全部完成。
 - ownership 记录写在 `<state_dir>/ownership/<id>.json`；`Drop` 会清理工作区，启动时 `sweep_ownership_records` 清理崩溃遗留记录。加载记录时会校验路径在状态目录内（必须是严格后代）且符合本记录自己的 `<state>/worktrees|clones/<id>` 布局，拒绝被篡改的记录诱导删除其它会话的工作区；worktree 的 git 操作只对注册在该仓库里的 worktree 生效，伪造的 `gitRoot` 不会删除任意仓库的分支。记录里的 pid 是本进程时 sweep 跳过（同一进程里的 `/new`、`/resume` 可能还有别的会话在用），崩溃残留由下一次进程启动回收。`resume_subagent` 恢复上次的隔离工作区时会认领记录（pid 刷新为当前进程）并接管工作区句柄：认领前先 canonicalize 会话头里的路径，记录指向的工作区必须真实位于声明根之内；若记录仍被另一个存活进程持有（pid 不同且进程存在）则拒绝认领。有改动的恢复运行照常标记 `retained`，接管的工作区不会在提前失败时被 `Drop` 删除。
 - 平台支持是 Linux 优先；overlayfs 需要 root/CAP_SYS_ADMIN，当前未实测（无特权环境会明确返回 `Unsupported`）。
 
@@ -355,12 +366,14 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 子代理与后台任务共享同一套 journal / 通知机制；Phase 1c 提供显式的后台 Work 入口：
 
 - 定义里的 `background: true` 只被解析保存；`spawn_subagent` 不会因此把子代理变成后台任务。后台执行需要宿主显式调用下面的后台 Work 入口。
-- 真正可用的后台执行入口是 `bash` 工具的 `background: true` 参数，并且需要启用 continuity：
+- 真正可用的后台执行入口是 `bash` 工具的 `background: true` 参数，以及前台命令到达超时后自动转后台，需要启用 continuity 的 `background` 分项：
+  - 本地交互终端和 `--serve` 默认开启；`-p`、SDK 需要显式设置；
   - settings 中设置 `"continuity": true` 或 `{"enabled":true,"background":true,...}`（该键不在 settings schema 的 58 个类型化键中，由运行时读取）；
   - 或设置 `KIANA_CONTINUITY=1`，用 `KIANA_CONTINUITY_BACKGROUND=0` 单独关闭后台能力。
-- 启用后 `bash` 的 JSON Schema 会增加可选的 `background` 属性。工具会立即返回 `task_<uuid>` 与输出文件路径，任务在 manager 拥有的 tokio task 中继续，父 turn 结束不会取消。
+- 启用后 `bash` 的 JSON Schema 会增加可选的 `background` 属性。`background: true` 和前台超时转后台都会立即返回 `task_<uuid>` 与输出文件路径，任务在 manager 拥有的 tokio task 中继续，父 turn 结束不会取消；`background: true` 的任务不受工具 `timeout` 限制，前台转后台的命令只启动一次，结果附已有输出尾部（最多 4 KiB）。
 - 输出文件位于 `<continuity state dir>/background/<task_id>.output`，默认状态目录是 `<agentDir>/continuity`；单文件硬上限 8 MiB，使用 `O_NOFOLLOW` 打开，超限后截断并置 `outputTruncated`。
-- 终态通知在下一轮 `run` 开始时作为 `kiana.background-task` 自定义消息注入父会话，包含 `taskId`、`terminalSeq`、`status`、`reason`、`exitCode`、`outputPath`、`outputBytes`、`outputTruncated`。
+- 终态通知在下一轮 `run` 开始时作为 `kiana.background-task` 自定义消息注入父会话，包含 `taskId`、`terminalSeq`、`status`、`reason`、`exitCode`、`outputPath`、`outputBytes`、`outputTruncated`；`content` 仍是字符串，末尾附输出文件最后 2 KiB 的输出尾部，`details` 额外带 `outputTail`。
+- 模型可以用 `background_task`（`status` / `output` / `wait`，`wait` 超时不取消任务）和 `cancel_background_task` 查看、等待和停止本会话的后台任务；两个工具绑定父会话 id，只接受本会话创建的任务，其他会话或不存在的 id 返回 `Background task not found: <task-id>`，**子代理不继承**这两个工具。子代理如需后台执行仍走显式后台 Work 入口。
 - 后台 Work：`AgentSession::spawn_subagent_with_work_in_background(...)` /
   `spawn_named_subagent_with_work_in_background(...)` 在会话线程的常驻 `LocalSet`
   上运行 `!Send` 子代理，立即返回
@@ -369,9 +382,9 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
   durable 账本。Work 记录是权威状态，后台记录带 `workBacked` 标记；启动时
   `recover_work()` 先对账，再跑 background sweep，通用 sweep 不会落定
   `workBacked` 记录（只能由所属会话的 `recover_work` 对账）。
-- 取消后台任务使用 `AgentSession::cancel_background_task(task_id)`；这是宿主 API，
-  不是模型可见工具。`start` 启动的 bash 任务会 abort 并立即抢占终态；后台 Work
-  只传播 `CancellationToken`（协作式），终态由 Work 生命周期写出后映射。
+- 取消后台任务可用模型工具 `cancel_background_task` 或宿主 API `AgentSession::cancel_background_task(task_id)`。
+  `start` 启动的 bash 任务会 abort 并立即抢占终态；后台 Work 只传播 `CancellationToken`
+  （协作式），终态由 Work 生命周期写出后映射。
 - 当前限制：journal 只做记录与一次性 CAS，**不是队列**；通知只投递到当前进程，跨进程投递未接线；`BackgroundTaskResumer` 没有生产实现，进程崩溃后启动 sweep 会把仍为 `Running` 的普通记录置为 `interrupted/process_lost`，不会收养或重跑子进程。`workBacked` 记录例外：sweep 保持它 Running，等所属会话启动时由 `recover_work` 对账；若所属会话不再打开，这条 attempt 记录会一直停在 Running（fail-closed，不会写错终态）。
 
 ## Work envelope 与崩溃恢复

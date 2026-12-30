@@ -2241,18 +2241,11 @@
  "split": {
   "error": {
    "content": [
-    {
-     "type": "text",
-     "text": "before"
-    },
-    {
-     "type": "text",
-     "text": "(image attached after the tool results)"
-    },
-    {
-     "type": "text",
-     "text": "(image attached after the tool results)"
-    }
+    {"type": "text", "text": "before"},
+    {"type": "text", "text": "[Error image 1]"},
+    {"type": "text", "text": "[Error image 2]"},
+    {"type": "text", "text": "(image attached after the tool results)"},
+    {"type": "text", "text": "[Error image 3]"}
    ],
    "caption": "Images from the error result of tool call call_9 (screenshot):",
    "images": [

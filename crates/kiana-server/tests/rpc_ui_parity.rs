@@ -12,14 +12,17 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use kiana_ext_api::types::{ForkOptions, NewSessionOptions, SwitchSessionOptions};
+use kiana_ext_api::ui::{
+    ASK_USER_DECLINED, ASK_USER_REQUIRES_UI, AskUserPromptAnswer, AskUserRequest,
+    ExtensionUIDialogOptions, ExtensionUiContext, NotifyKind, PLAN_APPROVAL_REQUIRES_UI,
+    PermissionCardRequest, PlanApprovalChoice, PlanApprovalRequest, WidgetContent, WidgetPlacement,
+};
 #[cfg(feature = "tui")]
 use kiana_ext_api::ui::{AutocompleteProviderFactory, ThemeOrName};
-use kiana_ext_api::ui::{
-    ExtensionUIDialogOptions, ExtensionUiContext, NotifyKind, WidgetContent, WidgetPlacement,
-};
 use kiana_ext_api::{BoxFuture, LocalBoxFuture};
 use kiana_server::RawStdout;
 use kiana_server::rpc_mode::{AgentSessionFacade, RpcServer, RpcSessionHost};
@@ -149,6 +152,7 @@ impl RpcSessionHost for UiHost {
 }
 
 struct UiHarness {
+    facade: Arc<UiMock>,
     server: Arc<RpcServer>,
     ui: Arc<dyn ExtensionUiContext>,
     stdout: Arc<CaptureStdout>,
@@ -167,6 +171,7 @@ async fn ui_harness() -> UiHarness {
     server.rebind_session().await;
     let bindings = lock(&facade.bindings).clone().expect("bindings");
     UiHarness {
+        facade,
         server,
         ui: bindings.ui_context.expect("ui context"),
         stdout,
@@ -464,6 +469,364 @@ async fn editor_resolves_value_and_cancellation() {
             };
             let (result, ()) = tokio::join!(dialog, respond);
             assert_eq!(result, None);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn external_rpc_declines_structured_questions_without_emitting_them() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let harness = ui_harness().await;
+            for pending in [false, true] {
+                let request: AskUserRequest = serde_json::from_value(json!({
+                    "questions": [{"question": "Which target?", "header": "Tests",
+                        "options": [{"label": "Unit"}]}],
+                    "pending": pending
+                }))
+                .unwrap();
+                assert_eq!(
+                    harness.ui.ask_user(request, None).await.unwrap_err(),
+                    ASK_USER_REQUIRES_UI
+                );
+                assert!(harness.stdout.lines().is_empty());
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn ask_user_sends_pending_only_for_pending_requests() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let harness = ui_harness().await;
+            harness
+                .server
+                .handle_input_line(r#"{"type":"question.capability","enabled":true}"#)
+                .await;
+            harness.stdout.clear();
+            let question = json!({
+                "question": "Which target?", "header": "Tests",
+                "options": [{"label": "Unit"}]
+            });
+            let answer = json!({"value": [{"selectedIndices": [0], "other": null}]});
+
+            let blocking: AskUserRequest =
+                serde_json::from_value(json!({"questions": [question.clone()]})).unwrap();
+            assert!(!blocking.pending);
+            let dialog = harness.ui.ask_user(blocking, None);
+            let respond = async {
+                wait_until(|| !harness.stdout.lines().is_empty()).await;
+                let line = harness.stdout.lines().pop().expect("request line");
+                harness.stdout.clear();
+                let value: Value = serde_json::from_str(line.trim_end()).unwrap();
+                assert_eq!(value["method"], "ask_user");
+                assert!(
+                    value.get("pending").is_none(),
+                    "blocking ask_user must omit pending for old clients: {value}"
+                );
+                let id = value["id"].as_str().unwrap().to_string();
+                harness
+                    .server
+                    .handle_input_line(&ui_response(&id, answer.clone()))
+                    .await;
+            };
+            let (result, ()) = tokio::join!(dialog, respond);
+            assert_eq!(
+                result.unwrap(),
+                vec![AskUserPromptAnswer {
+                    selected_indices: vec![0],
+                    other: None
+                }]
+            );
+
+            let pending: AskUserRequest =
+                serde_json::from_value(json!({"questions": [question], "pending": true})).unwrap();
+            let dialog = harness.ui.ask_user(pending, None);
+            let respond = async {
+                wait_until(|| !harness.stdout.lines().is_empty()).await;
+                let line = harness.stdout.lines().pop().expect("request line");
+                harness.stdout.clear();
+                let value: Value = serde_json::from_str(line.trim_end()).unwrap();
+                assert_eq!(value["pending"], true);
+                let id = value["id"].as_str().unwrap().to_string();
+                harness
+                    .server
+                    .handle_input_line(&ui_response(&id, answer))
+                    .await;
+            };
+            let (result, ()) = tokio::join!(dialog, respond);
+            assert_eq!(result.unwrap().len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn external_questions_require_opt_in_and_do_not_enable_plan_approval() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let harness = ui_harness().await;
+            let request: AskUserRequest = serde_json::from_value(json!({"questions": [
+                {"question":"Choose", "header":"Test", "options":[{"label":"One"}]}
+            ]}))
+            .unwrap();
+            assert_eq!(
+                harness
+                    .ui
+                    .ask_user(request.clone(), None)
+                    .await
+                    .unwrap_err(),
+                ASK_USER_REQUIRES_UI
+            );
+            assert!(harness.stdout.lines().is_empty());
+            harness
+                .server
+                .handle_input_line(r#"{"type":"question.capability","enabled":true}"#)
+                .await;
+            harness.stdout.clear();
+            assert_eq!(
+                harness
+                    .ui
+                    .plan_approval(
+                        PlanApprovalRequest {
+                            strict: false,
+                            default_choice: PlanApprovalChoice::KeepPlanning,
+                        },
+                        None
+                    )
+                    .await
+                    .unwrap_err(),
+                PLAN_APPROVAL_REQUIRES_UI
+            );
+            assert!(harness.stdout.lines().is_empty());
+
+            let permission_signal = CancellationToken::new();
+            let mut permission = harness.ui.permission_card_with_options(
+                PermissionCardRequest {
+                    tool_name: "custom".into(),
+                    builtin: false,
+                    args: json!({"secret": "sensitive-value"}),
+                    cwd: "/work".into(),
+                    decision_reason: "approval required".into(),
+                    always_scopes: vec![],
+                    dangerous: true,
+                    read_directory: None,
+                    read_mentioned: false,
+                },
+                Some(ExtensionUIDialogOptions {
+                    signal: Some(permission_signal.clone()),
+                    timeout: None,
+                }),
+            );
+            assert!(futures::poll!(&mut permission).is_pending());
+            let permission_packet: Value =
+                serde_json::from_str(&harness.stdout.lines()[0]).unwrap();
+            assert_eq!(permission_packet["method"], "select");
+            assert!(!harness.stdout.lines()[0].contains("sensitive-value"));
+            harness.stdout.clear();
+            // A real answer to a question cannot resolve a separately bound permission dialog.
+            let mut question = harness.ui.ask_user(request.clone(), None);
+            assert!(futures::poll!(&mut question).is_pending());
+            let question_packet: Value = serde_json::from_str(&harness.stdout.lines()[0]).unwrap();
+            assert_ne!(question_packet["id"], permission_packet["id"]);
+            harness
+                .server
+                .handle_input_line(&ui_response(
+                    question_packet["id"].as_str().unwrap(),
+                    json!({"value":[{"selectedIndices":[0], "other":null}]}),
+                ))
+                .await;
+            assert_eq!(question.await.unwrap().len(), 1);
+            assert!(futures::poll!(&mut permission).is_pending());
+            permission_signal.cancel();
+            assert!(!matches!(
+                permission.await,
+                Some(kiana_ext_api::ui::PermissionCardChoice::AllowOnce)
+            ));
+            harness.stdout.clear();
+
+            let signal = CancellationToken::new();
+            let mut dialog = harness.ui.ask_user(
+                request.clone(),
+                Some(ExtensionUIDialogOptions {
+                    signal: Some(signal.clone()),
+                    ..Default::default()
+                }),
+            );
+            assert!(futures::poll!(&mut dialog).is_pending());
+            let packet: Value = serde_json::from_str(&harness.stdout.lines()[0]).unwrap();
+            harness.stdout.clear();
+            // A reply to a different request cannot complete this one.
+            harness
+                .server
+                .handle_input_line(&ui_response("wrong-id", json!({"value":[]})))
+                .await;
+            assert!(futures::poll!(&mut dialog).is_pending());
+            signal.cancel();
+            assert_eq!(dialog.await.unwrap_err(), ASK_USER_DECLINED);
+            let closed: Value = serde_json::from_str(&harness.stdout.lines()[0]).unwrap();
+            assert_eq!(closed["type"], "extension_ui_closed");
+            assert_eq!(closed["id"], packet["id"]);
+            harness.stdout.clear();
+
+            let mut dialog = harness.ui.ask_user(request.clone(), None);
+            assert!(futures::poll!(&mut dialog).is_pending());
+            let packet: Value = serde_json::from_str(&harness.stdout.lines()[0]).unwrap();
+            harness.stdout.clear();
+            harness
+                .server
+                .handle_input_line(r#"{"type":"question.capability","enabled":false}"#)
+                .await;
+            assert_eq!(dialog.await.unwrap_err(), ASK_USER_DECLINED);
+            let closed: Value = serde_json::from_str(&harness.stdout.lines()[0]).unwrap();
+            assert_eq!(closed["type"], "extension_ui_closed");
+            assert_eq!(closed["id"], packet["id"]);
+            harness.stdout.clear();
+            assert_eq!(
+                harness.ui.ask_user(request, None).await.unwrap_err(),
+                ASK_USER_REQUIRES_UI
+            );
+            assert!(harness.stdout.lines().is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn external_question_created_before_revocation_stays_invalid_after_reenable() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let harness = ui_harness().await;
+            let enable = r#"{"type":"question.capability","enabled":true}"#;
+            let disable = r#"{"type":"question.capability","enabled":false}"#;
+            harness.server.handle_input_line(enable).await;
+            let request: AskUserRequest = serde_json::from_value(json!({"questions":[
+                {"question":"Choose", "header":"Test", "options":[{"label":"One"}]}
+            ]}))
+            .unwrap();
+            let old = harness.ui.ask_user(request.clone(), None);
+            harness.server.handle_input_line(disable).await;
+            harness.server.handle_input_line(enable).await;
+            harness.stdout.clear();
+            assert_eq!(old.await.unwrap_err(), ASK_USER_DECLINED);
+            assert!(harness.stdout.lines().is_empty());
+            let mut current = harness.ui.ask_user(request, None);
+            assert!(futures::poll!(&mut current).is_pending());
+            let packet: Value = serde_json::from_str(&harness.stdout.lines()[0]).unwrap();
+            assert_eq!(packet["method"], "ask_user");
+            harness
+                .server
+                .handle_input_line(&ui_response(
+                    packet["id"].as_str().unwrap(),
+                    json!({"value":[{"selectedIndices":[0],"other":null}]}),
+                ))
+                .await;
+            assert_eq!(current.await.unwrap().len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn external_question_closes_on_rebind_and_old_context_cannot_send() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let harness = ui_harness().await;
+            harness
+                .server
+                .handle_input_line(r#"{"type":"question.capability","enabled":true}"#)
+                .await;
+            harness.stdout.clear();
+            let request: AskUserRequest = serde_json::from_value(json!({"questions":[
+                {"question":"Choose", "header":"Test", "options":[{"label":"One"}]}
+            ]}))
+            .unwrap();
+            let mut dialog = harness.ui.ask_user(request.clone(), None);
+            assert!(futures::poll!(&mut dialog).is_pending());
+            let packet: Value = serde_json::from_str(&harness.stdout.lines()[0]).unwrap();
+            harness.stdout.clear();
+            harness.server.rebind_session().await;
+            let closed: Value = serde_json::from_str(&harness.stdout.lines()[0]).unwrap();
+            assert_eq!(closed["type"], "extension_ui_closed");
+            assert_eq!(closed["id"], packet["id"]);
+            harness
+                .server
+                .handle_input_line(&ui_response(
+                    packet["id"].as_str().unwrap(),
+                    json!({"value":[{"selectedIndices":[0],"other":null}]}),
+                ))
+                .await;
+            assert_eq!(dialog.await.unwrap_err(), ASK_USER_DECLINED);
+            harness.stdout.clear();
+            assert_eq!(
+                harness.ui.ask_user(request, None).await.unwrap_err(),
+                ASK_USER_DECLINED
+            );
+            assert!(harness.stdout.lines().is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn external_question_disconnect_discards_pending_reply() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let harness = ui_harness().await;
+            let (input, mut writer) = tokio::io::duplex(1024);
+            let mut run = Box::pin(Arc::clone(&harness.server).run_with_input_options(
+                input,
+                CancellationToken::new(),
+                false,
+            ));
+            assert!(futures::poll!(&mut run).is_pending());
+            let ui = lock(&harness.facade.bindings)
+                .clone()
+                .unwrap()
+                .ui_context
+                .unwrap();
+            writer
+                .write_all(b"{\"type\":\"question.capability\",\"enabled\":true}\n")
+                .await
+                .unwrap();
+            assert!(futures::poll!(&mut run).is_pending());
+            assert!(
+                harness
+                    .stdout
+                    .lines()
+                    .iter()
+                    .any(|line| line.contains("question.capability"))
+            );
+            harness.stdout.clear();
+            let request: AskUserRequest = serde_json::from_value(json!({"questions":[
+                {"question":"Choose", "header":"Test", "options":[{"label":"One"}]}
+            ]}))
+            .unwrap();
+            let mut first = ui.ask_user(request.clone(), None);
+            assert!(futures::poll!(&mut first).is_pending());
+            let packet: Value = serde_json::from_str(&harness.stdout.lines()[0]).unwrap();
+            let reply = ui_response(
+                packet["id"].as_str().unwrap(),
+                json!({"value":[{"selectedIndices":[0],"other":null}]}),
+            );
+            writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            assert!(futures::poll!(&mut run).is_pending());
+            assert_eq!(first.await.unwrap().len(), 1);
+            let mut dialog = ui.ask_user(request.clone(), None);
+            assert!(futures::poll!(&mut dialog).is_pending());
+            drop(writer);
+            assert_eq!(run.await, 0);
+            assert_eq!(dialog.await.unwrap_err(), ASK_USER_DECLINED);
+            assert_eq!(
+                ui.ask_user(request, None).await.unwrap_err(),
+                ASK_USER_REQUIRES_UI
+            );
         })
         .await;
 }

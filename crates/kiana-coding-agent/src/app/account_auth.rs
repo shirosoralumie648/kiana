@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use kiana_ai::auth::credential_store::InMemoryCredentialStore;
 use kiana_ai::auth::types::{ApiKeyCredential, AuthInteraction, AuthType, Credential};
+use kiana_config::auth::account_bindings::{AccountBindingsStore, BOUND_ACCOUNT_PROVIDER};
 use kiana_config::auth::storage::default_auth_path;
 use kiana_config::models::runtime::ModelRuntimeError;
 use kiana_config::settings::CredentialsStoreMode;
@@ -68,6 +69,9 @@ pub(super) async fn run_account_auth_command(
             return 2;
         }
     };
+    if kind == AuthCommandKind::SwitchAccount {
+        return switch_account(parsed, options, &settings, output).await;
+    }
     let default_provider = settings
         .get_default_provider()
         .filter(|provider| !provider.is_empty())
@@ -84,6 +88,11 @@ pub(super) async fn run_account_auth_command(
     } else {
         settings.get_credentials_store()
     };
+
+    if !named_login_supported(&parsed, &options, mode) {
+        output.write_line_stderr("Use kiana auth login --provider openrouter --account ALIAS --api-key-stdin with a persistent credential store and network access.");
+        return 2;
+    }
 
     // Resolve the target before opening a writable store. Unknown providers and usage failures
     // must leave existing credentials untouched.
@@ -122,7 +131,6 @@ pub(super) async fn run_account_auth_command(
                 LoginMethod::for_provider(selected_provider),
                 LoginMethod::Local | LoginMethod::Legacy
             ));
-
     if kind == AuthCommandKind::Status {
         return run_account_status(
             &settings,
@@ -138,7 +146,6 @@ pub(super) async fn run_account_auth_command(
     if !known_provider {
         return unknown_provider(&catalog, output);
     }
-
     if kind == AuthCommandKind::Login {
         let method = catalog.provider_login_method(selected_provider);
         if method.cloud() && !options.api_key_stdin {
@@ -158,7 +165,6 @@ pub(super) async fn run_account_auth_command(
             return code;
         }
     }
-
     login_or_logout(
         kind,
         &settings,
@@ -168,6 +174,53 @@ pub(super) async fn run_account_auth_command(
         (&catalog, selected_provider),
     )
     .await
+}
+
+fn named_login_supported(
+    parsed: &Args,
+    options: &AccountAuthOptions,
+    mode: CredentialsStoreMode,
+) -> bool {
+    options.account.is_none()
+        || (parsed.provider.as_deref() == Some(BOUND_ACCOUNT_PROVIDER)
+            && mode != CredentialsStoreMode::Ephemeral
+            && options.api_key_stdin
+            && !options.offline)
+}
+
+async fn switch_account(
+    parsed: Args,
+    options: AccountAuthOptions,
+    settings: &SettingsManager,
+    output: &Output,
+) -> i32 {
+    let (Some(session_id), Some(alias)) = (parsed.session_id, options.account) else {
+        output
+            .write_line_stderr("Usage: kiana auth switch-account --session-id ID --account ALIAS");
+        return 2;
+    };
+    if parsed.ephemeral || parsed.provider.is_some() {
+        output.write_line_stderr("Account switching supports saved OpenRouter Agent sessions");
+        return 2;
+    }
+    let bindings = AccountBindingsStore::for_agent_dir(&settings.agent_dir());
+    let result =
+        tokio::task::spawn_blocking(move || bindings.switch_openrouter_scope(&session_id, &alias))
+            .await;
+    match result {
+        Ok(Ok(view)) => {
+            output.write_line_stdout(&view.display_line());
+            0
+        }
+        Ok(Err(error)) => {
+            output.write_line_stderr(&format!("Error: {error}"));
+            1
+        }
+        Err(error) => {
+            output.write_line_stderr(&format!("Error: {error}"));
+            1
+        }
+    }
 }
 
 fn unknown_provider(catalog: &kiana_config::models::runtime::ModelRuntime, output: &Output) -> i32 {
@@ -351,6 +404,9 @@ async fn login_or_logout(
             .await
             .map_err(|error| store_error(&error))?
             .store();
+        if let Some(alias) = &options.account {
+            return save_named_openrouter_key(settings, alias, key, credentials, output).await;
+        }
         if let Some(key) = key {
             let saved = credentials
                 .modify(
@@ -421,6 +477,23 @@ async fn login_or_logout(
             1
         }
     }
+}
+
+async fn save_named_openrouter_key(
+    settings: &SettingsManager,
+    alias: &str,
+    key: Option<crate::ephemeral::SecretString>,
+    credentials: Arc<dyn kiana_ai::auth::types::CredentialStore>,
+    output: &Output,
+) -> Result<(), AuthStatusError> {
+    let key =
+        key.ok_or_else(|| AuthStatusError::new("empty_api_key", "OpenRouter API key is missing"))?;
+    let summary = AccountBindingsStore::for_agent_dir(&settings.agent_dir())
+        .save_openrouter_key(credentials, alias, key.into_inner())
+        .await
+        .map_err(|error| store_error(&error))?;
+    output.write_line_stdout(&summary.display_line());
+    Ok(())
 }
 
 async fn logout_invocation(

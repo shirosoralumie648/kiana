@@ -82,3 +82,47 @@ fn user_text_keeps_text_alongside_image_blocks_for_desk_recall() {
     }));
     assert_eq!(user_text(&only_image), None);
 }
+
+#[test]
+fn current_message_returns_the_users_message_id_and_timestamp_before_the_anchor() {
+    use crate::personal_home::portfolio::{DeskView, message_time};
+    let mut manager = SessionManager::in_memory("/tmp", None, None).unwrap();
+    let user = |text: &str| {
+        AgentMessage::Standard(Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Text(text.to_owned()),
+            timestamp: 1,
+        }))
+    };
+    let first = manager.append_message(user("请修好登录")).unwrap();
+    let anchor = manager
+        .append_message(AgentMessage::Standard(Message::Assistant(
+            faux_assistant_message("好的", Default::default()),
+        )))
+        .unwrap();
+    let second = manager.append_message(user("请修好登录")).unwrap();
+    assert_ne!(first, second);
+    let recall = |anchor: Option<String>, query: Option<&str>| Recall {
+        view: DeskView {
+            scope: None,
+            facts: false,
+            topic: None,
+            review: false,
+        },
+        origin: None,
+        anchor,
+        session: "session".into(),
+        run: 0,
+        query: query.map(std::sync::Arc::from),
+        steering: vec![],
+        attachment: None,
+        proposal: None,
+        device: None,
+    };
+    let (id, timestamp) =
+        current_message(&manager, &recall(Some(anchor.clone()), Some("请修好登录"))).unwrap();
+    assert_eq!(id, second);
+    assert!(message_time(&timestamp) > 0, "{timestamp}");
+    assert!(current_message(&manager, &recall(Some(second), Some("请修好登录"))).is_none());
+    assert!(current_message(&manager, &recall(Some(anchor), None)).is_none());
+}

@@ -472,6 +472,8 @@ pub(crate) fn purge(
         if summary.removed > 0 {
             progress();
         }
+        // 会话保留清理真正执行时，顺手清理过保留期的完整输出文件；被锁的文件跳过。
+        cleanup_expired_outputs(agent_dir, settings.cleanup_period_days);
         output.write_line_stdout(&format!(
             "{} removed, {} skipped (busy), {} skipped (changed){}",
             summary.removed,
@@ -492,6 +494,14 @@ pub(crate) fn purge(
             1
         }
     }
+}
+
+fn cleanup_expired_outputs(agent_dir: &Path, cleanup_period_days: u32) {
+    if cleanup_period_days == 0 {
+        return;
+    }
+    let max_age = std::time::Duration::from_secs(u64::from(cleanup_period_days) * 86_400);
+    let _ = kiana_core::output_files::cleanup_old_output_files(&agent_dir.join("outputs"), max_age);
 }
 
 fn source_gone(path: &Path) -> bool {

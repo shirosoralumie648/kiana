@@ -79,6 +79,9 @@
 // `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
 #![allow(clippy::result_large_err)]
+#[path = "openai_responses_usage.rs"]
+mod response_usage;
+
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -105,12 +108,16 @@ use crate::types::{
 };
 use crate::utils::error_body::{ProviderErrorFields, ProviderErrorValue};
 use crate::utils::hash::short_hash;
-use crate::utils::provider_retry::{ProviderError, ProviderRetryOptions, retry_provider_request};
+use crate::utils::provider_retry::{
+    ProviderError, ProviderRetryOptions, retry_provider_request_before,
+};
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::streaming_json::ToolCallArgumentsStream;
 use crate::utils::text::{get_system_message_text, render_system_message_update};
 
 mod routing;
+mod stream_failure;
+mod web_search;
 use crate::utils::transcript::{
     TranscriptToolSupport, resolve_transcript, resolve_transcript_tools,
 };
@@ -648,7 +655,7 @@ async fn execute_request(
             .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
         let url = request.url.clone();
         let deadline = crate::timers::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        match crate::timers::timeout_at(deadline, client.execute(request, signal)).await {
+        match crate::timers::timeout_at(deadline, client.execute_model(request, signal)).await {
             Ok(result) => result,
             Err(_) => Err(HttpError::transport(
                 crate::http::TransportErrorKind::Timeout,
@@ -656,7 +663,7 @@ async fn execute_request(
             )),
         }
     } else {
-        client.execute(request, signal).await
+        client.execute_model(request, signal).await
     };
     let response = match request_result {
         Ok(response) => response,
@@ -708,26 +715,23 @@ async fn execute_request(
 /// "Request aborted"，此时 `AiError` 与 `last_failure` 里上一次失败的消息不同——
 /// `thrown_value` 依赖这一点避免把陈旧失败当成最终错误。
 ///
-/// 这里传空的 `no_retry_statuses`：重试策略与 OpenAI SDK 默认一致（`x-should-retry`
-/// 响应头优先；否则无状态码的传输错误、408/409/429/5xx 重试，其余立即失败）。
+/// 重试规则与 OpenAI SDK 一致，`x-should-retry` 优先。
 pub(crate) async fn request_with_retry(
     client: SharedHttpClient,
     request: HttpRequest,
-    signal: Option<tokio_util::sync::CancellationToken>,
-    max_retries: Option<u32>,
-    max_retry_delay_ms: Option<u64>,
+    options: &crate::types::StreamOptions,
     use_sdk_timeout: bool,
-    on_retry: Option<kiana_telemetry::error_class::RetryObserver>,
 ) -> (Result<HttpResponse, AiError>, Option<RequestFailure>) {
     let last_failure: Arc<Mutex<Option<RequestFailure>>> = Arc::new(Mutex::new(None));
+    let signal = options.signal.clone();
     let retry_options = ProviderRetryOptions {
-        max_retries: max_retries.map(u64::from),
-        max_retry_delay_ms,
+        max_retries: super::upstream_gateway::provider_retry_limit(options).map(u64::from),
+        max_retry_delay_ms: options.max_retry_delay_ms,
         signal: signal.clone().map(crate::utils::abort::AbortScope::from),
         no_retry_statuses: Vec::new(),
-        on_retry,
+        on_retry: options.on_retry.clone(),
     };
-    let result = retry_provider_request(
+    let result = retry_provider_request_before(
         || {
             let client = client.clone();
             let request = request.clone();
@@ -745,6 +749,7 @@ pub(crate) async fn request_with_retry(
             }
         },
         retry_options,
+        options.retry_deadline,
     )
     .await;
     let failure = last_failure
@@ -900,21 +905,26 @@ fn convert_tool_result_output(model: &Model, content: &[crate::types::UserConten
         return Value::String(sanitize_surrogates(&text));
     }
     let mut output: Vec<Value> = Vec::new();
-    if has_text {
-        output.push(json_object(vec![
-            ("type", Value::String("input_text".into())),
-            ("text", Value::String(sanitize_surrogates(&text_result))),
-        ]));
-    }
-    for image in images {
-        output.push(json_object(vec![
-            ("type", Value::String("input_image".into())),
-            ("detail", Value::String("auto".into())),
-            (
-                "image_url",
-                Value::String(format!("data:{};base64,{}", image.mime_type, image.data)),
-            ),
-        ]));
+    for block in content {
+        match block {
+            crate::types::UserContentBlock::Text(text) if has_text && !text.text.is_empty() => {
+                output.push(json_object(vec![
+                    ("type", Value::String("input_text".into())),
+                    ("text", Value::String(sanitize_surrogates(&text.text))),
+                ]));
+            }
+            crate::types::UserContentBlock::Text(_) => {}
+            crate::types::UserContentBlock::Image(image) => {
+                output.push(json_object(vec![
+                    ("type", Value::String("input_image".into())),
+                    ("detail", Value::String("auto".into())),
+                    (
+                        "image_url",
+                        Value::String(format!("data:{};base64,{}", image.mime_type, image.data)),
+                    ),
+                ]));
+            }
+        }
     }
     Value::Array(output)
 }
@@ -1740,6 +1750,13 @@ pub fn convert_responses_messages(
                                 }
                             }
                         }
+                        AssistantContentBlock::WebSearchCall(call) => {
+                            web_search::push_replay_item(&mut output, call);
+                        }
+                        // Anthropic 服务端搜索块与引用不属于 Responses 输入项。
+                        AssistantContentBlock::ServerToolUse(_)
+                        | AssistantContentBlock::WebSearchToolResult(_)
+                        | AssistantContentBlock::Citation(_) => {}
                     }
                 }
                 if output.is_empty() {
@@ -1834,6 +1851,7 @@ enum SlotKind {
     Thinking,
     Text,
     ToolCall,
+    WebSearch,
 }
 
 /// 一个 `output_index` 对应的流式状态：内容块下标 + 工具调用的解析器状态。
@@ -2039,6 +2057,9 @@ fn create_slot(
             });
             Ok(Some(content_index))
         }
+        // 服务端联网搜索条目：只记录到内容块里（不推本地工具 start 事件），
+        // 后续 `response.web_search_call.*` 与 `output_item.done` 更新状态和 action。
+        Some("web_search_call") => Ok(web_search::create_slot(item, key, output, slots)),
         _ => Ok(None),
     }
 }
@@ -2182,38 +2203,14 @@ fn finalize_response(
         .cloned()
         .unwrap_or_default();
     backfill_reasoning_signatures(&response_output, output, reasoning_blocks_by_id);
+    web_search::apply_web_search_response_output(&response_output, output);
     if let Some(id) = field(response, "id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
     {
         output.response_id = Some(id.to_string());
     }
-    if let Some(usage) = field(response, "usage").filter(|value| truthy(Some(value))) {
-        let input_details = field(usage, "input_tokens_details");
-        let cached_tokens =
-            usage_count(input_details.and_then(|details| field(details, "cached_tokens")));
-        let cache_write_tokens =
-            usage_count(input_details.and_then(|details| field(details, "cache_write_tokens")));
-        let input_tokens = usage_count(field(usage, "input_tokens"));
-        // input 与 total_tokens 口径不同：input 扣除缓存命中与缓存写入（两者单列），
-        // total_tokens 直接采用 provider 报的值。
-        let input =
-            (i128::from(input_tokens) - i128::from(cached_tokens) - i128::from(cache_write_tokens))
-                .max(0) as u64;
-        output.usage = Usage {
-            input,
-            output: usage_count(field(usage, "output_tokens")),
-            cache_read: cached_tokens,
-            cache_write: cache_write_tokens,
-            cache_write1h: None,
-            reasoning: Some(usage_count(
-                field(usage, "output_tokens_details")
-                    .and_then(|details| field(details, "reasoning_tokens")),
-            )),
-            total_tokens: usage_count(field(usage, "total_tokens")),
-            cost: UsageCost::default(),
-        };
-    }
+    response_usage::apply_usage(response, output);
     calculate_cost(model, &mut output.usage);
     if let Some(options) = options
         && let Some(apply) = &options.apply_service_tier_pricing
@@ -2347,6 +2344,14 @@ pub async fn process_responses_stream(
                     output_index(&event),
                     &item,
                 )?;
+            }
+            // 服务端搜索状态事件：更新对应 web_search_call 块；缺少槽位时按 item_id 补建。
+            t if t.starts_with("response.web_search_call.") => {
+                web_search::handle_status_event(t, &event, output, &mut output_slots);
+            }
+            // 引用增量与内容项完成：把 url_citation / web_search_result_location 记成 Citation 块。
+            "response.output_text.annotation.added" | "response.content_part.done" => {
+                web_search::handle_annotation_event(event_type, &event, output);
             }
             // delta 类事件要求槽位已存在且类型匹配；不匹配时 continue（静默忽略）。
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
@@ -2678,6 +2683,7 @@ pub async fn process_responses_stream(
                             Some(AssistantContentBlock::Text(block)) => block.text.clone(),
                             _ => String::new(),
                         };
+                        web_search::collect_message_annotations(&item, output);
                         let _ = stream.push(AssistantMessageEvent::TextEnd {
                             content_index,
                             content,
@@ -2794,6 +2800,10 @@ pub async fn process_responses_stream(
                         });
                         output_slots.remove(&key);
                     }
+                    "web_search_call" if slot_kind == SlotKind::WebSearch => {
+                        web_search::finish_item(&item, output, content_index);
+                        output_slots.remove(&key);
+                    }
                     _ => {}
                 }
             }
@@ -2819,27 +2829,10 @@ pub async fn process_responses_stream(
                 output.raw_stop_reason = field(&response, "status")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let error = field(&response, "error");
-                let details = field(&response, "incomplete_details");
-                let message = if let Some(error) = error.filter(|value| truthy(Some(value))) {
-                    let code = match field(error, "code").filter(|value| truthy(Some(value))) {
-                        Some(value) => js_string(Some(value)),
-                        None => "unknown".to_string(),
-                    };
-                    let detail = match field(error, "message").filter(|value| truthy(Some(value))) {
-                        Some(value) => js_string(Some(value)),
-                        None => "no message".to_string(),
-                    };
-                    format!("{code}: {detail}")
-                } else if let Some(reason) = details
-                    .and_then(|details| field(details, "reason"))
-                    .filter(|value| truthy(Some(value)))
-                {
-                    format!("incomplete: {}", js_string(Some(reason)))
-                } else {
-                    "Unknown error (no error details in response)".to_string()
-                };
-                return Err(AiError::new(AiErrorKind::Other, message));
+                return Err(AiError::new(
+                    AiErrorKind::Other,
+                    stream_failure::failed_response_message(&response),
+                ));
             }
             _ => {}
         }

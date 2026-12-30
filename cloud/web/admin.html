@@ -38,6 +38,33 @@
       </form>
       <h2>部署已登记模型</h2>
       <div id="admin-model-list"></div>
+      <h2>管理员添加的模型</h2>
+      <div id="hosted-models"></div>
+      <form id="hosted-model-form">
+        <fieldset>
+          <legend>新增或修改托管模型（不重新部署）</legend>
+          <p id="hosted-model-help">密钥请用 <code>npx wrangler secret put MODEL_KEY_…</code> 或重新运行 <code>npm run deploy:setup</code> 设置，这里只填 Secret 名。管理接口不回显 Endpoint 和 Secret 名，编辑时需重新输入完整内容。目录模型 ID 为空时全部模型可用，填了白名单就只启用名单里的 ID。</p>
+          <label>模型 ID<input id="hosted-id"></label>
+          <label>名称<input id="hosted-name"></label>
+          <label>协议
+            <select id="hosted-api">
+              <option value="openai-completions">OpenAI Chat Completions</option>
+              <option value="anthropic-messages">Anthropic Messages</option>
+              <option value="openai-responses">OpenAI Responses</option>
+              <option value="google-generative-ai">Google Gemini</option>
+            </select>
+          </label>
+          <label>Endpoint<input id="hosted-endpoint"></label>
+          <label>Secret 名（MODEL_KEY_…）<input id="hosted-secret"></label>
+          <label>contextWindow<input id="hosted-context" type="number" min="1" required></label>
+          <label>maxTokens<input id="hosted-max" type="number" min="1" required></label>
+          <label><input id="hosted-structured" type="checkbox"> 支持结构化输出（可规划）</label>
+          <label>输入价格<input id="hosted-input" type="number" min="0" step="any" required></label>
+          <label>输出价格<input id="hosted-output" type="number" min="0" step="any" required></label>
+          <button type="submit">保存模型</button>
+          <button id="hosted-probe" type="button">测试连接</button>
+        </fieldset>
+      </form>
       <h2>账号和近期托管用量</h2>
       <div id="admin-accounts"></div>
       <h2>近期按模型用量</h2>

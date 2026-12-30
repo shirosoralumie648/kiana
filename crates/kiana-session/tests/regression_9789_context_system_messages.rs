@@ -421,6 +421,29 @@ async fn reports_handler_that_drops_leading_system_message() {
     .await;
 }
 
+/// 没有 context/context_with_system handler 时请求仍按原 transcript 发出。
+#[tokio::test]
+async fn context_without_handlers_preserves_request_messages() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        assert!(!kiana_extensions::runner::dispatch::has_context_handlers(
+            harness.session.extension_runner().as_ref()
+        ));
+        let captured = capture_request(&harness, "done");
+
+        harness
+            .session
+            .prompt("hello".to_string(), PromptOptions::default())
+            .await
+            .unwrap();
+
+        let request = request(&harness, &captured);
+        assert_eq!(role_names(&request.messages), vec!["system", "user"]);
+        harness.cleanup();
+    })
+    .await;
+}
+
 // 保持未使用的导入不产生告警。
 #[allow(dead_code)]
 fn _unused(

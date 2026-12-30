@@ -1664,6 +1664,13 @@ pub fn get_bin_dir() -> PathBuf {
     join_path(&[&get_agent_dir().to_string_lossy(), "bin"])
 }
 
+/// 完整命令输出目录：`<agentDir>/outputs`。
+///
+/// 输出文件带上限、带独占锁，由启动流程和 `sessions purge` 按保留期清理。
+pub fn get_outputs_dir() -> PathBuf {
+    join_path(&[&get_agent_dir().to_string_lossy(), "outputs"])
+}
+
 /// `getPromptsDir()`：`<agentDir>/prompts`。
 pub fn get_prompts_dir() -> PathBuf {
     join_path(&[&get_agent_dir().to_string_lossy(), "prompts"])

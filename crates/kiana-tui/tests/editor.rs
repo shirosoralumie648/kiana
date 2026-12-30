@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::TestTerminal;
+use kiana_test_support::temp::TempProject;
 use kiana_tui::autocomplete::{
     ApplyCompletionResult, AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions,
     GetSuggestionsOptions,
@@ -2018,40 +2019,6 @@ use kiana_tui::autocomplete::{
     ArgumentCompletionsFuture, CombinedAutocompleteProvider, CommandEntry, SlashCommand,
 };
 
-/// 临时目录（`mkdtempSync` 的等价物）；`Drop` 时递归删除。
-struct TempDir {
-    path: std::path::PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        use std::sync::atomic::AtomicU64;
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let unique = format!(
-            "{prefix}{}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::SeqCst),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        );
-        let path = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        TempDir { path }
-    }
-
-    fn str(&self) -> String {
-        self.path.to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 fn with_fake_clock(harness: &mut Harness) -> FakeClock {
     let clock = FakeClock::new();
     harness.editor.set_clock(clock.as_fn());
@@ -2195,15 +2162,15 @@ fn autocomplete_requests_path_completion_after_cjk_punctuation_only_on_tab() {
 
 #[test]
 fn autocomplete_completes_chinese_path_prefixes_after_whitespace_or_cjk_punctuation_with_tab() {
-    let base_dir = TempDir::new("kiana-editor-autocomplete-");
-    std::fs::create_dir_all(base_dir.path.join("文档")).unwrap();
-    std::fs::write(base_dir.path.join("文档").join("说明.md"), "text").unwrap();
+    let base_dir = TempProject::with_prefix("kiana-editor-autocomplete-");
+    std::fs::create_dir_all(base_dir.path().join("文档")).unwrap();
+    std::fs::write(base_dir.path().join("文档").join("说明.md"), "text").unwrap();
 
     let mut h = Harness::new();
     h.editor
         .set_autocomplete_provider(Box::new(CombinedAutocompleteProvider::new(
             Vec::new(),
-            base_dir.str(),
+            base_dir.path_str(),
             None,
         )));
 
@@ -2273,14 +2240,15 @@ fn autocomplete_ends_unquoted_trigger_and_debounce_contexts_at_whitespace_or_cjk
 
 #[test]
 fn autocomplete_expired_trigger_does_not_capture_enter_after_a_typing_burst() {
-    let base = TempDir::new("kiana-editor-autocomplete-");
-    std::fs::create_dir(base.path.join(".git")).unwrap();
+    let base = TempProject::with_prefix("kiana-editor-autocomplete-");
+    let scratch = base.scratch_dir().to_string_lossy().into_owned();
+    std::fs::create_dir(base.scratch_dir().join(".git")).unwrap();
     let mut h = Harness::new();
     let clock = with_fake_clock(&mut h);
     h.editor
         .set_autocomplete_provider(Box::new(CombinedAutocompleteProvider::new(
             Vec::new(),
-            base.str(),
+            scratch,
             None,
         )));
     let submitted = Rc::new(RefCell::new(Vec::new()));

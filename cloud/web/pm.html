@@ -15,6 +15,7 @@
   <script defer src="/pm-rich.js"></script>
   <script defer src="/pm-cards.js"></script>
   <script defer src="/pm.js"></script>
+  <script defer src="/pm-planner-hint.js"></script>
   <script defer src="/pm-conversation.js"></script>
   <link rel="stylesheet" href="/pm-details.css">
   <script defer src="/pm-push.js"></script>
@@ -40,6 +41,7 @@
     <button class="action" id="retry" hidden>重新连接</button>
   </section>
   <p id="notice" role="alert" hidden></p>
+  <p id="delivery" role="status" hidden></p>
   <main hidden>
     <section id="chat" aria-label="和管家对话">
       <div id="scroll">
@@ -48,6 +50,11 @@
           <p id="date"></p>
           <h1><span id="greeting">你好</span>，从哪件事开始？</h1>
           <p id="pm-setup" hidden><a href="/setup">配置第一台执行设备</a></p>
+          <p id="pm-planner-hint" hidden><span>现在按规则派工，配上规划模型后能拆任务、挑设备。</span><span id="pm-planner-hint-save" hidden>浏览器没能记住这次关闭，下次还会提示。</span>
+            <button type="button" id="pm-planner-hint-settings">配置规划模型</button>
+            <a id="pm-planner-hint-models" href="/models">模型目录</a>
+            <button type="button" id="pm-planner-hint-dismiss">知道了</button>
+          </p>
           <div id="suggestions">
             <button type="button">有哪些项目</button>
             <button type="button">查看进度</button>
@@ -58,8 +65,16 @@
         <div id="messages" role="log" aria-live="polite"></div>
       </div>
       <div class="bottom">
+        <button type="button" id="pm-new-messages" class="action" hidden>有新消息，查看最新</button>
         <form id="composer">
           <textarea rows="2" aria-label="消息" placeholder="交代任务，或用 @项目名 指定项目…" autocomplete="off" maxlength="4096" required></textarea>
+          <details id="pm-time-options">
+            <summary>时间要求（可选）</summary>
+            <label>最早能动手 <input id="pm-earliest" type="datetime-local" step="60"></label>
+            <label>最迟要交给我 <input id="pm-deadline" type="datetime-local" step="60"></label>
+            <p id="pm-time-zone"></p>
+            <p>两项含义不同；有时间要求时请明确填写。能否安排以工单状态为准；暂时估不准耗时，不能保证按时交付。</p>
+          </details>
           <div class="send-row">
             <button id="scope" type="button" title="派工选项" aria-label="派工选项">自动选择 · 只读</button>
             <button id="send" type="submit" aria-label="发送" disabled>
@@ -67,6 +82,8 @@
             </button>
           </div>
         </form>
+        <p id="pm-draft-review" role="status" hidden></p>
+        <div id="pm-draft-pending" role="status" hidden>上次提交未确认，可能已经建立工单。请先查看工单。去重记录有上限，查不到不代表未执行；超出保留范围重试可能重复派工。 <details id="pm-draft-pending-original" hidden><summary>查看上次提交的内容与范围</summary><pre id="pm-draft-pending-content"></pre></details> <button id="pm-draft-pending-retry" type="button" hidden>核对后重试原请求</button> <button id="pm-draft-pending-continue" type="button">已核对，另发新请求</button></div>
         <div id="pm-completions" aria-label="项目补全"></div>
         <div><button type="button" id="pm-stop" hidden>停止规划</button> <span id="pm-phase" role="status"></span></div>
         <label id="pm-draft-label"><input id="pm-draft" type="checkbox"> 本次浏览器会话保留未发送草稿</label>
@@ -94,14 +111,17 @@
     <form id="pm-history-form">
       <label>搜索<input id="pm-history-search" maxlength="200" type="search"></label>
       <label>项目<input id="pm-history-project" maxlength="128"></label>
+      <p>日期按浏览器本地时区计算；消息按发送时间，工单按最后更新时间筛选。</p>
       <label>起始日期<input id="pm-history-from" type="date"></label>
       <label>结束日期<input id="pm-history-to" type="date"></label>
       <label>设备编号<input id="pm-history-device" maxlength="36"></label>
-      <label>工单状态<select id="pm-history-state"><option value="">全部</option><option value="queued">排队</option><option value="running">运行中</option><option value="accepted">已验收</option><option value="needs_review">待核对</option><option value="cancelled">已取消</option><option value="failed">失败</option></select></label>
+      <label>工单状态<select id="pm-history-state"><option value="">全部</option><option value="queued">排队</option><option value="running">运行中</option><option value="accepted">已验收</option><option value="accepted_manual">已验收（人工）</option><option value="needs_review">待核对</option><option value="reworked">已退回返工</option><option value="cancelled">已取消</option><option value="failed">失败</option></select></label>
       <button type="submit">搜索</button>
     </form>
     <div id="pm-history-output" aria-live="polite"></div>
-    <button id="pm-history-more" type="button" hidden>加载更早历史</button>
+    <button id="pm-history-more" type="button" hidden>加载更早消息</button>
+    <button id="pm-history-tickets-more" type="button" hidden>加载更早工单</button>
+    <p>工单可能在翻页时更新；重新搜索可刷新结果。</p>
     <button id="pm-history-export" type="button">导出对话</button>
     <p id="pm-history-export-status" role="status"></p>
     <button id="pm-history-cancel-queued" type="button">取消选中的未派工单</button>
@@ -123,6 +143,12 @@
     <h2 id="review-title">核对操作</h2>
     <div id="review-body" tabindex="0"></div>
     <p id="scroll-tip" hidden>请向下滚动，核对完整内容后确认。</p>
+    <p id="verify-status" role="status" hidden></p>
+    <div id="passkey-fallback" hidden>
+      <p>这台设备不支持通行密钥。</p>
+      <p><a href="/api/auth/github?return=/pm">在支持的设备上重新登录后再批准</a></p>
+      <p>或回到执行设备处理。</p>
+    </div>
     <div class="actions">
       <button type="button" id="back" class="action" autofocus>返回</button>
       <button type="button" id="confirm" class="action positive" disabled>确认</button>
@@ -146,7 +172,15 @@
     <div class="prefs">
       <label>账号默认项目<select id="project"></select></label>
       <label>管家规划模型<select id="planner"></select></label>
+      <button type="button" id="planner-off" class="action">关闭模型规划</button>
       <label>只读提案<select id="auto-read"><option value="off">确认后派工</option><option value="on">自动派工</option></select></label>
+      <label>审批确认<select id="approval-grace">
+        <option value="0">每次都要</option>
+        <option value="5">5 分钟</option>
+        <option value="15">15 分钟</option>
+        <option value="60">1 小时</option>
+      </select></label>
+      <p id="passkey-state" role="status"></p>
       <p>启用模型后，近期对话、工单摘要、项目别名和简介、在线设备名与权限会发给托管模型，消耗账号额度。设置在账号内同步。写入、执行或联网的提案始终需要确认。</p>
       <button type="button" id="notify" class="action" disabled>检查通知设置…</button>
       <div id="push-options" hidden>
@@ -157,7 +191,7 @@
         <button type="button" id="delivery-later" class="action">稍后看，普通交付推迟十分钟</button>
         <p>审批、失败和待复核仍会立即提醒。设置只对本次浏览器登录有效。</p>
       </div>
-      <p id="push-state" role="status">订阅后，本次登录期间可接收审批、完成和复核提醒。</p>
+      <p id="push-state" role="status" tabindex="-1">订阅后，本次登录期间可接收审批、完成和复核提醒。</p>
       <p><a href="/usage">账号用量</a> · <a href="/backups">加密备份</a> · <a href="/pair">设备配对</a></p>
     </div>
     <div class="actions"><button type="button" id="logout" class="action">退出登录</button>

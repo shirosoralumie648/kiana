@@ -20,6 +20,10 @@ use crate::{sessions, sys, wp21};
 const RPC_SHUTDOWN: Duration = Duration::from_millis(4400);
 const LOG_FLUSH: Duration = Duration::from_millis(100);
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "启动最早期、尚未起线程/运行时，按 R09 环境注册表清除一次性 token 环境并设置 KIANA_OFFLINE"
+)]
 pub(crate) fn run(options: Options) -> u8 {
     let token = std::env::var(&options.token_env)
         .ok()

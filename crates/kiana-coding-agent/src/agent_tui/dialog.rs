@@ -2,15 +2,23 @@
 //! id and decision scope even with concurrent tools or a late cancellation.
 use super::*;
 use crate::terminal_ui::{
+    diff_preview,
     menu::{self, Choice},
-    prose,
+    mouse, prose,
     style::*,
 };
 use kiana_tui::text::visible_width;
 
+type ApprovalAction = (
+    Option<(String, String, String)>,
+    Option<Vec<diff_preview::FileChange>>,
+);
+
 pub(super) struct Dialog {
     pub(super) id: Value,
     action: Option<(String, String, String)>,
+    /// 这张卡来自 Worker 会话的派工审批，不是当前会话的工具调用。
+    worker: bool,
     locale: Locale,
     plan: bool,
     feedback: bool,
@@ -24,6 +32,10 @@ pub(super) struct Dialog {
     pub(super) input: Editor,
     scroll: usize,
     max_scroll: usize,
+    page_height: usize,
+    preview: Option<Vec<diff_preview::FileChange>>,
+    preview_full: bool,
+    preview_overflow: bool,
     visible: bool,
     answers: Value,
     guard: ApprovalGuard,
@@ -31,8 +43,9 @@ pub(super) struct Dialog {
 
 mod approval;
 mod hints;
+mod preview;
 pub(crate) mod project;
-use approval::{ApprovalGuard, Scope, permission_reason, read_action};
+use approval::{ApprovalGuard, Scope, approval_title, permission_reason, read_action};
 pub(in crate::agent_tui) use approval::{DraftRoute, IDLE_HOLD, draft_typing_key, type_draft_key};
 
 impl Dialog {
@@ -45,13 +58,11 @@ impl Dialog {
     ) -> Option<Self> {
         let p = &packet["params"];
         let method = packet["method"].as_str()?;
-        let mut action = Self::approval_action(method, p, source, feed, cwd, locale)?;
+        let (mut action, preview) = Self::approval_action(method, p, source, feed, cwd, locale)?;
         let mut scope = Scope::default();
         let mut questions = p["questions"].as_array().cloned().unwrap_or_default();
         if let Some((header, _, _)) = &mut action {
-            if source["dangerous"] == true {
-                *header = locale.format("native.approval.danger", &[("title", header)]);
-            }
+            *header = approval_title(locale, p, header.as_str(), source);
             let reason = permission_reason(&p["reason"], &source["toolName"]);
             let options = scope.options(&reason, source, locale);
             let reason = if locale == Locale::English {
@@ -110,6 +121,7 @@ impl Dialog {
             locale,
             id: packet["id"].clone(),
             action,
+            worker: source["worker"] == true,
             plan: source["method"] == "plan_approval",
             feedback: false,
             scope,
@@ -126,6 +138,10 @@ impl Dialog {
                 .into(),
             scroll: 0,
             max_scroll: 0,
+            page_height: 0,
+            preview,
+            preview_full: false,
+            preview_overflow: false,
             visible: false,
             answers: json!({}),
             guard: ApprovalGuard::default(),
@@ -138,7 +154,18 @@ impl Dialog {
         feed: &Feed,
         cwd: &str,
         locale: Locale,
-    ) -> Option<Option<(String, String, String)>> {
+    ) -> Option<ApprovalAction> {
+        if method == "item/fileChange/requestApproval" {
+            let changes = feed.diff(&p["itemId"])?;
+            return Some((
+                Some((
+                    locale.text("native.approval.file"),
+                    cwd.into(),
+                    String::new(),
+                )),
+                Some(changes),
+            ));
+        }
         let action = match method {
             "item/commandExecution/requestApproval" => {
                 let header = if source["worker"] == true {
@@ -152,11 +179,6 @@ impl Dialog {
                     p["command"].as_str()?.to_owned(),
                 ))
             }
-            "item/fileChange/requestApproval" => Some((
-                locale.text("native.approval.file"),
-                cwd.into(),
-                feed.diff(&p["itemId"])?,
-            )),
             "item/mcp/requestApproval" => {
                 let tool = p["tool"].as_str()?;
                 Some((
@@ -189,9 +211,8 @@ impl Dialog {
             "item/tool/requestUserInput" => None,
             _ => return None,
         };
-        Some(action)
+        Some((action, None))
     }
-
     fn q(&self) -> &Value {
         &self.questions[self.index]
     }
@@ -212,7 +233,6 @@ impl Dialog {
             || self.feedback
             || (self.selected >= self.options().len() && self.action.is_none())
     }
-
     fn toggle(&mut self) {
         if self.checked.contains(&self.selected) {
             self.checked.retain(|i| *i != self.selected)
@@ -220,13 +240,20 @@ impl Dialog {
             self.checked.push(self.selected)
         }
     }
-    pub(super) fn key(&mut self, key: &str, rows: usize) -> Option<Value> {
-        self.key_at(key, rows, Instant::now())
+    /// 当前会话的工具审批卡（Esc 直接拒绝）；Worker 派工审批不算。
+    pub(super) fn is_approval(&self) -> bool {
+        self.action.is_some() && !self.worker
     }
-
     pub(super) fn key_at(&mut self, key: &str, rows: usize, now: Instant) -> Option<Value> {
         let is = |s| matches_key(key, s);
-        if is("escape") || is("ctrl+c") {
+        if is("ctrl+c") {
+            return Some(json!({"id":self.id,"error":{"message":"cancelled"}}));
+        }
+        if is("escape") {
+            // 审批卡上 Esc 是直接拒绝（不写理由），其他对话框保留取消语义。
+            if self.action.is_some() {
+                return Some(json!({"id":self.id,"result":{"decision":"decline"}}));
+            }
             return Some(json!({"id":self.id,"error":{"message":"cancelled"}}));
         }
         if !self.visible
@@ -235,12 +262,26 @@ impl Dialog {
             return None;
         }
         if is("pageUp") || is("pageDown") {
-            let step = rows.saturating_sub(13).max(1);
-            self.scroll = if is("pageUp") {
-                self.scroll.saturating_sub(step)
+            let step = if self.page_height > 0 {
+                self.page_height
             } else {
-                self.scroll.saturating_add(step).min(self.max_scroll)
+                rows.saturating_sub(13).max(1)
             };
+            if is("pageDown")
+                && self.preview.is_some()
+                && self.preview_overflow
+                && !self.preview_full
+            {
+                // 首屏是按块压缩的概览，翻页后从完整内容第一行起按可见高度前进。
+                self.preview_full = true;
+                self.scroll = 0;
+            } else {
+                self.scroll = if is("pageUp") {
+                    self.scroll.saturating_sub(step)
+                } else {
+                    self.scroll.saturating_add(step).min(self.max_scroll)
+                };
+            }
         } else if self.action.is_some() {
             return self.approval_key(key, now);
         } else if is("up") || is("down") || is("tab") || is("shift+tab") {
@@ -254,7 +295,6 @@ impl Dialog {
         }
         None
     }
-
     fn advance(&mut self) -> Option<Value> {
         let mut values = Vec::new();
         for &i in &self.checked {
@@ -282,7 +322,6 @@ impl Dialog {
         self.scroll = 0;
         None
     }
-
     fn list(&self) -> Vec<Choice> {
         let mut choices = self
             .options()
@@ -318,8 +357,7 @@ impl Dialog {
         }
         choices
     }
-
-    fn body(&self, t: Theme, w: usize, choices: &[Choice]) -> Vec<String> {
+    fn body(&self, t: Theme, w: usize, choices: &[Choice], preview: &[String]) -> Vec<String> {
         let mut body = vec![];
         if let Some((_, cwd, operation)) = &self.action {
             let label = if self.scope.project {
@@ -331,7 +369,11 @@ impl Dialog {
                 &format!("{} {}", self.locale.text(label), feed::literal(cwd)),
                 w,
             ));
-            body.extend(prose::code(t, &feed::literal(operation), w));
+            if self.preview.is_some() {
+                body.extend(preview.iter().cloned());
+            } else {
+                body.extend(prose::code(t, &feed::literal(operation), w));
+            }
         }
         if let Some(q) = self.q()["question"].as_str().filter(|s| !s.is_empty()) {
             if self.plan {
@@ -408,7 +450,6 @@ impl Dialog {
             Vec::new(),
         )
     }
-
     fn heading(&self, t: Theme, w: usize, pending: usize) -> Vec<String> {
         let title = self
             .action
@@ -446,39 +487,30 @@ impl Dialog {
         mut context: Vec<String>,
     ) -> String {
         let total_rows = rows;
-        let rows = if self.action.is_some() {
-            rows.min(12)
+        let card_top = total_rows - self.card_rows(total_rows);
+        // Give the draft banner room while retaining at least eight card rows.
+        let banner_top = if self.guard.banner {
+            total_rows
+                .saturating_sub(12)
+                .max(total_rows.saturating_sub(8).min(2))
         } else {
-            rows
+            0
         };
-        let top = total_rows - rows;
-        self.visible = cols >= 24 && rows >= 9;
+        let top = card_top.max(banner_top);
+        let rows = total_rows - top;
+        self.visible =
+            cols >= 24 && total_rows >= 9 && rows >= if self.guard.banner { 8 } else { 9 };
         if self.visible && self.action.is_some() {
             self.present(Instant::now());
         }
         if !self.visible {
-            if self.action.is_some() {
-                self.selected = self.count().saturating_sub(1);
-            } else if self.plan {
-                self.selected = 0;
-            }
-            screen.row(0, 1, 8, Target::Key("\x1b"));
-            return t.frame(
-                &[
-                    t.ink(Peach, &self.locale.text("native.approval.reveal")),
-                    t.key("Esc", &self.locale.text("native.key.cancel")),
-                ],
-                cols,
-                total_rows,
-                None,
-            );
+            return self.render_too_small(t, cols, total_rows, screen);
         }
         let w = cols.saturating_sub(5).max(2);
         let mut hits = Hits::new(w, rows);
         hits.wheel(0, 0, w, rows, Target::DialogBody);
         let mut lines = self.heading(t, w, pending);
         let choices = self.list();
-        let body = self.body(t, w, &choices);
         let list = if choices.is_empty() || self.feedback || self.scope.editing {
             vec![]
         } else {
@@ -513,6 +545,9 @@ impl Dialog {
         let height = rows.saturating_sub(
             lines.len() + list.len() + writing.as_ref().map_or(0, |v| v.lines.len()) + 2,
         );
+        self.page_height = height;
+        let (body, overflow) = preview::body(self, t, w, &choices, height);
+        self.preview_overflow = overflow;
         self.max_scroll = body.len().saturating_sub(height);
         self.scroll = self.scroll.min(self.max_scroll);
         let start = self.scroll;
@@ -521,7 +556,7 @@ impl Dialog {
             format!(
                 " PgUp/PgDn 翻页   {}–{} / {} ",
                 start + 1,
-                start + height,
+                (start + height).min(body.len()),
                 body.len()
             )
         } else {

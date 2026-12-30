@@ -1,4 +1,5 @@
 mod atomic_file;
+mod cache_retention_settings;
 mod cli_config;
 mod config_audit;
 mod config_layers;

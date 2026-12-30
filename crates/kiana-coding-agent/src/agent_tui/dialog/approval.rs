@@ -55,6 +55,29 @@ pub(in crate::agent_tui) fn type_draft_key(draft: &mut Editor, key: &str) {
     draft.key(key);
 }
 
+pub(super) fn approval_title(
+    locale: Locale,
+    params: &Value,
+    title: &str,
+    source: &Value,
+) -> String {
+    let title = match params["scriptStep"].as_u64() {
+        Some(step) => {
+            let step = step.to_string();
+            locale.format(
+                "native.approval.script_step",
+                &[("step", &step), ("title", title)],
+            )
+        }
+        None => title.to_owned(),
+    };
+    if source["dangerous"] == true {
+        locale.format("native.approval.danger", &[("title", &title)])
+    } else {
+        title
+    }
+}
+
 // Translate only complete policy messages that we recognize. A custom policy
 // can add conditions, so an approximate match must never replace the reason.
 pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
@@ -69,9 +92,9 @@ pub(super) fn permission_reason(reason: &Value, tool: &Value) -> String {
 fn policy_message(raw: &str, tool: &Value) -> String {
     if let Some(tool) = tool.as_str() {
         for (mode, label) in [
-            ("default", "默认权限"),
-            ("workspace", "工作区权限"),
-            ("accept-edits", "自动编辑模式"),
+            ("default", "改文件先问"),
+            ("workspace", "工作区内自动"),
+            ("accept-edits", "改文件不问"),
         ] {
             for (action, name) in [
                 ("write", "修改文件"),
@@ -222,12 +245,7 @@ impl Dialog {
         last_typed: Option<Instant>,
         now: Instant,
     ) -> DraftRoute {
-        if self.action.is_none()
-            || self.scope.project
-            || self.feedback
-            || self.scope.editing
-            || self.guard.engaged
-        {
+        if self.action.is_none() || self.feedback || self.scope.editing || self.guard.engaged {
             return DraftRoute::Card;
         }
         if matches_key(key, "escape") || matches_key(key, "ctrl+c") {
@@ -329,11 +347,55 @@ impl Dialog {
     }
 
     pub(in crate::agent_tui) fn note_draft(&mut self, text: &str) {
-        if self.action.is_none() || self.scope.project {
+        if self.action.is_none() {
             return;
         }
         self.guard.banner = true;
         self.guard.draft_preview = text.replace('\n', " ");
+    }
+
+    /// 有草稿横幅时给横幅留位置，其余情况按卡片内容分配行数。
+    pub(super) fn card_rows(&self, rows: usize) -> usize {
+        if self.guard.banner || (self.action.is_some() && self.preview.is_none()) {
+            rows.min(12)
+        } else {
+            rows
+        }
+    }
+
+    pub(super) fn render_too_small(
+        &mut self,
+        t: Theme,
+        cols: usize,
+        rows: usize,
+        screen: &mut Hits<Target>,
+    ) -> String {
+        if self.action.is_some() {
+            self.selected = self.count().saturating_sub(1);
+        } else if self.plan {
+            self.selected = 0;
+        }
+        screen.row(
+            0,
+            1 + usize::from(self.guard.banner),
+            8,
+            Target::Key("\x1b"),
+        );
+        let mut fallback = Vec::new();
+        if self.guard.banner {
+            fallback.push(t.ink(
+                Hint,
+                &clip(
+                    &self.locale.text("native.approval.draft_note_short"),
+                    cols.saturating_sub(1),
+                ),
+            ));
+        }
+        fallback.extend([
+            t.ink(Peach, &self.locale.text("native.approval.reveal")),
+            t.key("Esc", &self.locale.text("native.key.cancel")),
+        ]);
+        t.frame(&fallback, cols, rows, None)
     }
 
     pub(super) fn finish_frame(
@@ -344,17 +406,26 @@ impl Dialog {
         width: usize,
         t: Theme,
     ) -> Vec<String> {
-        if self.guard.banner && !self.scope.project {
+        if self.guard.banner {
             let w = width.saturating_sub(4).max(2);
-            let note = t.ink(
-                Hint,
-                &clip("有一条等你批准：打字先记入输入框，Tab 切到审批卡", w),
-            );
+            let full_note = self.locale.text("native.approval.draft_note");
+            let note_text = if kiana_tui::text::visible_width(&full_note) <= w {
+                full_note
+            } else {
+                self.locale.text("native.approval.draft_note_short")
+            };
+            let note = t.ink(Hint, &clip(&note_text, w));
             let mut banner = vec![];
             if !self.guard.draft_preview.is_empty() {
                 banner.push(t.ink(
                     Hint,
-                    &format!("  草稿：{}", clip(&self.guard.draft_preview, w)),
+                    &format!(
+                        "  {}",
+                        self.locale.format(
+                            "native.approval.draft_preview",
+                            &[("draft", &clip(&self.guard.draft_preview, w))],
+                        )
+                    ),
                 ));
             }
             banner.push(note);

@@ -102,7 +102,7 @@ pub const ERROR_TOOL_IMAGE_PLACEHOLDER: &str = "(image attached after the tool r
 /// An error tool result split into a text-only result and the images to send after the tool results.
 ///
 /// 字段之间的顺序契约：
-/// - `content` 一定只含文本块：图片被替换为 [`ERROR_TOOL_IMAGE_PLACEHOLDER`]；
+/// - `content` 一定只含文本块：单张图用 [`ERROR_TOOL_IMAGE_PLACEHOLDER`]，多张图用顺序标记；
 /// - `caption` 点名来源（tool call id 与工具名），调用方必须先发 `content`、再发
 ///   `caption`、最后发 `images`；
 /// - `images` 保持原消息里的顺序；没有图片时不会构造本结构。
@@ -110,7 +110,7 @@ pub const ERROR_TOOL_IMAGE_PLACEHOLDER: &str = "(image attached after the tool r
 /// TS: `src/api/transform-messages.ts#SplitErrorToolResult`
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplitErrorToolResult {
-    /// The result content with each run of images replaced by a note.
+    /// Text and image position notes, in original order.
     pub content: Vec<TextContent>,
     /// Text naming the tool call, to send before [`SplitErrorToolResult::images`].
     pub caption: String,
@@ -129,7 +129,7 @@ pub struct SplitErrorToolResult {
 /// - `msg.is_error == false`（只有**错误**结果才需要拆分）；
 /// - 内容里没有 `image` 块。
 ///
-/// 否则返回 [`SplitErrorToolResult`]：`content` 是图片被占位文本替换后的纯文本块，
+/// 否则返回 [`SplitErrorToolResult`]：`content` 是图片被占位文本或序号标记替换后的纯文本块，
 /// `caption` 形如 ``Images from the error result of tool call <id> (<name>):``，
 /// `images` 是按原顺序收集的图片副本。
 ///
@@ -153,7 +153,7 @@ pub fn split_error_tool_result_images(msg: &ToolResultMessage) -> Option<SplitEr
         return None;
     }
     Some(SplitErrorToolResult {
-        content: replace_images_with_placeholder(&msg.content, ERROR_TOOL_IMAGE_PLACEHOLDER),
+        content: images::error_result_content(&msg.content, images.len()),
         caption: format!(
             "Images from the error result of tool call {} ({}):",
             msg.tool_call_id, msg.tool_name
@@ -361,6 +361,7 @@ pub fn transform_messages_with(
                             transformed_content
                                 .push(AssistantContentBlock::ToolCall(normalized_tool_call));
                         }
+                        _ => transformed_content.push(block.clone()),
                     }
                 }
 

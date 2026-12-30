@@ -8,6 +8,23 @@ use super::{
     is_shell_tool,
 };
 
+/// 一次工具执行写入证据记录的结果摘要。
+pub(super) struct ExecutionOutcome {
+    output: String,
+    status: ReceiptStatus,
+    failure_stage: Option<crate::subagent::result::FailureStage>,
+}
+
+impl ExecutionOutcome {
+    pub(super) fn new(output: String, status: ReceiptStatus) -> Self {
+        Self {
+            output,
+            status,
+            failure_stage: None,
+        }
+    }
+}
+
 impl SubagentRuntime {
     /// 已累积的 receipts。
     pub fn receipts(&self) -> Vec<crate::subagent::result::ToolReceipt> {
@@ -56,8 +73,7 @@ impl SubagentRuntime {
         builtin: bool,
         call: &SubagentToolCall<'_>,
         args: &JsonValue,
-        output: String,
-        status: ReceiptStatus,
+        outcome: ExecutionOutcome,
         signing: Option<(
             &crate::receipt::ReceiptSigner,
             &crate::receipt::ReceiptContext,
@@ -68,12 +84,18 @@ impl SubagentRuntime {
         if !builtin || !is_shell_tool(call.name) {
             return;
         }
+        let ExecutionOutcome {
+            output,
+            status,
+            failure_stage,
+        } = outcome;
         let mut executions = self
             .executions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let seq = self.next_execution_seq.fetch_add(1, Ordering::SeqCst);
-        let mut record = ExecutionRecord::record(call.name, args.clone(), output, status, seq);
+        let mut record =
+            ExecutionRecord::record(call.name, args.clone(), output, status, seq, failure_stage);
         if let Some((signer, context)) = signing {
             record.sign(signer, context, call.id);
         }
@@ -84,6 +106,9 @@ impl SubagentRuntime {
         if let Some((_, context)) = &mut self.receipt_signer {
             context.bind_work(work_uid, request.work_id.0, &request.run_id.0);
         }
+        // 工单编号同时写进遥测上下文：不管是否启用 receipt 签名，Work 请求的
+        // span 都要能按工单归集花费；普通会话不会走到这里。
+        self.set_work_context(request.work_id.0.to_string(), request.run_id.0.clone());
     }
 
     pub(in crate::subagent) fn work_receipt_scopes(&self) -> Vec<WorkReceiptScope> {

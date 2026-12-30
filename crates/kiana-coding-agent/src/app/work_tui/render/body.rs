@@ -100,6 +100,14 @@ impl Ui {
         hits: &mut Hits<Target>,
     ) -> Vec<String> {
         let t = self.theme;
+        if f.usage_reviewing() {
+            return wrap(&f.usage_review_text(), w)
+                .into_iter()
+                .skip(self.offset)
+                .take(h)
+                .map(|line| t.ink(Text, &line))
+                .collect();
+        }
         hits.wheel(0, 0, w, h, Target::ScrollForm);
         let mut rows = vec![pair(
             &t.ink(Strong, &clip(&f.title, w.saturating_sub(10))),

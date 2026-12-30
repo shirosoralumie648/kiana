@@ -8,6 +8,36 @@ impl Events {
             return;
         };
         let method = event["method"].as_str().unwrap_or_default();
+        if event["pending"].as_bool() == Some(true) {
+            if method != "ask_user"
+                || self.pending.contains_key(id)
+                || self.pending_questions.iter().any(|q| q.id == id)
+            {
+                output.push(unavailable(id));
+                return;
+            }
+            let Some((mut packet, dialog)) = self.question(id, method, event) else {
+                output.push(unavailable(id));
+                return;
+            };
+            let first = event["questions"].as_array().and_then(|q| q.first());
+            packet["id"] = json!(id);
+            self.pending_questions.push(PendingQuestion {
+                id: id.to_owned(),
+                header: first
+                    .and_then(|q| q["header"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                question: first
+                    .and_then(|q| q["question"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                packet,
+                source: event.clone(),
+                dialog,
+            });
+            return;
+        }
         if matches!(
             method,
             "notify" | "setStatus" | "setWidget" | "setTitle" | "set_editor_text"
@@ -48,11 +78,12 @@ impl Events {
                     .values()
                     .any(|d| matches!(d,Dialog::Approval(pending, _, _) if pending == *id))
         })?;
+        let script_step = tool.item["scriptStep"].as_u64();
         let reason = &event["decisionReason"];
         // Older hosts omit provenance; only an explicit `false` marks an
         // extension/host override with a different argument schema.
         let builtin = event["builtin"] != false;
-        let request = match tool.item["type"].as_str()? {
+        let mut request = match tool.item["type"].as_str()? {
             "commandExecution" => self.command_approval(event, id)?,
             // Only offer a decision for this exact live network call. A
             // translated select title cannot stand in for its arguments.
@@ -99,6 +130,11 @@ impl Events {
             ),
             _ => return None,
         };
+        if let Some(step) = script_step
+            && let Some(params) = request["params"].as_object_mut()
+        {
+            params.insert("scriptStep".into(), json!(step));
+        }
         Some((
             request,
             Dialog::Approval(
@@ -192,6 +228,8 @@ impl Events {
     pub(crate) fn answer(&mut self, response: &Value) -> Option<Value> {
         let id = response["id"].as_str()?;
         let dialog = self.pending.remove(id)?;
+        self.pending_question_dialogs.remove(id);
+        self.pending_questions.retain(|q| q.id != id);
         let result = &response["result"];
         let answers = &result["answers"];
         let first = &answers["0"]["answers"][0];

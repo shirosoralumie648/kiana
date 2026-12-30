@@ -19,6 +19,7 @@ use kiana_session::agent_session_runtime::{
     AgentSessionRuntimeError, ForkSessionOptions, NewSessionOptionsInput, SwitchSessionOptions,
 };
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
+use kiana_session_core::session_writer_lease::{DEFAULT_TAKEOVER_TIMEOUT, SessionWriterLease};
 use serde_json::json;
 
 use kiana_policy::PermissionMode;
@@ -1072,6 +1073,194 @@ async fn refusing_a_busy_resume_keeps_the_current_session_usable() {
 }
 
 #[tokio::test]
+async fn read_only_follow_adopts_external_entries_and_upgrades_to_writer() {
+    run(async {
+        let current_dir = tempfile::tempdir().expect("current");
+        let target_dir = tempfile::tempdir().expect("target");
+        let current = runtime_host(RuntimeHostOptions {
+            cwd: Some(current_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await;
+
+        let target_session_dir = target_dir.path().join("sessions");
+        let mut target_session = SessionManager::create(
+            target_dir.path().to_str().unwrap(),
+            Some(target_session_dir.to_str().unwrap()),
+            None,
+        )
+        .expect("target session");
+        target_session
+            .append_message(AgentMessage::Standard(Message::User(
+                kiana_ai::types::UserMessage {
+                    role: kiana_ai::types::UserRole::User,
+                    content: kiana_ai::types::UserContent::Text("target".to_string()),
+                    timestamp: 0,
+                },
+            )))
+            .expect("persist target session");
+        let target_session_file = target_session
+            .get_session_file()
+            .expect("target file")
+            .to_string();
+        drop(target_session);
+
+        let ready_file = target_dir.path().join("writer-ready");
+        let release_file = target_dir.path().join("writer-release");
+        let mut child = WriterLeaseChild(
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    test_name!("hold_session_writer_lease_child"),
+                    "--nocapture",
+                ])
+                .env(WRITER_LEASE_CHILD_PATH, &target_session_file)
+                .env(WRITER_LEASE_CHILD_READY, &ready_file)
+                .env(WRITER_LEASE_CHILD_RELEASE, &release_file)
+                .spawn()
+                .expect("spawn lease holder"),
+        );
+        let mut lease_acquired = false;
+        for _ in 0..500 {
+            if ready_file.exists() {
+                lease_acquired = true;
+                break;
+            }
+            if child.0.try_wait().expect("poll lease holder").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(lease_acquired, "child did not acquire the writer lease");
+
+        let result = current
+            .runtime
+            .switch_session_read_only(&target_session_file, None)
+            .await
+            .expect("read-only switch succeeds while another window writes");
+        assert!(!result.cancelled);
+        let session = current.runtime.session();
+        assert!(session.is_read_only());
+        assert!(session.is_busy_elsewhere());
+        assert_eq!(
+            session.busy_owner().map(|owner| owner.pid),
+            Some(child.0.id())
+        );
+
+        let error = session
+            .prompt("blocked".to_string(), PromptOptions::default())
+            .await
+            .expect_err("read-only follower cannot send");
+        assert!(error.to_string().contains("只读"), "got: {error}");
+        let approval = session
+            .approve_work("missing-approval")
+            .await
+            .expect_err("read-only follower cannot approve");
+        assert!(
+            approval.contains("只读") || approval.contains("不能审批"),
+            "got: {approval}"
+        );
+
+        std::fs::write(&release_file, "release").expect("release child");
+        assert!(child.0.wait().expect("wait for lease holder").success());
+
+        let mut external = SessionManager::open(&target_session_file, None, None)
+            .expect("external writer after child exit");
+        external
+            .append_message(AgentMessage::Standard(Message::User(
+                kiana_ai::types::UserMessage {
+                    role: kiana_ai::types::UserRole::User,
+                    content: kiana_ai::types::UserContent::Text("external".to_string()),
+                    timestamp: 1,
+                },
+            )))
+            .expect("external append");
+        drop(external);
+
+        let before = session.messages().len();
+        let off_thread = session.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || off_thread.adopt_external_entries())
+                .await
+                .expect("join refresh")
+                .expect("adopt")
+        );
+        assert_eq!(session.messages().len(), before + 1);
+
+        session
+            .upgrade_to_writer(DEFAULT_TAKEOVER_TIMEOUT)
+            .expect("upgrade to writer");
+        assert!(!session.is_read_only());
+        assert!(!session.is_busy_elsewhere());
+        session
+            .prompt("after takeover".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt after takeover");
+
+        current.dispose().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn writer_polling_takeover_request_downgrades_to_reader() {
+    run(async {
+        let dir = tempfile::tempdir().expect("dir");
+        let current = runtime_host(RuntimeHostOptions {
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await;
+        let session = current.runtime.session();
+        session
+            .prompt("first".to_string(), PromptOptions::default())
+            .await
+            .expect("first prompt");
+        let session_file = session.session_file().expect("session file");
+        let requester_file = session_file.clone();
+        let requester = std::thread::spawn(move || {
+            SessionWriterLease::try_acquire_takeover(
+                std::path::Path::new(&requester_file),
+                DEFAULT_TAKEOVER_TIMEOUT,
+            )
+        });
+        let mut downgraded = false;
+        for _ in 0..500 {
+            if session.poll_takeover_request() {
+                downgraded = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            downgraded,
+            "writer should see the takeover request and downgrade"
+        );
+        assert!(session.is_read_only());
+        let lease = requester
+            .join()
+            .expect("join requester")
+            .expect("requester acquires after downgrade");
+        let error = session
+            .prompt("blocked".to_string(), PromptOptions::default())
+            .await
+            .expect_err("downgraded session cannot send");
+        assert!(error.to_string().contains("只读"), "got: {error}");
+        drop(lease);
+        session
+            .upgrade_to_writer(DEFAULT_TAKEOVER_TIMEOUT)
+            .expect("take back ownership");
+        assert!(!session.is_read_only());
+        session
+            .prompt("after re-takeover".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt after re-takeover");
+        current.dispose().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn restores_model_and_thinking_state_from_the_destination_session() {
     run(async {
         let _engine = install_engine();
@@ -1221,6 +1410,8 @@ async fn awaits_async_new_session_setup_before_refreshing_context() {
 /// 阻塞到 abort 的工具（TS 的 `block` 工具）。
 struct BlockingExecute {
     started: Arc<tokio::sync::Notify>,
+    release: Option<Arc<tokio::sync::Notify>>,
+    completed: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl kiana_ext_api::tool_types::ToolDefinitionExecute for BlockingExecute {
@@ -1239,10 +1430,17 @@ impl kiana_ext_api::tool_types::ToolDefinitionExecute for BlockingExecute {
         >,
     > {
         let started = Arc::clone(&self.started);
+        let release = self.release.clone();
+        let completed = self.completed.clone();
         Box::pin(async move {
             started.notify_one();
-            if let Some(signal) = signal {
+            if let Some(release) = release {
+                release.notified().await;
+            } else if let Some(signal) = signal {
                 signal.cancelled().await;
+            }
+            if let Some(completed) = completed {
+                completed.notify_one();
             }
             Ok(kiana_agent_core::types::AgentToolResult {
                 content: vec![kiana_ai::types::UserContentBlock::Text(
@@ -1263,6 +1461,260 @@ impl kiana_ext_api::tool_types::ToolDefinitionExecute for BlockingExecute {
 }
 
 #[tokio::test]
+async fn follower_defers_external_entries_until_active_run_finishes() {
+    run(async {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_for_tool = Arc::clone(&started);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_for_tool = Arc::clone(&release);
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let completed_for_tool = Arc::clone(&completed);
+        let factory: kiana_ext_api::types::ExtensionFactory = Arc::new(move |kiana| {
+            let mut tool = common::simple_tool_definition("block", "Blocks until aborted", None);
+            tool.execute = Arc::new(BlockingExecute {
+                started: Arc::clone(&started_for_tool),
+                release: Some(Arc::clone(&release_for_tool)),
+                completed: Some(Arc::clone(&completed_for_tool)),
+            });
+            kiana.register_tool(tool);
+            Box::pin(async {})
+        });
+        let host = runtime_host(RuntimeHostOptions {
+            extension_factory: Some(factory),
+            ..Default::default()
+        })
+        .await;
+        let session = host.runtime.session();
+        session.set_permission_mode(PermissionMode::BypassPermissions);
+        host.bind_extensions().await;
+        host.set_responses(vec![common::faux_tool_response(
+            kiana_ai::providers::faux::faux_tool_call("block", kiana_ai::types::JsonObject::new()),
+            kiana_ai::types::StopReason::ToolUse,
+        )]);
+        let task = tokio::task::spawn_local({
+            let session = session.clone();
+            async move {
+                session
+                    .prompt("start blocking tool".to_string(), PromptOptions::default())
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+            .await
+            .expect("operation started");
+        let path = session.session_file().expect("active session persisted");
+        session.downgrade_to_reader();
+        assert!(
+            !session.is_read_only(),
+            "active run must keep the writer lease"
+        );
+        // Simulate an external forced release to retain the refresh race coverage.
+        session.with_session_manager_mut(|manager| manager.release_writer_lease());
+        let before = session.messages();
+        let mut external = SessionManager::open(&path, None, None).expect("new writer");
+        external
+            .append_message(AgentMessage::Standard(Message::User(
+                kiana_ai::types::UserMessage {
+                    role: kiana_ai::types::UserRole::User,
+                    content: kiana_ai::types::UserContent::Text(
+                        "external while running".to_string(),
+                    ),
+                    timestamp: 1,
+                },
+            )))
+            .expect("external append");
+        drop(external);
+        assert!(
+            !session
+                .adopt_external_entries_on_session_thread()
+                .await
+                .expect("deferred refresh")
+        );
+        assert_eq!(
+            session.messages(),
+            before,
+            "active context must remain untouched"
+        );
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(10), completed.notified())
+            .await
+            .expect("tool completed");
+        let _result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("prompt finished")
+            .expect("join prompt");
+        assert!(
+            session
+                .adopt_external_entries_on_session_thread()
+                .await
+                .expect("refresh after run")
+        );
+        assert!(
+            session
+                .messages()
+                .iter()
+                .any(|message| message_text(message) == "external while running")
+        );
+        host.dispose().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn follower_defers_refresh_during_navigation_and_keeps_selected_branch() {
+    run(async {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let factory: kiana_ext_api::types::ExtensionFactory = Arc::new({
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            move |kiana| {
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                let _ = kiana.on(
+                    ExtensionEventKind::SessionBeforeTree,
+                    ExtensionHandler::Standard(Arc::new(move |_, _| {
+                        let started = Arc::clone(&started);
+                        let release = Arc::clone(&release);
+                        Box::pin(async move {
+                            started.notify_one();
+                            release.notified().await;
+                            Ok(None)
+                        })
+                    })),
+                );
+                Box::pin(async {})
+            }
+        });
+        let host = runtime_host(RuntimeHostOptions {
+            extension_factory: Some(factory),
+            ..Default::default()
+        })
+        .await;
+        host.bind_extensions().await;
+        host.set_responses(vec![
+            kiana_ai::providers::faux::FauxResponseStep::Message(
+                kiana_ai::providers::faux::faux_assistant_message(
+                    "first reply",
+                    Default::default(),
+                ),
+            ),
+            kiana_ai::providers::faux::FauxResponseStep::Message(
+                kiana_ai::providers::faux::faux_assistant_message(
+                    "second reply",
+                    Default::default(),
+                ),
+            ),
+        ]);
+        let session = host.runtime.session();
+        session
+            .prompt("first".to_string(), PromptOptions::default())
+            .await
+            .expect("first");
+        session
+            .prompt("second".to_string(), PromptOptions::default())
+            .await
+            .expect("second");
+        let target = session.with_session_manager_mut(|manager| {
+            manager
+                .get_entries()
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    SessionEntry::Message(message) if message.message.role() == "user" => {
+                        Some(message.id.clone())
+                    }
+                    _ => None,
+                })
+                .expect("second user")
+        });
+        let path = session.session_file().expect("session file");
+        session.downgrade_to_reader();
+        let original_file = std::fs::read(&path).expect("read session before navigation");
+        let original_leaf =
+            session.with_session_manager_mut(|manager| manager.get_leaf_id().map(str::to_owned));
+        for options in [
+            kiana_session::agent_session::NavigateTreeOptions {
+                summarize: Some(true),
+                ..Default::default()
+            },
+            kiana_session::agent_session::NavigateTreeOptions {
+                label: Some("label".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                session
+                    .navigate_tree(target.clone(), options)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original_file);
+            assert_eq!(
+                session
+                    .with_session_manager_mut(|manager| manager.get_leaf_id().map(str::to_owned)),
+                original_leaf
+            );
+        }
+        let navigation = tokio::task::spawn_local({
+            let session = session.clone();
+            async move { session.navigate_tree(target, Default::default()).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+            .await
+            .expect("operation started");
+        let mut external = SessionManager::open(&path, None, None).expect("new writer");
+        external
+            .append_message(AgentMessage::Standard(Message::User(
+                kiana_ai::types::UserMessage {
+                    role: kiana_ai::types::UserRole::User,
+                    content: kiana_ai::types::UserContent::Text(
+                        "external after branch".to_string(),
+                    ),
+                    timestamp: 2,
+                },
+            )))
+            .expect("append");
+        drop(external);
+        assert!(
+            !session
+                .adopt_external_entries_on_session_thread()
+                .await
+                .expect("deferred")
+        );
+        release.notify_one();
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(10), navigation)
+                .await
+                .expect("navigation finished")
+                .expect("join")
+                .expect("navigate")
+                .cancelled
+        );
+        let selected =
+            session.with_session_manager_mut(|manager| manager.get_leaf_id().map(str::to_owned));
+        assert!(
+            session
+                .adopt_external_entries_on_session_thread()
+                .await
+                .expect("refresh")
+        );
+        assert_eq!(
+            session.with_session_manager_mut(|manager| manager.get_leaf_id().map(str::to_owned)),
+            selected
+        );
+        assert!(
+            !session
+                .messages()
+                .iter()
+                .any(|message| message_text(message) == "external after branch")
+        );
+        host.dispose().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn settles_the_active_response_before_session_replacement() {
     run(async {
         let started = Arc::new(tokio::sync::Notify::new());
@@ -1271,6 +1723,8 @@ async fn settles_the_active_response_before_session_replacement() {
             let mut tool = common::simple_tool_definition("block", "Blocks until aborted", None);
             tool.execute = Arc::new(BlockingExecute {
                 started: Arc::clone(&started_for_tool),
+                release: None,
+                completed: None,
             });
             kiana.register_tool(tool);
             Box::pin(async {})

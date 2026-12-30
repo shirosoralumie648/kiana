@@ -40,6 +40,8 @@ pub enum SessionManagerError {
     HeaderScanLimit { path: String },
     /// 另一个持有者（进程内共享 lease 之外）正在写该会话文件。
     SessionBusy { path: String },
+    /// 会话以只读跟随方式打开，拒绝写入。
+    ReadOnly { path: String },
     /// 打开期间磁盘上的会话文件被替换、截断或换成了另一个会话。
     SessionFileConflict { path: String, reason: String },
     /// 打开期间会话文件被删除（不再用 `create(true)` 复活成残缺文件）。
@@ -93,6 +95,9 @@ impl std::fmt::Display for SessionManagerError {
             ),
             SessionManagerError::SessionBusy { path } => {
                 write!(f, "Session file is busy (locked by another writer): {path}")
+            }
+            SessionManagerError::ReadOnly { .. } => {
+                write!(f, "会话正在只读跟随，不能写入。请先接手这个会话。")
             }
             SessionManagerError::SessionFileConflict { path, reason } => {
                 write!(f, "Session file changed while open ({reason}): {path}")
@@ -189,6 +194,11 @@ impl SessionManagerError {
     /// TS: session-manager.ts#isHeaderScanLimit
     pub fn is_header_scan_limit(&self) -> bool {
         matches!(self, SessionManagerError::HeaderScanLimit { .. })
+    }
+
+    /// 是否表示另一个写者占用了会话文件。
+    pub fn is_session_busy(&self) -> bool {
+        matches!(self, SessionManagerError::SessionBusy { .. })
     }
 }
 

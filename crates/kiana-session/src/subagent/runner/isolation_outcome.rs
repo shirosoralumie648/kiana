@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use super::SubagentIsolationOutcome;
 use crate::subagent::isolation::handoff::{
-    HandoffSidecar, SIDECAR_VERSION, remove_handoff_sidecar, save_handoff_sidecar,
+    HandoffSidecar, SIDECAR_VERSION, remove_handoff_sidecar,
+    save_handoff_sidecar_preserving_baseline,
 };
 use crate::subagent::isolation::{
-    WorkspaceBaseline, WorkspaceDeltaSummary, capture_delta, workspace_has_changes,
+    IsolatedWorkspace, WorkspaceBaseline, WorkspaceDelta, WorkspaceDeltaSummary, capture_delta,
+    workspace_has_changes,
 };
 use crate::subagent::runtime::SubagentRuntime;
 
@@ -26,6 +28,42 @@ pub(super) async fn capture_run_baseline(
         .await
         .unwrap_or_else(|error| Err(error.to_string())),
     )
+}
+
+fn persist_delta_provenance(
+    runtime: &Arc<SubagentRuntime>,
+    workspace: &IsolatedWorkspace,
+    baseline: &WorkspaceBaseline,
+    delta: &WorkspaceDelta,
+) {
+    let link = runtime.transcript_link();
+    let ownership = workspace.ownership();
+    let context = crate::provenance::ProvenanceContext {
+        session_id: Some(link.parent_session_id.clone()),
+        run_id: Some(link.child_session_id.clone()),
+        agent_id: Some(format!("subagent:{}:{}", link.agent, link.child_session_id)),
+        worktree_id: Some(ownership.id.clone()),
+        ..Default::default()
+    };
+    let storage_path = (runtime.session_file().is_some() && !crate::provenance::is_ephemeral_env())
+        .then(|| {
+            let base_dir = runtime
+                .parent()
+                .receipt_agent_dir
+                .as_deref()
+                .map(|agent_dir| agent_dir.join("continuity"))
+                .unwrap_or_else(|| ownership.state_dir.clone());
+            crate::provenance::FileProvenanceLedger::default_storage_path(
+                &base_dir,
+                &ownership.original_root,
+            )
+        });
+    let _ = delta.persist_provenance(
+        baseline,
+        &ownership.original_root,
+        storage_path.as_deref(),
+        &context,
+    );
 }
 
 pub(super) async fn finish(
@@ -47,37 +85,11 @@ pub(super) async fn finish(
             .map(|delta| {
                 let file_deltas = delta.extract_file_deltas();
                 if !file_deltas.is_empty() {
-                    let link = capture_runtime.transcript_link();
-                    let ownership = capture_workspace.ownership();
-                    let context = crate::provenance::ProvenanceContext {
-                        session_id: Some(link.parent_session_id.clone()),
-                        run_id: Some(link.child_session_id.clone()),
-                        agent_id: Some(format!(
-                            "subagent:{}:{}",
-                            link.agent, link.child_session_id
-                        )),
-                        worktree_id: Some(ownership.id.clone()),
-                        ..Default::default()
-                    };
-                    let storage_path = (capture_runtime.session_file().is_some()
-                        && !crate::provenance::is_ephemeral_env())
-                    .then(|| {
-                        let base_dir = capture_runtime
-                            .parent()
-                            .receipt_agent_dir
-                            .as_deref()
-                            .map(|agent_dir| agent_dir.join("continuity"))
-                            .unwrap_or_else(|| ownership.state_dir.clone());
-                        crate::provenance::FileProvenanceLedger::default_storage_path(
-                            &base_dir,
-                            &ownership.original_root,
-                        )
-                    });
-                    let _ = delta.persist_provenance(
+                    persist_delta_provenance(
+                        &capture_runtime,
+                        &capture_workspace,
                         &baseline,
-                        &ownership.original_root,
-                        storage_path.as_deref(),
-                        &context,
+                        &delta,
                     );
                 }
                 WorkspaceDeltaSummary {
@@ -94,12 +106,12 @@ pub(super) async fn finish(
             !summary.changed_files.is_empty() || workspace_has_changes(&capture_workspace)
         });
         let retention = needs_retention.then(|| capture_runtime.retain_isolation());
-        let sidecar_result = if retention.as_ref().is_some_and(Result::is_ok) {
-            sidecar_baseline
+        let sidecar_result = match &retention {
+            Some(Ok(())) => sidecar_baseline
                 .ok_or_else(|| "baseline capture failed".to_string())
                 .and_then(|baseline| {
                     let ownership = capture_workspace.ownership();
-                    save_handoff_sidecar(&HandoffSidecar {
+                    save_handoff_sidecar_preserving_baseline(&HandoffSidecar {
                         version: SIDECAR_VERSION,
                         id: ownership.id.clone(),
                         state_dir: ownership.state_dir.clone(),
@@ -109,11 +121,14 @@ pub(super) async fn finish(
                         task_description: String::new(),
                     })
                     .map_err(|error| error.to_string())
-                })
-        } else {
-            let ownership = capture_workspace.ownership();
-            let _ = remove_handoff_sidecar(&ownership.state_dir, &ownership.id);
-            Ok(())
+                }),
+            // 保留失败时不覆盖可能仍然有效的旧交接记录。
+            Some(Err(_)) => Ok(()),
+            None => {
+                let ownership = capture_workspace.ownership();
+                let _ = remove_handoff_sidecar(&ownership.state_dir, &ownership.id);
+                Ok(())
+            }
         };
         (delta, retention, sidecar_result)
     })
@@ -132,7 +147,7 @@ pub(super) async fn finish(
         .map(|error| error.to_string());
     if retained && let Err(error) = sidecar_result {
         retain_error = Some(format!(
-            "隔离副本交接记录写入失败（合并时将按 HEAD 估算基线）：{error}"
+            "隔离副本交接记录写入失败（没有旧记录时合并将按 HEAD 估算基线）：{error}"
         ));
     }
     let (delta, delta_error) = match delta {

@@ -46,7 +46,9 @@ use super::yield_tool::{YieldAssembler, create_yield_tool_with_state};
 
 mod events;
 mod isolation_outcome;
+mod limits;
 mod request;
+pub(crate) mod telemetry;
 
 const MAX_STOP_HOOK_RERUNS: usize = 3;
 
@@ -67,11 +69,12 @@ pub struct SubagentRunOptions {
     pub session_id: Option<String>,
 }
 
-/// 一次子代理运行的结果。
 #[derive(Debug, Clone)]
 pub struct SubagentRunOutcome {
-    /// 终态（completed / failed / cancelled / timed_out）。
+    /// Actual runner terminal before Work acceptance policy.
     pub terminal: SubagentTerminalState,
+    /// Structured facts observed by the host runner.
+    pub execution: Option<super::work::WorkExecutionEvidence>,
     /// 运行结束时的完整 transcript（含初始消息）。
     pub messages: Vec<AgentMessage>,
     /// 累计 usage。
@@ -198,37 +201,6 @@ fn assembler_output(
     Some(assembler.output())
 }
 
-/// 校验候选终态的 yield 输出。未提交过可接受的输出时，保留正文回退。
-fn finish_yield(
-    assembler: Option<&std::sync::Mutex<YieldAssembler>>,
-) -> Result<Option<JsonValue>, String> {
-    let Some(assembler) = assembler else {
-        return Ok(None);
-    };
-    let mut assembler = assembler
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if assembler.values().is_empty() && !assembler.accepted() {
-        if assembler.attempted() && assembler.attempts_exhausted() {
-            return Err(
-                "yield schema validation failed: no submission was accepted before retries were exhausted"
-                    .to_string(),
-            );
-        }
-        return Ok(None);
-    }
-    // 已接受的空对象也需要通过最终校验，以便识别缺失的必填字段。
-    assembler
-        .finish()
-        .map(|finished| Some(finished.output))
-        .map_err(|error| error.to_string())
-}
-
-/// JSON 文本输出统一走 `kiana-json`：数字格式与键序必须复刻 `JSON.stringify`。
-fn encode_json(value: &JsonValue) -> String {
-    kiana_json::stringify(&kiana_json::normalize_numbers(value.clone()))
-}
-
 fn resolve_thinking_level(
     runtime: &SubagentRuntime,
     options: &SubagentRunOptions,
@@ -264,15 +236,13 @@ pub async fn run_subagent(
     runtime: Arc<SubagentRuntime>,
     options: SubagentRunOptions,
 ) -> Result<SubagentRunOutcome, SubagentError> {
-    // 子会话初始 prompt 落盘失败必须中止：继续跑会让 Work 在缺 transcript 的
-    // 情况下报成功，后续 resume/审计不可用（主会话路径同样把落盘错误当致命）。
+    // 子会话初始 prompt 落盘失败必须中止：继续跑会让 Work 在缺 transcript 的情况下报成功，后续 resume/审计不可用（主会话路径同样把落盘错误当致命）。
     let _cleanup = runtime.worker_tools.cleanup_guard();
     runtime.seed_initial_prompt()?;
     let isolation_baseline = isolation_outcome::capture_run_baseline(&runtime).await;
 
     let yield_contract = runtime.yield_contract().cloned();
-    // agent loop 按第一个同名工具解析调用；契约存在时同名的池工具（父会话/扩展注册的
-    // `yield`）必须让位，否则模型的 yield 永远不会到达装配器。
+    // agent loop 按第一个同名工具解析调用；契约存在时同名的池工具（父会话/扩展注册的 `yield`）必须让位，否则模型的 yield 永远不会到达装配器。
     let mut tools: Vec<AgentTool> = runtime
         .tool_pool()
         .iter()
@@ -306,16 +276,15 @@ pub async fn run_subagent(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .on_model_changed(&options.model);
     }
+    let (loop_guard, prepare_next_turn) = limits::loop_guard_and_turn_reminder(&runtime);
     let agent = Agent::new(AgentOptions {
         initial_state: Some(state),
-        stream_fn: Some(request::resilient_stream(
-            stream,
-            runtime.output_language().map(str::to_owned),
-            runtime.work_control.get().cloned(),
-        )),
+        stream_fn: Some(telemetry::stream(stream, &runtime)),
         budget: shared_budget,
         // 子 Agent 是独立实例：父会话的凭据解析器（轮换/过期 token）必须一并继承。
         get_api_key: runtime.parent().get_api_key.clone(),
+        loop_guard: Some(loop_guard),
+        prepare_next_turn_with_context: Some(prepare_next_turn),
         session_id: Some(
             options
                 .session_id
@@ -329,6 +298,7 @@ pub async fn run_subagent(
     })?;
 
     let subscription = events::subscribe(&agent, &runtime);
+    let telemetry_subscription = telemetry::subscribe(&agent, &runtime, &options.model);
 
     let cancel = options.cancel.unwrap_or_default();
     let mut prompt = options.prompt;
@@ -341,9 +311,11 @@ pub async fn run_subagent(
     }
 
     let mut reruns = 0;
+    let mut empty_answer_retried = false;
     let (messages, output) = loop {
         if !cancel.is_cancelled() && runtime.terminal().is_none() {
-            let request = agent.prompt_text(prompt);
+            limits::append_follow_up(&runtime, &mut prompt);
+            let request = agent.prompt_text(prompt.as_str());
             tokio::pin!(request);
             let result = tokio::select! {
                 biased;
@@ -364,7 +336,12 @@ pub async fn run_subagent(
         if cancel.is_cancelled() {
             runtime.cancel();
         } else if runtime.terminal().is_none() {
-            let last_assistant = messages.iter().rev().find_map(AgentMessage::as_assistant);
+            // loop guard 硬停的终态字段由 `sync_terminal_metadata` 回填到 agent 状态消息，transcript 的 MessageEnd 版本仍是 toolUse；这里以 agent 状态为准。
+            let agent_messages = agent.messages();
+            let last_assistant = agent_messages
+                .iter()
+                .rev()
+                .find_map(AgentMessage::as_assistant);
             let stop_reason = last_assistant.map(|message| message.stop_reason);
             if matches!(stop_reason, None | Some(StopReason::ToolUse)) {
                 events::finish_tool_turn(&runtime);
@@ -373,12 +350,7 @@ pub async fn run_subagent(
                 }
             }
             match stop_reason {
-                Some(StopReason::Error) => {
-                    let error = last_assistant
-                        .and_then(|message| message.error_message.clone())
-                        .unwrap_or_else(|| "model error".to_string());
-                    runtime.fail(error);
-                }
+                Some(StopReason::Error) => limits::fail_model_error(&runtime, last_assistant),
                 Some(StopReason::Aborted) => {
                     runtime.cancel();
                 }
@@ -390,12 +362,13 @@ pub async fn run_subagent(
                     .with_usage(runtime.usage_snapshot());
                     runtime.try_set_terminal(state);
                 }
-                _ => match finish_yield(yield_assembler.as_deref()) {
+                _ => match limits::finish_yield(yield_assembler.as_deref()) {
                     Err(error) => {
                         runtime.fail(error);
                     }
                     Ok(finished_output) => {
-                        let last_text = assistant_text(last_assistant);
+                        let last_text =
+                            assistant_text(last_assistant).filter(|text| !text.trim().is_empty());
                         let feedback = match stop_reason {
                             Some(StopReason::Stop | StopReason::ToolUse) => {
                                 runtime
@@ -426,13 +399,18 @@ pub async fn run_subagent(
                         output = finished_output.or(output);
                         if cancel.is_cancelled() {
                             runtime.cancel();
-                        } else {
-                            let result = output
-                                .as_ref()
-                                .map(encode_json)
-                                .or(last_text)
-                                .unwrap_or_else(|| "completed".to_string());
-                            runtime.complete(result);
+                        } else if limits::continue_with_follow_up(&runtime, &mut prompt) {
+                            continue;
+                        } else if limits::finish_success(
+                            &runtime,
+                            &output,
+                            last_text.as_deref(),
+                            &mut empty_answer_retried,
+                        ) == limits::SuccessAction::RetryEmpty
+                        {
+                            // 最后一句为空：追问一次结论，仍为空才判失败。
+                            prompt = limits::EMPTY_ANSWER_RETRY_PROMPT.to_string();
+                            continue;
                         }
                     }
                 },
@@ -441,13 +419,13 @@ pub async fn run_subagent(
         break (messages, output);
     };
     subscription.unsubscribe();
+    telemetry_subscription.finish().await;
     runtime.worker_tools.close().await;
 
     let terminal = runtime
         .terminal()
         .unwrap_or_else(|| SubagentTerminalState::failed("subagent finished without a terminal"));
-    // 被 abort 掉的在途工具调用不会留下 `ToolCallFinished`；按终态补一条凭证，
-    // 否则 Work 证据会丢掉一个可能已经产生副作用的调用。
+    // Finalize in-flight calls whose side effects may already have occurred.
     let pending_status = match terminal.terminal {
         SubagentTerminal::Cancelled => ReceiptStatus::Cancelled,
         SubagentTerminal::TimedOut | SubagentTerminal::PollingTimedOut => ReceiptStatus::TimedOut,
@@ -455,8 +433,7 @@ pub async fn run_subagent(
     };
     let receipts = runtime.finalize_pending_receipts(pending_status);
     let usage = runtime.usage_snapshot();
-    // 验收必须在隔离工作区仍存在时完成：`file:` 类 criterion 直接读子代理的工作目录，
-    // 而最后一个 Arc 释放时 `Drop` 会清理“没有改动”的工作区。
+    // Finish file checks before dropping the isolated workspace.
     let answer_value = output
         .clone()
         .or_else(|| terminal.result.clone().map(JsonValue::String));
@@ -472,6 +449,7 @@ pub async fn run_subagent(
     let receipt_scopes = runtime.work_receipt_scopes();
     Ok(SubagentRunOutcome {
         terminal,
+        execution: None,
         messages,
         usage,
         receipts,

@@ -12,6 +12,7 @@ use kiana_resources::prompts::args::parse_command_args;
 use kiana_resources::prompts::expand::expand_prompt_template;
 use kiana_resources::prompts::substitute::substitute_args;
 use kiana_resources::prompts::{LoadPromptTemplatesOptions, load_prompt_templates};
+use pretty_assertions::assert_eq;
 
 fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()

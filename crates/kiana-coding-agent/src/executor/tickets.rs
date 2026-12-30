@@ -12,6 +12,8 @@ pub(super) struct Active {
     pub ticket: String,
     pub inbox: ApprovalInbox,
     pub cards: Vec<WorkApproval>,
+    pub invalid_cards: std::collections::BTreeSet<String>,
+    pub sent_cards: std::collections::BTreeSet<String>,
     pub expires: u64,
 }
 
@@ -32,21 +34,13 @@ impl Active {
                 c.ticket_id == self.ticket && c.project == self.project && c.expires_at > now_ms()
             })
             .collect::<Vec<_>>();
-        let mut updates = Vec::new();
-        for c in &self.cards {
-            if !current.contains(c) {
-                updates.push(WorkMessage::ApprovalClosed {
-                    request_id: c.request_id.clone(),
-                });
-            }
-        }
-        for c in &current {
-            if !self.cards.contains(c) {
-                updates.push(WorkMessage::ApprovalRequest(c.clone()));
-            }
-        }
-        self.cards = current;
-        updates
+        merge_observed(
+            &mut self.cards,
+            &mut self.invalid_cards,
+            &mut self.sent_cards,
+            current,
+            now_ms(),
+        )
     }
 
     pub async fn decide(
@@ -55,6 +49,17 @@ impl Active {
         decision: kiana_protocol::mesh_sync::relay::work::WorkDecision,
         reason: Option<String>,
     ) -> bool {
+        if self
+            .cards
+            .iter()
+            .find(|card| card.request_id == request_id)
+            .is_none_or(|card| card.instance_id.as_ref().is_none_or(|id| id.is_empty()))
+        {
+            return false;
+        }
+        if self.invalid_cards.contains(request_id) {
+            return false;
+        }
         let Some(card) = self.cards.iter().find(|c| c.request_id == request_id) else {
             return false;
         };
@@ -65,6 +70,42 @@ impl Active {
             .await
             .is_ok()
     }
+}
+
+// A failed poll also appears as an empty page. It cannot prove closure.
+fn merge_observed(
+    cards: &mut Vec<WorkApproval>,
+    invalid: &mut std::collections::BTreeSet<String>,
+    sent: &mut std::collections::BTreeSet<String>,
+    current: Vec<WorkApproval>,
+    now: u64,
+) -> Vec<WorkMessage> {
+    cards.retain(|card| card.expires_at > now);
+    let mut updates = Vec::new();
+    for card in current {
+        if invalid.contains(&card.request_id) {
+            continue;
+        }
+        match cards.iter().find(|old| old.request_id == card.request_id) {
+            Some(old) if old != &card => {
+                invalid.insert(card.request_id.clone());
+                updates.push(WorkMessage::ApprovalClosed {
+                    request_id: card.request_id,
+                });
+            }
+            Some(_) => {
+                if sent.insert(card.request_id.clone()) {
+                    updates.push(WorkMessage::ApprovalRequest(card));
+                }
+            }
+            None => {
+                sent.insert(card.request_id.clone());
+                updates.push(WorkMessage::ApprovalRequest(card.clone()));
+                cards.push(card);
+            }
+        }
+    }
+    updates
 }
 
 pub(super) struct Plan {
@@ -183,6 +224,8 @@ impl Plan {
             ticket,
             inbox,
             cards: Vec::new(),
+            invalid_cards: std::collections::BTreeSet::new(),
+            sent_cards: std::collections::BTreeSet::new(),
             expires: entry.expires_at,
         })
     }
@@ -255,5 +298,51 @@ pub(super) fn verdict(config: &Config, entry: &Entry, interrupted: Option<&str>)
         output: Some(json!(result)),
         error_message: (!accepted)
             .then(|| error.or(reason_code).unwrap_or("needs_review").to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod observed_tests {
+    use super::*;
+    #[test]
+    fn empty_poll_does_not_close_an_observed_card() {
+        let card = WorkApproval {
+            request_id: "r".into(),
+            instance_id: None,
+            ticket_id: "t".into(),
+            project: "p".into(),
+            work_id: 1,
+            run_id: "run".into(),
+            tool: "tool".into(),
+            summary: "summary".into(),
+            reason: "request".into(),
+            expires_at: 100,
+            allow_once: true,
+            allow_ticket: false,
+        };
+        let mut cards = vec![card.clone()];
+        let mut invalid = std::collections::BTreeSet::new();
+        let mut sent = std::collections::BTreeSet::from(["r".to_owned()]);
+        assert!(merge_observed(&mut cards, &mut invalid, &mut sent, vec![], 50).is_empty());
+        assert_eq!(cards, vec![card.clone()]);
+        assert!(
+            merge_observed(&mut cards, &mut invalid, &mut sent, vec![card.clone()], 60).is_empty()
+        );
+        let mut changed = card;
+        changed.summary = "different".into();
+        assert!(matches!(
+            &merge_observed(
+                &mut cards,
+                &mut invalid,
+                &mut sent,
+                vec![changed.clone()],
+                70
+            )[..],
+            [WorkMessage::ApprovalClosed { .. }]
+        ));
+        assert!(invalid.contains("r"));
+        assert!(merge_observed(&mut cards, &mut invalid, &mut sent, vec![changed], 80).is_empty());
+        assert!(merge_observed(&mut cards, &mut invalid, &mut sent, vec![], 100).is_empty());
+        assert!(cards.is_empty());
     }
 }

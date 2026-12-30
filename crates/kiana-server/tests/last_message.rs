@@ -3,28 +3,13 @@ use std::path::PathBuf;
 
 use kiana_server::last_message::{LastMessageError, LastMessageWriter};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("kiana-last-message-{}", Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use kiana_test_support::temp::TempProject as TempDir;
 
 #[test]
 fn last_message_success_writes_exact_bytes_without_newline_and_preserves_permissions() {
     let dir = TempDir::new();
-    let path = dir.0.join("out.txt");
+    let path = dir.path().join("out.txt");
     fs::write(&path, b"a longer previous answer\n").unwrap();
     #[cfg(unix)]
     {
@@ -54,7 +39,7 @@ fn last_message_success_writes_exact_bytes_without_newline_and_preserves_permiss
 #[test]
 fn last_message_success_falls_back_to_structured_output_via_kiana_json() {
     let dir = TempDir::new();
-    let path = dir.0.join("out.json");
+    let path = dir.path().join("out.json");
     let mut writer = LastMessageWriter::open(&path).unwrap();
     let structured = json!({"10": "ten", "2": "two", "answer": u64::MAX});
 
@@ -71,7 +56,7 @@ fn last_message_success_falls_back_to_structured_output_via_kiana_json() {
 #[test]
 fn last_message_failure_leaves_existing_file_untouched() {
     let dir = TempDir::new();
-    let path = dir.0.join("out.txt");
+    let path = dir.path().join("out.txt");
     fs::write(&path, b"old").unwrap();
 
     // 失败轮只打开文件，不调用成功轮的写入方法。
@@ -84,7 +69,7 @@ fn last_message_failure_leaves_existing_file_untouched() {
 #[test]
 fn last_message_empty_content_truncates_and_warns_verbatim() {
     let dir = TempDir::new();
-    let path = dir.0.join("out.txt");
+    let path = dir.path().join("out.txt");
     let expected = format!(
         "Warning: no last agent message; wrote empty content to {}",
         path.display()
@@ -112,22 +97,23 @@ fn last_message_path_safety_rejects_symlink_hardlink_dir_fifo_and_replaced_path(
     use std::os::unix::fs::symlink;
 
     let dir = TempDir::new();
-    let target = dir.0.join("target.txt");
+    let target = dir.path().join("target.txt");
     fs::write(&target, b"old").unwrap();
-    let link = dir.0.join("symlink");
+    let link = dir.path().join("symlink");
     symlink(&target, &link).unwrap();
-    let hardlink = dir.0.join("hardlink");
+    let hardlink = dir.path().join("hardlink");
     fs::hard_link(&target, &hardlink).unwrap();
-    let fifo = dir.0.join("fifo");
+    let fifo = dir.path().join("fifo");
     let fifo_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
     // 路径以空字节结尾，且调用期间保持有效。
     assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+    let directory = dir.path().to_path_buf();
 
     for (path, detail) in [
         (&PathBuf::new(), "output path is empty"),
         (&link, "symbolic link"),
         (&hardlink, "multiple hard links"),
-        (&dir.0, "must be a regular file"),
+        (&directory, "must be a regular file"),
         (&fifo, "must be a regular file"),
     ] {
         let error = LastMessageWriter::open(path).unwrap_err();
@@ -143,7 +129,7 @@ fn last_message_path_safety_rejects_symlink_hardlink_dir_fifo_and_replaced_path(
 
     fs::remove_file(&hardlink).unwrap();
     let mut writer = LastMessageWriter::open(&target).unwrap();
-    let original = dir.0.join("original.txt");
+    let original = dir.path().join("original.txt");
     fs::rename(&target, &original).unwrap();
     fs::write(&target, b"replacement").unwrap();
 

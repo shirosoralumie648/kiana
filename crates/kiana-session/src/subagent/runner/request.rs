@@ -27,6 +27,7 @@ pub(super) fn resilient_stream(
     inner: StreamFn,
     output_language: Option<String>,
     control: Option<RunControl>,
+    grant: Option<crate::background::closeout::TaskGrant>,
 ) -> StreamFn {
     std::sync::Arc::new(move |model, context, options| {
         let inner = inner.clone();
@@ -38,6 +39,7 @@ pub(super) fn resilient_stream(
             options,
             output_language,
             control.clone(),
+            grant.clone(),
         ))
     })
 }
@@ -50,6 +52,7 @@ async fn send(
     options: Option<SimpleStreamOptions>,
     output_language: Option<String>,
     control: Option<RunControl>,
+    grant: Option<crate::background::closeout::TaskGrant>,
 ) -> Result<AssistantMessageEventStream, AiError> {
     let cancel = options
         .as_ref()
@@ -83,10 +86,28 @@ async fn send(
                     .ok_or_else(cancelled)?,
             );
         }
+        let mut request_options = options.as_ref().map(SimpleStreamOptions::duplicate);
+        let request = async {
+            if let Some(grant) = &grant {
+                grant
+                    .admit()
+                    .map_err(|error| AiError::new(AiErrorKind::Other, error.to_string()))?;
+                request_options
+                    .get_or_insert_with(Default::default)
+                    .base
+                    .signal = Some(cancel.clone());
+                return kiana_ai::http::with_model_dispatch(
+                    std::sync::Arc::new(grant.clone()),
+                    async { inner(model.clone(), context.clone(), request_options).await },
+                )
+                .await;
+            }
+            inner(model.clone(), context.clone(), request_options).await
+        };
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(cancelled()),
-            response = inner(model.clone(), context.clone(), options.as_ref().map(SimpleStreamOptions::duplicate)) => response,
+            response = request => response,
         };
         let (class, response) = inspect(response, &cancel).await;
         if attempt == RETRY_LIMIT {

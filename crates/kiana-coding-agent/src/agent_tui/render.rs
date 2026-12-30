@@ -5,6 +5,10 @@ use crate::terminal_ui::{
 };
 use kiana_tui::text::visible_width;
 
+mod context;
+#[path = "render_chat.rs"]
+mod render_chat;
+
 impl Ui {
     fn head(&self, w: usize) -> String {
         let t = self.theme;
@@ -146,33 +150,6 @@ impl Ui {
         lines.extend(out.into_iter().take(h));
         lines
     }
-    fn context_caption(&self) -> Option<&(String, bool)> {
-        self.context_percent
-            .get_or_init(|| {
-                let model = self.session.model()?;
-                readonly_commands::selected_model_id(&self.session)?;
-                let origins = self.session.model_runtime().model_profile(&model).origins;
-                if origins.context_window == kiana_config::models::runtime::FieldSource::Unknown
-                    || model.context_window.is_none_or(|n| n == 0)
-                {
-                    return Some((self.locale.text("native.agent.context_unknown"), false));
-                }
-                self.session
-                    .get_context_usage()
-                    .and_then(|u| u.percent)
-                    .map(|p| {
-                        (
-                            self.locale.format(
-                                "native.agent.context_use",
-                                &[("percent", &format!("{p:.0}"))],
-                            ),
-                            p > 80.0,
-                        )
-                    })
-            })
-            .as_ref()
-    }
-
     fn compact_shell(&self, cols: usize, rows: usize) -> bool {
         let Some(link) = &self.nav.link else {
             return false;
@@ -199,6 +176,12 @@ impl Ui {
                 Peach,
                 "/ultra",
             ));
+        }
+        if let Some(item) = self.goal_status_item() {
+            status.push(item);
+        }
+        if self.phone_connected() {
+            status.push(StatusItem::new("手机已连接".into(), Peach, "/phone"));
         }
         let pending = self.approvals.cards.len() + self.dialogs.len();
         if pending > 0 {
@@ -277,9 +260,11 @@ impl Ui {
                 shortcuts.insert(0, back);
             }
             let status = if picker == Picker::Permissions {
+                let mode = self.session.permission_mode();
+                let (symbol, ink) = permission_badge(mode);
                 vec![StatusItem::new(
-                    self.locale.permission(self.session.permission_mode()),
-                    Mint,
+                    format!("{symbol} {}", self.locale.permission(mode)),
+                    ink,
                     "permissions",
                 )]
             } else {
@@ -295,6 +280,12 @@ impl Ui {
                 |_| None,
             );
         }
+        if self.bash.running.is_some() {
+            return self.bash_running_hint(w, hits, y);
+        }
+        if self.bash.mode {
+            return self.bash_hint(w, hits, y);
+        }
         if self.feed.focused() || self.scroll > 0 {
             return self.reading_hint(w, hits, y);
         }
@@ -308,6 +299,7 @@ impl Ui {
     }
     fn compose(&self, w: usize, rows: usize) -> menu::Composer {
         let t = self.theme;
+        let bash_placeholder = self.bash.mode.then(|| self.bash_placeholder());
         let (editor, prompt, placeholder) = match self.picker {
             Some(Picker::Panel(super::Panel::Memory)) => {
                 (&self.query, "›", self.review.placeholder())
@@ -322,6 +314,11 @@ impl Ui {
             }
             Some(Picker::Actions) => (&self.query, "/", "native.agent.actions"),
             Some(_) => (&self.query, "›", "native.agent.filter"),
+            None if self.bash.mode => (
+                &self.draft,
+                "!",
+                bash_placeholder.as_deref().unwrap_or_default(),
+            ),
             None => (
                 &self.draft,
                 "›",
@@ -349,24 +346,31 @@ impl Ui {
         let localized = placeholder
             .starts_with("native.")
             .then(|| self.locale.text(placeholder));
-        menu::compose(
-            t,
+        let accent = if self.picker.is_none() && !self.bash.mode {
+            permission_badge(self.session.permission_mode()).1
+        } else {
+            Mint
+        };
+        menu::compose_accented(menu::AccentedCompose {
+            theme: t,
             editor,
             prompt,
-            localized.as_deref().unwrap_or(placeholder),
-            w,
-            if rows < 15 && (!self.queue.is_empty() || self.stash.is_some()) {
+            placeholder: localized.as_deref().unwrap_or(placeholder),
+            width: w,
+            height: if rows < 15 && (!self.queue.is_empty() || self.stash.is_some()) {
                 (rows / 4).max(1)
             } else {
                 rows.saturating_sub(6).clamp(1, rows.max(1) / 3 + 1)
             },
-            rows > 25 && self.picker.is_none(),
-        )
+            padded: rows > 25 && self.picker.is_none(),
+            accent,
+        })
     }
 
     fn context_rows(&self, w: usize, rows: usize, room: usize) -> (Vec<String>, Hits<Target>) {
         let t = self.theme;
         let mut before = vec![];
+        before.extend(self.follower_banner(w));
         let mut menu_hits = Hits::new(w, rows);
         // Keep controls in place while a notice is visible.
         if let Some(prompt) = &self.image_prompt {
@@ -376,6 +380,8 @@ impl Ui {
         }
         if self.interruption.is_some() && self.picker.is_none() && rows >= 7 {
             self.recovery_actions(w, &mut before, &mut menu_hits);
+        } else if self.picker.is_none() && rows >= 7 {
+            self.idle_actions(w, &mut before, &mut menu_hits);
         }
         if rows >= 14
             && self.picker.is_none()
@@ -401,6 +407,20 @@ impl Ui {
             before.push(t.ink(Blue, &format!("{label}/detach 移除")));
         }
         if self.picker.is_none() && rows >= 9 && self.interruption.is_none() {
+            let pending = self.events.pending_questions();
+            for (index, question) in pending.iter().enumerate() {
+                if before.len() + 1 >= room {
+                    break;
+                }
+                let text = format!(
+                    "待回答 {} 个问题：{} · {} · 点击回答",
+                    pending.len(),
+                    question.header,
+                    question.question
+                );
+                menu_hits.row(0, before.len(), w, Target::PendingQuestion(index));
+                before.push(t.ink(Peach, &clip(&text, w)));
+            }
             let candidates = self.path_cap(rows);
             self.queue.paint(
                 self.stash.as_ref(),
@@ -422,6 +442,9 @@ impl Ui {
                 .contains(&kiana_ai::types::ModelInputModality::Image)
         });
         let t = self.theme;
+        if self.exit_prompt.is_some() {
+            return self.exit_prompt_frame(cols, rows);
+        }
         if let Some(frame) = self.approvals.frame(t, cols, rows) {
             return frame;
         }
@@ -449,6 +472,9 @@ impl Ui {
         if let Some(draft) = self.init.as_mut() {
             return draft.frame(t, cols, rows, &self.notice, &mut self.hits);
         }
+        if let Some(draft) = self.setup_github.as_mut() {
+            return draft.frame(t, cols, rows, &self.notice, &mut self.hits);
+        }
         if self.model_quote_pending() {
             return self.model_quote_frame(cols, rows);
         }
@@ -460,8 +486,11 @@ impl Ui {
         {
             return frame;
         }
-        if let Some(edit) = &self.plan_editor {
-            return edit.render(t, cols, rows, &self.notice, &mut self.hits);
+        if let Some(frame) = self.plan_or_side_frame(t, cols, rows) {
+            return frame;
+        }
+        if let Some(frame) = self.phone_frame(t, cols, rows) {
+            return frame;
         }
         // Preview is local to this frame. Esc needs no saved-theme rollback.
         let current = self.theme;
@@ -474,105 +503,36 @@ impl Ui {
         self.theme = current;
         frame
     }
+}
 
-    fn render_chat(&mut self, cols: usize, rows: usize, mouse_enabled: bool) -> String {
-        let t = self.theme;
-        let inset = usize::from(cols >= 28) + usize::from(cols >= 74);
-        let w = cols.saturating_sub(2 * inset + 1).max(2);
-        let mut hits = Hits::new(w, rows);
-        let mut lines = Vec::new();
-        let compact = self.compact_shell(cols, rows);
-        let authorization = self.picker == Some(Picker::Panel(super::Panel::Authorize));
-        if rows >= 5 && !compact && (!authorization || rows >= 10) {
-            if self.picker.is_none() {
-                hits.row(
-                    0,
-                    0,
-                    visible_width(&self.brand()),
-                    Target::Command("/status"),
-                );
-            }
-            lines.push(self.head(w))
-        }
-        if rows > 25 {
-            lines.push(t.rule(w))
-        }
-        let input = self.compose(w, rows);
-        if self.picker.is_none() {
-            self.wrap = input.wrap;
-        }
-        let space = rows.saturating_sub(lines.len() + input.lines.len() + 2);
-        let (mut before, mut menu_hits) = self.context_rows(w, rows, space);
-        if authorization && rows < 10 {
-            before.clear();
-        }
-        if let Some(picker) = self.picker {
-            hits.wheel(0, 0, w, rows, Target::Picker);
-            before.extend(self.picker_lines(
-                picker,
-                w,
-                picker::capacity(picker, rows, lines.len() + input.lines.len() + before.len()),
-                &mut menu_hits,
-                before.len(),
-            ));
-        }
-        let mut bottom = vec![];
-        if rows >= 4 {
-            bottom.push(if rows < 6 && !self.notice.is_empty() {
-                t.ink(Peach, &clip(&self.notice, w))
-            } else {
-                self.hint(w, &mut hits, rows - 1, mouse_enabled)
-            })
-        }
-        let room =
-            rows.saturating_sub(lines.len() + before.len() + input.lines.len() + bottom.len());
-        self.page = room.saturating_sub(2).max(1);
-        if self.feed.empty() && self.picker.is_none() {
-            let mut splash_hits = Hits::new(w, room);
-            let top = lines.len();
-            lines.extend(self.splash(w, room, &mut splash_hits));
-            hits.place(0, top, splash_hits);
-        } else if !self.feed.empty() {
-            if self.picker.is_none() {
-                hits.wheel(0, 0, w, rows, Target::Transcript)
-            }
-            let blank = usize::from(rows > 25 && room >= 8);
-            let h = room.saturating_sub(2 * blank);
-            let log = self.feed.viewport(t, w, h, &mut self.scroll);
-            if blank > 0 {
-                lines.push(String::new())
-            }
-            if self.picker.is_none() {
-                for (y, id) in log.tools {
-                    hits.row(0, lines.len() + y, w, Target::Tool(id, y));
-                }
-            }
-            lines.extend(log.lines);
-        }
-        lines.resize(
-            rows.saturating_sub(before.len() + input.lines.len() + bottom.len()),
-            String::new(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_follows_state_and_can_be_disabled() {
+        assert_eq!(
+            Locale::Chinese.agent_title(true, true, true, 2).as_deref(),
+            Some("Kiana · 等你确认")
         );
-        hits.place(0, lines.len(), menu_hits);
-        lines.extend(before);
-        input.targets(&mut hits, lines.len(), w, Target::Input);
-        if self.picker.is_none() && !self.work {
-            let (commands, files) = if self.locale == Locale::English {
-                ("/ for commands", "@ for files")
-            } else {
-                ("/ 查看命令", "@ 引用文件")
-            };
-            input.link(&mut hits, lines.len(), commands, Target::Key("\x10"));
-            input.link(&mut hits, lines.len(), files, Target::Key("\x14"));
-        }
-        let cursor = (inset + input.cursor.0, lines.len() + input.cursor.1);
-        lines.extend(input.lines);
-        lines.extend(bottom);
-        let pad = " ".repeat(inset);
-        for line in &mut lines {
-            line.insert_str(0, &pad)
-        }
-        self.hits.place(inset, 0, hits);
-        t.frame(&lines, cols, rows, Some(cursor))
+        assert_eq!(
+            Locale::Chinese.agent_title(true, false, true, 0).as_deref(),
+            Some("Kiana · 在做")
+        );
+        assert_eq!(
+            Locale::Chinese.agent_title(true, false, true, 2).as_deref(),
+            Some("Kiana · 在做 · 2 分钟")
+        );
+        assert_eq!(
+            Locale::Chinese
+                .agent_title(true, false, false, 2)
+                .as_deref(),
+            Some("Kiana · 做完了")
+        );
+        assert_eq!(Locale::Chinese.agent_title(false, true, true, 2), None);
+        assert_eq!(
+            Locale::English.agent_title(true, false, true, 2).as_deref(),
+            Some("Kiana · Working · 2 min")
+        );
     }
 }

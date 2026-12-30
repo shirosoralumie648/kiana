@@ -99,6 +99,10 @@ impl LaunchPlan {
         })
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "终端启动命令需保留 launcher、参数、环境与 PTY 配置"
+    )]
     pub(super) fn command(&self) -> io::Result<Command> {
         if self.root.canonicalize()? != self.root || self.cwd.canonicalize()? != self.cwd {
             return Err(io::Error::new(

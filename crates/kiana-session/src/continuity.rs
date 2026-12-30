@@ -433,6 +433,7 @@ fn env_truthy(value: &str) -> bool {
     )
 }
 
+pub(crate) type BackgroundReady = (Arc<tokio::sync::Notify>, Arc<AtomicU64>, usize);
 /// 会话持有的连续性状态。
 pub struct ContinuityRuntime {
     options: ContinuityOptions,
@@ -677,11 +678,6 @@ impl ContinuityRuntime {
         }
     }
 
-    /// Side turns share the agent but must leave the parent's execution claim alone.
-    pub(crate) fn set_side_active(&self, active: bool) {
-        self.side_active.store(active, Ordering::SeqCst);
-    }
-
     /// 按配置的保留策略清理 checkpoint。
     ///
     /// 权限错误（例如只读状态目录）只记诊断，不阻止会话启动；`too_broad` 之类的单项目
@@ -736,10 +732,9 @@ impl ContinuityRuntime {
         notifications
     }
 
-    pub(crate) fn background_ready(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.background_journal
-            .as_ref()
-            .map(|journal| Arc::clone(&journal.ready))
+    pub(crate) fn background_ready(&self, sid: &str) -> Option<BackgroundReady> {
+        let j = self.background_journal.as_ref()?;
+        Some(j.ready_snapshot(sid))
     }
 
     fn track_pending_background_acks(&self, notifications: &[BackgroundTaskNotification]) {

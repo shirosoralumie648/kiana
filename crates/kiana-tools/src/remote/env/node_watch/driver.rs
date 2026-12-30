@@ -76,9 +76,9 @@ pub(super) fn is_watched_event(event: &notify::Event) -> bool {
 /// `close` 通过等待 `JoinHandle` 来保证这一点。
 pub(super) async fn run_driver(
     mut state: State,
-    mut receiver: mpsc::UnboundedReceiver<DriverMessage>,
+    mut receiver: mpsc::Receiver<DriverMessage>,
     // 保持通道打开：见 `NodeFileWatcher::open`。
-    _keepalive: mpsc::UnboundedSender<DriverMessage>,
+    _keepalive: mpsc::Sender<DriverMessage>,
 ) {
     let mut flush_at: Option<Instant> = None;
     let mut settle_at: Option<Instant> = None;
@@ -116,6 +116,13 @@ pub(super) async fn run_driver(
                 }
             }
             _ = sleep => {}
+        }
+        // 队列满时丢弃的事件由 `overflow` 标志补一次去抖重扫。
+        if state.shared.overflow.swap(false, Ordering::SeqCst)
+            && flush_at.is_none()
+            && !state.is_closed()
+        {
+            flush_at = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
         }
         let now = Instant::now();
         // 多个定时器可能同时到期；flush 本身幂等（没有新变化就不回调），重复执行无害。

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use kiana_agent_core::ConcurrencySafety;
 use kiana_agent_core::types::{AgentToolError, AgentToolResult, AgentToolUpdateCallback};
 use kiana_core::artifact_store::redact_secrets;
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
@@ -82,7 +83,10 @@ pub(super) fn web_fetch_tool_definition_with_runtime(runtime: WebToolRuntime) ->
                 },
                 "urls": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "items": {
+                        "type": "string",
+                        "description": "One HTTP(S) URL to fetch."
+                    },
                     "maxItems": crate::web::fetch::MAX_FETCH_URLS,
                     "description": "Up to 20 HTTP(S) URLs fetched in parallel. A non-empty array overrides url; omit, pass [], or pass null to use url."
                 }
@@ -264,6 +268,10 @@ impl WebFetchExecutor {
 
 #[async_trait]
 impl ToolDefinitionExecute for WebFetchExecutor {
+    fn concurrency_safety(&self, _params: &Value) -> Option<ConcurrencySafety> {
+        Some(ConcurrencySafety::Shared)
+    }
+
     fn execute<'a>(
         &'a self,
         _tool_call_id: &'a str,

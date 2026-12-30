@@ -30,6 +30,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import NoReturn
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = ROOT / "artifacts" / "gates" / "kiana-v1"
@@ -65,7 +66,7 @@ def load_json(path: Path) -> dict:
         fail(f"cannot read JSON in {display_path(path)}: {error}")
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     print(f"ERROR: {message}", file=sys.stderr)
     sys.exit(1)
 
@@ -387,7 +388,7 @@ def effective_status(record, note, problems):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument(
         "--require-certified",
         action="append",
@@ -413,12 +414,12 @@ def main(argv: list[str] | None = None) -> int:
         problems, note = validate_record(
             gate, record, *current_git_state(), args.identity_digest, base=args.base
         )
-        status = effective_status(record, note, problems)
-        print(note or status)
+        outcome = effective_status(record, note, problems)
+        print(note or outcome)
         for problem in problems:
             print(problem, file=sys.stderr)
         return {"PASS": 0, "FAIL": 1, "UNVERIFIED": 2, "BLOCKED": 2,
-                "STALE": 3, "EXPIRED": 3}[status]
+                "STALE": 3, "EXPIRED": 3}[outcome]
 
     graph = load_json(GRAPH)
     claims = load_json(CLAIMS)
@@ -480,12 +481,13 @@ def main(argv: list[str] | None = None) -> int:
         if gate not in status:
             problems.append(f"claim {claim.get('package')}: unknown gate {gate}")
             continue
-        if status[gate] != "PASS":
+        found = records[gate]
+        if found is None or status[gate] != "PASS":
             problems.append(
                 f"claim {claim.get('package')} is complete but {gate} is {status[gate]}"
             )
             continue
-        record = records[gate][1]
+        record = found[1]
         if claims.get("commit") and record.get("commit") != claims.get("commit"):
             problems.append(
                 f"claim {claim.get('package')}: claim commit {claims.get('commit')} "

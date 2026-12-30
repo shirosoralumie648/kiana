@@ -38,6 +38,7 @@ mod read_gate_after_compaction;
 mod read_large;
 mod read_notebook;
 mod read_pdf;
+mod read_pdf_records;
 mod read_scopes;
 mod read_text;
 mod render_utils;

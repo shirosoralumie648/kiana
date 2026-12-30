@@ -9,7 +9,7 @@ use super::{Core, lookup_core};
 const NO_ACTIVE_SESSION: &str =
     "permission context unavailable: tools cannot execute outside an active session";
 
-pub(super) fn bind(core: &Arc<Core>) {
+pub(in crate::agent_session) fn bind(core: &Arc<Core>) {
     // 扩展直接执行工具（`ctx.tools[i].execute` / `create*Tool().execute`）绕过
     // `before_tool_call`。会话销毁时注销 id，旧引擎的权限闭包随即拒绝工具执行。
     let permission_core_id = core.registry_id.load(Ordering::SeqCst) as usize;

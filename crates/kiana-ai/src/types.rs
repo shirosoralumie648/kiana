@@ -460,16 +460,25 @@ pub enum ToolCallKind {
     ToolCall,
 }
 
-/// assistant 消息的内容块联合：`TextContent | ThinkingContent | ToolCall`。
+pub use crate::types_web_search::*;
+
+/// assistant 消息的内容块联合：`TextContent | ThinkingContent | ToolCall`，以及
+/// 服务端搜索与引用块（[`ServerToolUse`] / [`WebSearchToolResult`] / [`WebSearchCall`] /
+/// [`Citation`]）。
 ///
-/// 使用 `untagged`：三个变体靠各自的固定 `type` 判别值区分，JSON 与 TS 的普通联合一致。
-/// 反序列化按声明顺序尝试，未知 `type` 会令整个联合失败（没有兜底变体）。
+/// 使用 `untagged`：各变体靠各自的固定 `type` 判别值区分，JSON 与 TS 的普通联合一致。
+/// 反序列化按声明顺序尝试；旧数据只有前三个变体，照常解码。服务端搜索块追加在末尾，
+/// 不影响已有类型的匹配。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AssistantContentBlock {
     Text(TextContent),
     Thinking(ThinkingContent),
     ToolCall(ToolCall),
+    ServerToolUse(ServerToolUse),
+    WebSearchToolResult(WebSearchToolResult),
+    WebSearchCall(WebSearchCall),
+    Citation(Citation),
 }
 
 /// user 消息与 toolResult 的内容块联合：`TextContent | ImageContent`。
@@ -538,35 +547,7 @@ pub struct UsageCost {
     pub total_from_provider: Option<bool>,
 }
 
-/// `Usage`。
-///
-/// 一次模型调用的 token 用量与费用。字段口径由各适配器统一：`input` 通常是**已扣除**
-/// 缓存命中与缓存写入后的净输入，缓存部分单列在 `cache_read`/`cache_write`。
-/// `total_tokens` 有的直接采用 provider 上报值、有的由适配器重算；下游
-/// `utils::estimate::calculate_context_tokens` 只在它为 0 时才回退到四项之和。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Usage {
-    /// 净输入 token（不含缓存命中/写入）。
-    pub input: u64,
-    /// 输出 token（含 reasoning）。
-    pub output: u64,
-    /// 命中 prompt cache 的输入 token。
-    pub cache_read: u64,
-    /// 写入 prompt cache 的输入 token。
-    pub cache_write: u64,
-    /// Subset of `cacheWrite` written with 1h retention. Only Anthropic reports this split.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write1h: Option<u64>,
-    /// Reasoning tokens; a subset of `output`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<u64>,
-    /// 总 token 数；口径由适配器保证（provider 上报值或四项之和）。为 0 时下游会回退到
-    /// `input + output + cache_read + cache_write`。
-    pub total_tokens: u64,
-    /// 本调用费用明细。
-    pub cost: UsageCost,
-}
+pub use crate::types_usage::{CacheReadEvidence, Usage};
 
 /// `StopReason`。
 ///
@@ -1685,8 +1666,8 @@ pub struct StreamOptions {
     pub extra: JsonObject,
 
     // --- non-serializable carriers (skip) ----------------------------------
-    /// Replaces `AbortSignal`.
-    ///
+    /// Monotonic deadline for retrying a rate-limited request.
+    pub retry_deadline: Option<crate::utils::provider_retry::RetryDeadline>,
     /// 适配器在阶段边界检查 `is_cancelled()` 并返回 aborted 错误；令牌本身不携带取消原因
     /// （原因由更上层的 `signal_reason` 保存），因此不能从它区分「用户取消」与「超时」。
     pub signal: Option<CancellationToken>,

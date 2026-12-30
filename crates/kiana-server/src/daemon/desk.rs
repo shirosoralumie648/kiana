@@ -16,7 +16,7 @@ use control::{json_content_type, json_status};
 mod approvals;
 mod batches;
 mod dispatch;
-pub use dispatch::{DispatchChoice, DispatchPolicy, DispatchReview};
+pub use dispatch::{DispatchChoice, DispatchModel, DispatchPolicy, DispatchReview};
 mod collaboration;
 mod devices;
 mod local;
@@ -374,7 +374,7 @@ impl Desk {
             "/api/work" => self.change_work(&bytes),
             "/api/settings" => self.edit_settings(&bytes),
             "/api/brief" => self.brief(&bytes).await,
-            "/api/dispatch" => self.dispatch(&bytes),
+            "/api/dispatch" => self.dispatch(&bytes).await,
             "/api/approvals" => self.answer_tool(&bytes).await,
             "/api/devices" => self.devices(&bytes).await,
             "/api/batch/preview" => self.review_batch(&bytes),

@@ -194,6 +194,7 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
             SchemaFieldMeta::typed("httpProxy", "启动时使用的 HTTP 和 HTTPS 代理地址。"),
             SchemaFieldMeta::typed("httpIdleTimeoutMs", "HTTP 请求的空闲超时，单位为毫秒。"),
             SchemaFieldMeta::typed("cacheWarming", "模型缓存的预热方式。"),
+            SchemaFieldMeta::typed("cacheRetention", "模型提示缓存的保留时长：auto、5m 或 1h。"),
             SchemaFieldMeta::typed(
                 "websocketConnectTimeoutMs",
                 "WebSocket 建连超时，单位为毫秒。",
@@ -212,7 +213,7 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
             SchemaFieldMeta::typed("queueMode", "旧版引导消息设置，现用 steeringMode。"),
             SchemaFieldMeta::typed("websockets", "旧版 WebSocket 开关，现用 transport。"),
             SchemaFieldMeta::typed("shell", "Shell 路径、执行限制和快照设置。"),
-            SchemaFieldMeta::typed("background", "后台任务并发数和保留时长。"),
+            SchemaFieldMeta::typed("background", "后台任务并发数、保留时长和后台小模型。"),
             SchemaFieldMeta::typed("work", "Work 上下文编译模式。"),
             SchemaFieldMeta::typed(
                 "workEngagement",
@@ -233,9 +234,7 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
         ];
         fields.extend(policy::POLICY_FIELDS);
         for field in &mut fields {
-            if field.kind == Typed
-                && let FieldKind::Enum(values) = field.input_schema().kind
-            {
+            if let (Typed, FieldKind::Enum(values)) = (field.kind, field.input_schema().kind) {
                 field.enum_values = Some(values);
             }
         }

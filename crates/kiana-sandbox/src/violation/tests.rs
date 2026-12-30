@@ -276,3 +276,40 @@ fn reports_a_symlink_escape_without_suggesting_access_to_the_destination() {
     );
     assert_eq!(card.suggested_retry, None);
 }
+
+#[test]
+fn git_128_read_only_diagnostic_is_not_a_retry_grant() {
+    let workspace = tempfile::tempdir().unwrap();
+    let target = workspace.path().join(".git/index.lock");
+    let policy = ExecutionPolicy::new(
+        SandboxPolicy::workspace_write(workspace.path()),
+        workspace.path(),
+    );
+    let status = ExecutionStatus::ConfirmedExit {
+        code: 128,
+        signal: None,
+    };
+    let output = format!(
+        "fatal: Unable to create '{}': Read-only file system",
+        target.display()
+    );
+    let denial = classify_denial(
+        SandboxType::LinuxBubblewrap,
+        &policy,
+        DenialInput::new(&status, &output),
+    )
+    .unwrap();
+    assert_eq!(
+        denial.kind,
+        SandboxViolationKind::WriteDenied { path: target }
+    );
+    assert_eq!(denial.suggested_retry, None);
+    assert!(
+        classify_denial(
+            SandboxType::LinuxBubblewrap,
+            &policy,
+            DenialInput::new(&status, "fatal: not a git repository")
+        )
+        .is_none()
+    );
+}

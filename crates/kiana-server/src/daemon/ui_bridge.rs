@@ -45,7 +45,7 @@ struct Pending {
     expected: AnswerKind,
     view: Option<Value>,
     sender: oneshot::Sender<Answer>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     signal: CancellationToken,
     shutdown: CancellationToken,
 }
@@ -155,7 +155,9 @@ impl UiBridge {
             let Some(entry) = pending.get(&id) else {
                 return missing_request();
             };
-            if entry.deadline <= Instant::now()
+            if entry
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
                 || entry.signal.is_cancelled()
                 || entry.shutdown.is_cancelled()
             {
@@ -248,6 +250,13 @@ impl Drop for Dialog<'_> {
     }
 }
 
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 pub(super) struct HttpExtensionUiContext {
     bridge: Arc<UiBridge>,
     feed: EventFeed,
@@ -331,16 +340,21 @@ impl HttpExtensionUiContext {
         {
             return None;
         }
-        let timeout = options
-            .timeout
-            .filter(|ms| ms.is_finite() && *ms > 0.0)
-            .map_or(DEFAULT_TIMEOUT, |ms| {
-                Duration::from_secs_f64(ms.clamp(1.0, 2_147_483_647.0) / 1000.0)
-            });
+        // 挂起的提问不设短超时：记录可以挂很久，等用户迟答。
+        let pending_question =
+            matches!(&request, UiRequest::AskUser { request } if request.pending);
+        let timeout = (!pending_question).then(|| {
+            options
+                .timeout
+                .filter(|ms| ms.is_finite() && *ms > 0.0)
+                .map_or(DEFAULT_TIMEOUT, |ms| {
+                    Duration::from_secs_f64(ms.clamp(1.0, 2_147_483_647.0) / 1000.0)
+                })
+        });
         let id = Uuid::new_v4();
         let (sender, receiver) = oneshot::channel();
-        let deadline = Instant::now() + timeout;
-        let view = recoverable.then(|| self.event(id, Some(request.clone()), Some(timeout)));
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let view = recoverable.then(|| self.event(id, Some(request.clone()), timeout));
 
         {
             let mut pending = lock_unpoisoned(&self.bridge.pending);
@@ -360,7 +374,7 @@ impl HttpExtensionUiContext {
             );
         }
         let _dialog = Dialog { ui: self, id };
-        if !self.publish(UI_REQUEST, id, Some(request), Some(timeout)) && !recoverable {
+        if !self.publish(UI_REQUEST, id, Some(request), timeout) && !recoverable {
             return None;
         }
         tokio::select! {
@@ -368,7 +382,7 @@ impl HttpExtensionUiContext {
             () = self.shutdown.cancelled() => None,
             () = signal.cancelled() => None,
             answer = receiver => answer.ok(),
-            () = tokio::time::sleep_until(deadline) => None,
+            () = wait_until(deadline) => None,
         }
     }
 

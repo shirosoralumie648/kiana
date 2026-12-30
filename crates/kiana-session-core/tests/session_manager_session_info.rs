@@ -105,7 +105,7 @@ fn get_session_name_reads_the_latest_entry_and_trims_loaded_names() {
 /// §9.2.2：`newSession()` 只重置内存状态与 `sessionFile`，**不删除**旧文件。
 #[test]
 fn new_session_does_not_delete_the_previous_file() {
-    let temp = temp_dir("kiana-session-new-session-");
+    let temp = TempProject::with_prefix("kiana-session-new-session-");
     let session_dir = temp.path().to_string_lossy().into_owned();
 
     let mut session = SessionManager::create("/project", Some(&session_dir), None).unwrap();

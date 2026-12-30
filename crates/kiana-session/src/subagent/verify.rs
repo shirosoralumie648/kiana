@@ -575,6 +575,7 @@ fn signed_shell_execution_with_payloads(
         args_artifact: evidence.args_artifact.clone(),
         output_artifact: evidence.output_artifact.clone(),
         status,
+        failure_stage: evidence.failure_stage,
         host_builtin: evidence.host_builtin,
         signed_receipt: Some(evidence.signed_receipt.clone()?),
         seq: evidence.seq,

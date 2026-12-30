@@ -203,7 +203,12 @@ async fn run_tab(
             let desk = work_tui::open(session, None, screen.for_handoff());
             return Box::pin(rpc::run(runtime, launch, Some(desk), Some(screen))).await;
         }
-        let result = Box::pin(work_tui::open(session, executor, screen)).await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let guard = stop.clone().drop_guard();
+        crate::terminal_ui::signals::watch(&session, stop);
+        let result = Box::pin(work_tui::open(session.clone(), executor, screen)).await;
+        drop(guard);
+        crate::terminal_ui::signals::settle(&session).await;
         runtime.dispose().await;
         result.map(|_| 0).map_err(io::Error::other)
     } else {

@@ -28,6 +28,8 @@ class CacheProvider(agent.Model):
                                    finish_reason="stop")],
                      usage={"prompt_tokens": 1000, "completion_tokens": 40, "total_tokens": 1040,
                             "prompt_tokens_details": {"cached_tokens": cached}})
+        if getattr(self.server, "missing_cache_turn", None) == turn:
+            del chunk["usage"]["prompt_tokens_details"]
         try:
             self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\ndata: [DONE]\n\n").encode())
             self.wfile.flush()
@@ -46,6 +48,42 @@ class CacheTui(agent.Terminal):
         if "Esc 停止" in view and "描述任务" not in view:
             self.expect("描述任务")
         self.assertEqual(len(self.requests), number)
+
+    def test_mixed_cache_receipts_keep_unknown_out_of_status_rate(self):
+        self.server.missing_cache_turn = 3
+        self.turn("首轮", 1)
+        self.turn("第二轮", 2)
+        self.turn("未报告缓存读取", 3)
+        status = self.send("/status", "会话编号")
+        status = status[status.rfind("会话编号"):]
+        self.assertRegex(status, r"缓存[^\n]*10(?:\.0+)?\s*%")
+        self.assertIn("1 次请求未报告", status)
+        self.assertNotIn("多花", status)
+        self.assertEqual(len(self.requests), 3)
+        self.quit()
+
+    def test_permission_note_is_hidden_after_resume(self):
+        self.turn("恢复前用户消息", 1)
+        self.key("\x1b[Z", "已切到改文件不问")
+        self.turn("权限变化后的用户消息", 2)
+        before = self.requests[-1]["messages"]
+        self.assertIn("Session context changed", json.dumps(before))
+        self.quit()
+        files = list((self.root / "agent" / "sessions").rglob("*.jsonl"))
+        self.assertEqual(len(files), 1)
+        records = [json.loads(line) for line in files[0].read_text().splitlines()]
+        self.assertTrue(any(entry.get("type") == "custom_message"
+                            and entry.get("customType") == "kiana.prompt.note.v1"
+                            and entry.get("display") is False for entry in records))
+
+        self.args = ["--app", "agent", "-c"]
+        agent.Terminal.launch_agent(self)
+        self.assertNotIn(b"Session context changed", self.output)
+        self.turn("恢复后的用户消息", 3)
+        after = self.requests[-1]["messages"]
+        self.assertEqual(before, after[:len(before)])
+        self.assertNotIn(b"Session context changed", self.output)
+        self.quit()
 
     def test_five_turn_cache_usage_and_plan_mode_prefix(self):
         self.turn("缓存基线消息", 1)
@@ -185,7 +223,7 @@ class DynamicCache(panels.ResourceFixture):
 
     def test_permissions_keep_prefix(self):
         self.capture(1)
-        self.key("\x1b[Z", "已切到自动编辑")
+        self.key("\x1b[Z", "已切到改文件不问")
         self.capture(2)
         self.key("\x1b[Z", "已切到只读")
         self.capture(3)

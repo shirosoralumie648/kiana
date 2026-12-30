@@ -68,6 +68,11 @@ impl Notifier {
     }
 }
 
+/// 流程停在人工确认时提醒用户（复用 `ui.notify` / `ui.notifyCommand`）。
+pub(super) fn flow_gate(session: &AgentSession) {
+    send(session, "Kiana：流程停在人工确认");
+}
+
 // A command may come only from an explicit user-level command declaration.
 // Project/local overrides can change the selected mode but never command argv.
 fn command_from_user(effective: NotifyMode, user: &serde_json::Value) -> Option<Vec<String>> {
@@ -189,6 +194,10 @@ fn executable(program: &str, roots: &[PathBuf]) -> Option<PathBuf> {
         .find(|p| outside(p, roots) && p.is_file())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "桌面通知程序按平台与用户配置选择，需保留 detach、忽略失败与参数语义"
+)]
 fn send(session: &AgentSession, text: &'static str) {
     let settings = session.settings_manager();
     let effective = settings

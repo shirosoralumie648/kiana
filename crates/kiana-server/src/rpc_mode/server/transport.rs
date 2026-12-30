@@ -1,7 +1,9 @@
 //! Reads legacy RPC inputs and writes response and event records.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
 
 use kiana_session_core::work_protocol::{
     SCHEMA_VERSION,
@@ -261,6 +263,7 @@ impl RpcServer {
         // extension_ui_response：只按 type/id 查 pending map，原样 resolve，不写记录。
         if parsed["type"] == "extension_ui_response" {
             if let Some((id, reply)) = extension_ui_reply(&parsed)
+                && !deliver_question(&self.question_enabled, &self.question_pending, id, reply)
                 && let Some(sender) = lock(&self.pending).remove(id)
             {
                 let _ = sender.send(reply.clone());
@@ -340,6 +343,8 @@ impl RpcServer {
             .dispatch_line(&self.v3_connection, line.as_bytes(), &cancel)
             .await;
         if method == "hello" && self.is_v3() && response.get("result").is_some() {
+            *lock(&self.question_enabled) = false;
+            lock(&self.question_pending).clear();
             lock(&self.pending).clear();
         }
         self.write_v3(&response);
@@ -395,5 +400,56 @@ impl RpcServer {
             }
         });
         *lock(&self.v3_events) = Some(task);
+    }
+}
+
+/// Serialize ordinary question replies with capability revocation and session rebind.
+fn deliver_question(
+    enabled: &Mutex<bool>,
+    pending: &Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    id: &str,
+    reply: &Value,
+) -> bool {
+    let enabled = lock(enabled);
+    if !*enabled {
+        return false;
+    }
+    if let Some(sender) = lock(pending).remove(id) {
+        if sender.send(reply.clone()).is_err() {
+            kiana_core::tracing::debug!("question reply arrived after its receiver closed");
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod question_race_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn revocation_holds_the_same_lock_as_reply_delivery() {
+        let enabled = Arc::new(Mutex::new(true));
+        let (sender, mut receiver) = oneshot::channel();
+        let pending = Arc::new(Mutex::new(HashMap::from([("q".to_string(), sender)])));
+        let mut guard = lock(&enabled);
+        let ready = Arc::new(Barrier::new(2));
+        let thread = std::thread::spawn({
+            let enabled = Arc::clone(&enabled);
+            let pending = Arc::clone(&pending);
+            let ready = Arc::clone(&ready);
+            move || {
+                ready.wait();
+                deliver_question(&enabled, &pending, "q", &Value::Bool(true))
+            }
+        });
+        ready.wait();
+        *guard = false;
+        lock(&pending).clear();
+        drop(guard);
+        assert!(!thread.join().unwrap());
+        assert!(receiver.try_recv().is_err());
     }
 }

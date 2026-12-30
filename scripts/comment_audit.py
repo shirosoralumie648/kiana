@@ -32,7 +32,7 @@ from pathlib import Path
 # Keep the read-only check from creating an import cache beside the script.
 sys.dont_write_bytecode = True
 
-from check_architecture import RUST_LITERAL_OR_COMMENT, STRING_DELIMITER, block_comment_end
+from rust_lex import lex_rust as rust_tokens  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_CSV = ROOT / "target" / "kiana-comment-audit" / "scan.csv"
@@ -221,24 +221,10 @@ def iter_files():
 
 def rust_comment_spans(source: str):
     """Yield Rust comment spans while skipping quoted literals."""
-    position = 0
-    while match := RUST_LITERAL_OR_COMMENT.search(source, position):
-        start, end = match.span()
-        if match["line"]:
-            yield start, end
-        elif match["block"]:
-            end = block_comment_end(source, end)
-            yield start, end
-        elif match["hashes"] is not None:
-            delimiter = '"' + match["hashes"]
-            closing = source.find(delimiter, end)
-            end = len(source) if closing == -1 else closing + len(delimiter)
-        elif match["string"]:
-            end = next(
-                (token.end() for token in STRING_DELIMITER.finditer(source, end) if token[0] == '"'),
-                len(source),
-            )
-        position = end
+    _, tokens = rust_tokens(source)
+    for token in tokens:
+        if token.kind in {"line", "block"}:
+            yield token.start, token.end
 
 
 def check_removed_crates() -> int:
@@ -333,7 +319,6 @@ def write_csv(findings: list[Finding], target: Path) -> None:
 def write_markdown(findings: list[Finding], files_scanned: int) -> None:
     by_category = Counter(item.category for item in findings)
     by_area = Counter(item.area for item in findings)
-    by_crate = Counter(item.crate for item in findings if item.crate)
     a_items = [item for item in findings if item.category == "A"]
     d_items = [item for item in findings if item.category == "D"]
     top_files = Counter(item.path for item in a_items)
@@ -349,8 +334,8 @@ def write_markdown(findings: list[Finding], files_scanned: int) -> None:
     lines.append("")
     lines.append(f"- 扫描文件：{files_scanned}")
     lines.append(f"- 命中行：{len(findings)}")
-    lines.append(f"- 完整逐行清单：[`scan.csv`](scan.csv)")
-    lines.append(f"- 可直接处理：A 类 [`scan-A.csv`](scan-A.csv)、D 类 [`scan-D.csv`](scan-D.csv)")
+    lines.append("- 完整逐行清单：[`scan.csv`](scan.csv)")
+    lines.append("- 可直接处理：A 类 [`scan-A.csv`](scan-A.csv)、D 类 [`scan-D.csv`](scan-D.csv)")
     lines.append("")
     lines.append("## 分类口径")
     lines.append("")

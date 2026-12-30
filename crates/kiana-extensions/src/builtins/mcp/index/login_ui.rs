@@ -35,7 +35,7 @@ pub enum RedirectRequest {
 
 /// 交互入口共用的回调通道，不经模型或聊天历史。
 struct ChannelSignInPrompt {
-    sender: mpsc::UnboundedSender<RedirectRequest>,
+    sender: mpsc::Sender<RedirectRequest>,
     authorization_url: Mutex<String>,
     open_url: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -60,6 +60,7 @@ impl McpSignInPrompt for ChannelSignInPrompt {
             .clone();
         self.sender
             .send(RedirectRequest::Redirect { url, signal, reply })
+            .await
             .ok()?;
         receiver.await.ok().flatten()
     }
@@ -67,7 +68,7 @@ impl McpSignInPrompt for ChannelSignInPrompt {
 
 pub(super) fn redirect_prompt(
     options: &McpExtensionOptions,
-    sender: mpsc::UnboundedSender<RedirectRequest>,
+    sender: mpsc::Sender<RedirectRequest>,
 ) -> Arc<dyn McpSignInPrompt> {
     let open_url = options
         .open_url
@@ -104,7 +105,7 @@ pub(super) async fn sign_in_with_ui(
         "Contacting the authorization server…",
         Some(on_cancel),
     );
-    let (sender, mut receiver) = mpsc::unbounded_channel::<RedirectRequest>();
+    let (sender, mut receiver) = mpsc::channel::<RedirectRequest>(8);
     {
         let view = view.clone();
         let title = title.clone();
@@ -141,7 +142,7 @@ enum ChatRequest {
 /// 非 TUI 登录：用 `ctx.ui().notify`/`input` 的 prompt。
 struct ChatSignInPrompt {
     name: String,
-    sender: mpsc::UnboundedSender<ChatRequest>,
+    sender: mpsc::Sender<ChatRequest>,
 }
 
 #[async_trait::async_trait]
@@ -152,7 +153,7 @@ impl McpSignInPrompt for ChatSignInPrompt {
             self.name,
             url.as_str()
         );
-        let _ = self.sender.send(ChatRequest::NotifyAndOpen {
+        let _ = self.sender.try_send(ChatRequest::NotifyAndOpen {
             message,
             url: url.as_str().to_string(),
         });
@@ -171,6 +172,7 @@ impl McpSignInPrompt for ChatSignInPrompt {
                 signal,
                 reply,
             })
+            .await
             .ok()?;
         receiver.await.ok().flatten()
     }
@@ -187,7 +189,7 @@ async fn non_tui_login(
     options: &McpExtensionOptions,
     name: &str,
 ) -> Option<String> {
-    let (sender, mut receiver) = mpsc::unbounded_channel::<ChatRequest>();
+    let (sender, mut receiver) = mpsc::channel::<ChatRequest>(8);
     let open_url = options
         .open_url
         .clone()

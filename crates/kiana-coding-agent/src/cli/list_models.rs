@@ -28,7 +28,9 @@ use kiana_ai::auth::types::AuthError;
 use kiana_ai::types::{Model, ModelInputModality};
 use kiana_ai::utils::abort::AbortScope;
 use kiana_config::models::runtime::{FieldSource, ModelRuntime};
-use kiana_server::print_mode::NO_MODELS_HELP;
+use kiana_server::print_mode::{
+    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error,
+};
 use kiana_tui::autocomplete::locale_compare;
 use kiana_tui::fuzzy::fuzzy_filter;
 
@@ -121,13 +123,16 @@ pub(crate) async fn list_provider_models(
     let style = Style::detect();
 
     // models.json 的加载/合成错误只作为警告：TS 仍然展示能加载到的模型，不中止命令。
-    if let Some(load_error) = model_runtime.get_error() {
+    let runtime_error = model_runtime.get_error();
+    let config_error = models_config_error(runtime_error.as_deref());
+    if let Some(load_error) = runtime_error.as_deref() {
+        let displayed = config_error.as_deref().unwrap_or(load_error);
         output.write_line_stderr(&style.yellow(&format!(
-            "Warning: errors loading models.json:\n{load_error}"
+            "Warning: errors loading models.json:\n{displayed}"
         )));
     }
 
-    let models = model_runtime
+    let mut models = model_runtime
         .get_available(
             provider,
             kiana_ai::auth::types::AuthOperationOptions { signal },
@@ -135,9 +140,21 @@ pub(crate) async fn list_provider_models(
         .await?;
 
     if models.is_empty() {
-        output.write_line_stdout(NO_MODELS_HELP);
+        if config_error.is_some() {
+            output.write_line_stdout(MODELS_CONFIG_UNAVAILABLE_HELP);
+        } else {
+            output.write_line_stdout(NO_MODELS_HELP);
+        }
         return Ok(());
     }
+
+    // `all` exposes the unfiltered account catalog; explicit model selection is
+    // unaffected by this presentation filter.
+    let show_all = search_pattern == Some("all");
+    if !show_all {
+        models.retain(|model| !kiana_config::models::resolver::is_known_non_chat_model(model));
+    }
+    let search_pattern = if show_all { None } else { search_pattern };
 
     // TS 的 `if (searchPattern)`：空串是 falsy，与未给出一样不过滤；只有真非空才做
     // fuzzy 过滤（纯空白串会进入 fuzzy_filter，而它 trim 后为空，原样返回）。
@@ -149,6 +166,10 @@ pub(crate) async fn list_provider_models(
         None => models,
     };
 
+    if filtered_models.is_empty() && search_pattern.is_none() && !show_all {
+        output.write_line_stdout("默认列表没有对话模型；使用 --list-models all 查看全部。");
+        return Ok(());
+    }
     if filtered_models.is_empty() {
         output.write_line_stdout(&format!(
             "No models matching \"{}\"",
@@ -207,14 +228,23 @@ fn model_row(runtime: &ModelRuntime, model: &Model) -> Row {
         if local { format!("~{text}") } else { text }
     };
     let origins = account.as_ref().map(|p| &p.origins);
+    let window_source = origins.map(|f| f.context_window).or_else(|| {
+        runtime
+            .model_provider_config(&model.provider)
+            .filter(|config| config.models.iter().flatten().any(|m| m.id == model.id))
+            .map(|_| runtime.model_profile(model).origins.context_window)
+    });
     let images = model.input.contains(&ModelInputModality::Image);
+    let estimate = account
+        .as_ref()
+        .filter(|p| p.origins.context_window == FieldSource::Unknown)
+        .and_then(|p| p.gateway.as_ref())
+        .and_then(|g| g.declared.as_ref())
+        .and_then(|d| d.estimated_context_window);
     Row {
         provider: model.provider.clone(),
         model: model.id.clone(),
-        context: tokens(
-            model.context_window,
-            origins.is_some_and(|f| f.context_window == FieldSource::Local),
-        ),
+        context: context_label(model.context_window, window_source, estimate),
         max_out: tokens(
             model.max_tokens,
             origins.is_some_and(|f| f.max_tokens == FieldSource::Local),
@@ -238,9 +268,47 @@ fn model_row(runtime: &ModelRuntime, model: &Model) -> Row {
     }
 }
 
+fn context_label(
+    actual: Option<u64>,
+    source: Option<FieldSource>,
+    estimate: Option<u64>,
+) -> String {
+    if source == Some(FieldSource::Unknown)
+        && let Some(value) = estimate
+    {
+        return format!("{} (estimated)", format_token_count(value));
+    }
+    if source == Some(FieldSource::Unknown) {
+        return "?".into();
+    }
+    let value = format_token_count(actual.unwrap_or(0));
+    if source == Some(FieldSource::Local) {
+        format!("~{value}")
+    } else {
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimated_context_is_distinct_from_configured_limit() {
+        assert_eq!(
+            context_label(None, Some(FieldSource::Unknown), Some(128_000)),
+            "128K (estimated)"
+        );
+        assert_eq!(
+            context_label(Some(64_000), Some(FieldSource::Configured), Some(128_000)),
+            "64K"
+        );
+        assert_eq!(context_label(None, Some(FieldSource::Unknown), None), "?");
+        assert_eq!(
+            context_label(Some(128_000), Some(FieldSource::Unknown), None),
+            "?"
+        );
+    }
 
     #[test]
     fn format_token_count_matches_js_to_fixed_semantics() {

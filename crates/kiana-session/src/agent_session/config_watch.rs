@@ -64,7 +64,7 @@ impl Core {
         let Some(local_set) = session_local_set() else {
             return;
         };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let cancel = self.config_watch_cancel.clone();
         let watcher = SettingsWatcher::start(&source.cwd, &source.agent_dir, &source.paths);
         local_set.spawn_local(watcher.run(tx, cancel.clone()));
@@ -139,6 +139,7 @@ impl Core {
             &self.settings_manager,
             &self.cwd,
             Arc::clone(&self.hook_audit),
+            &self.active_skill_hooks(),
         );
         let snapshot = ConfigSnapshot {
             fingerprint: effective.fingerprint().to_string(),
@@ -207,6 +208,13 @@ impl Drop for Core {
     fn drop(&mut self) {
         // 即使未调用 `dispose`，空闲 watcher 也能在会话释放时退出。
         self.config_watch_cancel.cancel();
+        let state = self.pending_state();
+        for record in lock(&state.questions).drain(..) {
+            record.cancel.cancel();
+        }
+        for (_, handle) in lock(&state.listeners).drain() {
+            handle.abort();
+        }
     }
 }
 

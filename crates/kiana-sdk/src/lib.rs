@@ -1,3 +1,5 @@
+#![deny(missing_docs)]
+
 //! Kiana 轻量 Rust SDK：通过子进程的 `stream-json` 协议程序化驱动 `kiana` 二进制。
 //!
 //! # 快速开始（默认安全只读基线）
@@ -66,8 +68,8 @@ pub use kiana_protocol::event::{
 };
 pub use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 pub use kiana_protocol::result::{
-    BudgetKind, CiExitCode, PermissionDenial, ProtocolStopReason, ResultBudget,
-    ResultErrorCategory, ResultObject, ResultSubtype, ResultUsage,
+    BudgetKind, CiExitCode, PermissionDenial, ProtocolStopReason, ResultBudget, ResultContentBlock,
+    ResultContentKind, ResultErrorCategory, ResultObject, ResultSubtype, ResultUsage,
 };
 pub use kiana_protocol::stream_input::{
     StreamInputFrame, UserInputBlock, UserInputContent, UserInputFrame,

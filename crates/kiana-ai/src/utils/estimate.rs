@@ -201,6 +201,27 @@ pub fn estimate_message_tokens(message: &Message) -> u64 {
                             serde_json::Value::Object(call.arguments.clone().into_iter().collect());
                         text_token_units(&call.name) + text_token_units(&stringify(&arguments))
                     }
+                    AssistantContentBlock::ServerToolUse(call) => {
+                        let input =
+                            serde_json::Value::Object(call.input.clone().into_iter().collect());
+                        text_token_units(&call.name) + text_token_units(&stringify(&input))
+                    }
+                    AssistantContentBlock::WebSearchToolResult(result) => {
+                        text_token_units(&stringify(&result.content))
+                    }
+                    AssistantContentBlock::WebSearchCall(call) => {
+                        let action = call.action.clone().unwrap_or(serde_json::Value::Null);
+                        text_token_units(&action.to_string())
+                    }
+                    AssistantContentBlock::Citation(citation) => {
+                        text_token_units(&citation.url)
+                            + citation.title.as_deref().map(text_token_units).unwrap_or(0)
+                            + citation
+                                .cited_text
+                                .as_deref()
+                                .map(text_token_units)
+                                .unwrap_or(0)
+                    }
                 })
                 .sum();
             units.div_ceil(TOKEN_UNITS)

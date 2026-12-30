@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "case": "huggingface_text_basic",
+  "provider": "huggingface",
+  "model": "google/gemma-3-4b-it",
+  "api": "openai-completions",
+  "recorded_at": "2026-12-27",
+  "source": "offline-fixture",
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "body": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"google/gemma-3-4b-it\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"google/gemma-3-4b-it\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\ndata: [DONE]\n\n"
+  },
+  "expect": {
+    "stop_reason": "stop",
+    "text": "Hello"
+  }
+}

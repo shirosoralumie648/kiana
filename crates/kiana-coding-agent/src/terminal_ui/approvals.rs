@@ -2,6 +2,7 @@
 //! and the Personal PM desk. Neither rendering nor refresh issues a decision.
 use super::{mouse::Input, style::Theme};
 use crate::agent_tui::project::{Card, Outcome};
+use crate::phone_remote::wire::PhoneApproval;
 use kiana_protocol::mesh_sync::relay::work::{WorkApproval, WorkDecision};
 use kiana_server::daemon::dispatch_approvals;
 use kiana_session::{
@@ -14,6 +15,8 @@ use std::{
 use tokio::task::JoinHandle;
 
 pub(crate) struct Approvals {
+    session: AgentSession,
+    local_project: bool,
     inbox: Option<ApprovalInbox>,
     next: Instant,
     read: Option<JoinHandle<Vec<WorkApproval>>>,
@@ -25,22 +28,10 @@ pub(crate) struct Approvals {
 
 impl Approvals {
     pub(crate) fn new(session: &AgentSession, local_project: bool) -> Self {
-        let inbox = if local_project && !kiana_session::provenance::is_ephemeral_env() {
-            let settings = session.settings_manager();
-            let custom = crate::app::resolve_session_dir(None, &settings);
-            let root = kiana_session::workspace_home::root(
-                &settings.agent_dir(),
-                custom.as_deref().map(Path::new),
-            );
-            Some(ApprovalInbox::for_project(
-                root,
-                Path::new(&session.session_cwd()),
-            ))
-        } else {
-            ApprovalInbox::for_session(session)
-        };
         Self {
-            inbox,
+            session: session.clone(),
+            local_project,
+            inbox: inbox_for(session, local_project),
             next: Instant::now(),
             read: None,
             cards: vec![],
@@ -52,6 +43,27 @@ impl Approvals {
 
     pub(crate) fn active(&self) -> bool {
         self.dialog.is_some()
+    }
+
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.inbox.as_ref()?;
+        if self.read.is_some() {
+            Some(now + Duration::from_millis(25))
+        } else {
+            Some(self.next)
+        }
+    }
+
+    pub(crate) fn rebind(&mut self, session: &AgentSession) {
+        self.session = session.clone();
+        self.inbox = inbox_for(session, self.local_project);
+        if let Some(read) = self.read.take() {
+            read.abort();
+        }
+        self.cards.clear();
+        self.dialog = None;
+        self.unshown.clear();
+        self.next = Instant::now();
     }
 
     pub(crate) async fn poll(&mut self, notice: &mut String) -> bool {
@@ -128,6 +140,11 @@ impl Approvals {
         decision: WorkDecision,
         reason: Option<String>,
     ) -> Result<(), String> {
+        if self.session.is_read_only() {
+            return Err(
+                "会话正在另一个窗口使用，当前窗口为只读，不能审批。请先接手这个会话。".into(),
+            );
+        }
         let card = &self.cards[index];
         let inbox = self.inbox.as_ref().ok_or("未连接审批服务。")?;
         dispatch_approvals::decide(inbox, card, decision, reason).await?;
@@ -137,6 +154,45 @@ impl Approvals {
         }
         self.next = Instant::now();
         self.dialog = None;
+        Ok(())
+    }
+
+    /// 手机上点了“允许这一次”“总是允许”或“拒绝”。带理由的拒绝用手机给的理由。
+    pub(crate) async fn decide_from_phone(
+        &mut self,
+        id: &str,
+        choice: &PhoneApproval,
+        notice: &mut String,
+    ) -> Result<(), String> {
+        let index = self
+            .cards
+            .iter()
+            .position(|card| card.request_id == id)
+            .ok_or("这条审批已经处理或已过期。")?;
+        {
+            let card = &self.cards[index];
+            crate::phone_remote::gate::phone_approval_allowed(
+                card.allow_once,
+                card.allow_ticket,
+                card.expires_at,
+                kiana_config::cloud::now_ms(),
+                self.session.is_read_only(),
+                choice,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let (decision, reason) = match choice {
+            PhoneApproval::Once => (WorkDecision::Once, None),
+            PhoneApproval::Ticket => (WorkDecision::Ticket, None),
+            PhoneApproval::Deny { reason } => (WorkDecision::Deny, Some(reason.clone())),
+        };
+        self.submit(index, decision, reason).await?;
+        *notice = match choice {
+            PhoneApproval::Once => "已在手机上允许这一次。",
+            PhoneApproval::Ticket => "已在手机上总是允许。",
+            PhoneApproval::Deny { .. } => "已在手机上拒绝。",
+        }
+        .into();
         Ok(())
     }
 
@@ -190,5 +246,22 @@ impl Approvals {
                 .as_mut()?
                 .frame(theme, cols, rows, self.cards.len()),
         )
+    }
+}
+
+fn inbox_for(session: &AgentSession, local_project: bool) -> Option<ApprovalInbox> {
+    if local_project && !kiana_session::provenance::is_ephemeral_env() {
+        let settings = session.settings_manager();
+        let custom = crate::app::resolve_session_dir(None, &settings);
+        let root = kiana_session::workspace_home::root(
+            &settings.agent_dir(),
+            custom.as_deref().map(Path::new),
+        );
+        Some(ApprovalInbox::for_project(
+            root,
+            Path::new(&session.session_cwd()),
+        ))
+    } else {
+        ApprovalInbox::for_session(session)
     }
 }

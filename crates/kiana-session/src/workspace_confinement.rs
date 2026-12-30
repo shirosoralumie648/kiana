@@ -13,6 +13,35 @@ pub(crate) const SPACE_COMMAND_SCOPE_NOTICE: &str =
 /// 标记 Space 未知范围命令的高风险审批，供审批 broker 与前端识别（只允许单次批准）。
 pub const SPACE_HIGH_RISK_PROMPT_TAG: &str = "space-unverified-command";
 
+tokio::task_local! {
+    /// 合并后检查在临时 worktree 里执行时，临时把工具边界重映射到检查所在目录。
+    static TOOL_ROOT_OVERRIDE: PathBuf;
+    /// 合并后检查的工作区根，用于安全地板等不经过 Space 限制的路径判断。
+    static WORKSPACE_ROOT_OVERRIDE: PathBuf;
+}
+
+pub(crate) async fn with_tool_root_override<F>(root: PathBuf, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    TOOL_ROOT_OVERRIDE.scope(root, future).await
+}
+
+pub(crate) fn current_tool_root_override() -> Option<PathBuf> {
+    TOOL_ROOT_OVERRIDE.try_with(Clone::clone).ok()
+}
+
+pub(crate) async fn with_workspace_root_override<F>(root: PathBuf, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    WORKSPACE_ROOT_OVERRIDE.scope(root, future).await
+}
+
+pub(crate) fn current_workspace_root_override() -> Option<PathBuf> {
+    WORKSPACE_ROOT_OVERRIDE.try_with(Clone::clone).ok()
+}
+
 #[derive(Clone)]
 pub(crate) struct WorkspaceConfinement {
     root: PathBuf,

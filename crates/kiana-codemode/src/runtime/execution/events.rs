@@ -13,11 +13,24 @@ pub enum CodemodeEvent {
     /// The sandbox is ready to run the script.
     Running,
     /// A tool has left the queue and is about to run.
-    ToolCallStart { id: u64, name: String },
+    ToolCallStart {
+        /// 本次执行的工具调用编号，与 ToolCallFinish 的 id 对应。
+        id: u64,
+        /// 即将调用的工具名，取自宿主 `call` 消息的 `name` 字段（缺失时为空串）；与 `ToolCallFinish.call.name` 相同。
+        name: String,
+    },
     /// A started tool has settled or was cancelled with the script.
-    ToolCallFinish { id: u64, call: CodemodeCall },
+    ToolCallFinish {
+        /// 对应 ToolCallStart 的调用编号。
+        id: u64,
+        /// 这次调用的完整记录，含参数和结果。
+        call: CodemodeCall,
+    },
     /// A console line from the script.
-    ConsoleOutput { text: String },
+    ConsoleOutput {
+        /// 脚本输出的一行控制台文本。
+        text: String,
+    },
 }
 
 /// Observer for `execute_with_events`. Callbacks may run on different threads.

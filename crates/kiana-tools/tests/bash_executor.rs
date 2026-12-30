@@ -169,6 +169,10 @@ async fn truncates_by_line_count_and_persists_the_full_output() {
     assert!(result.output.contains("line-4000"));
     assert!(!result.output.contains("line-2000"));
     let path = result.full_output_path.expect("full output path");
+    assert_eq!(
+        std::path::Path::new(&path).parent(),
+        Some(kiana_core::output_files::output_files_dir().as_path())
+    );
     let full = std::fs::read_to_string(&path).expect("read full output");
     assert!(full.starts_with("line-1\nline-2\nline-3"));
     assert!(full.ends_with("line-3998\nline-3999\nline-4000\n"));

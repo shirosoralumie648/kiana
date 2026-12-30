@@ -50,6 +50,36 @@ fn one_turn_spans_multiple_assistant_messages_and_tools() {
 }
 
 #[test]
+fn disconnected_partial_answer_reuses_one_item_when_retried() {
+    let mut events = running();
+    let started = events.event(
+        &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"半截"}}),
+    );
+    let id = started[1]["params"]["itemId"].clone();
+    let ended = events.event(&json!({"type":"message_end","message":{
+        "role":"assistant","stopReason":"error",
+        "content":[{"type":"text","text":"半截"}]}}));
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["method"], "item/completed");
+    assert_eq!(ended[0]["params"]["item"]["id"], id);
+    assert_eq!(ended[0]["params"]["item"]["text"], "半截");
+
+    let retried = events.event(
+        &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"完整回答"}}),
+    );
+    assert_eq!(retried[0]["method"], "item/started");
+    assert_eq!(retried[0]["params"]["item"]["id"], id);
+    assert_eq!(retried[1]["params"]["itemId"], id);
+    let done = events.event(&json!({"type":"message_end","message":{
+        "role":"assistant","stopReason":"stop",
+        "content":[{"type":"text","text":"完整回答"}]}}));
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["method"], "item/completed");
+    assert_eq!(done[0]["params"]["item"]["id"], id);
+    assert_eq!(done[0]["params"]["item"]["text"], "完整回答");
+}
+
+#[test]
 fn approval_carries_full_command_and_replies_only_once() {
     let mut events = running();
     let command = format!("echo {}tail", "a".repeat(500));
@@ -130,6 +160,38 @@ fn network_decision_is_bound_to_the_complete_live_call() {
 }
 
 #[test]
+fn network_approval_rejection_uses_only_its_bound_decision() {
+    for reason in [None, Some("不要联网")] {
+        let mut events = running();
+        let args = json!({"url":"https://example.com"});
+        events.event(&json!({"type":"tool_execution_start","toolCallId":"net","toolName":"web_fetch","args":args}));
+        let packet = events.event(
+            &json!({"type":"extension_ui_request","id":"r","method":"permission_card",
+            "toolName":"web_fetch","args":args}),
+        );
+        assert_eq!(packet[0]["method"], "item/network/requestApproval");
+        let reply = events
+            .answer(&json!({"id":"r","result":{"decision":"decline","reason":reason}}))
+            .unwrap();
+        assert_eq!(reply["value"], "Reject");
+        let raw = "Permission denied by the user.\nmodel-only instructions";
+        let end = events.event(
+            &json!({"type":"tool_execution_end","toolCallId":"net","isError":true,
+            "result":{"content":[{"type":"text","text":raw}],"details":{"kianaUserDenial":{
+                "step":1,"reason":reason.unwrap_or(""),"stopped":reason.is_none()}}}}),
+        );
+        let item = &end[0]["params"]["item"];
+        assert_eq!(item["contentItems"][0]["text"], raw);
+        assert!(
+            item["displaySummary"]
+                .as_str()
+                .unwrap()
+                .contains(reason.unwrap_or("本轮停在第 1 步"))
+        );
+    }
+}
+
+#[test]
 fn mcp_decision_requires_exact_server_tool_and_arguments_once() {
     let mut events = running();
     let mut request = json!({"type":"extension_ui_request","method":"permission_card",
@@ -153,18 +215,27 @@ fn mcp_decision_requires_exact_server_tool_and_arguments_once() {
 
 #[test]
 fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
-    let mut events = running();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "# Hello Kiana Kiana\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
     let start = events.event(&json!({
         "type":"tool_execution_start","toolCallId":"edit1","toolName":"edit",
-        "args":{"path":"a.rs","oldText":"a\n","newText":"b\n"}
+        "args":{"path":"README.md","oldText":"Hello","newText":"Hello Kiana"}
     }));
     let change = &start[0]["params"]["item"]["changes"][0];
     assert_eq!(change["kind"]["type"], "update");
-    assert_eq!(change["diff"], "@@ -1,1 +1,1 @@\n-a\n+b\n");
+    assert_eq!(
+        change["diff"],
+        "--- README.md\n+++ README.md\n@@ -1,1 +1,1 @@\n-# Hello Kiana Kiana\n+# Hello Kiana Kiana Kiana\n"
+    );
+    assert!(change.get("previewError").is_none());
     let packet = events.event(&json!({
         "type":"extension_ui_request","method":"permission_card","id":"r","toolName":"edit",
-        "args":{"path":"a.rs","edits":[{"oldText":"a\n","newText":"b\n"}]},
-        "cwd":"/repo","decisionReason":"Ask"
+        "args":{"path":"README.md","edits":[{"oldText":"Hello","newText":"Hello Kiana"}]},
+        "cwd":cwd,"decisionReason":"Ask"
     }));
     assert_eq!(packet[0]["method"], "item/fileChange/requestApproval");
     assert_eq!(packet[0]["params"]["itemId"], "edit1");
@@ -175,20 +246,194 @@ fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
 }
 
 #[test]
-fn patch_preserves_paths_and_rejects_ambiguous_duplicate_targets() {
-    let patch = "*** Begin Patch\n*** Add File: new\n+value\n*** Update File: old\n*** Move to: dest\n@@\n-before\n+after\n*** Delete File: gone\n*** End Patch";
-    let changes = file_changes("apply_patch", &json!({"patch":patch})).unwrap();
+fn edit_preview_shows_multiline_and_multiple_edits_on_the_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.md"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    let start = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"edit2","toolName":"edit",
+        "args":{"path":"notes.md","edits":[
+            {"oldText":"two\nthree","newText":"TWO\nTHREE\nEXTRA"},
+            {"oldText":"five","newText":"FIVE"}
+        ]}
+    }));
+    let change = &start[0]["params"]["item"]["changes"][0];
     assert_eq!(
-        changes[0],
-        json!({"path":"new","kind":{"type":"add"},"diff":"value\n"})
+        change["diff"],
+        "--- notes.md\n+++ notes.md\n@@ -1,5 +1,6 @@\n one\n-two\n-three\n+TWO\n+THREE\n+EXTRA\n four\n-five\n+FIVE\n"
+    );
+    assert!(change.get("previewError").is_none());
+}
+
+#[test]
+fn write_preview_is_whole_file_add_and_failed_edit_explains_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    let created = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"w1","toolName":"write",
+        "args":{"path":"created.txt","content":"hello\nworld\n"}
+    }));
+    let change = &created[0]["params"]["item"]["changes"][0];
+    assert_eq!(change["kind"]["type"], "add");
+    assert_eq!(
+        change["diff"],
+        "--- created.txt\n+++ created.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n"
+    );
+
+    std::fs::write(dir.path().join("bad.txt"), [0xff, 0xfe]).unwrap();
+    let bad = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"e1","toolName":"edit",
+        "args":{"path":"bad.txt","oldText":"a","newText":"b"}
+    }));
+    let change = &bad[0]["params"]["item"]["changes"][0];
+    assert!(change["diff"].is_null());
+    assert_eq!(change["previewError"], "文件不是有效的 UTF-8 文本");
+
+    let missing = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"e2","toolName":"edit",
+        "args":{"path":"missing.txt","oldText":"a","newText":"b"}
+    }));
+    let change = &missing[0]["params"]["item"]["changes"][0];
+    assert!(change["diff"].is_null());
+    assert_eq!(change["previewError"], "文件不存在或已被删除");
+
+    std::fs::write(dir.path().join("notes.md"), "actual\n").unwrap();
+    let mismatch = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"e3","toolName":"edit",
+        "args":{"path":"notes.md","oldText":"absent","newText":"b"}
+    }));
+    let change = &mismatch[0]["params"]["item"]["changes"][0];
+    assert!(change["diff"].is_null());
+    assert!(
+        change["previewError"]
+            .as_str()
+            .unwrap()
+            .starts_with("匹配失败：")
+    );
+}
+
+#[test]
+fn history_replay_does_not_read_current_disk_as_old_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "# Hello Kiana Kiana\n").unwrap();
+    let mut events = Events::default();
+    events.start("thread", "turn");
+    let start = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"edit1","toolName":"edit",
+        "args":{"path":"README.md","oldText":"Hello","newText":"Hello Kiana"}
+    }));
+    let change = &start[0]["params"]["item"]["changes"][0];
+    assert!(change["diff"].is_null());
+    assert_eq!(
+        change["previewError"],
+        "历史记录里没有工作目录，无法读取文件生成预览"
+    );
+}
+
+#[test]
+fn finished_tool_calibrates_with_details_and_clears_preview_after_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.md"), "actual\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"e1","toolName":"edit",
+        "args":{"path":"notes.md","oldText":"absent","newText":"b"}
+    }));
+    let patch = "--- notes.md\n+++ notes.md\n@@ -1,1 +1,1 @@\n-actual\n+changed\n";
+    let end = events.event(&json!({
+        "type":"tool_execution_end","toolCallId":"e1","isError":false,
+        "result":{"content":[{"type":"text","text":"ok"}],"details":{"patch":patch}}
+    }));
+    let item = &end[0]["params"]["item"];
+    assert_eq!(item["changes"][0]["diff"], patch);
+    assert!(item["changes"][0].get("previewError").is_none());
+
+    events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"e2","toolName":"write",
+        "args":{"path":"new.txt","content":"value\n"}
+    }));
+    let failed = events.event(&json!({
+        "type":"tool_execution_end","toolCallId":"e2","isError":true,
+        "result":{"content":[{"type":"text","text":"写入失败"}]}
+    }));
+    let item = &failed[0]["params"]["item"];
+    assert_eq!(item["status"], "failed");
+    assert_eq!(item["failure"], "写入失败");
+    assert!(item["changes"][0]["diff"].is_null());
+    assert!(item["changes"][0].get("previewError").is_none());
+}
+
+#[test]
+fn declined_file_change_does_not_keep_planned_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    let args = json!({"path":"new.txt","content":"value\n"});
+    events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"w1","toolName":"write","args":args
+    }));
+    let packet = events.event(&json!({
+        "type":"extension_ui_request","method":"permission_card","id":"r","toolName":"write",
+        "args":args,"cwd":cwd,"decisionReason":"Ask"
+    }));
+    assert_eq!(packet[0]["method"], "item/fileChange/requestApproval");
+    assert_eq!(
+        events.answer(&json!({"id":"r","result":{"decision":"decline"}})),
+        Some(json!({"type":"extension_ui_response","id":"r","value":"Reject"}))
+    );
+    let end = events.event(&json!({
+        "type":"tool_execution_end","toolCallId":"w1","isError":false,
+        "result":{"content":[{"type":"text","text":"已拒绝"}]}
+    }));
+    let item = &end[0]["params"]["item"];
+    assert_eq!(item["status"], "declined");
+    assert_eq!(item["failure"], "已拒绝");
+    assert!(item["changes"][0]["diff"].is_null());
+}
+
+#[test]
+fn patch_preserves_paths_and_rejects_ambiguous_duplicate_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("old"), "before\n").unwrap();
+    std::fs::write(dir.path().join("gone"), "gone\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let patch = "*** Begin Patch\n*** Add File: new\n+value\n*** Update File: old\n*** Move to: dest\n@@\n-before\n+after\n*** Delete File: gone\n*** End Patch";
+    let changes = file_changes("apply_patch", &json!({"patch":patch}), cwd).unwrap();
+    assert_eq!(changes[0]["path"], "new");
+    assert_eq!(changes[0]["kind"]["type"], "add");
+    assert_eq!(
+        changes[0]["diff"],
+        "--- new\n+++ new\n@@ -0,0 +1,1 @@\n+value\n"
     );
     assert_eq!(changes[1]["kind"]["move_path"], "dest");
     assert_eq!(changes[1]["path"], "old");
+    assert_eq!(changes[1]["kind"]["type"], "update");
+    assert_eq!(
+        changes[1]["diff"],
+        "--- old\n+++ old\n@@ -1,1 +1,1 @@\n-before\n+after\n"
+    );
+    assert_eq!(changes[2]["path"], "gone");
     assert_eq!(changes[2]["kind"]["type"], "delete");
+    assert_eq!(
+        changes[2]["diff"],
+        "--- gone\n+++ gone\n@@ -1,1 +0,0 @@\n-gone\n"
+    );
     assert!(
         file_changes(
             "apply_patch",
-            &json!({"patch":patch.replace("gone", "new")})
+            &json!({"patch":patch.replace("gone", "new")}),
+            cwd
         )
         .is_none()
     );
@@ -478,7 +723,385 @@ fn loop_guard_turn_end_keeps_reason_when_turn_failed_message_was_not_emitted() {
     assert_eq!(done[0]["method"], "error");
     assert_eq!(
         done[0]["params"]["error"]["message"],
-        "The loop guard (loopDetected) stopped this run: bash(make check) repeated 6 times"
+        "检测到重复行为，本轮已停止。可输入“继续”或告诉它换个做法。"
     );
     assert_eq!(done[1]["params"]["turn"]["status"], "failed");
+}
+
+#[test]
+fn intermediate_empty_reply_does_not_fail_the_turn_after_retry() {
+    let mut events = running();
+    let empty = events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}));
+    assert!(
+        empty
+            .iter()
+            .all(|node| node["method"] != "error" && node["method"] != "turn/completed"),
+        "{empty:?}"
+    );
+    let retry = events.event(&json!({
+        "type":"auto_retry_start","attempt":1,"maxAttempts":2,"delayMs":0,
+        "errorMessage":"模型没有给出回答",
+    }));
+    assert!(retry.is_empty(), "{retry:?}");
+    events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"正常回答"}],"stopReason":"stop"}}));
+    let retry_end = events.event(&json!({"type":"auto_retry_end","success":true,"attempt":1}));
+    assert!(retry_end.is_empty(), "{retry_end:?}");
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert!(
+        settled.iter().all(|node| node["method"] != "error"),
+        "{settled:?}"
+    );
+    let completed = settled
+        .iter()
+        .find(|node| node["method"] == "turn/completed")
+        .expect("turn/completed");
+    assert_eq!(completed["params"]["turn"]["status"], "completed");
+    assert_eq!(completed["params"]["turn"]["error"], Value::Null);
+    assert!(!events.active());
+}
+
+#[test]
+fn exhausted_no_answer_retries_fail_the_turn_with_chinese_guidance() {
+    let mut events = running();
+    for attempt in 1..=2 {
+        events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}));
+        events.event(&json!({
+            "type":"auto_retry_start","attempt":attempt,"maxAttempts":2,"delayMs":0,
+            "errorMessage":"模型没有给出回答",
+        }));
+    }
+    events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}));
+    let expected = kiana_core::content_retry::no_answer_failure_message(2);
+    let retry_end = events.event(&json!({
+        "type":"auto_retry_end","success":false,"attempt":2,"finalError":expected.clone(),
+    }));
+    assert!(retry_end.is_empty(), "{retry_end:?}");
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    let error = settled
+        .iter()
+        .find(|node| node["method"] == "error")
+        .expect("error notification");
+    assert_eq!(error["params"]["error"]["message"], expected);
+    let completed = settled
+        .iter()
+        .find(|node| node["method"] == "turn/completed")
+        .expect("turn/completed");
+    assert_eq!(completed["params"]["turn"]["status"], "failed");
+    assert_eq!(completed["params"]["turn"]["error"]["message"], expected);
+    let message = error["params"]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("模型没有给出回答"), "{message}");
+    assert!(message.contains("已自动重试 2 次"), "{message}");
+    assert!(message.contains("重试"), "{message}");
+    assert!(message.contains("/model"), "{message}");
+}
+
+#[test]
+fn settled_empty_thinking_or_text_tool_call_reply_fails_with_guidance() {
+    let expected = kiana_core::content_retry::no_answer_failure_message(0);
+    let cases = [
+        json!([]),
+        json!([{"type":"thinking","thinking":"只想了步骤，没有正文"}]),
+        json!([{"type":"text","text":"<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>"}]),
+    ];
+    for content in cases {
+        let label = content.to_string();
+        let mut events = running();
+        events.event(&json!({
+            "type":"message_end",
+            "message":{"role":"assistant","content":content,"stopReason":"stop"},
+        }));
+        let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+        let error = settled
+            .iter()
+            .find(|node| node["method"] == "error")
+            .expect("error notification");
+        assert_eq!(error["params"]["error"]["message"], expected, "{label}");
+        let completed = settled
+            .iter()
+            .find(|node| node["method"] == "turn/completed")
+            .expect("turn/completed");
+        assert_eq!(completed["params"]["turn"]["status"], "failed", "{label}");
+        assert_eq!(
+            completed["params"]["turn"]["error"]["message"], expected,
+            "{label}"
+        );
+        assert!(expected.contains("模型没有给出回答"), "{expected}");
+        assert!(expected.contains("重试"), "{expected}");
+        assert!(expected.contains("/model"), "{expected}");
+    }
+}
+
+#[test]
+fn prose_example_with_tool_call_markup_completes_normally() {
+    let mut events = running();
+    let answer =
+        "工具调用示例：<tool_call>{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}</tool_call>";
+    events.event(&json!({
+        "type":"message_end",
+        "message":{"role":"assistant","content":[{"type":"text","text":answer}],"stopReason":"stop"},
+    }));
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert!(
+        settled.iter().all(|node| node["method"] != "error"),
+        "{settled:?}"
+    );
+    let completed = settled
+        .iter()
+        .find(|node| node["method"] == "turn/completed")
+        .expect("turn/completed");
+    assert_eq!(completed["params"]["turn"]["status"], "completed");
+    assert_eq!(completed["params"]["turn"]["error"], Value::Null);
+}
+
+#[test]
+fn auto_retry_end_without_final_error_keeps_the_model_error() {
+    let mut events = running();
+    events.event(&json!({
+        "type":"message_end",
+        "message":{"role":"assistant","stopReason":"error","errorMessage":"offline"},
+    }));
+    events.event(&json!({
+        "type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":0,
+        "errorMessage":"offline",
+    }));
+    events.event(&json!({"type":"auto_retry_end","success":false,"attempt":3}));
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    let error = settled
+        .iter()
+        .find(|node| node["method"] == "error")
+        .expect("error notification");
+    assert_eq!(error["params"]["error"]["message"], "offline");
+    let completed = settled
+        .iter()
+        .find(|node| node["method"] == "turn/completed")
+        .expect("turn/completed");
+    assert_eq!(completed["params"]["turn"]["status"], "failed");
+}
+
+#[test]
+fn nested_codemode_calls_carry_their_step_into_items_and_approvals() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gone"), "gone\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut events = Events::default();
+    events.set_cwd(cwd);
+    events.start("thread", "turn");
+    events.event(
+        &json!({"type":"tool_execution_start","toolCallId":"cm","toolName":"codemode","args":{}}),
+    );
+    let command_args = json!({"command":"echo step"});
+    let start = events.event(&json!({"type":"tool_execution_start","toolCallId":"cm/1",
+        "toolName":"bash","args":command_args,"parentToolCallId":"cm"}));
+    assert_eq!(start[0]["params"]["item"]["scriptStep"], 1);
+    let card = events.event(
+        &json!({"type":"extension_ui_request","id":"r1","method":"permission_card",
+        "toolName":"bash","args":command_args,"cwd":cwd,"decisionReason":"Ask"}),
+    );
+    assert_eq!(card[0]["method"], "item/commandExecution/requestApproval");
+    assert_eq!(card[0]["params"]["scriptStep"], 1);
+    let patch_args = json!({"patch":"*** Begin Patch\n*** Delete File: gone\n*** End Patch"});
+    let start = events.event(&json!({"type":"tool_execution_start","toolCallId":"cm/2",
+        "toolName":"apply_patch","args":patch_args,"parentToolCallId":"cm"}));
+    assert_eq!(start[0]["params"]["item"]["type"], "fileChange");
+    assert_eq!(start[0]["params"]["item"]["scriptStep"], 2);
+    let card = events.event(
+        &json!({"type":"extension_ui_request","id":"r2","method":"permission_card",
+        "toolName":"apply_patch","args":patch_args,"cwd":cwd,"decisionReason":"Ask"}),
+    );
+    assert_eq!(card[0]["method"], "item/fileChange/requestApproval");
+    assert_eq!(card[0]["params"]["scriptStep"], 2);
+    let network_args = json!({"url":"https://example.com"});
+    let start = events.event(&json!({"type":"tool_execution_start","toolCallId":"cm/3",
+        "toolName":"web_fetch","args":network_args,"parentToolCallId":"cm"}));
+    assert_eq!(start[0]["params"]["item"]["type"], "dynamicToolCall");
+    assert_eq!(start[0]["params"]["item"]["scriptStep"], 3);
+    let card = events.event(
+        &json!({"type":"extension_ui_request","id":"r3","method":"permission_card",
+        "toolName":"web_fetch","args":network_args,"cwd":cwd,"decisionReason":"Ask"}),
+    );
+    assert_eq!(card[0]["method"], "item/network/requestApproval");
+    assert_eq!(card[0]["params"]["scriptStep"], 3);
+}
+
+#[test]
+fn pending_question_waits_for_a_click_and_keeps_its_id() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q1","method":"ask_user","pending":true,
+        "questions":[{"header":"颜色","question":"选哪个颜色？","options":[{"label":"红"},{"label":"蓝"}]}]
+    });
+    assert!(events.event(&request).is_empty());
+    assert!(events.pending_ids().is_empty());
+    assert_eq!(events.pending_questions().len(), 1);
+    assert_eq!(events.pending_questions()[0].id, "q1");
+    assert_eq!(events.pending_questions()[0].header, "颜色");
+    assert_eq!(events.pending_questions()[0].question, "选哪个颜色？");
+    assert!(
+        events
+            .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["红"]}}}}))
+            .is_none()
+    );
+
+    let (packet, source) = events.open_pending_question(0).unwrap();
+    assert_eq!(packet["id"], "q1");
+    assert_eq!(packet["method"], "item/tool/requestUserInput");
+    assert_eq!(source["method"], "ask_user");
+    assert!(events.pending_questions().is_empty());
+    let reply = events
+        .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["蓝"]}}}}))
+        .unwrap();
+    assert_eq!(
+        reply["value"],
+        json!([{"selectedIndices":[1],"other":null}])
+    );
+}
+
+#[test]
+fn pending_question_survives_turns_and_clears_with_the_thread() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q1","method":"ask_user","pending":true,
+        "questions":[{"header":"H","question":"Q","options":[{"label":"A"}]}]
+    });
+    events.event(&request);
+    events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(events.pending_questions().len(), 1);
+    events.start("thread", "turn2");
+    assert_eq!(events.pending_questions().len(), 1);
+    events.start("other", "turn3");
+    assert!(events.pending_questions().is_empty());
+}
+
+#[test]
+fn pending_question_duplicate_and_close_are_cleared() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q1","method":"ask_user","pending":true,
+        "questions":[{"header":"H","question":"Q","options":[{"label":"A"}]}]
+    });
+    assert!(events.event(&request).is_empty());
+    let duplicate = events.event(&request);
+    assert_eq!(duplicate[0]["unavailable"], true);
+    assert_eq!(events.pending_questions().len(), 1);
+    events.resolve_request("q1");
+    assert!(events.pending_questions().is_empty());
+
+    events.event(&request);
+    let closed = events.event(&json!({"type":"extension_ui_closed","id":"q1"}));
+    assert!(closed.is_empty());
+    assert!(events.pending_questions().is_empty());
+}
+
+#[test]
+fn pending_question_opened_dialog_survives_agent_settled() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q1","method":"ask_user","pending":true,
+        "questions":[{"header":"H","question":"Q","options":[{"label":"A"},{"label":"B"}]}]
+    });
+    events.event(&request);
+    let (packet, _) = events.open_pending_question(0).unwrap();
+    assert_eq!(packet["id"], "q1");
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert!(
+        settled
+            .iter()
+            .all(|node| node["method"] != "serverRequest/resolved")
+    );
+    let reply = events
+        .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["B"]}}}}))
+        .unwrap();
+    assert_eq!(
+        reply["value"],
+        json!([{"selectedIndices":[1],"other":null}])
+    );
+}
+
+#[test]
+fn pending_question_opened_dialog_survives_a_new_turn() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q1","method":"ask_user","pending":true,
+        "questions":[{"header":"H","question":"Q","options":[{"label":"A"},{"label":"B"}]}]
+    });
+    events.event(&request);
+    events.open_pending_question(0).unwrap();
+    events.start("thread", "turn2");
+    let reply = events
+        .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["B"]}}}}))
+        .unwrap();
+    assert_eq!(
+        reply["value"],
+        json!([{"selectedIndices":[1],"other":null}])
+    );
+
+    events.event(&request);
+    events.open_pending_question(0).unwrap();
+    events.start("other", "turn3");
+    assert!(events.pending_ids().is_empty());
+    assert!(
+        events
+            .answer(&json!({"id":"q1","result":{"answers":{"0":{"answers":["A"]}}}}))
+            .is_none()
+    );
+}
+
+#[test]
+fn denial_projection_requires_live_approval_and_preserves_original_output() {
+    let mut events = running();
+    let request = shell(&mut events, "rm --help");
+    events.event(&request);
+    events
+        .answer(&json!({"id":"r","result":{"decision":"decline","reason":"换个方法"}}))
+        .unwrap();
+    let ended = events.event(
+        &json!({"type":"tool_execution_end","toolCallId":"command1","isError":true,
+        "result":{"content":[{"type":"text","text":"model-only instruction"}],
+                  "details":{"kianaUserDenial":{"step":2,"reason":"换个方法","stopped":false}}}}),
+    );
+    let item = &ended[0]["params"]["item"];
+    assert_eq!(item["aggregatedOutput"], "model-only instruction");
+    assert_eq!(item["displaySummary"], "已拒绝。 理由：换个方法");
+    events.event(&json!({"type":"tool_execution_start","toolCallId":"d2","toolName":"bash","args":{"command":"echo x"}}));
+    let plain = events.event(
+        &json!({"type":"tool_execution_end","toolCallId":"d2","isError":true,
+        "result":{"content":[{"type":"text","text":"model-only instruction"}],
+            "details":{"kianaUserDenial":{"step":1,"reason":"fake","stopped":true},
+                       "kianaLoopStop":{"count":6}}}}),
+    );
+    assert!(plain[0]["params"]["item"]["displaySummary"].is_null());
+    assert_eq!(
+        plain[0]["params"]["item"]["aggregatedOutput"],
+        "model-only instruction"
+    );
+    events.event(&json!({"type":"tool_execution_start","toolCallId":"d3","toolName":"bash","args":{"command":"echo x"}}));
+    let guard = events.event(
+        &json!({"type":"tool_execution_end","toolCallId":"d3","isError":true,
+        "result":{"content":[{"type":"text","text":"raw guard text"}],"kianaHostLoopStop":true,
+                  "details":{"kianaLoopStop":{"count":6}}}}),
+    );
+    assert_eq!(
+        guard[0]["params"]["item"]["displaySummary"],
+        "检测到重复行为达到 6 次，此步骤未执行。"
+    );
+}
+
+#[test]
+fn loop_stop_uses_structured_count() {
+    let message =
+        json!({"diagnostics":[{"type":"kiana_loop_stop","details":{"count":6,"tool":"bash"}}]});
+    assert!(loop_stop_summary(&message).contains("bash 的重复调用达到 6 次"));
+}
+
+#[test]
+fn length_refusal_remains_a_failure_after_loop_display_merge() {
+    let mut events = running();
+    events.event(&json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"模型拒答：无法回答"}],"stopReason":"length","diagnostics":[{"type":"model_refusal","details":{"contentIndex":0}}]}}));
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(settled[0]["method"], "error");
+    assert_eq!(
+        settled[0]["params"]["error"]["message"],
+        "模型拒答，输出达到长度上限"
+    );
+    assert_eq!(settled[1]["params"]["turn"]["status"], "failed");
 }

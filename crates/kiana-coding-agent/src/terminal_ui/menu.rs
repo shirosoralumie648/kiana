@@ -7,6 +7,8 @@ pub(crate) struct Choice {
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) hint: String,
+    pub(crate) search: String,
+    pub(crate) preview: Vec<String>,
 }
 
 impl Choice {
@@ -15,7 +17,17 @@ impl Choice {
             id: id.into(),
             label: clean(label).replace('\n', " "),
             hint: clean(hint).replace('\n', " "),
+            search: String::new(),
+            preview: Vec::new(),
         }
+    }
+    pub(crate) fn with_search(mut self, text: &str) -> Self {
+        self.search = clean(text).replace('\n', " ");
+        self
+    }
+    pub(crate) fn with_preview(mut self, lines: Vec<String>) -> Self {
+        self.preview = lines.into_iter().map(|line| clean(&line)).collect();
+        self
     }
 }
 
@@ -25,7 +37,7 @@ pub(crate) fn filter(mut choices: Vec<Choice>, query: &str) -> Vec<Choice> {
         return choices;
     }
     choices.retain(|it| {
-        let text = format!("{} {} {}", it.id, it.label, it.hint).to_lowercase();
+        let text = format!("{} {} {} {}", it.id, it.label, it.hint, it.search).to_lowercase();
         q.split_whitespace().all(|s| text.contains(s))
     });
     choices.sort_by_key(|it| {
@@ -138,6 +150,43 @@ pub(crate) fn compose(
     height: usize,
     padded: bool,
 ) -> Composer {
+    compose_accented(AccentedCompose {
+        theme,
+        editor,
+        prompt,
+        placeholder,
+        width,
+        height,
+        padded,
+        accent: Mint,
+    })
+}
+
+/// `compose` 的输入参数；主输入框用调用方选定的强调色。
+pub(crate) struct AccentedCompose<'a> {
+    pub(crate) theme: Theme,
+    pub(crate) editor: &'a Editor,
+    pub(crate) prompt: &'a str,
+    pub(crate) placeholder: &'a str,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) padded: bool,
+    pub(crate) accent: Ink,
+}
+
+/// Same composer with a caller-chosen rail color, used by the main prompt to
+/// mirror the active permission mode.
+pub(crate) fn compose_accented(input: AccentedCompose<'_>) -> Composer {
+    let AccentedCompose {
+        theme,
+        editor,
+        prompt,
+        placeholder,
+        width,
+        height,
+        padded,
+        accent,
+    } = input;
     // A slash is the first character of the command users can copy.
     // Other prompts are decorative and keep their breathing room.
     let space = if prompt == "/" { "" } else { " " };
@@ -175,9 +224,9 @@ pub(crate) fn compose(
     }
     for (i, s) in text.iter().enumerate() {
         let glyph = if i == y {
-            theme.ink(Mint, prompt)
+            theme.ink(accent, prompt)
         } else {
-            fill("│", visible_width(prompt))
+            theme.ink(accent, &fill("│", visible_width(prompt)))
         };
         let label = theme.ink(if empty { Hint } else { Strong }, s);
         lines.push(theme.paper(Sheet, &fill(&format!(" {glyph}{space}{label}"), width)));
@@ -218,6 +267,41 @@ mod tests {
         );
         assert_eq!(row.lines[0].trim(), "/plan 目标");
         assert_eq!(row.cursor, (visible_width(" /plan 目标"), 0));
+    }
+
+    #[test]
+    fn compose_accent_colors_prompt_and_rail_without_changing_layout() {
+        let plain = compose_accented(AccentedCompose {
+            theme: Theme::Plain,
+            editor: &Editor::new("写文件"),
+            prompt: "›",
+            placeholder: "",
+            width: 20,
+            height: 3,
+            padded: true,
+            accent: Red,
+        });
+        let base = compose(Theme::Plain, &Editor::new("写文件"), "›", "", 20, 3, true);
+        assert_eq!(plain.lines, base.lines);
+        assert!(plain.lines.iter().all(|line| !line.contains('\x1b')));
+        assert!(plain.lines[1].contains('›'));
+        assert!(plain.lines[1].contains('│') || plain.lines[1].contains('写'));
+        let dark = Theme::Dark(kiana_tui::theme::TerminalColorMode::Ansi16);
+        let painted = compose_accented(AccentedCompose {
+            theme: dark,
+            editor: &Editor::new("写文件"),
+            prompt: "›",
+            placeholder: "",
+            width: 20,
+            height: 1,
+            padded: false,
+            accent: Red,
+        });
+        assert!(painted.lines[0].contains("\x1b["));
+        assert_ne!(
+            painted.lines[0],
+            compose(dark, &Editor::new("写文件"), "›", "", 20, 1, false).lines[0]
+        );
     }
 
     #[test]

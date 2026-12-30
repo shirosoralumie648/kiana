@@ -1,7 +1,7 @@
 //! core/tools/write.ts。
 //!
 //! `write` 工具：在 [`crate::file_mutation_queue::try_with_file_mutation_queue`] 里
-//! `mkdir -p` + 覆盖写，成功文案使用**原始** `path` 参数（不是绝对路径）。
+//! `mkdir -p` + 覆盖写，成功文案使用相对项目根的实际路径（项目外保持绝对路径）。
 //!
 //! `realpath` key 计算失败（TS 里 `getMutationQueueKey` 的 rethrow）会在 `mkdir` 之前
 //! 直接以 Node 的原始文案失败。
@@ -23,13 +23,12 @@
 //!
 //! 1. 把参数反序列化成 [`WriteToolInput`]（`path`/`content` 都是必填字符串），失败文本原样
 //!    成为工具错误消息；
-//! 2. `effective_cwd` 优先取扩展上下文里的 cwd；占位上下文或空 cwd 回落到创建工具时传入的
-//!    cwd；
+//! 2. 始终使用创建工具时传入的项目根，不跟随扩展上下文里的 shell cwd；
 //! 3. `resolve_to_cwd` 把 `path` 解析成绝对路径（`~` 展开、Unicode 空格归一、去 `@` 前缀），
 //!    `dirname` 取父目录；
 //! 4. 在 [`try_with_file_mutation_queue`] 里按该绝对路径排队：mkdir → 写文件；在第一次
 //!    mkdir 之前、mkdir 之后与写文件之后各检查一次取消信号；
-//! 5. 成功结果只有一条文本 `Successfully wrote to {原始 path}`，`details` 为 JSON `null`。
+//! 5. 成功结果只有一条文本 `Successfully wrote to {相对项目根的实际路径}`，`details` 为 JSON `null`。
 //!
 //! # 失败模式
 //!
@@ -45,9 +44,9 @@
 //!
 //! # 注意事项
 //!
-//! 成功文案使用的是**原始** `path` 参数而不是解析后的绝对路径；改动它会让测试与 TS 输出
-//! 不一致。默认实现（[`LocalWriteOperations`]）的写文件是全量覆盖（`File::create` 截断已有
-//! 内容），不是增量编辑；自定义 [`WriteOperations`] 可以自行决定语义。
+//! 成功文案使用解析后相对项目根的实际路径，项目外路径保持绝对路径。默认实现
+//! （[`LocalWriteOperations`]）的写文件是全量覆盖（`File::create` 截断已有内容），不是增量
+//! 编辑；自定义 [`WriteOperations`] 可以自行决定语义。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,16 +60,14 @@ use kiana_sandbox::ExecutionPolicy;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::wrap_tool_definition;
-use crate::diff_presenter::{DiffPresentRequest, DiffPresenter, confirm_diff};
+use crate::diff_presenter::DiffPresenter;
 use crate::file_mutation_queue::try_with_file_mutation_queue;
-use crate::path_utils::resolve_to_cwd;
-use crate::read::{
-    PriorReadStatus, ReadScope, ReadStateRegistry, ToolOperationError, effective_cwd,
-    file_changed_since_read_error, fingerprint_bytes, prior_read_verification_error,
-    read_before_write_error, read_not_text_error, sandbox_denied_error, write_file_bytes,
-};
+use crate::path_utils::{display_path_relative_to, resolve_to_cwd};
+use crate::read::{ReadStateRegistry, ToolOperationError, write_file_bytes};
 #[cfg(feature = "tui")]
 use crate::renderers::write::write_renderers;
+
+mod encoding_io;
 
 /// `writeToolSystemPromptContribution` 的 Rust 形状。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +112,14 @@ pub trait WriteOperations: Send + Sync {
         absolute_path: &Path,
         content: &str,
     ) -> Result<(), ToolOperationError>;
+    /// 按原始字节写回（保留原文件编码与 BOM）。默认实现只支持 UTF-8 文本。
+    async fn write_bytes(
+        &self,
+        absolute_path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), ToolOperationError> {
+        encoding_io::default_write_bytes(self, absolute_path, bytes).await
+    }
     /// 递归创建目录。
     async fn mkdir(&self, dir: &Path) -> Result<(), ToolOperationError>;
 }
@@ -135,6 +140,14 @@ impl WriteOperations for LocalWriteOperations {
         content: &str,
     ) -> Result<(), ToolOperationError> {
         write_file_bytes(absolute_path, content.as_bytes()).await
+    }
+
+    async fn write_bytes(
+        &self,
+        absolute_path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), ToolOperationError> {
+        write_file_bytes(absolute_path, bytes).await
     }
 
     async fn mkdir(&self, dir: &Path) -> Result<(), ToolOperationError> {
@@ -185,7 +198,7 @@ pub fn write_parameters_schema() -> JsonValue {
         "type": "object",
         "required": ["path", "content"],
         "properties": {
-            "path": { "type": "string", "description": "Path to the file to write (relative or absolute)" },
+            "path": { "type": "string", "description": "Path to the file to write (relative to the project root or absolute)" },
             "content": { "type": "string", "description": "Content to write to the file" }
         }
     })
@@ -256,146 +269,11 @@ struct WriteExecute {
     diagnostics_on_edit: Option<crate::lsp::SharedLspBridge>,
 }
 
-/// 写入门禁：返回归一化后的真实路径与现有普通文件的已验证内容指纹。
-///
-/// 必须在 `file_mutation_queue` 的锁内调用：两个并行写同一路径时，后一个会在前一个
-/// 完成后重新检查（而不是都基于同一份旧读记录）。
-fn check_write_allowed(
-    policy: &ExecutionPolicy,
-    read_state: &ReadScope,
-    absolute_path: &Path,
-) -> Result<(PathBuf, Option<u64>), AgentToolError> {
-    let real_path = policy
-        .resolve_write_target("write", absolute_path)
-        .map_err(sandbox_denied_error)?;
-
-    // 只有「已存在的普通文件」需要读记录。新建文件天然没有旧内容；目录/设备文件交给
-    // 后续 mkdir/write 产生它们自己的错误（保持原有文案）。
-    let existing_regular_file = std::fs::metadata(&real_path)
-        .map(|metadata| metadata.is_file())
-        .unwrap_or(false);
-    let prior_hash = if existing_regular_file {
-        match read_state.check_prior_read(&real_path) {
-            PriorReadStatus::Fresh(record) if record.covers_all_lines() => {
-                Some(record.content_hash)
-            }
-            PriorReadStatus::Fresh(record) => {
-                return Err(crate::read::read_before_write_partial_error(
-                    &real_path,
-                    record.line_count,
-                ));
-            }
-            PriorReadStatus::Missing => return Err(read_before_write_error(&real_path)),
-            PriorReadStatus::Changed(reason) => {
-                return Err(file_changed_since_read_error(&real_path, &reason));
-            }
-            PriorReadStatus::Unverifiable(reason) => {
-                return Err(prior_read_verification_error(&real_path, &reason));
-            }
-            PriorReadStatus::NotText => return Err(read_not_text_error(&real_path)),
-        }
-    } else {
-        None
-    };
-    Ok((real_path, prior_hash))
-}
-
-async fn check_remote_write_allowed(
-    remote: &crate::remote::tool_operations::RemoteToolOperations,
-    read_state: &ReadScope,
-    path: &Path,
-    policy: &ExecutionPolicy,
-) -> Result<(PathBuf, Option<u64>), AgentToolError> {
-    let target = remote.write_target(path).await.map_err(operation_error)?;
-    remote
-        .check_mutation_policy(policy, &target)
-        .map_err(operation_error)?;
-    if !remote.file_exists(&target).await.map_err(operation_error)? {
-        return Ok((target, None));
-    }
-    let bytes = crate::read::ReadOperations::read_file(remote, &target)
-        .await
-        .map_err(operation_error)?;
-    match read_state.check_remote_read(&target, &bytes) {
-        PriorReadStatus::Fresh(record) if record.covers_all_lines() => {
-            Ok((target, Some(record.content_hash)))
-        }
-        PriorReadStatus::Fresh(record) => Err(crate::read::read_before_write_partial_error(
-            &target,
-            record.line_count,
-        )),
-        PriorReadStatus::Missing => Err(read_before_write_error(&target)),
-        PriorReadStatus::Changed(reason) => Err(file_changed_since_read_error(&target, &reason)),
-        PriorReadStatus::Unverifiable(reason) => {
-            Err(prior_read_verification_error(&target, &reason))
-        }
-        PriorReadStatus::NotText => Err(read_not_text_error(&target)),
-    }
-}
-
 fn check_abort(signal: Option<&CancellationToken>) -> Result<(), AgentToolError> {
     if signal.is_some_and(CancellationToken::is_cancelled) {
         Err(aborted_error())
     } else {
         Ok(())
-    }
-}
-
-impl WriteExecute {
-    #[allow(clippy::too_many_arguments)]
-    async fn present_diff(
-        &self,
-        policy: &ExecutionPolicy,
-        read_state: &ReadScope,
-        absolute_path: &Path,
-        real_path: &Path,
-        prior_hash: Option<u64>,
-        content: String,
-        signal: Option<&CancellationToken>,
-    ) -> Result<(String, Option<&'static str>), AgentToolError> {
-        let result = if let Some(presenter) = &self.diff_presenter {
-            let file_changed = || {
-                file_changed_since_read_error(
-                    real_path,
-                    "file changed while preparing or waiting for IDE diff confirmation",
-                )
-            };
-            let old_content = if let Some(expected_hash) = prior_hash {
-                let bytes = tokio::fs::read(real_path).await.map_err(|error| {
-                    operation_error(ToolOperationError::from_io("read", real_path, error))
-                })?;
-                if fingerprint_bytes(&bytes) != expected_hash {
-                    return Err(file_changed());
-                }
-                crate::edit_diff::decode_utf8(&bytes)
-            } else {
-                String::new()
-            };
-            check_abort(signal)?;
-            let result = confirm_diff(
-                presenter.as_ref(),
-                DiffPresentRequest {
-                    path: real_path.to_owned(),
-                    old_content,
-                    new_content: content,
-                    read_only: false,
-                },
-                signal,
-            )
-            .await?;
-            check_abort(signal)?;
-            // 等待用户期间可能出现新的文件或旧内容可能被外部改写。
-            let (current_path, current_hash) =
-                check_write_allowed(policy, read_state, absolute_path)?;
-            if current_path != real_path || current_hash != prior_hash {
-                return Err(file_changed());
-            }
-            result
-        } else {
-            (content, None)
-        };
-
-        Ok(result)
     }
 }
 
@@ -419,7 +297,7 @@ impl ToolDefinitionExecute for WriteExecute {
             let content = input.content;
             // 阶段 2：确定 cwd 与目标绝对路径。resolve_to_cwd 是纯词法解析，不要求文件存在。
             let read_state = self.read_state.for_context(ctx.as_ref());
-            let cwd = effective_cwd(&ctx, &self.cwd);
+            let cwd = self.cwd.clone();
             let remote = self.operations.remote();
             let absolute_path = if let Some(remote) = remote {
                 remote.resolve_path(&path).await.map_err(operation_error)?
@@ -436,16 +314,16 @@ impl ToolDefinitionExecute for WriteExecute {
                 // 不在 abort 监听里 reject：见模块文档。
                 // 每个文件操作前后都检查取消；已经完成的 mkdir/write 不会回滚（TS 同样如此）。
                 check_abort(signal)?;
-                let (real_path, prior_hash) = if let Some(remote) = remote {
-                    check_remote_write_allowed(remote, &read_state, &absolute_path, &policy).await?
-                } else {
-                    let result = check_write_allowed(&policy, &read_state, &absolute_path)?;
-                    crate::atomic_write::reject_terminal_link(&absolute_path)
-                        .map_err(operation_error)?;
-                    result
-                };
+                let (real_path, prior_hash) =
+                    encoding_io::check_write_target(remote, &read_state, &absolute_path, &policy)
+                        .await?;
                 let dir = dirname(&real_path);
                 check_abort(signal)?;
+
+                let (old_text, detected, before_sha) =
+                    encoding_io::load_existing_text(remote, &read_state, &real_path, prior_hash)
+                        .await?;
+                let content = encoding_io::apply_line_endings(content, old_text.as_deref());
 
                 let (content, fallback) = self
                     .present_diff(
@@ -454,48 +332,55 @@ impl ToolDefinitionExecute for WriteExecute {
                         &absolute_path,
                         &real_path,
                         prior_hash,
+                        old_text.as_deref(),
                         content,
                         signal,
                     )
                     .await?;
 
+                let final_bytes =
+                    encoding_io::encode_final(&content, old_text.as_deref(), detected)?;
+
                 self.operations.mkdir(&dir).await.map_err(operation_error)?;
                 check_abort(signal)?;
 
-                if let Some(remote) = remote {
-                    let current =
-                        check_remote_write_allowed(remote, &read_state, &absolute_path, &policy)
-                            .await?;
-                    if current != (real_path.clone(), prior_hash) {
-                        return Err(file_changed_since_read_error(
-                            &real_path,
-                            "file changed before writing",
-                        ));
-                    }
-                } else {
-                    crate::atomic_write::reject_terminal_link(&absolute_path)
-                        .map_err(operation_error)?;
-                }
+                encoding_io::verify_unchanged_before_write(
+                    remote,
+                    &read_state,
+                    &policy,
+                    &absolute_path,
+                    &real_path,
+                    prior_hash,
+                )
+                .await?;
                 let extra = crate::placeholder_guard::guarded_write_file(
                     &*self.operations,
                     &real_path,
                     &content,
+                    &final_bytes,
+                    old_text.as_deref(),
                     prior_hash.is_some(),
                 )
                 .await?;
                 // 写成功后旧读快照立即失效；用写出的字节建立新基线（见 read 模块文档）。
-                read_state.record_write(&real_path, content.as_bytes(), true);
+                read_state.record_write(&real_path, &final_bytes, true);
+                if remote.is_none() {
+                    crate::write_evidence::record(before_sha, &final_bytes);
+                }
                 check_abort(signal)?;
 
-                let mut result =
-                    crate::placeholder_guard::build_write_result(&path, fallback, &extra);
-                crate::lsp::edit_diagnostics::append_diagnostics(
-                    self.diagnostics_on_edit.as_ref(),
-                    &mut result,
-                    [real_path.as_path()],
-                    signal,
-                )
-                .await;
+                let display_path = display_path_relative_to(&absolute_path, &cwd);
+                let result = self
+                    .finish_write(
+                        &display_path,
+                        fallback,
+                        &extra,
+                        remote.is_some(),
+                        &absolute_path,
+                        &real_path,
+                        signal,
+                    )
+                    .await;
                 Ok(result)
             };
             if let Some(remote) = remote {

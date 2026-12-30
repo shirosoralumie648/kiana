@@ -77,7 +77,7 @@ impl Collector {
 }
 
 fn environment() -> (Arc<Connection>, remote_common::TempDir) {
-    let dir = remote_common::TempDir::new("kiana-env-terminal-");
+    let dir = remote_common::TempDir::with_prefix("kiana-env-terminal-");
     let connection = remote_common::connection();
     (connection, dir)
 }
@@ -113,7 +113,7 @@ async fn runs_a_program_in_a_terminal_with_input_resizing_and_its_exit_code() {
             TerminalOptions {
                 argv: Some(vec!["/bin/sh".to_owned()]),
                 env: Some(terminal_env()),
-                ..TerminalOptions::new(dir.path(), 80, 24, output.on_data())
+                ..TerminalOptions::new(dir.path_str(), 80, 24, output.on_data())
             },
         )
         .await
@@ -151,7 +151,7 @@ async fn reports_the_job_in_the_foreground_not_the_shell_at_its_prompt() {
                 // Interactive, for job control: the shell puts each job in front of the terminal.
                 argv: Some(vec!["/bin/sh".to_owned(), "-i".to_owned()]),
                 env: Some(terminal_env()),
-                ..TerminalOptions::new(dir.path(), 80, 24, output.on_data())
+                ..TerminalOptions::new(dir.path_str(), 80, 24, output.on_data())
             },
         )
         .await
@@ -218,7 +218,7 @@ async fn delivers_raw_bytes_not_decoded_text() {
                     "-c".to_owned(),
                     "printf 'a\\377b'".to_owned(),
                 ]),
-                ..TerminalOptions::new(dir.path(), 80, 24, output.on_data())
+                ..TerminalOptions::new(dir.path_str(), 80, 24, output.on_data())
             },
         )
         .await
@@ -250,7 +250,7 @@ async fn keeps_input_in_order() {
                     "-c".to_owned(),
                     "head -c 40000 > input.txt".to_owned(),
                 ]),
-                ..TerminalOptions::new(dir.path(), 80, 24, output.on_data())
+                ..TerminalOptions::new(dir.path_str(), 80, 24, output.on_data())
             },
         )
         .await
@@ -266,7 +266,7 @@ async fn keeps_input_in_order() {
             0,
             "{NAME}"
         );
-        let written = std::fs::read_to_string(dir.join("input.txt")).expect("input.txt");
+        let written = std::fs::read_to_string(dir.join_str("input.txt")).expect("input.txt");
         assert_eq!(written, text, "{NAME}");
         connection.close();
     })
@@ -284,7 +284,7 @@ async fn kills_the_program_on_close() {
             Arc::clone(&connection),
             TerminalOptions {
                 argv: Some(vec!["sleep".to_owned(), "100".to_owned()]),
-                ..TerminalOptions::new(dir.path(), 80, 24, Arc::new(|_bytes: Vec<u8>| {}))
+                ..TerminalOptions::new(dir.path_str(), 80, 24, Arc::new(|_bytes: Vec<u8>| {}))
             },
         )
         .await
@@ -308,7 +308,12 @@ async fn fails_to_open_in_a_missing_directory() {
         let (connection, dir) = environment();
         let result = open_terminal(
             Arc::clone(&connection),
-            TerminalOptions::new(dir.join("missing"), 80, 24, Arc::new(|_bytes: Vec<u8>| {})),
+            TerminalOptions::new(
+                dir.join_str("missing"),
+                80,
+                24,
+                Arc::new(|_bytes: Vec<u8>| {}),
+            ),
         )
         .await;
         match result {
@@ -347,8 +352,8 @@ async fn rejects_writes_to_a_terminal_that_does_not_exist() {
 async fn open_terminal_rejects_a_missing_started_event() {
     const NAME: &str = "a terminal without a started event reports a protocol error";
     within_20_seconds(NAME, async {
-        let dir = remote_common::TempDir::new("kiana-env-fake-terminal-");
-        let log = dir.join("frames.log");
+        let dir = remote_common::TempDir::with_prefix("kiana-env-fake-terminal-");
+        let log = dir.join_str("frames.log");
         let config = remote_common::FakeDaemonConfig {
             log: Some(log),
             pty_no_started: true,

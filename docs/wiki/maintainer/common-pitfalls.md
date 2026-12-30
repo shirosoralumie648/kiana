@@ -55,6 +55,12 @@ JS 的字符串按 **UTF-16 code unit** 计数与切片，Rust 的 `str` 是 UTF
 
 ---
 
+## 4.1 “异步函数里直接用 `std::fs` 读一点东西没事吧？”
+
+主运行时是 current-thread，界面、模型和后台任务共用这一个线程；在 `async` 函数里同步删目录、复制、遍历目录或读大文件，磁盘慢时界面会卡一下。这类批处理要整段放进 `tokio::task::spawn_blocking`，等待时用 `tokio::select! { biased; ... }` 响应 `CancellationToken`，`JoinError` 映射成错误返回。只有读很小配置、对单个新建文件做一次 `metadata` 这类确定不会慢的操作可以保留同步，并在调用点写清原因。证据：`crates/kiana-session/src/integrations/worktree.rs`、`crates/kiana-session-core/src/session_manager/listing.rs`、`crates/kiana-session/src/work_d0/migration.rs`。
+
+---
+
 ## 5. “事件流结束了就代表成功；失败会发一个错误事件吧？”
 
 `agent_loop` 返回的流在循环**正常结束**时才 `end()`；循环内部失败（provider 报错、

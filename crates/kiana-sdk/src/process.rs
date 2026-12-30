@@ -31,6 +31,7 @@ use supervisor::{PipeReaders, read_stderr, reap, supervise};
 // 子进程退出后继续接收管道中已写出的数据，同时限制继承了管道的进程造成的等待。
 pub(crate) const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const AUTOMATIC_INTERRUPT_PREFIX: &str = "sdk_cancel_";
+const QUERY_EVENT_CAPACITY: usize = 64;
 
 type QueryEvent = Result<ProtocolEvent, SdkError>;
 pub(crate) type ControlResult = Result<(), SdkError>;
@@ -72,7 +73,7 @@ struct ControlReply {
 #[derive(Default)]
 pub(crate) struct Routes {
     pub(crate) startup_events: Option<Vec<QueryEvent>>,
-    active_query: Option<mpsc::UnboundedSender<QueryEvent>>,
+    active_query: Option<mpsc::Sender<QueryEvent>>,
     abandoned_query: Option<CancellationToken>,
     pending_controls: HashMap<String, ControlReply>,
     next_control_id: u64,
@@ -92,40 +93,39 @@ impl Routes {
         }
     }
 
-    fn publish(&mut self, event: QueryEvent) {
+    fn publish(&mut self, event: QueryEvent) -> Option<PublishAction> {
         if let Some(abandoned) = &self.abandoned_query {
             if let Ok(ProtocolEvent::Result(result)) = event {
                 self.last_result_failed = result.is_error();
                 abandoned.cancel();
                 self.abandoned_query = None;
             }
-            return;
+            return None;
         }
         if let Some(startup) = &mut self.startup_events {
             startup.push(event);
-        } else if let Ok(ProtocolEvent::Result(result)) = &event {
-            // 结束当前查询后才允许注册下一轮，避免两轮事件串流。
-            if let Some(sender) = self.active_query.take() {
-                self.last_result_failed = result.is_error();
-                let _ = sender.send(event);
-            }
-        } else if let Some(sender) = &self.active_query {
-            let _ = sender.send(event);
+            return None;
         }
+        if let Ok(ProtocolEvent::Result(result)) = &event {
+            // 结束当前查询后才允许注册下一轮，避免两轮事件串流。
+            let sender = self.active_query.take()?;
+            self.last_result_failed = result.is_error();
+            return Some(PublishAction { sender, event });
+        }
+        let sender = self.active_query.clone()?;
+        Some(PublishAction { sender, event })
     }
 
-    pub(crate) fn finish(&mut self, error: SdkError) {
+    pub(crate) fn finish(&mut self, error: SdkError) -> Option<PendingFinish> {
         if self.terminal.is_some() {
-            return;
+            return None;
         }
         if let Some(startup_tx) = &self.startup_tx
             && startup_tx.borrow().is_none()
         {
             startup_tx.send_replace(Some(Err(error.duplicate())));
         }
-        if let Some(sender) = self.active_query.take() {
-            let _ = sender.send(Err(error.duplicate()));
-        }
+        let sender = self.active_query.take();
         for (_, ControlReply { sender, .. }) in self.pending_controls.drain() {
             if let Some(sender) = sender {
                 let _ = sender.send(Err(error.duplicate()));
@@ -135,13 +135,34 @@ impl Routes {
             abandoned.cancel();
         }
         self.startup_events = None;
-        self.terminal = Some(error);
+        self.terminal = Some(error.duplicate());
+        sender.map(|sender| PendingFinish { sender, error })
     }
 }
 
+struct PublishAction {
+    sender: mpsc::Sender<QueryEvent>,
+    event: QueryEvent,
+}
+impl PublishAction {
+    async fn deliver(self) {
+        // 接收方慢时在这里等待有界队列腾出位置，从而让 stdout 读取端反压子进程。
+        let _ = self.sender.send(self.event).await;
+    }
+}
+
+pub(crate) struct PendingFinish {
+    sender: mpsc::Sender<QueryEvent>,
+    error: SdkError,
+}
+impl PendingFinish {
+    pub(crate) async fn deliver(self) {
+        let _ = self.sender.send(Err(self.error)).await;
+    }
+}
 pub(crate) struct QueryRegistration {
     transport: Transport,
-    sender: mpsc::WeakUnboundedSender<QueryEvent>,
+    sender: mpsc::WeakSender<QueryEvent>,
 }
 
 impl std::fmt::Debug for QueryRegistration {
@@ -159,6 +180,10 @@ impl Drop for QueryRegistration {
 }
 
 impl Transport {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "outbound 的发送方是 read_stdout 的审批/工具回复与同步控制入口（query/interrupt/end_session/shutdown），不能 try_send 丢帧也不能在同步路径 await；单写任务按序排空并受 stdin 背压约束，队列只随未写出的控制/查询请求增长，剩余风险是子进程不读 stdin 时控制请求会在内存中排队"
+    )]
     pub(crate) fn new_pair(
         graceful: Duration,
         stalled: CancellationToken,
@@ -224,12 +249,12 @@ impl Transport {
         cancel: Option<CancellationToken>,
     ) -> Result<Query, SdkError> {
         let (written, write_done) = oneshot::channel();
-        let (events, receiver) = mpsc::unbounded_channel();
+        let (events, receiver) = mpsc::channel(QUERY_EVENT_CAPACITY);
         let registration = QueryRegistration {
             transport: self.clone(),
             sender: events.downgrade(),
         };
-        loop {
+        let startup = loop {
             let abandoned = {
                 let mut routes = crate::lock_unpoisoned(&self.routes);
                 if let Some(error) = &routes.terminal {
@@ -244,22 +269,18 @@ impl Transport {
                 if let Some(abandoned) = &routes.abandoned_query {
                     abandoned.clone()
                 } else {
-                    if let Some(startup) = routes.startup_events.take() {
-                        for event in startup {
-                            let _ = events.send(event);
-                        }
-                    }
+                    let startup = routes.startup_events.take().unwrap_or_default();
                     routes.active_query = Some(events);
                     self.send(line, Some(written));
-                    break;
+                    break startup;
                 }
             };
             // 结果帧不带查询 ID，必须等上一轮结束再发送下一轮。
             abandoned.cancelled().await;
-        }
+        };
         // 写入失败时，查询仍可通过事件流收到退出码和 stderr。
         let _ = write_done.await;
-        Ok(Query::new(receiver, registration, cancel))
+        Ok(Query::new(receiver, registration, cancel, startup))
     }
 
     pub(crate) fn request(
@@ -321,7 +342,7 @@ impl Transport {
         request_id
     }
 
-    fn abandon(&self, sender: &mpsc::UnboundedSender<QueryEvent>) {
+    fn abandon(&self, sender: &mpsc::Sender<QueryEvent>) {
         let started = Instant::now();
         let completed = {
             let mut routes = self
@@ -382,12 +403,14 @@ impl Transport {
         let _ = self.outbound.send(Outgoing { line, written });
     }
 
-    pub(crate) fn publish(&self, event: QueryEvent) {
-        crate::lock_unpoisoned(&self.routes).publish(event);
+    pub(crate) async fn publish(&self, event: QueryEvent) {
+        let action = crate::lock_unpoisoned(&self.routes).publish(event);
+        if let Some(action) = action {
+            action.deliver().await;
+        }
     }
 
-    pub(crate) fn respond(&self, frame: ControlResponseFrame) {
-        let mut routes = crate::lock_unpoisoned(&self.routes);
+    pub(crate) async fn respond(&self, frame: ControlResponseFrame) {
         let response = frame.response().clone();
         let (request_id, result) = match &response {
             ControlResponse::Success {
@@ -402,15 +425,22 @@ impl Transport {
                 (request_id.clone(), Err(err))
             }
         };
-        if let Some(pending) = routes.pending_controls.remove(&request_id) {
-            if pending.end_session && result.is_ok() {
-                routes.end_session_acknowledged = true;
+        let action = {
+            let mut routes = crate::lock_unpoisoned(&self.routes);
+            if let Some(pending) = routes.pending_controls.remove(&request_id) {
+                routes.end_session_acknowledged |= pending.end_session && result.is_ok();
+                if let Some(sender) = pending.sender {
+                    let _ = sender.send(result);
+                }
+                None
+            } else if !request_id.starts_with(AUTOMATIC_INTERRUPT_PREFIX) {
+                routes.publish(Ok(ProtocolEvent::ControlResponse(response)))
+            } else {
+                None
             }
-            if let Some(sender) = pending.sender {
-                let _ = sender.send(result);
-            }
-        } else if !request_id.starts_with(AUTOMATIC_INTERRUPT_PREFIX) {
-            routes.publish(Ok(ProtocolEvent::ControlResponse(response)));
+        };
+        if let Some(action) = action {
+            action.deliver().await;
         }
     }
 }

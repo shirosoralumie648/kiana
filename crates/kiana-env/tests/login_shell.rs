@@ -29,7 +29,7 @@ fn exec_can_load_login_startup_without_reinterpreting_an_argv() {
     if !Path::new(shell).is_file() {
         return;
     }
-    let dir = TempDir::new("login-shell");
+    let dir = TempDir::with_prefix("kiana-env-rs-login-shell-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
 
@@ -37,7 +37,7 @@ fn exec_can_load_login_startup_without_reinterpreting_an_argv() {
         1,
         "exec",
         json!({
-            "command": "shopt -q login_shell", "cwd": dir.str(),
+            "command": "shopt -q login_shell", "cwd": dir.path_str(),
             "shellPath": shell, "loginShell": true,
         }),
     );
@@ -49,7 +49,7 @@ fn exec_can_load_login_startup_without_reinterpreting_an_argv() {
         "exec",
         json!({
             "argv": ["/bin/sh", "-c", "printf '%s' \"$1\"", "sh", argument],
-            "cwd": dir.str(), "shellPath": shell, "loginShell": true,
+            "cwd": dir.path_str(), "shellPath": shell, "loginShell": true,
         }),
     );
     let (events, result) = daemon.reply_with_events(2);

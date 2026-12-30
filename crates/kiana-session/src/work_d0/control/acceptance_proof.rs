@@ -24,6 +24,8 @@ pub struct WorkAcceptanceProof {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) prohibitions: Vec<super::protection::Finding>,
     pub(crate) decided_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manual_review: Option<Box<super::manual_acceptance::ManualReviewProof>>,
 }
 
 impl WorkControl {

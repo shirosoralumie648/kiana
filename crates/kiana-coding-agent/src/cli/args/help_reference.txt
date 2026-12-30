@@ -14,6 +14,7 @@
   {app} list                      List installed extensions from settings
   {app} packages [-l]             Open TUI to enable/disable package resources (Tab switches scope)
   {app} skill lint [paths...]     Check skill packages for lint issues
+  {app} import [options]          Import instructions, skills, commands, MCP servers, and settings from other tools
   {app} config <subcommand>       Inspect or edit settings (get|set|unset|explain|validate|schema|backups|rollback)
   {app} config [-l]               Deprecated alias for packages
   {app} doctor                    Run environment diagnostics (--env, --json, --strict, --bundle)
@@ -32,9 +33,11 @@
   {app} work result <id>          Read this accepted handoff’s reply in its project
   {app} work <command>            Inspect, check, or audit durable work
   {app} worktree                  Manage project worktrees
+  {app} flow <command>            Run a project workflow from .kiana/workflows
   {app} auth device-code          Sign in using a device code
   {app} login --device-code       Alias for device authorization
   {app} devices <command>         List devices, inspect usage, revoke, or sign out
+  {app} cloud deploy              Deploy the Kiana account service to Cloudflare
   {app} backup <command>          Check, run, or restore backups and manage recovery keys
   {app} telemetry show|clear      Inspect or discard pending product telemetry
   {app} daemon [--executor|status|pause|resume|stop]  Manage this device executor
@@ -45,13 +48,16 @@
   {app} sessions <command>        List, diagnose, repair, or purge sessions
   {app} stats                     Show session activity and usage statistics
   {app} protocol migrate          Migrate or roll back host event logs
-  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/skill/config/doctor/connect/sync/auth/mcp/memory/sessions/stats/protocol/work/worktree
+  {app} ide install jetbrains     Configure the JetBrains IDE ACP entry
+  {app} ide uninstall jetbrains   Remove the JetBrains IDE ACP entry
+  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/skill/import/ide/config/doctor/connect/sync/auth/mcp/memory/sessions/stats/protocol/work/worktree/flow
 
 {bold_open}Options:{bold_close}
   --provider <name>              Provider to search for --model (requires --model)
   --model <pattern>              Model pattern or ID (supports "provider/id" and optional ":<thinking>")
   --fallback-model <provider/model>
                                  Override fallbackModels for this run (repeatable, in priority order)
+  --account <alias>              Pin an Agent text session to a saved OpenRouter account
   --api-key <key>                API key (defaults to env vars)
   --api-key-stdin                Read the API key from stdin
   --system-prompt <text>         System prompt (default: coding assistant prompt)

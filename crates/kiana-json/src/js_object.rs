@@ -494,6 +494,41 @@ pub fn deep_equal(a: &Value, b: &Value) -> bool {
     true
 }
 
+/// Compare all fields and array elements, including the insertion order of object keys.
+/// A match is sufficient for identical JS serialization. Values with different
+/// index insertion order or number representations can still serialize the same way.
+pub fn equal_in_insertion_order(mut left: &Value, mut right: &Value) -> bool {
+    let mut pending = Vec::new();
+    loop {
+        match (left, right) {
+            (Value::Object(a), Value::Object(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                for ((ka, va), (kb, vb)) in a.iter().zip(b) {
+                    if ka != kb {
+                        return false;
+                    }
+                    pending.push((va, vb));
+                }
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                pending.extend(a.iter().zip(b));
+            }
+            (a, b) if a == b => {}
+            _ => return false,
+        }
+        let Some((next_left, next_right)) = pending.pop() else {
+            return true;
+        };
+        left = next_left;
+        right = next_right;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

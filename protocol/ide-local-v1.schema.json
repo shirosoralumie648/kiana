@@ -876,6 +876,22 @@
           "description": "Commits behind the tracked upstream.",
           "minimum": 0
         },
+        "submodules": {
+          "type": "array",
+          "description": "Present only when requested with submodules=1. Indexed submodules and observed status flags; unknown scope does not imply clean contents.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "pointer_changed": { "type": "boolean" },
+              "tracked_modified": { "type": "boolean" },
+              "untracked": { "type": "boolean" },
+              "scope": { "type": "string", "enum": ["checked", "unknown"] }
+            },
+            "required": ["path", "pointer_changed", "tracked_modified", "untracked", "scope"],
+            "additionalProperties": false
+          }
+        },
         "changelists": {
           "type": "array",
           "description": "Git changes grouped into named changelists.",
@@ -2123,7 +2139,8 @@
         "normal_suffix_growth",
         "compaction_repay",
         "upstream_ttl_expired",
-        "model_or_prefix_changed"
+        "model_or_prefix_changed",
+        "provider_miss"
       ]
     },
     "CacheMissCount": {
@@ -2149,7 +2166,7 @@
     },
     "CacheLedgerSnapshot": {
       "type": "object",
-      "description": "Cumulative four-category prompt cache miss ledger for the bound agent session.",
+      "description": "Cumulative five-category prompt cache miss ledger for the bound agent session.",
       "properties": {
         "latest_reason": {
           "$ref": "#/$defs/CacheMissReason"
@@ -2165,13 +2182,17 @@
         },
         "model_or_prefix_changed": {
           "$ref": "#/$defs/CacheMissCount"
+        },
+        "provider_miss": {
+          "$ref": "#/$defs/CacheMissCount"
         }
       },
       "required": [
         "normal_suffix_growth",
         "compaction_repay",
         "upstream_ttl_expired",
-        "model_or_prefix_changed"
+        "model_or_prefix_changed",
+        "provider_miss"
       ],
       "additionalProperties": false
     },
@@ -2755,7 +2776,7 @@
     },
     "ActiveModelRequest": {
       "type": "object",
-      "description": "Request body for PUT /api/v1/models/active. Persists the default chat model and applies it to active daemon sessions. Accepts provider or provider_id, and model_id or model.",
+      "description": "Request body for PUT /api/v1/models/active. Persists the default chat model and applies it to eligible active daemon sessions. Accepts provider or provider_id, and model_id or model.",
       "properties": {
         "provider": {
           "type": "string",
@@ -2776,6 +2797,12 @@
           "type": "string",
           "description": "Alias for model_id.",
           "minLength": 1
+        },
+        "apply_to": {
+          "type": "string",
+          "enum": ["all", "unconfigured"],
+          "default": "all",
+          "description": "Live sessions to update. Select unconfigured to initialize sessions that have no actual model and preserve existing selections."
         },
         "thinking_level": {
           "description": "Optional requested thinking level. Omitted or null keeps the persisted default.",
@@ -5220,6 +5247,9 @@
       "type": "object",
       "description": "Request body for POST /api/v1/workflows/:id/run.",
       "properties": {
+        "expected_pause_id": { "type": ["string", "null"] },
+        "expected_run_id": { "type": ["string", "null"] },
+        "expected_graph_revision": { "type": ["integer", "null"], "minimum": 1 },
         "action": {
           "type": "string",
           "enum": [
@@ -5396,6 +5426,7 @@
         "pause_requested": {
           "type": "boolean"
         },
+        "pause_id": { "type": ["string", "null"], "description": "Identity of the user pause to confirm on resume." },
         "strategy": {
           "description": "Execution strategy pinned to this Work run. Direct Agent runs have no Work strategy.",
           "enum": ["standard", "ultra_work", null]
@@ -5646,6 +5677,10 @@
       "type": "object",
       "description": "Request body for POST /api/v1/workflows/:id/replay_node.",
       "properties": {
+        "expected_pause_id": { "type": ["string", "null"] },
+        "expected_run_id": { "type": ["string", "null"] },
+        "expected_graph_revision": { "type": ["integer", "null"], "minimum": 1 },
+        "continue_downstream": { "const": true, "description": "Confirm that replay continues downstream. Required when confirming a paused run; omitted legacy requests only work when no user pause is active." },
         "node_id": {
           "type": "string",
           "minLength": 1

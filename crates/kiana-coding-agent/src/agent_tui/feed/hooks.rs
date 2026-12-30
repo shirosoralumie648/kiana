@@ -7,6 +7,31 @@ pub(super) enum HookNoticeMerge {
 }
 
 impl Feed {
+    /// 备用模型接替时在对话流里写一行提示，说明是谁在回答以及原因。
+    pub(in crate::agent_tui) fn fallback_switched(&mut self, packet: &Value) -> bool {
+        if packet["type"] != "fallback_model_switched" {
+            return false;
+        }
+        let warning = text(&packet["warning"]).trim();
+        if warning.is_empty() {
+            return false;
+        }
+        let clean = |value: &str| {
+            crate::terminal_ui::clean(&kiana_tui::text::strip_terminal_sequences(value))
+                .replace(['\n', '\r', '\t'], " ")
+        };
+        let warning = clean(warning);
+        let from = clean(text(&packet["from"]).trim());
+        let to = clean(text(&packet["to"]).trim());
+        let message = match (from.is_empty(), to.is_empty()) {
+            (false, false) => format!("{warning}（{from} → {to}）"),
+            (true, false) => format!("{warning}（备用模型：{to}）"),
+            _ => warning,
+        };
+        self.groups.current = None;
+        self.note(false, message);
+        true
+    }
     /// 收到 `hook_notification` 时合并或插入一行警告提示，返回插入/更新所在行号。
     pub(in crate::agent_tui) fn hook_notification(&mut self, packet: &Value) -> Option<usize> {
         // Work started from here and finished on its own is news, not a hook.
@@ -17,18 +42,54 @@ impl Feed {
             );
             return Some(self.rows.len() - 1);
         }
+        if packet["type"] == "hook_notification"
+            && matches!(
+                packet["hookEvent"].as_str(),
+                Some("background_model" | "background_recap" | "background_closeout")
+            )
+        {
+            self.note(
+                packet["level"] == "warning",
+                text(&packet["message"]).trim().to_owned(),
+            );
+            return Some(self.rows.len() - 1);
+        }
+        // The model sends progress notes to the user while working; they are
+        // plain notices, not hook warnings.
+        if packet["type"] == "hook_notification"
+            && matches!(
+                packet["hookEvent"].as_str(),
+                Some("agent_message" | "plan_reminder")
+            )
+        {
+            let message = text(&packet["message"]).trim();
+            if message.is_empty() {
+                return None;
+            }
+            self.note(packet["level"] == "warning", message.to_owned());
+            return Some(self.rows.len() - 1);
+        }
         if packet["type"] != "hook_notification"
             || packet["level"].as_str().unwrap_or_default() != "warning"
         {
+            return None;
+        }
+        let event = text(&packet["hookEvent"]).to_string();
+        // 备用模型切换已经有专门的 `fallback_model_switched` 提示，
+        // 不再把同一件事显示成“钩子 fallback_models：…”。
+        if event == "fallback_models" {
             return None;
         }
         let message = text(&packet["message"]).trim();
         if message.is_empty() {
             return None;
         }
-        let event = text(&packet["hookEvent"]).to_string();
         let key = format!("{event}\u{0}{}", notice_key(message));
-        let body = format!("钩子 {event}：{message}");
+        let body = if event == "Skill" {
+            format!("技能：{message}")
+        } else {
+            format!("钩子 {event}：{message}")
+        };
         self.mark_changed();
         self.groups.current = None;
         Some(match self.merge_hook_notice(&key, &body) {
@@ -202,5 +263,48 @@ mod tests {
             .join("\n");
         assert!(screen.contains("本地提示"), "{screen}");
         assert!(screen.contains("钩子 PostToolUse"), "{screen}");
+    }
+
+    #[test]
+    fn agent_message_notifications_show_as_plain_notices() {
+        let mut feed = Feed::default();
+        let index = feed.hook_notification(&json!({
+            "type": "hook_notification",
+            "hookEvent": "agent_message",
+            "level": "info",
+            "message": "正在检查测试结果"
+        }));
+        assert_eq!(index, Some(0));
+        assert!(matches!(&feed.rows[0], Entry::Notice(false, body) if body == "正在检查测试结果"));
+        let viewport = feed.viewport(Theme::Plain, 120, 20, &mut 0);
+        let screen = viewport.lines.join("\n");
+        assert!(screen.contains("正在检查测试结果"), "{screen}");
+        assert!(!screen.contains("钩子"), "{screen}");
+        let index = feed.hook_notification(&json!({
+            "type": "hook_notification",
+            "hookEvent": "agent_message",
+            "level": "warning",
+            "message": "这一步可能失败"
+        }));
+        assert_eq!(index, Some(1));
+        assert!(matches!(&feed.rows[1], Entry::Notice(true, body) if body == "这一步可能失败"));
+    }
+
+    #[test]
+    fn skill_notifications_are_labelled_as_skill_messages() {
+        let mut feed = Feed::default();
+        let index = feed.hook_notification(&json!({
+            "type": "hook_notification",
+            "hookEvent": "Skill",
+            "level": "warning",
+            "message": "技能 fork-bad-effort 的 context: fork 不支持 effort `minimal`"
+        }));
+        assert_eq!(index, Some(0));
+        let screen = feed
+            .viewport(Theme::Plain, 120, 20, &mut 0)
+            .lines
+            .join("\n");
+        assert!(screen.contains("技能：技能 fork-bad-effort"), "{screen}");
+        assert!(!screen.contains("钩子 Skill"), "{screen}");
     }
 }

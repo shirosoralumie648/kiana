@@ -527,3 +527,182 @@ fn two_symlinks_resolve_before_parent_of_new_file() {
     let decision = policy.resolve("write", &write_paths(&[root.path().join("first/../new")]));
     assert_eq!(decision.denial().unwrap().code, "OUTSIDE_WORKSPACE");
 }
+
+#[cfg(unix)]
+const RELAY_PARENT_DEATH_CHILD: &str = "KIANA_RELAY_PARENT_DEATH_CHILD";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_relay_command_dies_with_kiana_parent() {
+    if std::env::var_os(RELAY_PARENT_DEATH_CHILD).is_none() {
+        return;
+    }
+    let pids = std::env::var("KIANA_TEST_PIDS").expect("pids path");
+    let relay_pid_path = std::env::var("KIANA_TEST_RELAY_PID").expect("relay pid path");
+    let late = std::env::var("KIANA_TEST_LATE").expect("late path");
+    let manager = SandboxManager::new(SandboxPolicy::danger_full_access(), scratch_base());
+    let script = format!(
+        "sleep 2 & child=$!; printf '%s %s\\n' \"$$\" \"$child\" > '{pids}'; wait \"$child\"; printf late > '{late}'"
+    );
+    let mut options = relay_options();
+    if std::env::var_os("KIANA_TEST_BACKGROUND").is_some() {
+        options.env = Some(
+            std::env::vars_os()
+                .chain(std::iter::once((
+                    std::ffi::OsString::from("KIANA_RELAY_PARENT"),
+                    std::ffi::OsString::new(),
+                )))
+                .collect(),
+        );
+    }
+    let mut relayed = manager
+        .spawn_relayed("/bin/sh", &["-c".to_string(), script], &options)
+        .expect("spawn relay");
+    if let Some(pid) = relayed.pid() {
+        std::fs::write(&relay_pid_path, pid.to_string()).expect("write relay pid");
+    }
+    let _ = relayed.child_mut().wait().await;
+}
+
+#[cfg(unix)]
+fn process_is_running(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let state = rest.trim_start().chars().next().unwrap_or('Z');
+        !matches!(state, 'Z' | 'X' | 'x')
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: signal 0 only probes whether the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+}
+
+#[cfg(unix)]
+fn wait_until_gone(pids: &[i32], deadline: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < deadline {
+        if pids.iter().all(|pid| !process_is_running(*pid)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    pids.iter().all(|pid| !process_is_running(*pid))
+}
+
+#[cfg(unix)]
+fn spawn_relay_parent_death_child(
+    workspace: &tempfile::TempDir,
+    background: bool,
+) -> (std::process::Child, PathBuf, PathBuf, PathBuf) {
+    let pids = workspace.path().join("pids.txt");
+    let relay_pid = workspace.path().join("relay.pid");
+    let late = workspace.path().join("late.txt");
+    let exe = std::env::current_exe().expect("current test binary");
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--exact")
+        .arg(test_name!("child_relay_command_dies_with_kiana_parent"))
+        .arg("--nocapture")
+        .env(RELAY_PARENT_DEATH_CHILD, "1")
+        .env("KIANA_TEST_PIDS", &pids)
+        .env("KIANA_TEST_RELAY_PID", &relay_pid)
+        .env("KIANA_TEST_LATE", &late);
+    if background {
+        command.env("KIANA_TEST_BACKGROUND", "1");
+    }
+    let child = command.spawn().expect("spawn child test process");
+    (child, pids, relay_pid, late)
+}
+
+#[cfg(unix)]
+fn wait_for_pids(path: &std::path::Path) -> (i32, i32) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Some(line) = text.lines().next()
+            && let Some((shell, child)) = line.split_once(' ')
+            && let (Ok(shell), Ok(child)) =
+                (shell.trim().parse::<i32>(), child.trim().parse::<i32>())
+        {
+            return (shell, child);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("child did not write pids file {}", path.display());
+}
+
+#[cfg(unix)]
+fn wait_for_pid(path: &std::path::Path) -> i32 {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            return pid;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("child did not write pid file {}", path.display());
+}
+
+#[cfg(unix)]
+#[test]
+fn relay_command_dies_when_kiana_parent_is_killed() {
+    let workspace = tempdir("kiana-relay-parent-death-");
+    let started = Instant::now();
+    let (mut helper, pids_path, relay_pid_path, late_path) =
+        spawn_relay_parent_death_child(&workspace, false);
+    let (shell, child) = wait_for_pids(&pids_path);
+    let relay = wait_for_pid(&relay_pid_path);
+    // SAFETY: the helper pid belongs to this test and is not reused while unreaped.
+    unsafe {
+        libc::kill(helper.id() as i32, libc::SIGKILL);
+    }
+    let _ = helper.wait();
+    assert!(
+        wait_until_gone(&[relay, shell, child], Duration::from_secs(1)),
+        "relay {relay}, shell {shell} or child {child} survived parent SIGKILL"
+    );
+    let wait = Duration::from_millis(2600).saturating_sub(started.elapsed());
+    std::thread::sleep(wait);
+    assert!(
+        !late_path.exists(),
+        "interrupted relayed command still wrote {}",
+        late_path.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn background_relay_command_survives_kiana_parent_exit() {
+    let workspace = tempdir("kiana-relay-background-");
+    let (mut helper, pids_path, relay_pid_path, late_path) =
+        spawn_relay_parent_death_child(&workspace, true);
+    let (shell, _child) = wait_for_pids(&pids_path);
+    let relay = wait_for_pid(&relay_pid_path);
+    // SAFETY: the helper pid belongs to this test and is not reused while unreaped.
+    unsafe {
+        libc::kill(helper.id() as i32, libc::SIGKILL);
+    }
+    let _ = helper.wait();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !late_path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "background relayed shell {shell} did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: signal the detached relay process group started by the helper.
+    unsafe {
+        libc::kill(-(relay as i32), libc::SIGKILL);
+        libc::kill(relay as i32, libc::SIGKILL);
+    }
+}

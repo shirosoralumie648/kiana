@@ -55,6 +55,8 @@
 //! `request_mistral_stream`（HTTP）→ `consume_chat_stream` / `handle_completion_event`
 //! （流式状态机）→ [`to_chat_messages`] / [`to_mistral_wire_payload`]（请求序列化）。
 
+mod ordered_tool_result;
+
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -663,7 +665,7 @@ async fn request_mistral_stream(
     };
     let client = resolve_client(options).map_err(|error| MistralFailure::Other(error.message))?;
 
-    let execute = client.execute(request, Some(&header_token));
+    let execute = client.execute_model(request, Some(&header_token));
     let response = tokio::select! {
         result = execute => result,
         _ = crate::timers::sleep(std::time::Duration::from_millis(timeout_ms)) => {
@@ -1091,8 +1093,8 @@ pub fn to_function_tools(tools: &[Tool]) -> Result<Vec<Value>, AiError> {
 ///   `{type:"thinking", thinking:[{type:"text", ...}]}` 回放），tool call 用
 ///   `JSON.stringify(arguments)` 转成字符串。`prefix: false` 恒定写出；content 与
 ///   toolCalls 都为空时不发这条消息。
-/// - `toolResult`：文本块用 `\n` 连接后交给 [`build_tool_result_text`] 加错误前缀/图片
-///   提示；支持图片时再追加 `image_url` chunk。tool 消息永远至少含一个 text chunk。
+/// - `toolResult`：支持图片时混合内容按原序转为 text/image chunk，错误结果前置标记；
+///   纯文本、单图和不支持图片时沿用 [`build_tool_result_text`]。
 ///
 /// `sanitize_surrogates` 在 Rust 里对 `&str` 是恒等变换（`&str` 不允许孤立代理项）。
 /// 这里保留的调用各有 TS 对应点（system/user/assistant 文本与 thinking）；但 TS 在
@@ -1232,6 +1234,7 @@ pub fn to_chat_messages(messages: &[Message], supports_images: bool) -> Vec<Valu
                             entry.insert("index".into(), Value::from(0));
                             tool_calls.push(Value::Object(entry));
                         }
+                        _ => {}
                     }
                 }
                 // `prefix` 是 Mistral 的 assistant 消息字段，会恒定写出（TS 的
@@ -1252,8 +1255,7 @@ pub fn to_chat_messages(messages: &[Message], supports_images: bool) -> Vec<Valu
                 }
             }
             Message::ToolResult(tool_result) => {
-                // 图片不参与文本拼接：它们要么以 image_url chunk 追加，要么由
-                // `build_tool_result_text` 生成“图片被省略”的提示。
+                // 纯文本和不支持图片的路径沿用原有提示。混合内容按块转换。
                 let text_result = tool_result
                     .content
                     .iter()
@@ -1273,30 +1275,42 @@ pub fn to_chat_messages(messages: &[Message], supports_images: bool) -> Vec<Valu
                     supports_images,
                     tool_result.is_error,
                 );
-                // 第一个 chunk 始终是 text：`build_tool_result_text` 保证即使没有文本
-                // 也有占位文案（如 `(no tool output)`），所以 tool 消息不会没有 content。
-                let mut tool_content = vec![{
-                    let mut chunk = Map::new();
-                    chunk.insert("type".into(), Value::String("text".into()));
-                    chunk.insert("text".into(), Value::String(tool_text));
-                    Value::Object(chunk)
-                }];
-                if supports_images {
-                    for part in &tool_result.content {
-                        if let UserContentBlock::Image(image) = part {
-                            let mut chunk = Map::new();
-                            chunk.insert("type".into(), Value::String("image_url".into()));
-                            chunk.insert(
-                                "imageUrl".into(),
-                                Value::String(format!(
-                                    "data:{};base64,{}",
-                                    image.mime_type, image.data
-                                )),
-                            );
-                            tool_content.push(Value::Object(chunk));
+                // 仅在混合内容中保留原块序；旧的纯文本和单图结果保持兼容。
+                let ordered = has_images
+                    && (!kiana_json::js_string::js_trim(&text_result).is_empty()
+                        || tool_result
+                            .content
+                            .iter()
+                            .filter(|part| matches!(part, UserContentBlock::Image(_)))
+                            .count()
+                            > 1);
+                let tool_content = if supports_images && ordered {
+                    ordered_tool_result::convert(&tool_result.content, tool_result.is_error)
+                } else {
+                    let mut tool_content = vec![{
+                        let mut chunk = Map::new();
+                        chunk.insert("type".into(), Value::String("text".into()));
+                        chunk.insert("text".into(), Value::String(tool_text));
+                        Value::Object(chunk)
+                    }];
+                    if supports_images {
+                        for part in &tool_result.content {
+                            if let UserContentBlock::Image(image) = part {
+                                let mut chunk = Map::new();
+                                chunk.insert("type".into(), Value::String("image_url".into()));
+                                chunk.insert(
+                                    "imageUrl".into(),
+                                    Value::String(format!(
+                                        "data:{};base64,{}",
+                                        image.mime_type, image.data
+                                    )),
+                                );
+                                tool_content.push(Value::Object(chunk));
+                            }
                         }
                     }
-                }
+                    tool_content
+                };
                 let mut entry = Map::new();
                 entry.insert("role".into(), Value::String("tool".into()));
                 entry.insert(
@@ -1536,6 +1550,7 @@ async fn consume_chat_stream(
     on_provider_event: Option<&crate::types::OnProviderStreamEventFn>,
     signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<(), MistralFailure> {
+    let mut receipt_state = usage_merge::ReceiptState::default();
     let mut current_block: Option<BlockKind> = None;
     let mut open_tool_calls: IndexMap<ToolCallKey, OpenToolCall> = IndexMap::new();
     let mut decoder = Utf8StreamDecoder::new();
@@ -1586,6 +1601,7 @@ async fn consume_chat_stream(
                         &event,
                         &mut current_block,
                         &mut open_tool_calls,
+                        &mut receipt_state,
                     );
                 }
                 None => {}
@@ -1612,6 +1628,7 @@ async fn consume_chat_stream(
             &event,
             &mut current_block,
             &mut open_tool_calls,
+            &mut receipt_state,
         );
     }
 
@@ -1663,6 +1680,7 @@ fn handle_completion_event(
     event: &Value,
     current_block: &mut Option<BlockKind>,
     open_tool_calls: &mut IndexMap<ToolCallKey, OpenToolCall>,
+    receipt_state: &mut usage_merge::ReceiptState,
 ) {
     let chunk = event;
     // `output.responseId ||= chunk.id`：空串也视为“未设置”；chunk 没有 id 时保持原值。
@@ -1672,27 +1690,7 @@ fn handle_completion_event(
         output.response_id = Some(id.to_string());
     }
 
-    if let Some(usage) = chunk.get("usage").filter(|value| value.is_object()) {
-        // `prompt_tokens` 是含缓存命中的总输入，`input` 要扣掉 cache_read；
-        // `cache_write` Mistral 没有该概念，恒为 0。
-        let prompt_tokens = json_number_or_zero(usage.get("prompt_tokens"));
-        let cached = get_mistral_cached_prompt_tokens(usage, prompt_tokens);
-        output.usage.input = (prompt_tokens - cached).max(0.0) as u64;
-        output.usage.output = json_number_or_zero(usage.get("completion_tokens")) as u64;
-        output.usage.cache_read = cached as u64;
-        output.usage.cache_write = 0;
-        // `total_tokens || 四项之和`：缺失或为 0 时自己算（TS 的 `||` 回退）。
-        let total = json_number_or_zero(usage.get("total_tokens"));
-        output.usage.total_tokens = if total != 0.0 {
-            total as u64
-        } else {
-            output.usage.input
-                + output.usage.output
-                + output.usage.cache_read
-                + output.usage.cache_write
-        };
-        calculate_cost(model, &mut output.usage);
-    }
+    usage_merge::merge_usage(model, output, chunk, receipt_state);
 
     // TS 用 `if (!choice) continue` 容忍没有 choices 的 chunk；此时前面的 id/usage
     // 已经生效，这里只结束本 chunk 的后续处理。
@@ -1976,7 +1974,7 @@ pub fn get_mistral_cached_prompt_tokens(usage: &Value, prompt_tokens: f64) -> f6
         for segment in pointer {
             current = current.get(*segment)?;
         }
-        Some(current).filter(|value| !value.is_null())
+        Some(current).filter(|value| crate::api::usage_token_count(value).is_some())
     };
     let raw = pick(&["promptTokensDetails", "cachedTokens"])
         .or_else(|| pick(&["prompt_tokens_details", "cached_tokens"]))
@@ -2108,3 +2106,6 @@ pub fn mistral_options_from_stream_options(mut options: StreamOptions) -> Mistra
         reasoning_effort,
     }
 }
+
+#[path = "mistral_usage_merge.rs"]
+mod usage_merge;

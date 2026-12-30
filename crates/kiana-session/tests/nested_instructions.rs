@@ -27,7 +27,7 @@ use kiana_resources::loader::instructions::{
 use kiana_resources::loader::{DefaultResourceLoader, DefaultResourceLoaderOptions};
 use kiana_session::agent_session::PromptOptions;
 use kiana_session::memory_wiring::MemoryWiringOptions;
-use kiana_session_core::session_manager::{SessionManager, load_entries_from_file};
+use kiana_session_core::session_manager::{SessionEntry, SessionManager, load_entries_from_file};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -50,6 +50,7 @@ fn instruction(path: &Path, content: &str, origin: InstructionOrigin) -> Instruc
         original_bytes: content.len(),
         truncated: false,
         depth: 0,
+        rule_trigger: None,
     }
 }
 
@@ -211,6 +212,11 @@ async fn read_tool_loads_subdirectory_instructions_once() {
             overlay(&nested, "&lt;/project_instructions> nested"),
         ];
         assert_eq!(overlays(&first[1]), expected);
+        assert!(
+            !user_texts_in_context(&first[1])
+                .iter()
+                .any(|text| text.contains("Instructions changed in"))
+        );
         assert_eq!(
             get_current_system_prompt(&first[0].messages),
             get_current_system_prompt(&first[1].messages)
@@ -218,6 +224,30 @@ async fn read_tool_loads_subdirectory_instructions_once() {
         let snapshot = harness.session.instruction_snapshot();
         assert_eq!(snapshot.files.len(), 3);
         assert_eq!(snapshot.files[2].content, "</project_instructions> nested");
+        let entries = harness.session_entries();
+        let baseline = entries
+            .iter()
+            .rev()
+            .find_map(|entry| {
+                let SessionEntry::Custom(custom) = entry else {
+                    return None;
+                };
+                let data = custom.data.as_ref()?;
+                (custom.custom_type == "kiana.prompt.snapshot"
+                    && data["schemaVersion"].as_u64() == Some(2))
+                .then_some(data)
+            })
+            .expect("first read must persist a current snapshot");
+        assert!(
+            baseline["instructions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|file| {
+                    file["path"].as_str() == Some(snapshot.files[2].path.as_str())
+                        && file["content"].as_str() == Some(snapshot.files[2].content.as_str())
+                })
+        );
         assert!(
             first[1]
                 .messages
@@ -235,13 +265,28 @@ async fn read_tool_loads_subdirectory_instructions_once() {
         assert_eq!(overlays(&second[0]), expected);
         assert_eq!(overlays(&second[1]), expected);
         assert_eq!(harness.session.instruction_snapshot(), snapshot);
+        let persisted: Vec<String> = harness
+            .session
+            .messages()
+            .iter()
+            .map(|message| get_message_text(message))
+            .filter(|text| text.starts_with("Contents of "))
+            .collect();
+        assert_eq!(persisted, expected);
+        std::fs::write(&nested, "changed nested rule").unwrap();
+        let changed =
+            prompt_requests(&harness, "after edit", vec![faux_text_response("done")]).await;
+        assert!(changed[0].messages.starts_with(&second[1].messages));
+        let updates: Vec<_> = user_texts_in_context(&changed[0])
+            .into_iter()
+            .filter(|text| text.contains("Instructions changed in"))
+            .collect();
+        assert_eq!(updates.len(), 1, "{updates:?}");
         assert!(
-            harness
-                .session
-                .messages()
-                .iter()
-                .all(|message| !get_message_text(message).starts_with("Contents of "))
+            updates[0].contains("new line 1:\nchanged nested rule"),
+            "{updates:?}"
         );
+        assert_eq!(overlays(&changed[0]), expected);
         harness.cleanup();
     })
     .await;
@@ -318,14 +363,17 @@ async fn nested_instructions_ignore_failed_reads_outside_cwd_and_are_cleared_on_
         reload(&harness).await;
         assert!(harness.session.instruction_snapshot().files.is_empty());
         let requests = read_requests(&harness, "sub/ok.txt").await;
-        assert!(overlays(&requests[0]).is_empty());
-        assert_eq!(overlays(&requests[1]), [overlay(&nested, "new nested instructions")]);
+        assert_eq!(overlays(&requests[0]), old);
+        assert_eq!(
+            overlays(&requests[1]),
+            [old[0].clone(), overlay(&nested, "new nested instructions")]
+        );
         harness.cleanup();
     }).await;
 }
 
 #[tokio::test]
-async fn nested_overlays_survive_run_start_and_clear_on_reload() {
+async fn nested_overlays_survive_run_start_and_stay_in_history_after_reload() {
     run(async {
         let memory = tempfile::tempdir().unwrap();
         let store = MemoryStore::open(
@@ -366,26 +414,24 @@ async fn nested_overlays_survive_run_start_and_clear_on_reload() {
         let requests = prompt_requests(
             &harness,
             "should we deploy on friday?",
-            vec![
-                faux_text_response("[\"deploy-rule\"]"),
-                read("sub/file.txt"),
-                faux_text_response("done"),
-            ],
+            // Recall is served by the background model or heuristic fallback;
+            // this queue is consumed only by the main model.
+            vec![read("sub/file.txt"), faux_text_response("done")],
         )
         .await;
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 2);
         let recall = |request| {
             user_texts_in_context(request)
                 .into_iter()
                 .filter(|text| text.starts_with("<memory-context>"))
                 .collect::<Vec<_>>()
         };
-        let first_recall = recall(&requests[1]);
+        let first_recall = recall(&requests[0]);
         assert_eq!(first_recall.len(), 1);
         assert!(first_recall[0].contains("deploy-rule"));
-        assert_eq!(recall(&requests[2]), first_recall);
+        assert_eq!(recall(&requests[1]), first_recall);
         let expected = [overlay(&nested, "nested instructions")];
-        assert_eq!(overlays(&requests[2]), expected);
+        assert_eq!(overlays(&requests[1]), expected);
 
         let requests = prompt_requests(
             &harness,
@@ -399,7 +445,7 @@ async fn nested_overlays_survive_run_start_and_clear_on_reload() {
         let entries = harness.session_entries();
         let stored = kiana_json::stringify(&serde_json::to_value(&entries).unwrap());
         assert!(!stored.contains("<memory-context>"));
-        assert!(!stored.contains("Contents of "));
+        assert!(stored.contains("Contents of "));
 
         reload(&harness).await;
         let requests = prompt_requests(
@@ -408,14 +454,14 @@ async fn nested_overlays_survive_run_start_and_clear_on_reload() {
             vec![faux_text_response("done")],
         )
         .await;
-        assert!(overlays(&requests[0]).is_empty());
+        assert_eq!(overlays(&requests[0]), expected);
         harness.cleanup();
     })
     .await;
 }
 
 #[tokio::test]
-async fn instruction_overlays_are_never_persisted() {
+async fn instruction_overlays_are_persisted_in_conversation_once() {
     run(async {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path();
@@ -435,17 +481,17 @@ async fn instruction_overlays_are_never_persisted() {
         assert_eq!(overlays(&read_requests(&harness, "sub/file.txt").await[1]), [overlay(&nested, "nested instructions")]);
 
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw.contains("Contents of "));
+        assert_eq!(raw.matches("Contents of ").count(), 1);
         let lines: Vec<_> = raw.lines().map(|line| kiana_json::parse(line).unwrap()).collect();
         let entries = load_entries_from_file(path.to_str().unwrap()).unwrap();
         assert_eq!(entries.len(), lines.len());
         assert!(entries.len() > 3);
-        assert_eq!(lines[0]["version"].as_f64(), Some(3.0));
+        assert_eq!(lines[0]["version"].as_f64(), Some(4.0));
         assert_eq!(lines[0]["legacyHeader"], true);
         assert_eq!(lines[1]["legacyEntry"]["preserved"], true);
         assert!(lines[1]["id"].is_string());
         assert_eq!(lines[1]["id"], lines[2]["parentId"]);
-        assert!(entries.iter().all(|entry| matches!(entry.kind(), "session" | "message" | "usage" | "turn" | "systemPrompt" | "system_prompt" | "model_change" | "thinking_level_change")));
+        assert!(entries.iter().all(|entry| matches!(entry.kind(), "session" | "message" | "usage" | "turn" | "systemPrompt" | "system_prompt" | "model_change" | "thinking_level_change" | "custom")));
         harness.cleanup();
     }).await;
 }
@@ -503,7 +549,7 @@ async fn reload_refreshes_instructions() {
         let cwd = temp.path();
         let root = write(cwd, "AGENTS.md", "old root instructions");
         let omitted = write(cwd, "omit.md", "instructions to exclude");
-        write(cwd, "sub/AGENTS.md", "nested instructions");
+        let nested = write(cwd, "sub/AGENTS.md", "nested instructions");
         write(cwd, "sub/file.txt", "file contents");
         let settings_path = write(
             cwd,
@@ -549,12 +595,72 @@ async fn reload_refreshes_instructions() {
 
         let after =
             prompt_requests(&harness, "after reload", vec![faux_text_response("done")]).await;
-        let system = get_current_system_prompt(&after[0].messages);
-        assert!(system.contains("updated root instructions"));
-        assert!(system.contains("added instructions"));
-        assert!(!system.contains("old root instructions"));
-        assert!(!system.contains("instructions to exclude"));
-        assert!(overlays(&after[0]).is_empty());
+        assert!(after[0].messages.starts_with(&before[1].messages));
+        assert_eq!(
+            after[0]
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::System(_)))
+                .count(),
+            before[1]
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::System(_)))
+                .count()
+        );
+        assert_eq!(
+            get_current_system_prompt(&after[0].messages),
+            get_current_system_prompt(&before[1].messages)
+        );
+        let notes: Vec<_> = user_texts_in_context(&after[0])
+            .into_iter()
+            .filter(|text| text.starts_with("Session context changed"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("updated root instructions"), "{notes:?}");
+        assert!(!notes[0].contains("added instructions"), "{notes:?}");
+        assert!(!notes[0].contains("nested instructions"), "{notes:?}");
+        assert!(!notes[0].contains("instructions to exclude"), "{notes:?}");
+        // The same single-fragment budget applies to reload and edits between turns.
+        let remaining =
+            prompt_requests(&harness, "remaining", vec![faux_text_response("done")]).await;
+        assert!(remaining[0].messages.starts_with(&after[0].messages));
+        let notes: Vec<_> = user_texts_in_context(&remaining[0])
+            .into_iter()
+            .filter(|text| text.starts_with("Session context changed"))
+            .collect();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[1].contains("added instructions"), "{notes:?}");
+        assert!(!notes[1].contains("updated root instructions"), "{notes:?}");
+        assert!(!notes[1].contains("instructions to exclude"), "{notes:?}");
+        assert!(!notes[1].contains("nested instructions"), "{notes:?}");
+        let unchanged =
+            prompt_requests(&harness, "unchanged", vec![faux_text_response("done")]).await;
+        assert!(unchanged[0].messages.starts_with(&remaining[0].messages));
+        assert!(unchanged[0].messages.starts_with(&after[0].messages));
+        assert_eq!(
+            unchanged[0]
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::System(_)))
+                .count(),
+            after[0]
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::System(_)))
+                .count()
+        );
+        assert_eq!(
+            user_texts_in_context(&unchanged[0])
+                .iter()
+                .filter(|text| text.starts_with("Session context changed"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            overlays(&after[0]),
+            [overlay(&nested, "nested instructions")]
+        );
         harness.cleanup();
     })
     .await;

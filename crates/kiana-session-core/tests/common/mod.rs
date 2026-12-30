@@ -36,6 +36,8 @@ pub fn usage_with(input: u64, output: u64, total_tokens: u64, cost: f64) -> Usag
             total: cost,
             ..Default::default()
         },
+        cache_read_evidence: None,
+        web_search_requests: 0,
     }
 }
 
@@ -89,6 +91,8 @@ pub fn assistant_message_full(text: &str, timestamp: i64) -> AgentMessage {
             reasoning: None,
             total_tokens: 2,
             cost: UsageCost::default(),
+            cache_read_evidence: None,
+            web_search_requests: 0,
         },
         stop_reason: StopReason::Stop,
         timestamp,
@@ -341,13 +345,7 @@ pub fn entry_json(entry: &SessionEntry) -> serde_json::Value {
     serde_json::to_value(entry).expect("entry to json")
 }
 
-/// 创建一个唯一的临时目录（测试结束后由调用方清理）。
-pub fn temp_dir(prefix: &str) -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir()
-        .expect("create temp dir")
-}
+pub use kiana_test_support::temp::TempProject;
 
 /// 取错误文本；`Ok` 视为测试失败。
 pub fn error_text<T>(

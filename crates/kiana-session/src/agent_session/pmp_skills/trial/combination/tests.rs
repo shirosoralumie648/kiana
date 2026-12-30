@@ -23,6 +23,7 @@ fn version(board: &mut Board, entry: Entry, binding: &Binding, approved: bool) -
         tasks: 3,
         revision: v.revision(),
         receipts: vec!["fixture".into(); 3],
+        pairs: vec![],
     });
     if approved {
         board.approve(id, binding).unwrap()
@@ -98,6 +99,7 @@ async fn paired_host_receipts_distinguish_regression_unchanged_and_improvement()
             "{} · {} / {}",
             record.task, record.baseline.id, record.candidate.id
         )];
+        let pairs = vec![record.result().unwrap()];
         journal.pair(record).unwrap();
         journal
             .finish(&Score {
@@ -106,6 +108,7 @@ async fn paired_host_receipts_distinguish_regression_unchanged_and_improvement()
                 tasks: 1,
                 revision: candidate.revision(),
                 receipts,
+                pairs,
             })
             .unwrap();
     }

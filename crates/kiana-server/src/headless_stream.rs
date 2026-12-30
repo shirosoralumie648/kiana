@@ -10,7 +10,7 @@ use kiana_protocol::control::{
     ControlRequest, ControlRequestPayload, ControlResponse, ControlResponseFrame,
     ProtocolCapabilities,
 };
-use kiana_protocol::jsonl::pump_jsonl;
+use kiana_protocol::jsonl::{DEFAULT_MAX_LINE_BYTES, JsonlLineReader};
 use kiana_protocol::permission::PermissionPromptRequest;
 use kiana_protocol::stream_input::{
     StreamInputError, StreamInputFrame, StreamInputMessage, UserInputBlock, UserInputContent,
@@ -23,7 +23,7 @@ use kiana_session::agent_session::external_permission::{
 use kiana_session::agent_session::validate_structured_output_schema;
 use kiana_session::agent_session_runtime::AgentSessionRuntime;
 use serde_json::Value;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +34,11 @@ use crate::print_mode::{
     local_print_host,
 };
 use crate::stdio_control::StdioControl;
+
+/// 输入帧队列容量：prompt 运行中最多预读这么多行，其余由 stdin 读取端反压。
+const INPUT_QUEUE_CAPACITY: usize = 32;
+/// 当前轮次运行期间允许排队的用户轮次上限，达到后暂停读取输入。
+const MAX_QUEUED_USER_TURNS: usize = 64;
 
 const HEADLESS_CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     multimodal_input: true,
@@ -120,7 +125,7 @@ impl ExternalPermissionHandler for StreamPermissions {
 async fn run_stream<R: AsyncRead + Unpin + 'static>(
     host: Arc<dyn PrintRuntimeHost>,
     options: HeadlessStreamOptions,
-    mut input: R,
+    input: R,
     io: Arc<dyn RawStdout>,
     errors: Arc<dyn PrintErrorSink>,
     install_signal_handlers: bool,
@@ -151,16 +156,8 @@ async fn run_stream<R: AsyncRead + Unpin + 'static>(
         return run.finish(Err(error)).await;
     }
 
-    let (sender, mut lines) = mpsc::unbounded_channel();
-    let reader = tokio::task::spawn_local(async move {
-        let read = pump_jsonl(&mut input, &mut |line| {
-            let _ = sender.send(Ok(line));
-        })
-        .await;
-        if let Err(error) = read {
-            let _ = sender.send(Err(error));
-        }
-    });
+    let (sender, mut lines) = mpsc::channel(INPUT_QUEUE_CAPACITY);
+    let reader = tokio::task::spawn_local(pump_input(input, sender));
 
     let control = stdio_control.unwrap_or_else(|| {
         let io = Arc::clone(&io);
@@ -182,6 +179,43 @@ async fn run_stream<R: AsyncRead + Unpin + 'static>(
     run.finish(result).await
 }
 
+async fn pump_input<R: AsyncRead + Unpin>(
+    mut input: R,
+    sender: mpsc::Sender<std::io::Result<String>>,
+) {
+    let mut reader = JsonlLineReader::with_max_line_bytes(DEFAULT_MAX_LINE_BYTES);
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = match input.read(&mut chunk).await {
+            Ok(read) => read,
+            Err(error) => {
+                let _ = sender.send(Err(error)).await;
+                return;
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        for line in reader.push_bytes_checked(&chunk[..read]) {
+            let line = match line {
+                Ok(line) => Ok(line),
+                Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+            };
+            let failed = line.is_err();
+            if sender.send(line).await.is_err() || failed {
+                return;
+            }
+        }
+    }
+    for line in reader.finish_checked() {
+        let line = match line {
+            Ok(line) => Ok(line),
+            Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        };
+        let _ = sender.send(line).await;
+    }
+}
+
 struct UserTurn {
     text: String,
     images: Option<Vec<ImageContent>>,
@@ -197,7 +231,7 @@ enum InputAction {
 }
 
 struct StreamInput<'a> {
-    lines: &'a mut mpsc::UnboundedReceiver<std::io::Result<String>>,
+    lines: &'a mut mpsc::Receiver<std::io::Result<String>>,
     input_closed: CancellationToken,
     control: StdioControl,
     initialized: bool,
@@ -363,7 +397,7 @@ async fn drive(
                     last_exit = result?;
                     break;
                 }
-                action = input.next_action(io), if !ending && !input.input_closed.is_cancelled() => {
+                action = input.next_action(io), if !ending && !input.input_closed.is_cancelled() && queued.len() < MAX_QUEUED_USER_TURNS => {
                     match action {
                         Ok(Some(InputAction::User(turn))) => queued.push_back(turn),
                         Ok(Some(InputAction::Initialize(request))) => {

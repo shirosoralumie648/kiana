@@ -1,7 +1,6 @@
 //! 设置单键命令、原始文件诊断和 schema 导出，不启动资源加载或信任对话框。
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 use kiana_config::settings::audit::{self, ACTOR_CLI, AuditAction, AuditResult, ConfigAuditEntry};
@@ -362,36 +361,21 @@ fn run_schema(
 }
 
 fn write_schema_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
+    if path
         .parent()
         .filter(|_| path.file_name().is_some())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无效的输出文件路径"))?;
-    let pid = std::process::id();
-    let mut attempt = 0;
-    let (temporary, mut file) = loop {
-        let temporary = parent.join(format!(".kiana-schema-{pid}-{attempt}.tmp"));
-        attempt += 1;
-        if temporary == path {
-            continue;
-        }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(file) => break (temporary, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    // 关闭临时文件后再重命名或清理，兼容不能重命名打开文件的平台。
-    drop(file);
-    let result = written.and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+        .is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "无效的输出文件路径",
+        ));
     }
-    result
+    kiana_core::atomic_file::write_atomic(
+        path,
+        bytes,
+        kiana_core::atomic_file::AtomicWriteMode::ProjectShared,
+    )
 }
 
 fn run_command(

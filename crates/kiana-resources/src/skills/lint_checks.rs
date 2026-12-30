@@ -6,7 +6,9 @@ use std::path::{Component, Path, PathBuf};
 
 use kiana_core::frontmatter::parse_frontmatter;
 
+use super::frontmatter::SkillFrontmatter;
 use super::lint::{SkillLintIssue, SkillLintIssueKind, SkillLintOptions};
+use super::support::{SkillSupportContext, analyze_skill_frontmatter};
 
 const JUNK_DIRS: &[&str] = &[
     ".git",
@@ -516,6 +518,26 @@ pub(super) fn lint_skill_dir_with_options(
     issues.extend(check_markdown_references(dir, &scan, &skill));
     issues.extend(check_duplicate_assets(dir, &scan, &skill, options));
     issues.extend(check_duplicate_directories(&skill, &scan.dirs));
+    issues.extend(check_supported_frontmatter(&skill_md, &skill));
     sort_issues(&mut issues);
     issues
+}
+
+/// frontmatter 里不会生效或无法执行的写法（未知字段不算问题，由加载器有意忽略）。
+fn check_supported_frontmatter(skill_md: &str, skill: &str) -> Vec<SkillLintIssue> {
+    let Ok(parsed) = parse_frontmatter(skill_md) else {
+        return Vec::new();
+    };
+    let frontmatter = SkillFrontmatter::from_map(&parsed.frontmatter);
+    let report = analyze_skill_frontmatter(&frontmatter, &SkillSupportContext::default());
+    report
+        .issues
+        .into_iter()
+        .map(|issue| SkillLintIssue {
+            kind: SkillLintIssueKind::UnsupportedField,
+            skill: skill.to_string(),
+            path: "SKILL.md".to_string(),
+            message: issue.line(),
+        })
+        .collect()
 }

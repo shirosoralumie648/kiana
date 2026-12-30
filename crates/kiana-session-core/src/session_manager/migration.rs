@@ -97,12 +97,19 @@ fn migrate_to_current_version(entries: &mut [FileEntry]) -> bool {
     if version < 3.0 {
         migrate_v2_to_v3(entries);
     }
+    if version < 4.0 {
+        // Historical usage has no cache-read evidence. Leave every entry intact;
+        // absent evidence is deliberately interpreted as unknown.
+        for entry in entries.iter_mut().filter(|entry| entry.kind() == "session") {
+            entry.set_version(4.0);
+        }
+    }
     true
 }
 
 /// 供测试导出：就地迁移条目。
 ///
-/// 只修改传入切片，不读写文件；版本已 >= 3 时不做任何事。header 缺失时按 v1 处理，
+/// 只修改传入切片，不读写文件；版本已 >= 4 时不做任何事。header 缺失时按 v1 处理，
 /// 会为 `FileEntry::Entry` 的非 header 条目补 id/parentId；`FileEntry::Raw` 无法附加字段
 /// （`set_id`/`set_parent_id` 是 no-op），不会被补上——调用方应保证输入确实是按文件顺序
 /// 排列的条目。
@@ -176,6 +183,11 @@ pub(super) fn migrate_stored_to_current_version(entries: &mut [StoredFileEntry])
     }
     if version < 3.0 {
         migrate_stored_v2_to_v3(entries);
+    }
+    if version < 4.0 {
+        for entry in entries.iter_mut().filter(|entry| entry.kind() == "session") {
+            entry.set_version(4.0);
+        }
     }
     true
 }

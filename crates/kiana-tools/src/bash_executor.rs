@@ -57,13 +57,14 @@
 //!   为真时一定会创建（结束前会按需补建）；二进制输出即使很小也会创建；跨过原始字节
 //!   阈值时即使清理后为空也会创建。因此未截断的结果也可能带路径。
 
-use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use kiana_core::ansi::split_incomplete_ansi_suffix;
-use kiana_core::output_files::create_output_file_stream;
+use kiana_core::output_files::{
+    BoundedOutputFile, DEFAULT_FULL_OUTPUT_MAX_BYTES, create_bounded_output_file,
+};
 pub use kiana_ext_api::tool_result::{BashExecOptions, BashExecResult, BashOperations, BashResult};
 use tokio_util::sync::CancellationToken;
 
@@ -116,8 +117,8 @@ struct BashExecState {
     output_bytes: usize,
     /// 已创建的临时文件路径；`finish_temp_file` 之后仍保留，用于 `full_output_path`。
     temp_file_path: Option<PathBuf>,
-    /// 临时文件写入器；`finish_temp_file` 时 flush 并丢弃。
-    temp_file: Option<BufWriter<std::fs::File>>,
+    /// 临时文件写入器；`finish_temp_file` 时写完尾部并释放。
+    temp_file: Option<BoundedOutputFile>,
     /// 累计输入原始字节数。
     total_bytes: usize,
     /// 是否出现过二进制/乱码输出（按全部原始文本累计，不按单块判断）。
@@ -150,25 +151,16 @@ impl BashExecState {
         if self.temp_file_path.is_some() {
             return Ok(());
         }
-        let (path, file) = create_output_file_stream("kiana-bash", ".log")?;
-        // 用同步 BufWriter 写临时文件：on_data 回调是同步的，这里无法 await。
-        // 如果 tokio 句柄已无法换回 std 文件，就丢弃它并按路径以只写方式重新打开；
-        // 此时文件尚未写入，重新打开不会截断任何内容。
-        let std_file = match file.try_into_std() {
-            Ok(file) => file,
-            Err(file) => {
-                drop(file);
-                std::fs::OpenOptions::new().write(true).open(&path)?
-            }
-        };
-        let mut writer = BufWriter::new(std_file);
+        // 完整输出写到 Kiana 自己的输出目录，并带上限与独占锁。
+        let mut writer =
+            create_bounded_output_file("kiana-bash", ".log", DEFAULT_FULL_OUTPUT_MAX_BYTES)?;
         // 把此前暂存的原始文本重放到文件开头，保证文件从第一块开始连续且保留清理前原文。
         // 调用点都在写入当前块之前，因此文件内容的顺序与输出顺序一致。
-        // 若重放写入失败，函数返回 Err 且不记录 path：已创建的文件会留在临时目录，
-        // 本模块不清理它。
+        // 若重放写入失败，函数返回 Err 且不记录 path：已创建的文件由保留期清理回收。
         for chunk in &self.raw_chunks {
             writer.write_all(chunk)?;
         }
+        let path = writer.path().to_path_buf();
         self.raw_chunks.clear();
         self.temp_file_path = Some(path);
         self.temp_file = Some(writer);
@@ -177,9 +169,9 @@ impl BashExecState {
 
     fn finish_temp_file(&mut self) {
         if let Some(mut writer) = self.temp_file.take() {
-            // 只 flush 不 close；flush 的错误被忽略（函数没有错误通道），
+            // finish 写出尾部和省略标记并 flush；错误被忽略（函数没有错误通道），
             // 因此返回成功不能保证临时文件内容完整。
-            let _ = writer.flush();
+            let _ = writer.finish();
         }
     }
 

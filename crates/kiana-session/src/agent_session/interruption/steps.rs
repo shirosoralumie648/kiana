@@ -293,18 +293,20 @@ impl Core {
         &self,
         call_id: &str,
         tool: &str,
+        restore_evidence: Option<&str>,
     ) -> Option<String> {
         if is_readonly(tool) {
             return None;
         }
+        let mut data = serde_json::json!({"toolCallId": call_id, "tool": tool});
+        if let Some(key) = restore_evidence {
+            data["restoreEvidenceV1"] = key.into();
+        }
         self.with_session_mut(|m| {
-            m.append_custom_entry(
-                TOOL_DISPATCH,
-                Some(serde_json::json!({"toolCallId": call_id, "tool": tool})),
-            )
-            .map(|_| ())
-            .map_err(|e| format!("Tool dispatch could not be recorded; tool not executed: {e}"))
-            .err()
+            m.append_custom_entry(TOOL_DISPATCH, Some(data))
+                .map(|_| ())
+                .map_err(|e| format!("Tool dispatch could not be recorded; tool not executed: {e}"))
+                .err()
         })
     }
 

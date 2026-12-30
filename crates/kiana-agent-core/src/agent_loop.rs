@@ -8,6 +8,9 @@
 //! 前后两组。结束事件随执行完成而发，历史结果始终按模型的调用顺序排列。
 //! 嵌套调用通过 [`run_tool_call`] 复用同一条工具处理路径。
 
+mod display_projection;
+use display_projection::{apply_user_denial, emit_skipped_tool_result_with_details};
+
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,11 +48,19 @@ use crate::types::{
     JsonValue, StreamFn, ToolArguments,
 };
 
+mod argument_repair;
+mod input;
+pub use input::QueuedMessageDelivery;
+pub(crate) use input::{DeliveryEventSink, GetRunInputs, RunEventSink, RunInput, RunQueues};
 mod tool_scheduler;
 mod tool_scope;
 mod tool_suggestions;
+use argument_repair::{
+    RepairedToolCall, append_repair_hint, repair_success_note, repair_tool_call, tool_usage_example,
+};
 use tool_scheduler::{execute_tool_calls, wait_or_cancel, wait_or_cancel_with_grace};
 use tool_scope::PrepaidToolUsage;
+use tool_scope::drain_tool_updates;
 pub use tool_scope::{ToolExecutionScope, ToolHookLease};
 use tool_suggestions::unknown_tool_message;
 
@@ -447,11 +458,33 @@ pub fn agent_loop_continue(
 /// 新增消息，不包含原始 `context.messages`。
 pub async fn run_agent_loop(
     prompts: Vec<AgentMessage>,
-    mut context: AgentContext,
+    context: AgentContext,
     config: AgentLoopConfig,
     emit: AgentEventSink,
     signal: Option<CancellationToken>,
     stream_fn: Option<StreamFn>,
+) -> Result<Vec<AgentMessage>, AgentLoopError> {
+    let queues = RunQueues::from_config(&config);
+    run_agent_loop_with_queues(
+        prompts.into_iter().map(RunInput::from).collect(),
+        context,
+        config,
+        emit.into(),
+        signal,
+        stream_fn,
+        queues,
+    )
+    .await
+}
+
+pub(crate) async fn run_agent_loop_with_queues(
+    mut prompts: Vec<RunInput>,
+    mut context: AgentContext,
+    config: AgentLoopConfig,
+    emit: RunEventSink,
+    signal: Option<CancellationToken>,
+    stream_fn: Option<StreamFn>,
+    queues: RunQueues,
 ) -> Result<Vec<AgentMessage>, AgentLoopError> {
     // 新 prompt 开始独立的 run。续跑入口保留当前 guard 历史。
     if let Some(guard) = &config.loop_guard {
@@ -459,26 +492,27 @@ pub async fn run_agent_loop(
     }
     // 初始消息 = 调用方 prompts 加上必要的工具声明差量；它们既追加进上下文，也计入
     // 本次 run 的返回值。
-    let initial_messages = declare_tool_changes(&context, &prompts);
-    let mut new_messages: Vec<AgentMessage> = initial_messages.clone();
-    context.messages.extend(initial_messages.iter().cloned());
+    declare_tool_changes(&context, &mut prompts);
+    let mut new_messages = Vec::with_capacity(prompts.len());
 
-    emit(AgentEvent::AgentStart).await;
-    emit(AgentEvent::TurnStart).await;
-    // 初始消息不经过流式请求，直接成对发出 `message_start` / `message_end`。
-    for message in &initial_messages {
-        emit(AgentEvent::MessageStart {
-            message: message.clone(),
-        })
-        .await;
-        emit(AgentEvent::MessageEnd {
-            message: message.clone(),
-        })
-        .await;
+    (emit.event)(AgentEvent::AgentStart).await;
+    (emit.event)(AgentEvent::TurnStart).await;
+    for input in prompts {
+        new_messages.push(input.deliver(&emit).await);
     }
+    context.messages.extend(new_messages.iter().cloned());
 
     let stream_fn = resolve_stream_fn(stream_fn)?;
-    run_loop(context, &mut new_messages, config, signal, emit, stream_fn).await?;
+    run_loop(
+        context,
+        &mut new_messages,
+        config,
+        signal,
+        emit,
+        stream_fn,
+        queues,
+    )
+    .await?;
     Ok(new_messages)
 }
 
@@ -495,22 +529,34 @@ pub async fn run_agent_loop_continue(
     signal: Option<CancellationToken>,
     stream_fn: Option<StreamFn>,
 ) -> Result<Vec<AgentMessage>, AgentLoopError> {
-    validate_continue(&context)?;
-    let mut new_messages: Vec<AgentMessage> = Vec::new();
-    let mut current_context = context;
+    let queues = RunQueues::from_config(&config);
+    run_agent_loop_continue_with_queues(context, config, emit.into(), signal, stream_fn, queues)
+        .await
+}
 
-    emit(AgentEvent::AgentStart).await;
-    emit(AgentEvent::TurnStart).await;
+pub(crate) async fn run_agent_loop_continue_with_queues(
+    context: AgentContext,
+    config: AgentLoopConfig,
+    emit: RunEventSink,
+    signal: Option<CancellationToken>,
+    stream_fn: Option<StreamFn>,
+    queues: RunQueues,
+) -> Result<Vec<AgentMessage>, AgentLoopError> {
+    validate_continue(&context)?;
+    let mut new_messages = Vec::new();
+
+    (emit.event)(AgentEvent::AgentStart).await;
+    (emit.event)(AgentEvent::TurnStart).await;
 
     let stream_fn = resolve_stream_fn(stream_fn)?;
-    // `current_context` 之后不再使用：用 `mem::take` 把上下文按值移进 `run_loop`。
     run_loop(
-        std::mem::take(&mut current_context),
+        context,
         &mut new_messages,
         config,
         signal,
         emit,
         stream_fn,
+        queues,
     )
     .await?;
     Ok(new_messages)
@@ -559,6 +605,10 @@ use run_turns::run_loop;
 
 pub(crate) const LOOP_STOP_REASON: &str = "loopDetected";
 
+/// 会话层约定：`beforeToolCall` 的 reason 以它开头时，本轮工具跑完后停下，不再请求模型。
+/// 前缀只用于传递停止信号，构造结果时剥掉，不进入模型历史。
+const STOP_TURN_MARKER: &str = "\0kiana-stop-turn\0";
+
 /// 把可能被 `prepareArguments` 就地改写的 assistant 消息同步进上下文与本轮返回值。
 ///
 /// TS 里 assistant 消息、`newMessages` 与 `currentContext.messages` 引用同一个消息对象，
@@ -578,16 +628,6 @@ fn sync_assistant_message(
     }
     if let Some(last) = new_messages.last_mut() {
         *last = AgentMessage::Standard(Message::Assistant(message.clone()));
-    }
-}
-
-/// 轮询 steering 队列：钩子未配置时返回空列表（TS 的 `?? []`）。
-///
-/// 只负责取消息，不去重、不清空调用方持有的队列；投递与清空由 `run_loop` 完成。
-async fn poll_steering(config: &AgentLoopConfig) -> Vec<AgentMessage> {
-    match config.get_steering_messages.clone() {
-        Some(get_messages) => get_messages().await,
-        None => Vec::new(),
     }
 }
 
@@ -650,35 +690,22 @@ fn ai_level_to_model(level: AiThinkingLevel) -> ModelThinkingLevel {
 /// 4. 没有 pending system 消息且差量为空 → 原样返回。
 /// 5. 否则新建一条空 system 消息承载差量，插到第一条非 system 消息之前（全是 system 时
 ///    追加到末尾）。
-///
-/// 返回值是新的 pending 消息列表；调用方负责把它逐条写进上下文与 `newMessages`。
-fn declare_tool_changes(
-    context: &AgentContext,
-    pending_messages: &[AgentMessage],
-) -> Vec<AgentMessage> {
-    // 与 TS 的 `findLast` 一致取最后一条：多个 pending system 消息时只有最后一条承载
-    // 本次差量，其余原样保留。
-    let system_index = (0..pending_messages.len())
-        .rev()
-        .find(|&index| pending_messages[index].role() == "system");
-    let no_changes = ToolStateChanges::default();
-    // 先把最后那条 system 消息复制成“无工具变更”的版本再参与回放：它自带的
-    // `toolsAdded`/`toolsRemoved` 表达的是本次意图，不属于已提交的 transcript。
-    let baseline: Vec<AgentMessage> = match system_index {
-        Some(index) => pending_messages
-            .iter()
-            .enumerate()
-            .map(|(current, item)| {
-                if current == index {
-                    with_tool_changes(&pending_messages[index], &no_changes)
-                } else {
-                    item.clone()
-                }
-            })
-            .collect(),
-        None => pending_messages.to_vec(),
-    };
-
+fn declare_tool_changes(context: &AgentContext, pending_messages: &mut Vec<RunInput>) {
+    // 仅最后一条 system 消息承载本次差量；先把它复制成无工具变更的版本再参与回放。
+    let system_index = pending_messages
+        .iter()
+        .rposition(|input| input.message.role() == "system");
+    let baseline: Vec<AgentMessage> = pending_messages
+        .iter()
+        .enumerate()
+        .map(|(index, input)| {
+            if Some(index) == system_index {
+                with_tool_changes(&input.message, &ToolStateChanges::default())
+            } else {
+                input.message.clone()
+            }
+        })
+        .collect();
     let transcript_messages = collect_transcript_messages(&context.messages, &baseline);
     // 回放 `context.messages` 与 baseline 里的 system 消息得到的工具集。
     let previous = get_current_tools(&transcript_messages);
@@ -692,27 +719,14 @@ fn declare_tool_changes(
     let unchanged = changes.tools_added.is_empty() && changes.tools_removed.is_empty();
 
     if let Some(index) = system_index {
-        // 调用方消息本来就没有声明任何工具变更、差量也为空时，内容原样返回（键序与额外
-        // 字段都不动）；否则把差量写回这条消息。
-        if unchanged && pending_declares_no_tool_changes(&pending_messages[index]) {
-            return pending_messages.to_vec();
+        let message = &mut pending_messages[index].message;
+        if !unchanged || !pending_declares_no_tool_changes(message) {
+            *message = with_tool_changes(message, &changes);
         }
-        return baseline
-            .into_iter()
-            .enumerate()
-            .map(|(current, item)| {
-                if current == index {
-                    with_tool_changes(&pending_messages[index], &changes)
-                } else {
-                    item
-                }
-            })
-            .collect();
+        return;
     }
-
-    // 没有 pending system 消息且差量为空：不需要声明，原样返回（不插入空 system 消息）。
     if unchanged {
-        return pending_messages.to_vec();
+        return;
     }
 
     // 有新工具需要声明：新建一条空 system 消息承载差量。
@@ -727,15 +741,7 @@ fn declare_tool_changes(
         })),
         &changes,
     );
-    let insert_index = pending_messages
-        .iter()
-        .position(|message| message.role() != "system")
-        .unwrap_or(pending_messages.len());
-    let mut declared = Vec::with_capacity(pending_messages.len() + 1);
-    declared.extend_from_slice(&pending_messages[..insert_index]);
-    declared.push(update);
-    declared.extend_from_slice(&pending_messages[insert_index..]);
-    declared
+    pending_messages.insert(0, update.into());
 }
 
 /// TS `!pending.toolsAdded?.length && !pending.toolsRemoved?.length`。
@@ -895,8 +901,10 @@ struct ExecutedToolCallBatch {
     prepaid: Vec<PrepaidToolUsage>,
     /// Whether every tool requested an early return.
     terminate: bool,
+    /// 本批有结果要求本轮停下（用户无理由拒绝）；与 `terminate` 的 AND 语义分开。
+    stop_turn: bool,
     /// Steering received between execution groups.
-    steering_messages: Vec<AgentMessage>,
+    steering_messages: Vec<RunInput>,
     /// First result synthesized because of steering.
     skipped_by_steering_from: Option<usize>,
 }
@@ -911,6 +919,8 @@ struct FinalizedToolCallOutcome {
     is_error: bool,
     /// 仅当工具真的运行过（含抛错）时存在。
     duration_ms: Option<f64>,
+    /// 该结果要求本轮停下（从 block reason 的内部前缀识别）。
+    stop_turn: bool,
 }
 
 /// `PreparedToolCall | ImmediateToolCallOutcome`。
@@ -926,6 +936,8 @@ enum PreparedToolCall {
         lease: ToolHookLease,
         /// Final parameters after validation and any `beforeToolCall` rewrite.
         args: JsonValue,
+        /// 参数被自动修复时的说明，执行结果里会附带。
+        repair_note: Option<String>,
     },
     Immediate {
         /// assistant 消息里的原始调用（可能已被 `prepareArguments` 就地改写）。
@@ -933,6 +945,8 @@ enum PreparedToolCall {
         /// 装箱以避免枚举变体尺寸失衡（立即结果只在错误/拦截路径上产生）。
         result: Box<AgentToolResult<JsonValue>>,
         is_error: bool,
+        /// 本次拦截要求本轮停下（会话层内部停止标记）。
+        stop_turn: bool,
     },
 }
 
@@ -1024,11 +1038,12 @@ pub async fn run_tool_call(
     // TS 的 `runToolCall` 拿到的是调用方传入的 `options.assistantMessage` 对象；若该调用就在
     // 消息里，`prepareArguments` 的就地改写对钩子可见。Rust 用一份副本承接同样的效果。
     let mut assistant_message = options.assistant_message.clone();
+    let repaired = repair_tool_call(&options.tools, &tool_call);
     let preparation = prepare_tool_call(
         &options.context,
         &mut assistant_message,
         None,
-        &tool_call,
+        repaired,
         &hooks,
         options.signal.clone(),
         &options.tools,
@@ -1039,6 +1054,7 @@ pub async fn run_tool_call(
             tool_call,
             result,
             is_error,
+            stop_turn: _,
         } => AgentToolCallOutcome {
             tool_call,
             result: *result,
@@ -1048,7 +1064,7 @@ pub async fn run_tool_call(
         prepared @ PreparedToolCall::Prepared { .. } => {
             let on_update = options.on_update.clone().unwrap_or_else(noop_update_sink);
             let parent_scope = ToolExecutionScope::current();
-            let scope = ToolExecutionScope::new(
+            let scope = ToolExecutionScope::new_nested(
                 prepared.tool_call().id.clone(),
                 Arc::new(assistant_message.clone()),
                 Arc::new(options.context.clone()),
@@ -1114,6 +1130,7 @@ async fn fail_tool_calls_from_truncated_message(
             )),
             is_error: true,
             duration_ms: None,
+            stop_turn: false,
         };
         emit_tool_execution_end(&finalized, emit).await;
         let tool_result_message = create_tool_result_message(&finalized);
@@ -1124,6 +1141,7 @@ async fn fail_tool_calls_from_truncated_message(
         messages,
         prepaid: Vec::new(),
         terminate: false,
+        stop_turn: false,
         steering_messages: Vec::new(),
         skipped_by_steering_from: None,
     }
@@ -1300,11 +1318,16 @@ async fn prepare_tool_call(
     current_context: &AgentContext,
     assistant_message: &mut AssistantMessage,
     content_index: Option<usize>,
-    tool_call: &AgentToolCall,
+    repaired: RepairedToolCall,
     hooks: &ToolCallHooks,
     signal: Option<CancellationToken>,
     tools: &[AgentTool],
 ) -> PreparedToolCall {
+    let RepairedToolCall {
+        call: tool_call,
+        notes,
+        error: repair_error,
+    } = repaired;
     let Some(tool) = tools.iter().find(|tool| tool.name == tool_call.name) else {
         return PreparedToolCall::Immediate {
             tool_call: tool_call.clone(),
@@ -1313,12 +1336,24 @@ async fn prepare_tool_call(
                 tools,
             ))),
             is_error: true,
+            stop_turn: false,
         };
     };
     // 克隆一份：`PreparedToolCall` 需要拥有工具（返回后还要用它执行）。
     let tool = tool.clone();
+    let example = tool_usage_example(&tool);
+    if let Some(error) = repair_error {
+        return PreparedToolCall::Immediate {
+            tool_call,
+            result: Box::new(create_error_tool_result(append_repair_hint(
+                &error, &notes, &example,
+            ))),
+            is_error: true,
+            stop_turn: false,
+        };
+    }
 
-    let (mutated_call, prepared_arguments) = prepare_tool_call_arguments(&tool, tool_call);
+    let (mutated_call, prepared_arguments) = prepare_tool_call_arguments(&tool, &tool_call);
     // TS 的 `prepareArguments` 就地改写 assistant 消息里的同一个 toolCall 对象：先写回消息，
     // 再跑校验与钩子，这样 `beforeToolCall.assistantMessage` 与 `toolCall` 都看到改写结果。
     let write_back_index =
@@ -1329,6 +1364,7 @@ async fn prepare_tool_call(
     {
         *current = mutated_call.clone();
     }
+    let repair_note = repair_success_note(&notes, &example);
 
     let validated_args = match validate_prepared_tool_arguments(
         &agent_tool_declaration(&tool),
@@ -1339,8 +1375,13 @@ async fn prepare_tool_call(
         Err(error) => {
             return PreparedToolCall::Immediate {
                 tool_call: mutated_call,
-                result: Box::new(create_error_tool_result(error.message)),
+                result: Box::new(create_error_tool_result(append_repair_hint(
+                    &error.message,
+                    &notes,
+                    &example,
+                ))),
                 is_error: true,
+                stop_turn: false,
             };
         }
     };
@@ -1364,34 +1405,52 @@ async fn prepare_tool_call(
         });
         let before_result = wait_or_cancel(before_hook, signal.as_ref()).await.flatten();
         if is_aborted(&signal) {
+            let mut result = create_error_tool_result("Operation aborted");
+            if let Some(note) = repair_note.as_deref() {
+                append_note_to_result(&mut result, note);
+            }
             return PreparedToolCall::Immediate {
                 tool_call: mutated_call,
-                result: Box::new(create_error_tool_result("Operation aborted")),
+                result: Box::new(result),
                 is_error: true,
+                stop_turn: false,
             };
         }
         if let Some(before_result) = before_result.filter(|result| result.block == Some(true)) {
-            let mut result = Box::new(create_error_tool_result(
-                before_result
-                    .reason
-                    .filter(|reason| !reason.is_empty())
-                    .unwrap_or_else(|| "Tool execution was blocked".to_string()),
-            ));
+            let reason = before_result
+                .reason
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or_else(|| "Tool execution was blocked".to_string());
+            let (stop_turn, reason) = match reason.strip_prefix(STOP_TURN_MARKER) {
+                Some(reason) if !reason.is_empty() => (true, reason.to_string()),
+                Some(_) => (true, "Tool execution was blocked".to_string()),
+                None => (false, reason),
+            };
+            let mut result = Box::new(apply_user_denial(reason));
             if before_result.terminate == Some(true) {
                 result.terminate = Some(true);
+            }
+            if let Some(note) = repair_note.as_deref() {
+                append_note_to_result(&mut result, note);
             }
             return PreparedToolCall::Immediate {
                 tool_call: mutated_call,
                 result,
                 is_error: true,
+                stop_turn,
             };
         }
     }
     if is_aborted(&signal) {
+        let mut result = create_error_tool_result("Operation aborted");
+        if let Some(note) = repair_note.as_deref() {
+            append_note_to_result(&mut result, note);
+        }
         return PreparedToolCall::Immediate {
             tool_call: mutated_call,
-            result: Box::new(create_error_tool_result("Operation aborted")),
+            result: Box::new(result),
             is_error: true,
+            stop_turn: false,
         };
     }
 
@@ -1401,6 +1460,7 @@ async fn prepare_tool_call(
         lease,
         // Freeze the exact arguments used both by the scheduler and by the executor.
         args: args.get(),
+        repair_note,
     }
 }
 
@@ -1469,28 +1529,6 @@ impl Drop for ToolUpdateCallGuard {
     }
 }
 
-/// 在工具执行期间持续把 `onUpdate` 事件按提交顺序 await 掉。
-///
-/// 与 `execute()` 通过 `tokio::join!` 并发推进：长耗时工具（bash、编辑）的进度事件在
-/// 运行中就送达宿主，而不是等工具 settle 后一次性补发。事件之间仍保持提交顺序。
-async fn drain_tool_updates(updates: Arc<Mutex<ToolUpdateCollection>>) {
-    loop {
-        let (pending, done, notify) = {
-            let mut state = lock(&updates);
-            let pending = std::mem::take(&mut state.events);
-            let done = !state.accepting && state.in_flight == 0;
-            (pending, done, Arc::clone(&state.notify))
-        };
-        for event in pending {
-            event.await;
-        }
-        if done {
-            return;
-        }
-        notify.notified().await;
-    }
-}
-
 /// `executePreparedToolCall`：计时并执行工具，同时派发 `onUpdate` 回报。
 ///
 /// `durationMs` 只围绕 `execute()` 本身；工具抛错时同样保留（因此 `tool_execution_end`
@@ -1515,6 +1553,8 @@ async fn execute_prepared_tool_call(
         tool_call,
         tool,
         args,
+        repair_note,
+        lease,
         ..
     } = prepared
     else {
@@ -1574,7 +1614,8 @@ async fn execute_prepared_tool_call(
                 .await
         })
         .catch_unwind();
-        let result = match wait_or_cancel_with_grace(execution, signal.as_ref()).await {
+        let result = match wait_or_cancel_with_grace(lease.scope(execution), signal.as_ref()).await
+        {
             Some(Ok(result)) => result.map_err(|error| error.message),
             Some(Err(_)) => Err("Tool execution panicked".to_owned()),
             None => Err("Operation aborted".to_owned()),
@@ -1600,7 +1641,7 @@ async fn execute_prepared_tool_call(
         tracing::warn!(tool = %tool_call.name, "Tool update sink panicked");
     }
 
-    match result {
+    let mut outcome = match result {
         Ok(result) => ExecutedToolCallOutcome {
             is_error: result.is_error == Some(true),
             result,
@@ -1611,7 +1652,11 @@ async fn execute_prepared_tool_call(
             is_error: true,
             duration_ms,
         },
+    };
+    if let Some(note) = repair_note.as_deref() {
+        append_note_to_result(&mut outcome.result, note);
     }
+    outcome
 }
 
 /// `finalizeExecutedToolCall`：`afterToolCall` 的逐字段合并（`??` 语义：`null` 等同缺省）。
@@ -1668,6 +1713,7 @@ async fn finalize_executed_tool_call(
         result,
         is_error,
         duration_ms: Some(executed.duration_ms),
+        stop_turn: false,
     }
 }
 
@@ -1713,6 +1759,28 @@ fn merge_after_tool_call(
 /// `??` 语义：JSON `null` 视为未提供。
 fn normalize_null(value: Option<JsonValue>) -> Option<JsonValue> {
     value.filter(|value| !value.is_null())
+}
+
+/// 把修复说明附到结果的最后一个文本块（没有文本块时新建一个）。
+fn append_note_to_result(result: &mut AgentToolResult<JsonValue>, note: &str) {
+    if let Some(text) = result
+        .content
+        .iter_mut()
+        .rev()
+        .find_map(|block| match block {
+            UserContentBlock::Text(text) => Some(text),
+            _ => None,
+        })
+    {
+        text.text.push_str("\n\n");
+        text.text.push_str(note);
+    } else {
+        result.content.push(UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: note.to_string(),
+            text_signature: None,
+        }));
+    }
 }
 
 /// `createErrorToolResult(message)`：`{ content: [{type:"text",text}], details: {} }`。
@@ -1803,26 +1871,7 @@ async fn emit_skipped_tool_result(
     emit_execution_events: bool,
     emit: &AgentEventSink,
 ) -> ToolResultMessage {
-    if emit_execution_events {
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            args: arguments_to_json(&tool_call.arguments),
-        })
-        .await;
-    }
-    let finalized = FinalizedToolCallOutcome {
-        tool_call,
-        result: create_error_tool_result(error),
-        is_error: true,
-        duration_ms: None,
-    };
-    if emit_execution_events {
-        emit_tool_execution_end(&finalized, emit).await;
-    }
-    let result = create_tool_result_message(&finalized);
-    emit_tool_result_message(&result, emit).await;
-    result
+    emit_skipped_tool_result_with_details(tool_call, error, emit_execution_events, emit, None).await
 }
 
 /// 是否已取消：`None` 视为未取消；`Some` 时读取共享令牌（可能被其它任务取消）。

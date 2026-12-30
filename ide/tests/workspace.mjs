@@ -131,6 +131,11 @@ try {
     );
   await ready('Alpha');
   console.log('Window opened; root Alpha ready');
+  await waitFor(
+    async () => (await byId('model').innerText()) === '选择或配置模型',
+    'Unconfigured session did not show model setup',
+  );
+  assert(!(await byId('inlineModel').innerText()).includes('unknown'));
   await byId('settings').click();
   // The details toggle is asynchronous. Even in the first frame, typing
   // must be impossible until this project's catalog has populated the form.
@@ -195,6 +200,10 @@ try {
   await byId('maxOutputTokens').fill('1536');
   await byId('useModel').click();
   await notice(/已保存并设为默认/);
+  await waitFor(
+    async () => (await byId('model').innerText()) === 'local-chat',
+    'The active session model did not update',
+  );
   assert.equal(await byId('model').innerText(), 'local-chat');
   assert.equal(await byId('contextWindow').inputValue(), '31744');
   assert.equal(await byId('maxOutputTokens').inputValue(), '1536');

@@ -86,13 +86,13 @@ TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote`
 
 ### 2.1 分层（按最长路径）
 
-根 workspace 包含 29 个 crate。下图按常规内部依赖的最长路径分层。
+根 workspace 包含 30 个 crate。下图按常规内部依赖的最长路径分层。
 
 ```text
 L0   kiana-json  kiana-sandbox
 L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-protocol  kiana-telemetry
 L2   kiana-ai  kiana-memory  kiana-pm-core  kiana-sdk
-L3   kiana-agent-core  kiana-core
+L3   kiana-agent-core  kiana-core  kiana-test-support
 L4   kiana-policy  kiana-session-core  kiana-tui
 L5   kiana-config
 L6   kiana-desktop-core  kiana-ext-api
@@ -125,6 +125,7 @@ kiana-ai               -> kiana-json, kiana-telemetry
 kiana-sdk              -> kiana-json, kiana-protocol
 kiana-agent-core       -> kiana-ai, kiana-json, kiana-telemetry
 kiana-core             -> kiana-ai, kiana-json
+kiana-test-support     -> kiana-ai
 kiana-policy           -> kiana-core, kiana-json, kiana-sandbox
 kiana-session-core     -> kiana-agent-core, kiana-ai, kiana-core, kiana-json
 kiana-tui              -> kiana-core, kiana-json
@@ -561,9 +562,18 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
 会话通过 `BashToolOptions.shell_cwd` 将状态注入内建 `bash`，并通过
 `ExtensionRunner::set_shell_cwd` 绑定到扩展的 `RunnerCore::cwd()`。
 
-工具调用优先采用显式指定的作用域 cwd，其次是 `ShellCwdState` 的当前目录，最后是构造时的 cwd。
-会话 cwd 超出允许根或已失效时重置为会话启动目录。`shell.persistCwd=false` 时每条命令独立处理目录变化。
+文件工具（`read`、`write`、`edit`、`notebook_edit`、`apply_patch`、`grep`、`find`、`ls`）在构造时
+记录项目根，之后始终相对该目录解析路径，不跟随 `ShellCwdState` 的当前目录。子代理按子代理
+工作区构造这些工具并设置同值的作用域 cwd。权限检查对文件工具使用同一项目根；对 `bash` 使用
+本次调用的 `workdir`（相对项目根解析），未指定时使用 `ShellCwdState` 的当前目录。
+
+内建 `bash` 和 `powershell` 接受一次性的 `workdir` 参数，只影响本次命令，不写回持久 cwd。
+`bash` 命令改变持久 cwd 时，结果末尾注明新的当前目录；超出允许根或已失效时重置为会话启动目录并提示
+已重置。`powershell` 始终在项目根运行，不保持持久目录。`shell.persistCwd=false` 时每条命令独立处理目录变化。
 恢复会话时以会话记录的启动目录新建 cwd 状态。
+
+扩展和 SDK 通过 `RunnerCore::cwd()` / `ctx.cwd()` 观察到的目录仍跟随 `ShellCwdState`，不受
+内置文件工具改动影响。切换整个会话的工作目录不在该机制范围内。
 
 ### 4.12 Hook 内容审批
 
@@ -576,7 +586,7 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
 - **凭据存储**。会话和 CLI 通过 `ConfiguredCredentialStore` 解析 `credentials.store`。`file` 是默认模式，使用 agent 目录的私有 `auth.json`。`keyring` 使用 macOS Keychain（`security`）或 Linux Secret Service（`secret-tool`）。`auto` 优先使用钥匙串，后端不可用时带诊断退回文件。`ephemeral` 将凭据保存在内存中。
 - **TLS**。`kiana-core::http_dispatcher` 的 TLS 解析器读取 `http.caFile` 追加信任根，由 `http.clientCert` 和 `http.clientKey` 配对配置 mTLS 身份。共享 client 以读空闲超时、代理配置及 TLS 文件指纹为复用条件，指纹包括文件路径、长度和内容摘要。配置变化且 client 创建成功后才替换共享实例。当前 CLI 启动入口仍调用使用默认 TLS 选项的 dispatcher。
 - **每请求参数**。provider 适配器从请求 `extra["fastMode"]` 读取 fast 意图。模型声明 `compat.supportsFastMode` 后，Anthropic Messages 发送 `speed: "fast"` 和 beta 头，OpenAI Responses 可映射为 `service_tier: "priority"`。SDK 将已配置的 `textVerbosity` 补入 `extra`，保留请求显式值。Responses 适配器经 API 和模型能力校验后构造 `text.verbosity`，支持 `low`、`medium` 和 `high`。
-- **模型回退**。`fallbackModels` 在当前运行回合内按声明顺序尝试，连续 3 次过载后选择下一可认证的候选，跳过重复和不可用项。会话下一回合从用户选择的模型开始。Durable generation 复用同一回退策略、过载判定和切换事件。两条路径向回退模型发送请求前从请求副本移除原模型的 thinking 块（含签名或 redacted 内容），保留历史消息。
+- **模型回退**。`fallbackModels` 在当前运行回合内按声明顺序尝试；主模型余额不足、额度用完、服务持续出错、连不上、模型下线或连续 3 次过载时选择下一可认证的候选，短期 429 限流只重试不切换。不可解析、重复、缺少凭据，或对话带图片但候选不支持图片输入、上下文窗口不够的候选会被跳过并给出中文提示。`fallbackDisabled` 按原因单独关闭切换。切换只丢弃尚未落盘的失败回答，已经执行过的工具结果不会重复执行；Agent 和 Work 对话中的切换提示显示来源、备用模型和中文原因；缺少模型标识的旧事件仍显示原提示。底栏显示实际模型，用量按实际模型计费。会话下一回合从用户选择的模型开始。Durable generation 复用同一回退策略、过载判定和切换事件。两条路径向回退模型发送请求前从请求副本移除原模型的 thinking 块（含签名或 redacted 内容），保留历史消息。
 - **Fast mode**。`kiana-ai::api::fast_mode::FastModeRuntime` 表达 `Off`、`On`、`Cooldown` 三态，拒绝不支持 fast 的模型。其 429 策略在 `retry-after` 小于 20 秒时保持 fast 重试，否则进入至少 10 分钟的冷却，缺少时长时默认 30 分钟。收到 400 且消息含 `Fast mode is not enabled` 时，状态机会将本会话标为账号不可用。WP18 规定 529 交由模型回退处理。会话层 `agent_session/fast_mode.rs` 已接入 429/400/529 策略与请求注入，交互模式通过 `/fast` 暴露三态查询与切换。
 
 ### 4.14 IDE、Git 与审查集成
@@ -2332,7 +2342,7 @@ cargo test -p kiana-tui --features x11,native                 # 6 passed（nativ
 > 以免默认构建掩盖 feature 门控里的 dead code/未用依赖。
 
 骨架规模（2026-10-26 快照）：30 个 crate、756 个 `.rs` 文件、10,516 行（含注释与契约类型）；
-当前 workspace 包含 29 个 crate。
+当前 workspace 包含 30 个 crate。
 骨架期已实现的跨 crate 契约约 6,800 行（`kiana-json` 约 2,300、`kiana-telemetry` 766、`kiana-ai` 的 `types.rs`/`error.rs`/
 `event_stream.rs`/`http/` 1,630、`kiana-tui` 的 `tui.rs`/`terminal_colors.rs`/`colors.rs`/`native/`
 约 1,100、`kiana-chord` 的 `wire.rs`/`errors.rs` 686、`kiana-mcp` 的 `jsonrpc.rs` 333、

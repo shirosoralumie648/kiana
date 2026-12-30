@@ -19,14 +19,18 @@ use kiana_ai::types::{AssistantMessageEvent, DoneReason, StopReason};
 use kiana_ai::utils::provider_retry::{
     HeaderLookup, ProviderError, ProviderRetryOptions, retry_provider_request,
 };
+use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::agent_session::PromptOptions;
+use kiana_session::subagent::{
+    RunId, SubagentRuntimeOptions, SubagentTerminal, WorkId, WorkOptions,
+};
 use kiana_telemetry::metrics::DropReason;
 use kiana_telemetry::names::{
-    API_RETRIES, HOOK_RUNS, SESSION_TURNS, SSE_EVENTS, STARTUP_PHASE_DURATION_MS, TURN_TTFM_MS,
-    TURN_TTFT_MS,
+    API_RETRIES, GEN_AI_TIME_TO_FIRST_CHUNK, HOOK_RUNS, SESSION_TURNS, SSE_EVENTS,
+    STARTUP_PHASE_DURATION_MS, TURN_TTFM_MS, TURN_TTFT_MS,
 };
 use kiana_telemetry::otel::{OtlpConfig, OtlpExporter, OtlpProtocol, OtlpSignal};
-use kiana_telemetry::{AttributeValue, ContentCapture, SpanStatus};
+use kiana_telemetry::{AttributeValue, ContentCapture, MetricKind, SpanStatus};
 use serde_json::json;
 
 fn bash_step(command: &str) -> FauxResponseStep {
@@ -64,8 +68,21 @@ async fn session_spans_have_a_root_and_nested_children() {
             .await
             .expect("prompt");
 
+        let session_id = harness.session.session_id();
         let memory = telemetry.memory().expect("in-memory telemetry");
         let spans = memory.get_spans();
+        for span in &spans {
+            // 每个 span 都要带会话编号，OTLP 后端才能按 `gen_ai.conversation.id` 归到同一个会话。
+            assert!(
+                matches!(
+                    span.attributes.get("gen_ai.conversation.id"),
+                    Some(AttributeValue::String(id)) if id.as_str() == session_id
+                ),
+                "span {} missing conversation id: {:?}",
+                span.name,
+                span.attributes
+            );
+        }
         let root = spans
             .iter()
             .find(|span| span.name.starts_with("invoke_agent"))
@@ -114,6 +131,20 @@ async fn session_spans_have_a_root_and_nested_children() {
                 2,
                 "{name}"
             );
+        }
+        let ttft_metrics: Vec<_> = metrics
+            .iter()
+            .filter(|metric| metric.name == GEN_AI_TIME_TO_FIRST_CHUNK)
+            .collect();
+        assert_eq!(
+            ttft_metrics.len(),
+            2,
+            "each model call records a first-chunk histogram"
+        );
+        for metric in ttft_metrics {
+            assert_eq!(metric.kind, MetricKind::Histogram);
+            assert_eq!(metric.unit.as_deref(), Some("ms"));
+            assert!(metric.value >= 0.0, "{}", metric.value);
         }
         let tool = spans
             .iter()
@@ -1139,6 +1170,216 @@ async fn hook_runs_are_recorded_as_spans_and_metrics() {
             "{:?}",
             hook_metrics[0].attributes
         );
+        harness.cleanup();
+    })
+    .await;
+}
+
+fn general_purpose() -> kiana_session::agent_definition::AgentDefinition {
+    builtin_agent_definitions()
+        .into_iter()
+        .find(|definition| definition.name == "general-purpose")
+        .expect("builtin general-purpose")
+}
+
+/// 子代理的 span 写自己的会话编号和父会话编号，根 span 挂在父会话当前 turn 下，
+/// 因此和父任务在同一个 trace 里；普通子代理不带工单属性。
+#[tokio::test]
+async fn subagent_spans_carry_own_conversation_id_and_join_parent_trace() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new());
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            ..Default::default()
+        })
+        .await;
+        let parent_session_id = harness.session.session_id();
+        let root = telemetry
+            .begin_agent_run("kiana")
+            .await
+            .expect("parent root span");
+        let turn = telemetry
+            .begin_turn(0, "parent-model")
+            .await
+            .expect("parent turn span");
+        harness.set_responses(vec![faux_text_response("child done")]);
+        let outcome = harness
+            .session
+            .spawn_subagent(
+                general_purpose(),
+                SubagentRuntimeOptions::default(),
+                "finish the delegated task",
+                None,
+            )
+            .await
+            .expect("subagent");
+        assert_eq!(outcome.terminal.terminal, SubagentTerminal::Completed);
+        let child_session_id = outcome.link.child_session_id.clone();
+        assert_ne!(child_session_id, parent_session_id);
+        turn.finish().await;
+        root.finish().await;
+        telemetry.end_agent_run();
+
+        let spans = telemetry.recorded_spans().await;
+        let parent_turn = spans
+            .iter()
+            .find(|span| {
+                span.name.starts_with("kiana.session.turn")
+                    && attr_text(span, "gen_ai.conversation.id") == Some(parent_session_id.as_str())
+            })
+            .expect("parent turn span");
+        let child_root = spans
+            .iter()
+            .find(|span| {
+                span.name.starts_with("invoke_agent")
+                    && attr_text(span, "gen_ai.conversation.id") == Some(child_session_id.as_str())
+            })
+            .expect("child root span");
+        assert_eq!(
+            child_root.parent_id.as_deref(),
+            Some(parent_turn.id.as_str()),
+            "child root must hang under the parent's active turn"
+        );
+        assert_eq!(
+            child_root.trace_id, parent_turn.trace_id,
+            "child trace must join the parent task trace"
+        );
+        assert_eq!(
+            attr_text(child_root, "kiana.conversation.parent_id"),
+            Some(parent_session_id.as_str())
+        );
+        assert_eq!(attr_text(child_root, "kiana.work.id"), None);
+        assert_eq!(attr_text(child_root, "kiana.work.run_id"), None);
+        assert_eq!(attr_text(parent_turn, "kiana.conversation.parent_id"), None);
+        assert_eq!(attr_text(parent_turn, "kiana.work.id"), None);
+
+        let child_turn = spans
+            .iter()
+            .find(|span| {
+                span.name.starts_with("kiana.session.turn")
+                    && attr_text(span, "gen_ai.conversation.id") == Some(child_session_id.as_str())
+            })
+            .expect("child turn span");
+        assert_eq!(
+            child_turn.parent_id.as_deref(),
+            Some(child_root.id.as_str())
+        );
+        assert_eq!(child_turn.trace_id, parent_turn.trace_id);
+        let child_chat = spans
+            .iter()
+            .find(|span| {
+                span.name.starts_with("chat ")
+                    && attr_text(span, "gen_ai.conversation.id") == Some(child_session_id.as_str())
+            })
+            .expect("child chat span");
+        assert_eq!(
+            child_chat.parent_id.as_deref(),
+            Some(child_turn.id.as_str())
+        );
+        assert_eq!(child_chat.trace_id, parent_turn.trace_id);
+        assert_eq!(
+            attr_text(child_chat, "kiana.conversation.parent_id"),
+            Some(parent_session_id.as_str())
+        );
+        // 父会话自己的 span 不写父会话编号，也不写工单属性。
+        for span in spans.iter().filter(|span| {
+            attr_text(span, "gen_ai.conversation.id") == Some(parent_session_id.as_str())
+        }) {
+            assert_eq!(
+                attr_text(span, "kiana.conversation.parent_id"),
+                None,
+                "parent span {} must not claim a parent conversation",
+                span.name
+            );
+            assert_eq!(attr_text(span, "kiana.work.id"), None);
+            assert_eq!(attr_text(span, "kiana.work.run_id"), None);
+        }
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// Work 请求的子代理 span 带工单编号与运行编号，方便按工单归集花费；父会话的 span 不带。
+#[tokio::test]
+async fn work_subagent_spans_carry_work_id_and_run_id() {
+    run(async {
+        let telemetry = Arc::new(SessionTelemetry::new());
+        let harness = create_harness(HarnessOptions {
+            telemetry: Some(Arc::clone(&telemetry)),
+            settings: Some(settings_from_json(
+                json!({"permissions": {"mode": "bypass"}}),
+            )),
+            ..Default::default()
+        })
+        .await;
+        let parent_session_id = harness.session.session_id();
+        let root = telemetry
+            .begin_agent_run("kiana")
+            .await
+            .expect("parent root span");
+        let turn = telemetry
+            .begin_turn(0, "parent-model")
+            .await
+            .expect("parent turn span");
+        harness.set_responses(vec![faux_text_response("work done")]);
+        let outcome = harness
+            .session
+            .spawn_subagent_with_work(
+                general_purpose(),
+                SubagentRuntimeOptions::default(),
+                "finish the work item",
+                None,
+                WorkOptions {
+                    work_id: Some(WorkId(7)),
+                    run_id: Some(RunId::new("run-7")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("work run");
+        assert_eq!(outcome.result.work_id, WorkId(7));
+        assert_eq!(
+            outcome.outcome.terminal.terminal,
+            SubagentTerminal::Completed
+        );
+        let child_session_id = outcome.outcome.link.child_session_id.clone();
+        turn.finish().await;
+        root.finish().await;
+        telemetry.end_agent_run();
+
+        let spans = telemetry.recorded_spans().await;
+        let child_root = spans
+            .iter()
+            .find(|span| {
+                span.name.starts_with("invoke_agent")
+                    && attr_text(span, "gen_ai.conversation.id") == Some(child_session_id.as_str())
+            })
+            .expect("child root span");
+        assert_eq!(attr_text(child_root, "kiana.work.id"), Some("7"));
+        assert_eq!(attr_text(child_root, "kiana.work.run_id"), Some("run-7"));
+        let child_chat = spans
+            .iter()
+            .find(|span| {
+                span.name.starts_with("chat ")
+                    && attr_text(span, "gen_ai.conversation.id") == Some(child_session_id.as_str())
+            })
+            .expect("child chat span");
+        assert_eq!(attr_text(child_chat, "kiana.work.id"), Some("7"));
+        assert_eq!(attr_text(child_chat, "kiana.work.run_id"), Some("run-7"));
+        for span in spans.iter().filter(|span| {
+            attr_text(span, "gen_ai.conversation.id") == Some(parent_session_id.as_str())
+        }) {
+            assert_eq!(
+                attr_text(span, "kiana.work.id"),
+                None,
+                "parent span {} must not carry the work id",
+                span.name
+            );
+            assert_eq!(attr_text(span, "kiana.work.run_id"), None);
+        }
         harness.cleanup();
     })
     .await;

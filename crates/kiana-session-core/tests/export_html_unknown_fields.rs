@@ -3,7 +3,7 @@
 //! TS 的 `SessionManager.getEntries()` / `getHeader()` 返回的就是解析后的普通对象，
 //! `JSON.stringify(sessionData)` 因而保留未知字段、未知条目类型与**文件里的键序**。
 //! Rust 侧 `get_entries_json()` / `get_header_json()` 用 `StoredFileEntry::raw` 复刻该
-//! 行为；本测试用含未知字段的会话文件与 TS 参考实现逐字节比对。
+//! 行为；本测试与 TS 参考载荷逐字节比对，头部按当前格式迁移到 v4。
 //!
 //! JSON 载荷基线来自 Node 26 的 `core/export-html/index.ts`。
 

@@ -861,6 +861,10 @@ async fn select_provider(providers: &[Arc<dyn Provider>]) -> Result<Option<Strin
 }
 
 /// 独立 CLI 入口。普通错误退出码为 1，Ctrl+C 中断为 130。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "独立 CLI 入口把启动失败/运行失败映射为退出码 1、Ctrl+C 为 130，runtime shutdown_background 后必须终止进程"
+)]
 pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let runtime = match tokio::runtime::Builder::new_multi_thread()

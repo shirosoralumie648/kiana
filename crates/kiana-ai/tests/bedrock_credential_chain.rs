@@ -7,23 +7,15 @@
 //!
 //! 进程环境是全局状态：本文件所有用例共享一把锁串行执行，结束时恢复原值。
 
-use std::sync::{Mutex, MutexGuard};
-
 use kiana_ai::api::bedrock_converse_stream::{BedrockOptions, stream};
 use kiana_ai::types::{
     Context, Message, Model, ModelInputModality, StopReason, StreamOptions, UserContent,
     UserMessage, UserRole,
 };
 use kiana_ai::utils::transcript::normalize_context;
+use kiana_test_support::env::EnvGuard;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(&'static str, Option<String>)>,
-}
 
 const ENV_NAMES: &[&str] = &[
     "AWS_ACCESS_KEY_ID",
@@ -48,30 +40,6 @@ const ENV_NAMES: &[&str] = &[
     "AWS_BEDROCK_SKIP_AUTH",
     "AWS_BEARER_TOKEN_BEDROCK",
 ];
-
-impl EnvGuard {
-    fn new() -> Self {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let mut saved = Vec::new();
-        for name in ENV_NAMES {
-            saved.push((*name, std::env::var(name).ok()));
-            // SAFETY: 本文件所有用例都在 ENV_LOCK 内读写环境变量。
-            unsafe { std::env::remove_var(name) };
-        }
-        EnvGuard { _lock: lock, saved }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (name, value) in self.saved.drain(..) {
-            match value {
-                Some(value) => unsafe { std::env::set_var(name, value) },
-                None => unsafe { std::env::remove_var(name) },
-            }
-        }
-    }
-}
 
 struct TempFile(std::path::PathBuf);
 
@@ -200,7 +168,7 @@ fn authorization(request: &wiremock::Request) -> String {
 
 #[tokio::test]
 async fn resolves_static_credentials_from_the_default_profile() {
-    let _env = EnvGuard::new();
+    let _env = EnvGuard::clear_async(ENV_NAMES).await;
     let credentials = TempFile::new(
         "credentials",
         "[default]\naws_access_key_id = AKIADEFAULTPROFILE\naws_secret_access_key = default-secret\n",
@@ -226,7 +194,7 @@ async fn resolves_static_credentials_from_the_default_profile() {
 
 #[tokio::test]
 async fn reads_credentials_and_region_from_the_selected_profile() {
-    let _env = EnvGuard::new();
+    let _env = EnvGuard::clear_async(ENV_NAMES).await;
     let credentials = TempFile::new(
         "credentials",
         "[profiled]\naws_access_key_id = AKIAPROFILED\naws_secret_access_key = profile-secret\n",
@@ -257,7 +225,7 @@ async fn reads_credentials_and_region_from_the_selected_profile() {
 
 #[tokio::test]
 async fn assumes_a_role_using_source_profile_credentials() {
-    let _env = EnvGuard::new();
+    let _env = EnvGuard::clear_async(ENV_NAMES).await;
     let credentials = TempFile::new(
         "credentials",
         "[base]\naws_access_key_id = AKIABASE\naws_secret_access_key = base-secret\n",
@@ -309,7 +277,7 @@ async fn assumes_a_role_using_source_profile_credentials() {
 
 #[tokio::test]
 async fn assumes_a_role_with_a_web_identity_token_from_the_profile() {
-    let _env = EnvGuard::new();
+    let _env = EnvGuard::clear_async(ENV_NAMES).await;
     let token = TempFile::new("token", "web-identity-token-value\n");
     let credentials = TempFile::new("credentials", "");
     let config = TempFile::new(
@@ -360,7 +328,7 @@ async fn assumes_a_role_with_a_web_identity_token_from_the_profile() {
 #[cfg(any(unix, windows))]
 #[tokio::test]
 async fn reads_credentials_from_a_profile_credential_process() {
-    let _env = EnvGuard::new();
+    let _env = EnvGuard::clear_async(ENV_NAMES).await;
     let credentials = TempFile::new("credentials", "");
     let output = TempFile::new(
         "process-output.json",
@@ -399,7 +367,7 @@ async fn reads_credentials_from_a_profile_credential_process() {
 
 #[tokio::test]
 async fn uses_ecs_container_credentials_from_the_full_uri_with_an_authorization_token() {
-    let _env = EnvGuard::new();
+    let _env = EnvGuard::clear_async(ENV_NAMES).await;
     let credentials = TempFile::new("credentials", "");
     let config = TempFile::new("config", "");
     let server = MockServer::start().await;
@@ -446,7 +414,7 @@ async fn uses_ecs_container_credentials_from_the_full_uri_with_an_authorization_
 
 #[tokio::test]
 async fn falls_back_to_the_ec2_instance_metadata_service() {
-    let _env = EnvGuard::new();
+    let _env = EnvGuard::clear_async(ENV_NAMES).await;
     let credentials = TempFile::new("credentials", "");
     let config = TempFile::new("config", "");
     let server = MockServer::start().await;
@@ -502,7 +470,7 @@ async fn falls_back_to_the_ec2_instance_metadata_service() {
 
 #[tokio::test]
 async fn reports_could_not_load_credentials_from_any_providers() {
-    let _env = EnvGuard::new();
+    let _env = EnvGuard::clear_async(ENV_NAMES).await;
     let credentials = TempFile::new("credentials", "");
     let config = TempFile::new("config", "");
     unsafe {

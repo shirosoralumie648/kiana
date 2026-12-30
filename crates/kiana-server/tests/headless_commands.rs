@@ -18,6 +18,7 @@ use kiana_server::{
     PrintErrorSink, PrintModeOptions, PrintOutputMode, PrintRuntimeHost, PrintSession, RawStdout,
     run_print_mode_with_host_and_error_sink,
 };
+use kiana_session::agent_session::goal::{GoalStatus, GoalStopReason, SessionGoalState};
 use kiana_session::agent_session::{AgentSessionError, PromptOptions, SessionStats};
 use kiana_session::agent_session_runtime::{ForkSessionResult, SessionReplacementResult};
 use kiana_session::continuity::ContinuityOptions;
@@ -132,14 +133,31 @@ impl PrintSession for RecordingSession {
 
     fn messages(&self) -> Vec<AgentMessage> {
         // A handled command must never print the previous assistant response.
-        vec![AgentMessage::Standard(Message::Assistant(
-            faux_assistant_message("Assistant response", Default::default()),
-        ))]
+        let mut previous = faux_assistant_message("Assistant response", Default::default());
+        previous.timestamp = 0;
+        let mut messages = vec![AgentMessage::Standard(Message::Assistant(previous))];
+        if !self.prompts.lock().unwrap().is_empty() {
+            messages.push(AgentMessage::Standard(Message::Assistant(
+                faux_assistant_message("Current response", Default::default()),
+            )));
+        }
+        messages
     }
 
     async fn prompt(&self, text: String, _: PromptOptions) -> Result<(), AgentSessionError> {
         self.prompts.lock().unwrap().push(text);
         Ok(())
+    }
+
+    fn goal_state(&self) -> Option<SessionGoalState> {
+        let state = self.session.goal_state();
+        state.has_goal().then_some(state)
+    }
+
+    fn save_goal_state(&self, state: SessionGoalState) -> Result<SessionGoalState, String> {
+        self.session
+            .save_goal_state(state)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -281,6 +299,7 @@ async fn dispatch_matrix() {
                         match command.name.as_str() {
                             // The preexisting integration layer runs after the WP15 policy gate.
                             "ide" => outcome.assert_local_success(),
+                            "goal" => outcome.assert_local_success(),
                             "commit" | "pr" | "worktree" | "review" | "security-review" => {
                                 assert_eq!(outcome.exit, 1, "{input}: {outcome:?}");
                                 assert!(outcome.prompts.is_empty());
@@ -289,17 +308,25 @@ async fn dispatch_matrix() {
                                     "{outcome:?}"
                                 );
                             }
-                            _ => {
+                            "init" => {
                                 assert_eq!(outcome.exit, 0, "{input}: {outcome:?}");
+                                assert!(outcome.stderr.is_empty(), "{input}: {outcome:?}");
                                 assert_eq!(outcome.prompts, [input]);
-                                assert_eq!(outcome.stdout, "Assistant response\n");
-                                assert!(outcome.stderr.is_empty());
+                            }
+                            _ => {
+                                assert_eq!(outcome.exit, 2, "{input}: {outcome:?}");
+                                assert!(outcome.stdout.is_empty(), "{input}: {outcome:?}");
+                                assert_eq!(
+                                    outcome.stderr,
+                                    format!("{input} is not available in non-interactive mode\n")
+                                );
+                                assert!(outcome.prompts.is_empty(), "{input}: {outcome:?}");
                             }
                         }
                     }
                 }
             }
-            assert_eq!(counts, [5, 1, 6, 35]);
+            assert_eq!(counts, [5, 1, 7, 36]);
 
             let queue = text(&session, "/queue").await;
             assert_eq!(queue.exit, 2);
@@ -315,6 +342,20 @@ async fn dispatch_matrix() {
                 "/rewind is not available in non-interactive mode\n"
             );
             assert!(checkpoint.prompts.is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn init_with_leading_whitespace_reaches_prompt_with_arguments() {
+    LocalSet::new()
+        .run_until(async {
+            let project = Project::new();
+            let session = project.empty_session().await;
+            let outcome = text(&session, "  /init focus on scripts").await;
+            assert_eq!(outcome.exit, 0, "{outcome:?}");
+            assert!(outcome.stderr.is_empty(), "{outcome:?}");
+            assert_eq!(outcome.prompts, ["/init focus on scripts"]);
         })
         .await;
 }
@@ -393,7 +434,7 @@ async fn unregistered_commands_do_not_start_turns_or_echo_arguments() {
             for literal in [
                 "/tmp/project/source.rs",
                 "Explain /unregistered",
-                "/init instructions",
+                "Explain /init",
             ] {
                 let outcome = text(&session, literal).await;
                 assert_eq!(outcome.prompts, [literal]);
@@ -417,6 +458,8 @@ async fn panel_commands_unchanged() {
                 "/work",
                 "/work list",
                 "/work bogus",
+                "/requirements",
+                "/requirements --json",
             ] {
                 let expected = panel_commands::execute_headless(&session, command)
                     .await
@@ -514,6 +557,51 @@ async fn doctor_via_host_hook() {
 }
 
 #[tokio::test]
+async fn builtin_commands_except_init_never_reach_the_model_in_print_mode() {
+    LocalSet::new()
+        .run_until(async {
+            let project = Project::new();
+            let session = project.empty_session().await;
+            for command in builtin_slash_commands() {
+                let input = match command.name.as_str() {
+                    "ide" => "/ide status".to_owned(),
+                    "worktree" => "/worktree list".to_owned(),
+                    name => format!("/{name}"),
+                };
+                let outcome = text(&session, &input).await;
+                assert!(
+                    outcome
+                        .prompts
+                        .iter()
+                        .all(|prompt| command.name == "init" || !prompt.starts_with('/')),
+                    "{input} sent a builtin slash command to the model: {outcome:?}"
+                );
+                if lookup_command_metadata(&command.name)
+                    .unwrap()
+                    .headless_policy
+                    != HeadlessPolicy::Prompt
+                    || !matches!(
+                        command.name.as_str(),
+                        "ide"
+                            | "review"
+                            | "commit"
+                            | "pr"
+                            | "worktree"
+                            | "security-review"
+                            | "init"
+                    )
+                {
+                    assert!(
+                        outcome.prompts.is_empty(),
+                        "{input} unexpectedly prompted the model: {outcome:?}"
+                    );
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn json_modes_do_not_intercept_wp15_builtin_commands() {
     LocalSet::new()
         .run_until(async {
@@ -524,6 +612,11 @@ async fn json_modes_do_not_intercept_wp15_builtin_commands() {
                     let outcome = invoke(&session, mode, input, None).await;
                     assert_eq!(outcome.exit, 0, "{outcome:?}");
                     assert_eq!(outcome.prompts, [input]);
+                    assert!(outcome.stdout.contains("Current response"), "{outcome:?}");
+                    assert!(
+                        !outcome.stdout.contains("Assistant response"),
+                        "{outcome:?}"
+                    );
                     assert!(outcome.doctor_args.is_empty());
                     assert!(outcome.stderr.is_empty());
                 }
@@ -583,6 +676,7 @@ async fn readonly_json_keys_and_values_are_stable() {
                         "cwd",
                         "permissionMode",
                         "configFiles",
+                        "backgroundUsage",
                     ][..],
                 ),
                 ("/cost --json", &["totalCostUsd", "breakdown"][..]),
@@ -595,6 +689,7 @@ async fn readonly_json_keys_and_values_are_stable() {
                         "cacheWrite",
                         "total",
                         "cacheHitRate",
+                        "cacheReadEvidence",
                         "contextPercent",
                     ][..],
                 ),
@@ -655,7 +750,10 @@ async fn readonly_json_keys_and_values_are_stable() {
                         value,
                         json!({
                             "input": 20, "output": 50, "cacheRead": 80, "cacheWrite": 40,
-                            "total": 190, "cacheHitRate": "57%", "contextPercent": null
+                            "total": 190, "cacheHitRate": "n/a",
+                            "cacheReadEvidence": {"reportedRead": 0, "reportedPrompt": 0,
+                                "reportedRequests": 0, "unreportedRequests": 0, "legacyUnknown": true},
+                            "contextPercent": null
                         })
                     ),
                     "/context --json" => assert_eq!(
@@ -810,6 +908,99 @@ async fn work_writes_are_rejected_before_legacy_dispatch() {
                 }
                 assert_eq!(fs::read_to_string(&file).unwrap(), config);
             }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn goal_status_and_control_commands_are_local() {
+    LocalSet::new()
+        .run_until(async {
+            let project = Project::new();
+            let session = project.empty_session().await;
+
+            let empty = text(&session, "/goal").await;
+            empty.assert_local_success();
+            assert!(empty.stdout.contains("还没有长期目标"), "{empty:?}");
+            let empty_status = text(&session, "/goal status").await;
+            empty_status.assert_local_success();
+            assert_eq!(empty_status.stdout, empty.stdout);
+
+            let now = kiana_config::cloud::now_ms() as i64;
+            let mut state = SessionGoalState::new("让所有测试通过", now);
+            state.status = GoalStatus::Active;
+            session.save_goal_state(state).unwrap();
+
+            let status = text(&session, "/goal status").await;
+            status.assert_local_success();
+            assert!(status.stdout.contains("让所有测试通过"), "{status:?}");
+            assert!(status.stdout.contains("进行中"), "{status:?}");
+
+            let pause = text(&session, "/goal pause").await;
+            pause.assert_local_success();
+            assert!(pause.stdout.contains("目标已暂停"), "{pause:?}");
+            assert_eq!(session.goal_state().status, GoalStatus::Paused);
+
+            let cancel = text(&session, "/goal cancel").await;
+            cancel.assert_local_success();
+            assert_eq!(session.goal_state().status, GoalStatus::Cancelled);
+            assert!(cancel.stdout.contains("已取消"), "{cancel:?}");
+
+            let other = project.empty_session().await;
+            let no_goal = text(&other, "/goal pause").await;
+            assert_eq!(no_goal.exit, 2, "{no_goal:?}");
+            assert!(no_goal.stdout.is_empty());
+            assert!(no_goal.stderr.contains("还没有长期目标"), "{no_goal:?}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn goal_objective_runs_rounds_until_stalled() {
+    LocalSet::new()
+        .run_until(async {
+            let project = Project::new();
+            let session = project.empty_session().await;
+            let outcome = text(&session, "/goal 让所有测试通过").await;
+            assert_eq!(outcome.exit, 1, "{outcome:?}");
+            assert_eq!(outcome.prompts.len(), 3, "{outcome:?}");
+            assert!(outcome.stdout.contains("长期目标已设定"), "{outcome:?}");
+            assert!(outcome.stdout.contains("连续几轮没有进展"), "{outcome:?}");
+            let state = session.goal_state();
+            assert_eq!(state.status, GoalStatus::Stopped);
+            assert_eq!(state.stop_reason, Some(GoalStopReason::NoProgress));
+            assert_eq!(state.round, 3);
+            assert!(state.final_report.is_some());
+
+            // 普通 prompt 不会自动接上停下的目标。
+            let plain = text(&session, "继续").await;
+            assert_eq!(plain.prompts, ["继续"]);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn goal_resume_and_edit_restart_the_rounds() {
+    LocalSet::new()
+        .run_until(async {
+            let project = Project::new();
+            let session = project.empty_session().await;
+            let now = kiana_config::cloud::now_ms() as i64;
+            let mut state = SessionGoalState::new("让所有测试通过", now);
+            state.status = GoalStatus::Paused;
+            session.save_goal_state(state).unwrap();
+
+            let resumed = text(&session, "/goal resume").await;
+            assert_eq!(resumed.exit, 1, "{resumed:?}");
+            assert_eq!(resumed.prompts.len(), 3, "{resumed:?}");
+            assert!(resumed.stdout.contains("继续目标"), "{resumed:?}");
+            assert_eq!(session.goal_state().status, GoalStatus::Stopped);
+
+            let edited = text(&session, "/goal edit 修好构建").await;
+            assert_eq!(edited.exit, 1, "{edited:?}");
+            assert_eq!(edited.prompts.len(), 3, "{edited:?}");
+            assert!(edited.stdout.contains("目标已改为"), "{edited:?}");
+            assert_eq!(session.goal_state().objective, "修好构建");
         })
         .await;
 }

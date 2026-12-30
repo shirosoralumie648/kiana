@@ -10,6 +10,7 @@ struct PendingReceipt {
     arguments: Option<JsonValue>,
     args_artifact: Option<ArtifactRef>,
     host_builtin: Option<bool>,
+    failure_stage: Option<FailureStage>,
 }
 
 /// 工具凭证累积器。
@@ -73,6 +74,7 @@ impl ReceiptAccumulator {
                 arguments,
                 args_artifact,
                 host_builtin: Some(host_builtin),
+                failure_stage: None,
             },
         );
     }
@@ -103,6 +105,7 @@ impl ReceiptAccumulator {
                         arguments,
                         args_artifact,
                         host_builtin: None,
+                        failure_stage: None,
                     },
                 );
             }
@@ -111,7 +114,7 @@ impl ReceiptAccumulator {
                 output,
                 status,
             } => {
-                self.finish_tool(tool_call_id, output, *status, None);
+                self.finish_tool(tool_call_id, output, *status, None, None);
             }
             _ => {}
         }
@@ -130,17 +133,20 @@ impl ReceiptAccumulator {
     }
 
     /// 完成一条工具调用并按需落盘超限输出与签名。
+    ///
+    /// `failure_stage` 只由运行器自己确认；它不在签名绑定里，只用于验收提示。
     pub fn finish_tool(
         &mut self,
         tool_call_id: &str,
         output: &JsonValue,
         status: ReceiptStatus,
+        failure_stage: Option<FailureStage>,
         signing: Option<(
             &crate::receipt::ReceiptSigner,
             &crate::receipt::ReceiptContext,
         )>,
     ) {
-        let pending = self
+        let mut pending = self
             .pending
             .remove(tool_call_id)
             .unwrap_or_else(|| PendingReceipt {
@@ -150,7 +156,9 @@ impl ReceiptAccumulator {
                 arguments: None,
                 args_artifact: None,
                 host_builtin: None,
+                failure_stage: None,
             });
+        pending.failure_stage = failure_stage;
         self.push_receipt(pending, Some(output), status, signing);
     }
 
@@ -213,6 +221,7 @@ impl ReceiptAccumulator {
             args_artifact: pending.args_artifact,
             output_artifact,
             status,
+            failure_stage: pending.failure_stage,
             host_builtin: pending.host_builtin,
             signed_receipt: None,
             seq: self.next_seq,

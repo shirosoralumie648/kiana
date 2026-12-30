@@ -22,12 +22,16 @@
 //! [`SubagentError::Isolation`]，绝不静默回退到共享目录。
 
 mod archive;
+mod limits;
+mod parent_debug;
 mod prompt;
 mod receipts;
 mod resume_workspace;
 mod sandbox;
+mod telemetry;
 mod tool_scope;
 
+use receipts::ExecutionOutcome;
 use resume_workspace::resume_workspace;
 pub(crate) use sandbox::{SandboxSnapshot, bind_permission_root, remap_unreadable_path};
 
@@ -47,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acceptance::{ExecutionRecord, is_shell_tool};
 use crate::agent_definition::AgentDefinition;
+use crate::agent_session::private_content::PrivateTouchState;
 use crate::approval_broker::{
     APPROVAL_POLICY_VERSION, ApprovalBinding, ApprovalBrokerHandle, ApprovalOutcome,
     ApprovalRequestInput, args_digest, resource_scope,
@@ -61,6 +66,7 @@ use super::isolation::{
 use super::permissions::{
     SubagentApprovalMode, SubagentPermissionContext, SubagentPermissionDecision,
 };
+use super::result::SubagentStopReason as Stop;
 use super::result::{
     ReceiptAccumulator, ReceiptStatus, SubagentStreamChunk, SubagentTerminal,
     SubagentTerminalState, SubagentUsage, TerminalCell, UsageAccumulator,
@@ -68,6 +74,9 @@ use super::result::{
 use super::tool_pool::{ToolAccessError, ToolPool, ToolSchema};
 use super::transcript::{SubagentLink, SubagentTranscript, TranscriptError};
 use super::yield_tool::YieldContract;
+
+/// 助手定义没有写 `maxTurns` 时的默认轮数上限。
+pub(crate) const DEFAULT_MAX_TURNS: u32 = 30;
 
 /// provider 能力声明（只放与子代理相关的位）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -124,39 +133,20 @@ pub struct SubagentParentContext {
         std::collections::BTreeMap<String, kiana_ext_api::tool_types::ToolAnnotations>,
     pub(crate) run_hook: Option<RunHook>,
     pub(crate) shared_budget: Option<kiana_agent_core::budget::BudgetHandle>,
+    /// 父会话的防死循环配置快照；子助手用独立 `LoopGuard` 继承同一套规则。
+    pub loop_guard: Option<kiana_agent_core::LoopGuardConfig>,
     pub(crate) output_language: Option<String>,
     skills: Vec<kiana_resources::skills::SkillDefinition>,
     pub(crate) hook_transcript_path: Option<String>,
     pub(crate) notify_hook_warning: Option<Arc<dyn Fn(HookEvent, String) + Send + Sync>>,
+    /// 父会话的私人内容触碰标记；子代理读到的私人内容也写回同一份状态。
+    pub(crate) private_content: Arc<Mutex<PrivateTouchState>>,
+    pub(crate) denied_effects: Arc<Mutex<crate::denied_effects::DeniedEffectStore>>,
 }
 
 type RunHook = Arc<
     dyn Fn(HookInput) -> BoxFuture<'static, Result<Option<HookOutcome>, HookError>> + Send + Sync,
 >;
-
-impl std::fmt::Debug for SubagentParentContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // `GetApiKeyFn` 是 trait object，不实现 Debug；凭据解析器只报告是否存在，
-        // 不能把可执行闭包（及其捕获的凭据）带进日志。
-        f.debug_struct("SubagentParentContext")
-            .field("parent_session_id", &self.parent_session_id)
-            .field("cwd", &self.cwd)
-            .field("tools", &self.tools)
-            .field("allowed_tools", &self.allowed_tools)
-            .field("permission_policy", &self.permission_policy)
-            .field("permission_mode", &self.permission_mode)
-            .field("model", &self.model)
-            .field("thinking_level", &self.thinking_level)
-            .field("get_api_key", &self.get_api_key.is_some())
-            .field("provider_capabilities", &self.provider_capabilities)
-            .field("custom_tools", &self.custom_tools)
-            .field("bundled_extension_tools", &self.bundled_extension_tools)
-            .field("shell_command_prefix", &self.shell_command_prefix)
-            .field("project_context", &self.project_context.is_some())
-            .field("mcp_annotations", &self.mcp_annotations)
-            .finish()
-    }
-}
 
 impl SubagentParentContext {
     fn receipt_signer(&self) -> Result<Option<crate::receipt::ReceiptSigner>, SubagentError> {
@@ -199,10 +189,13 @@ impl SubagentParentContext {
             mcp_annotations: std::collections::BTreeMap::new(),
             run_hook: None,
             shared_budget: None,
+            loop_guard: None,
             output_language: None,
             skills: Vec::new(),
             hook_transcript_path: None,
             notify_hook_warning: None,
+            private_content: Arc::new(Mutex::new(PrivateTouchState::default())),
+            denied_effects: Arc::new(Mutex::new(Default::default())),
         }
     }
 
@@ -222,6 +215,12 @@ impl SubagentParentContext {
     /// 设置模型。
     pub fn with_model(mut self, model: Model) -> Self {
         self.model = Some(model);
+        self
+    }
+
+    /// 设置父会话的防死循环配置快照。
+    pub fn with_loop_guard(mut self, config: kiana_agent_core::LoopGuardConfig) -> Self {
+        self.loop_guard = Some(config);
         self
     }
 
@@ -288,16 +287,15 @@ pub struct SubagentRuntimeOptions {
     pub yield_contract: Option<YieldContract>,
     /// 子代理终态时要判定的 acceptance criteria（空列表仍生成 `Unverified` 报告）。
     pub acceptance_criteria: Vec<String>,
-    /// A personal PM owns the next decision when a worker cannot proceed.
-    /// A denial is terminal for this assignment, even in headless sessions.
+    /// A personal PM owns the next decision when a worker cannot proceed. A denial is terminal for this assignment, even in headless sessions.
     pub pm_assignment: bool,
-    /// Only a PM may ask the background supervisor to verify this exact
-    /// attempt after its terminal record has been stored.
+    /// Only a PM may ask the background supervisor to verify this exact attempt after its terminal record has been stored.
     pub pm_verify_on_completion: bool,
     /// P3：审批 Broker 句柄；`None` 时 `Ask` 仍 fail-closed（Deny）。
     pub approval_broker: Option<crate::approval_broker::ApprovalBrokerHandle>,
     /// P3：审批绑定的 Work/Run 身份。
     pub approval_binding: Option<crate::approval_broker::ApprovalBinding>,
+    pub follow_up: Option<Arc<super::follow_up::FollowUpInbox>>,
 }
 
 impl Default for SubagentRuntimeOptions {
@@ -319,6 +317,7 @@ impl Default for SubagentRuntimeOptions {
             pm_verify_on_completion: false,
             approval_broker: None,
             approval_binding: None,
+            follow_up: None,
         }
     }
 }
@@ -468,7 +467,7 @@ pub struct SubagentRuntime {
     next_execution_seq: AtomicU64,
     budget: TokenBudget,
     turns: AtomicU64,
-    options: SubagentRuntimeOptions,
+    pub(super) options: SubagentRuntimeOptions,
     isolation: Option<IsolatedWorkspace>,
     /// 终态决定保留隔离工作区时置位：Drop 不再清理，ownership 记录也已
     /// 标记 `retained`，启动 sweep 不会回收。
@@ -476,15 +475,14 @@ pub struct SubagentRuntime {
     /// `resume` 接管了已有的隔离工作区：它不属于本次运行，Drop 不得清理。
     adopted_isolation: bool,
     prompt_cache_sharing: bool,
-    /// 本次 Run 是否仍可执行嵌套工具调用。
-    ///
-    /// `NestedToolScope` 会被扩展上下文捕获并在延迟回调里使用；Run 结束后必须
-    /// fail-closed，不能再用旧的子代理权限快照执行工具。
+    /// 本次 Run 是否仍可执行嵌套工具调用。`NestedToolScope` 会被扩展上下文捕获并在
+    /// 延迟回调里使用；Run 结束后必须 fail-closed，不能再用旧的子代理权限快照执行工具。
     scope_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 子代理 `Agent` 创建后的回调（用于将弱句柄挂回 `WorkEventSink` 以支持 `task_send`）。
     on_agent_ready: Mutex<Option<AgentReadyCallback>>,
     pub(crate) work_control: std::sync::OnceLock<Arc<crate::work_engine::control::RuntimeControl>>,
     pub(super) worker_tools: crate::background::worker::WorkerTools,
+    telemetry_state: telemetry::RuntimeTelemetry, // 子代理遥测句柄与 Work 工单编号，默认都为空
 }
 
 /// 低层运行时 API 同样拒绝声明式 stages：prepare+run/resume+run 没有 Work 身份，
@@ -711,6 +709,8 @@ impl SubagentRuntime {
         )
         .with_confinement(confinement.clone())
         .with_mcp_annotations(parent.mcp_annotations.clone())
+        .with_private_content(Arc::clone(&parent.private_content))
+        .with_denied_effects(Arc::clone(&parent.denied_effects))
         .with_bundled_extension_tools(parent.bundled_extension_tools.clone())
         .with_tool_authorization(
             parent.parent_permission_engine.as_deref(),
@@ -787,6 +787,7 @@ impl SubagentRuntime {
             on_agent_ready: Mutex::new(None),
             work_control: std::sync::OnceLock::new(),
             worker_tools,
+            telemetry_state: telemetry::RuntimeTelemetry::default(),
         }
     }
 
@@ -860,33 +861,6 @@ impl SubagentRuntime {
         &self.budget
     }
 
-    /// `maxTurns` 上限。
-    pub fn max_turns(&self) -> Option<u32> {
-        self.definition.max_turns
-    }
-
-    /// 在每轮开始时调用；超过 `maxTurns` 时写入 `failed + turn_capped` 并返回 `true`。
-    pub fn record_turn(&self) -> bool {
-        let turns = self.turns.fetch_add(1, Ordering::SeqCst) + 1;
-        let exceeded = self
-            .definition
-            .max_turns
-            .is_some_and(|max_turns| turns > u64::from(max_turns));
-        if exceeded {
-            let state = SubagentTerminalState::with_terminal(
-                SubagentTerminal::Failed,
-                Some(format!(
-                    "maxTurns limit ({}) exceeded",
-                    self.definition.max_turns.unwrap_or_default()
-                )),
-            )
-            .with_stop_reason(super::result::SubagentStopReason::TurnCapped)
-            .with_usage(self.usage_snapshot());
-            return self.terminal.try_set_terminal(state);
-        }
-        false
-    }
-
     /// yield 契约。
     pub fn yield_contract(&self) -> Option<&YieldContract> {
         self.options.yield_contract.as_ref()
@@ -952,6 +926,18 @@ impl SubagentRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(transcript.append_message_if_new(message)?)
+    }
+
+    /// 原位替换 transcript 最后一条已落盘的 assistant 消息（防死循环硬停后的终态字段）。
+    pub(crate) fn replace_last_assistant_message(
+        &self,
+        message: kiana_agent_core::types::AgentMessage,
+    ) -> Result<(), SubagentError> {
+        let mut transcript = self
+            .transcript
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(transcript.replace_last_assistant_message(message)?)
     }
 
     /// 首次进入时写入初始 prompt；transcript 非空时不做任何事。
@@ -1169,12 +1155,15 @@ impl SubagentRuntime {
             args.clone(),
             self.parent.shell_command_prefix.as_deref(),
         );
-        let request = PermissionRequest::from_tool_call_with(
+        let cwd = crate::agent_session::Core::permission_shell_workdir(
             &call.name,
-            &permission_args,
-            self.parent.cwd.clone(),
             builtin,
-        );
+            &permission_args,
+            &self.parent.cwd,
+        )
+        .unwrap_or_else(|| self.parent.cwd.clone());
+        let request =
+            PermissionRequest::from_tool_call_with(&call.name, &permission_args, &cwd, builtin);
         if let SubagentPermissionDecision::Deny { reason } = self.permissions.evaluate(&request) {
             return Err(SubagentError::Agent { message: reason });
         }
@@ -1276,7 +1265,7 @@ impl SubagentRuntime {
         if self.options.pm_assignment
             && let Err(error @ SubagentError::PermissionDenied { .. }) = &result
         {
-            self.fail_approval(error.to_string());
+            self.fail_approval(error.to_string(), Stop::PermissionDenied);
         }
         call.after(&args, result.as_ref().map_err(ToString::to_string))
             .await;
@@ -1317,12 +1306,15 @@ impl SubagentRuntime {
             args.clone(),
             self.parent.shell_command_prefix.as_deref(),
         );
-        let request = PermissionRequest::from_tool_call_with(
+        let cwd = crate::agent_session::Core::permission_shell_workdir(
             tool_name,
-            &permission_args,
-            self.parent.cwd.clone(),
             builtin,
-        );
+            &permission_args,
+            &self.parent.cwd,
+        )
+        .unwrap_or_else(|| self.parent.cwd.clone());
+        let request =
+            PermissionRequest::from_tool_call_with(tool_name, &permission_args, &cwd, builtin);
         let approval = SubagentToolApproval::from(&self.options);
         let policy_approval = hook_ask.is_none();
         let approval_reason = match self.permissions.evaluate(&request) {
@@ -1344,7 +1336,7 @@ impl SubagentRuntime {
                     &request,
                     args,
                     (prompt, reason, policy_approval),
-                    |error| self.fail_approval(error),
+                    |error, stop| self.fail_approval(error, stop),
                 )
                 .await?,
             ),
@@ -1354,7 +1346,7 @@ impl SubagentRuntime {
         if let Some(approved) = &approved_execution
             && let Err(error) = approved.record_dispatch(call)
         {
-            self.fail_approval(error.clone());
+            self.fail_approval(error.clone(), Stop::PermissionDenied);
             return Err(call.permission_denied(error));
         }
 
@@ -1435,15 +1427,14 @@ impl SubagentRuntime {
                     builtin,
                     call,
                     args,
-                    tool_result_text(&result.content),
-                    status,
+                    ExecutionOutcome::new(tool_result_text(&result.content), status),
                     signing,
                 );
                 let output = serde_json::to_value(&result).unwrap_or(JsonValue::Null);
                 self.receipts
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .finish_tool(tool_call_id, &output, status, signing);
+                    .finish_tool(tool_call_id, &output, status, None, signing);
                 Ok(result)
             }
             Err(error) => {
@@ -1451,19 +1442,14 @@ impl SubagentRuntime {
                     builtin,
                     call,
                     args,
-                    error.message.clone(),
-                    ReceiptStatus::Failed,
+                    ExecutionOutcome::new(error.message.clone(), ReceiptStatus::Failed),
                     signing,
                 );
+                let output = JsonValue::String(error.message.clone());
                 self.receipts
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .finish_tool(
-                        tool_call_id,
-                        &JsonValue::String(error.message.clone()),
-                        ReceiptStatus::Failed,
-                        signing,
-                    );
+                    .finish_tool(tool_call_id, &output, ReceiptStatus::Failed, None, signing);
                 Err(SubagentError::ToolFailed {
                     tool: tool_name.to_string(),
                     message: error.message,
@@ -1616,7 +1602,7 @@ impl SubagentToolCall<'_> {
         request: &PermissionRequest,
         args: &JsonValue,
         (prompt, reason, policy_approval): (String, String, bool),
-        on_failure: impl Fn(String),
+        on_failure: impl Fn(String, Stop),
     ) -> Result<ApprovedToolExecution, SubagentError> {
         let broker = approval.broker.as_ref().ok_or_else(|| {
             self.permission_denied(format!(
@@ -1676,28 +1662,30 @@ impl SubagentToolCall<'_> {
                     let message = format!(
                         "approval binding mismatch for `{tool_name}`; a new approval is required"
                     );
-                    on_failure(message.clone());
+                    on_failure(message.clone(), Stop::PermissionDenied);
                     return Err(self.permission_denied(message));
                 }
                 if let SubagentPermissionDecision::Deny { reason } = permissions.evaluate(request) {
                     let message = format!("approval re-evaluation denied `{tool_name}`: {reason}");
-                    on_failure(message.clone());
+                    on_failure(message.clone(), Stop::PermissionDenied);
                     return Err(self.permission_denied(message));
                 }
                 (approval_id, digest)
             }
-            ApprovalOutcome::Denied { reason } => {
+            ApprovalOutcome::Denied { reason, decided_by } => {
+                permissions.record_user_rejection(decided_by.as_deref(), &reason, request);
                 let message = format!("approval denied for `{tool_name}`: {reason}");
-                on_failure(message.clone());
+                on_failure(message.clone(), Stop::PermissionDenied);
                 return Err(self.permission_denied(message));
             }
             ApprovalOutcome::Expired => {
                 let message = format!("approval expired for `{tool_name}`");
-                on_failure(message.clone());
+                on_failure(message.clone(), Stop::ApprovalExpired);
                 return Err(self.permission_denied(message));
             }
             ApprovalOutcome::Unavailable { reason } => {
-                on_failure(format!("approval unavailable for `{tool_name}`: {reason}"));
+                let message = format!("approval unavailable for `{tool_name}`: {reason}");
+                on_failure(message, Stop::PermissionDenied);
                 return Err(self.permission_denied(format!("approval unavailable: {reason}")));
             }
         };

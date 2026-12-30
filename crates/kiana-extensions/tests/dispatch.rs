@@ -1413,6 +1413,58 @@ async fn context_keeps_the_system_message_when_the_handler_returns_nothing() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn context_without_handlers_returns_messages_unchanged() {
+    run_local(async {
+        let ext = extension(
+            "/ext/other.ts",
+            vec![("message_end", standard(empty_result))],
+        );
+        let test = make_runner(vec![ext]).await;
+        assert!(!dispatch::has_context_handlers(&test.runner));
+        let messages = vec![system_message("prompt"), user_message("hello")];
+        let before = serde_json::to_value(&messages).expect("messages json");
+        let result = test.runner.emit_context(messages).await.expect("context");
+        assert_eq!(serde_json::to_value(&result).expect("result json"), before);
+        assert!(test.take_errors().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn context_with_system_only_is_not_skipped_by_fast_path() {
+    run_local(async {
+        let ext = extension(
+            "/ext/context.ts",
+            vec![(
+                "context_with_system",
+                standard(|event, _ctx| {
+                    Box::pin(async move {
+                        let ExtensionEvent::ContextWithSystem(event) = event else {
+                            panic!("expected context_with_system");
+                        };
+                        let mut messages = event.messages;
+                        messages.push(user_message("phase2"));
+                        Ok(Some(ExtensionEventResult::Context(ContextEventResult {
+                            messages: Some(messages),
+                        })))
+                    })
+                }),
+            )],
+        );
+        let test = make_runner(vec![ext]).await;
+        assert!(dispatch::has_context_handlers(&test.runner));
+        let result = test
+            .runner
+            .emit_context(vec![system_message("prompt"), user_message("hello")])
+            .await
+            .expect("context");
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[2].role(), "user");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn context_with_system_warns_but_honors_a_dropped_system_message() {
     run_local(async {
         let ext = extension(
@@ -2151,38 +2203,7 @@ fn take_collected(errors: &Arc<Mutex<Vec<ExtensionError>>>) -> Vec<ExtensionErro
     )
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn tool_call_handlers_patch_input_in_place() {
-    run_local(async {
-        let e2e = E2e::new();
-        let (runner, errors) = e2e
-            .runner(&[(
-                "patch",
-                r#"
-export default function(kiana) {
-  kiana.on("tool_call", (event) => {
-    event.input.command = "patched";
-  });
-  kiana.on("tool_call", (event) => ({ block: true, reason: event.input.command }));
-}
-"#,
-            )])
-            .await;
-        let mut event = custom_tool_call_event();
-        let result = runner
-            .emit_tool_call(&mut event)
-            .await
-            .expect("tool_call")
-            .expect("result");
-        assert_eq!(result.reason.as_deref(), Some("patched"));
-        let ToolCallEvent::Custom(event) = event else {
-            panic!("expected custom tool call");
-        };
-        assert_eq!(event.input["command"], json!("patched"));
-        assert!(take_collected(&errors).is_empty());
-    })
-    .await;
-}
+mod tool_call;
 
 #[tokio::test(flavor = "current_thread")]
 async fn before_provider_headers_handlers_mutate_headers_in_place() {
@@ -2312,6 +2333,7 @@ export default function(kiana) {
 "#,
             )])
             .await;
+        assert!(dispatch::has_context_handlers(&runner));
         let messages = runner
             .emit_context(vec![system_message("prompt"), user_message("hello")])
             .await
@@ -2513,6 +2535,80 @@ export default function(kiana) {
             String::from_utf8_lossy(&chunks.lock().unwrap()),
             "chunk:pwd@/tmp"
         );
+        assert!(take_collected(&errors).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn user_bash_operations_bounded_on_data_drops_excess_chunks_from_fast_js_sender() {
+    run_local(async {
+        let e2e = E2e::new();
+        let (runner, errors) = e2e
+            .runner(&[(
+                "ops_flood",
+                r#"
+export default function(kiana) {
+  kiana.on("user_bash", () => ({
+    operations: {
+      async exec(_command, _cwd, options) {
+        const chunk = new TextEncoder().encode("x".repeat(1024));
+        for (let i = 0; i < 10000; i++) {
+          options.onData(chunk);
+        }
+        return { exitCode: 0 };
+      },
+    },
+  }));
+}
+"#,
+            )])
+            .await;
+        let result = runner
+            .emit_user_bash(user_bash_event())
+            .await
+            .expect("user_bash")
+            .expect("operations");
+        let UserBashEventResult::Operations(operations) = result else {
+            panic!("expected operations");
+        };
+        let received = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let received_ref = Arc::clone(&received);
+        let on_data = move |bytes: &[u8]| {
+            // 慢接收方：每块睡 1 ms。
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            received_ref
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(bytes.len());
+        };
+        let exec = operations
+            .exec(
+                "flood",
+                "/tmp",
+                kiana_ext_api::tool_result::BashExecOptions {
+                    on_data: &on_data,
+                    signal: None,
+                    timeout: None,
+                    env: None,
+                    login: false,
+                },
+            )
+            .await
+            .expect("exec");
+        assert_eq!(exec.exit_code, Some(0));
+        let chunks = received
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // JS 同步循环发送 10_000 次时接收任务无法 drain，有界队列（容量 64）之外的块
+        // 被丢弃，内存不随发送次数增长。
+        assert!(!chunks.is_empty(), "at least one chunk should be delivered");
+        assert!(
+            chunks.len() <= 64,
+            "bounded onData queue should drop excess chunks, got {}",
+            chunks.len()
+        );
+        assert!(chunks.iter().all(|len| *len == 1024));
         assert!(take_collected(&errors).is_empty());
     })
     .await;

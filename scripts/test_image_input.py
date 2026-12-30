@@ -290,6 +290,16 @@ def has_image_part(value) -> bool:
     return False
 
 
+def image_part_count(value) -> int:
+    if isinstance(value, dict):
+        return int(value.get("type") in ("image", "image_url")) + sum(
+            image_part_count(item) for item in value.values()
+        )
+    if isinstance(value, list):
+        return sum(image_part_count(item) for item in value)
+    return 0
+
+
 def image_urls(value) -> list[str]:
     found: list[str] = []
     if isinstance(value, dict):
@@ -328,6 +338,23 @@ def last_user_and_tools(obj: dict) -> tuple[str, bool, str]:
     return message_text(messages[last]), bool(tools), tool_text
 
 
+def current_turn_has_user_message_text(obj: dict, needle: str) -> bool:
+    messages = obj.get("messages") if isinstance(obj, dict) else None
+    if not isinstance(messages, list):
+        return False
+    last_assistant = max(
+        (index for index, message in enumerate(messages)
+         if isinstance(message, dict) and message.get("role") == "assistant"),
+        default=-1,
+    )
+    return any(
+        isinstance(message, dict)
+        and message.get("role") == "user"
+        and needle in message_text(message)
+        for message in messages[last_assistant + 1:]
+    )
+
+
 class ImageModelHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -344,10 +371,16 @@ class ImageModelHandler(BaseHTTPRequestHandler):
         self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode())
         self.wfile.flush()
 
-    def reply_text(self, text, model):
+    def complete_response(self, stage):
+        index = getattr(self, "response_index", None)
+        if index is not None:
+            self.server.response_stages[index] = f"complete:{stage}"
+
+    def reply_text(self, text, model, stage="text"):
         self.chunk({"content": text}, "stop", model)
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
+        self.complete_response(stage)
 
     def reply_tool(self, name, args, model):
         self.server.call_seq += 1
@@ -361,6 +394,7 @@ class ImageModelHandler(BaseHTTPRequestHandler):
         self.chunk(tool, "tool_calls", model)
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
+        self.complete_response("tool")
 
     def do_POST(self):
         raw_bytes = self.rfile.read(int(self.headers.get("content-length", "0")))
@@ -372,6 +406,8 @@ class ImageModelHandler(BaseHTTPRequestHandler):
             return
         obj = json.loads(raw_text)
         self.server.requests.append((self.path, raw_text, obj))
+        self.response_index = len(self.server.requests) - 1
+        self.server.response_stages.append("request_received")
         if self.server.http_status is not None:
             body = json.dumps({"error": {"message": self.server.http_message}}).encode()
             self.send_response(self.server.http_status)
@@ -379,12 +415,14 @@ class ImageModelHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            self.complete_response("http_error")
             return
         model = obj.get("model", "local-chat")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
+        self.server.response_stages[self.response_index] = "stream_started"
         user_text, after_tool, _ = last_user_and_tools(obj)
         try:
             if "1+1" in user_text:
@@ -410,10 +448,10 @@ class ImageModelHandler(BaseHTTPRequestHandler):
                     self.reply_tool("read", {"path": "pic.png"}, model)
                 else:
                     self.reply_text("TEXT_STEP_DONE", model)
-            elif "切回文字模型验证" in user_text:
-                self.reply_text("BACK_ON_TEXT_OK", model)
+            elif current_turn_has_user_message_text(obj, "切回文字模型验证"):
+                self.reply_text("BACK_ON_TEXT_OK", model, stage="back_on_text")
             else:
-                self.reply_text("OK_DONE", model)
+                self.reply_text("OK_DONE", model, stage="default")
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -437,6 +475,7 @@ class ImageInputTest(unittest.TestCase):
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), ImageModelHandler)
         self.server.requests = []
+        self.server.response_stages = []
         self.server.http_status = None
         self.server.http_message = ""
         self.server.call_seq = 0
@@ -499,6 +538,7 @@ class ImageInputTest(unittest.TestCase):
             KIANA_OFFLINE="1",
             KIANA_TELEMETRY="0",
             OTEL_SDK_DISABLED="true",
+            KIANA_KEEP_ALIVE="0",
         )
 
     def cli(self, *args):
@@ -648,11 +688,13 @@ class ImageInputTest(unittest.TestCase):
         r401 = self.cli("-p", "hello")
         self.assertEqual(r401.returncode, 1, f"stdout={r401.stdout!r} stderr={r401.stderr!r}")
         err = r401.stderr.strip()
+        self.assertTrue(err.startswith("密钥无效"), f"期望保留 401 密钥原因，实际 stderr={r401.stderr!r}")
+        self.assertNotIn("没能核对这个型号", err)
         self.assertIn("密钥", err)
         self.assertIn("重试", err)
         self.assertEqual(err.count("\n"), 0, f"期望单行错误，实际 stderr={r401.stderr!r}")
         for forbidden in ("LIVESECRET", "sk-", "检查上游", "不支持图片", "/login", "/model"):
-            self.assertNotIn(forbidden, err)
+            self.assertNotIn(forbidden, r401.stderr)
 
         self.server.http_status = 429
         self.server.http_message = "rate limit exceeded sk-LIVESECRET123 quota"
@@ -678,8 +720,13 @@ class ImageInputTest(unittest.TestCase):
                 proc.kill()
             proc.wait(timeout=10)
 
-    def pump_until(self, pred, timeout=30, desc="", after_paint=None):
+    def pump_until(self, pred, timeout=30, desc="", after_paint=None, diagnostic=None):
         deadline = time.monotonic() + timeout
+
+        def fail(message, screen):
+            detail = f"{message}\n{diagnostic()}" if diagnostic else f"{message}\n--- 当前屏幕 ---\n{screen}"
+            self.fail(detail)
+
         while True:
             screen = self.screen.text()
             painted = work.complete_paint(bytes(self.raw))
@@ -688,29 +735,47 @@ class ImageInputTest(unittest.TestCase):
             if painted and pred(screen):
                 return screen
             if time.monotonic() >= deadline:
-                self.fail(
-                    f"TUI 超时未满足条件 ({desc})，exit={self.proc.poll()}\n--- 当前屏幕 ---\n{screen}"
-                )
+                fail(f"TUI 超时未满足条件 ({desc})，exit={self.proc.poll()}", screen)
             if self.proc.poll() is not None and not select.select([self.master], [], [], 0)[0]:
-                self.fail(
-                    f"TUI 提前退出 exit={self.proc.poll()}，未满足 ({desc})\n--- 当前屏幕 ---\n{screen}"
-                )
+                fail(f"TUI 提前退出 exit={self.proc.poll()}，未满足 ({desc})", screen)
             if select.select([self.master], [], [], 0.1)[0]:
                 try:
                     data = os.read(self.master, 65536)
                 except OSError as error:
-                    self.fail(f"TUI PTY 读取失败 ({desc}): {error}\n{screen}")
+                    fail(f"TUI PTY 读取失败 ({desc}): {error}", screen)
                 if not data:
-                    self.fail(f"TUI PTY EOF，未满足 ({desc})\n{screen}")
+                    fail(f"TUI PTY EOF，未满足 ({desc})", screen)
                 self.raw.extend(data)
                 self.screen.feed(data)
 
-    def send_prompt(self, text, expected):
+    def request_diagnostic(self, start, expected_model):
+        requests = self.server.requests[start:]
+        stages = self.server.response_stages[start:]
+        model_matches = bool(requests) and all(
+            request[2].get("model") == expected_model for request in requests
+        )
+        images = sum(image_part_count(request[2]) for request in requests)
+        stage = stages[-1] if stages else "not_received"
+        return (
+            f"request_count={len(requests)} expected_model={model_matches} "
+            f"image_parts={images} response_stage={stage}"
+        )
+
+    def send_prompt(self, text, expected, *, diagnostic_model=None):
+        request_start = len(self.server.requests)
         self.press("\x1b[200~" + text + "\x1b[201~\r")
+        diagnostic = None
+        if diagnostic_model is not None:
+            def safe_diagnostics():
+                return self.request_diagnostic(request_start, diagnostic_model)
+
+            diagnostic = safe_diagnostics
+        desc = "文字模型应答并回到空闲状态" if diagnostic_model else f"提示词 {text} 完成且回到空闲状态"
         return self.pump_until(
             lambda s: expected in s and IDLE_PLACEHOLDER in s,
             timeout=45,
-            desc=f"提示词 {text} 完成且回到空闲状态",
+            desc=desc,
+            diagnostic=diagnostic if diagnostic_model is not None else None,
         )
 
     def switch_via_vision_picker(self, target_model):
@@ -842,9 +907,20 @@ class ImageInputTest(unittest.TestCase):
         self.assertEqual((self.agent / "settings.json").read_bytes(), settings_before)
 
         n_back = len(self.server.requests)
-        self.send_prompt("切回文字模型验证", "BACK_ON_TEXT_OK")
+        self.send_prompt("切回文字模型验证", "BACK_ON_TEXT_OK", diagnostic_model="local-chat")
         back_batch = self.server.requests[n_back:]
         self.assertTrue(back_batch)
+        self.assertTrue(
+            any(
+                current_turn_has_user_message_text(item[2], "切回文字模型验证")
+                for item in back_batch
+            ),
+            "文字模型请求没有当前用户输入",
+        )
+        self.assertTrue(
+            all(item[2].get("model") == "local-chat" for item in back_batch),
+            "回切后的请求型号与夹具不符",
+        )
         self.assertFalse(any(has_image_part(item[2]) for item in back_batch))
         self.assertTrue(any(PLACEHOLDER_FRAGMENT in item[1] for item in back_batch))
 

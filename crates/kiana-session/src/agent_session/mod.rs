@@ -76,7 +76,7 @@ use crate::memory_wiring::{
     MemoryModelBridge, MemoryWiringOptions, ProviderMemoryModel, SessionMemory,
 };
 use indexmap::{IndexMap, IndexSet};
-use kiana_agent_core::agent::{Agent, AgentError, AgentListener, Subscription};
+use kiana_agent_core::agent::{Agent, AgentError, Subscription};
 pub use kiana_agent_core::agent::{PendingMessageId, PendingMessageKind};
 use kiana_agent_core::agent_loop::{RunToolCallOptions, run_tool_call};
 use kiana_agent_core::context_report::{
@@ -233,7 +233,7 @@ use tool_policy::{bridge_custom_tool_execute, wrap_registered_tools};
 
 use kiana_config::defaults::THINKING_LEVEL_OPTIONS;
 
-mod helpers;
+pub(crate) mod helpers;
 pub use helpers::{ExecuteBashOptions, stream_simple_stream_fn};
 use helpers::{
     ReplacementMessage, abort_scope_from_token, agent_message_text, apply_session_request_policy,
@@ -241,7 +241,8 @@ use helpers::{
     image_resize_options_from_model, js_thrown_value_is_error, message_key, models_equal,
     normalize_message_content, normalized_to_build_options, queue_mode_from_settings,
     session_event_from_agent_event, session_event_from_agent_event_with_message, spawn_local_event,
-    text_content, thinking_level_text, tool_call_event_from_json, tool_result_event_from_json,
+    text_content, thinking_level_text, throw_provider_error, tool_call_event_from_json,
+    tool_result_event_from_json,
 };
 
 mod provider_config;
@@ -279,6 +280,8 @@ pub use structured_output::{
     validate_structured_output_schema,
 };
 
+mod session_stats;
+pub use session_stats::*;
 mod types;
 pub use types::*;
 use types::{
@@ -371,6 +374,7 @@ pub(crate) struct Core {
     lsp_bridge: Mutex<Option<kiana_tools::lsp::SharedLspBridge>>,
     settings_manager: SettingsManager,
     model_runtime: ModelRuntime,
+    account_bound: bool,
     cache_warmer: Option<CacheWarmer>,
     cwd: String,
     remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
@@ -393,11 +397,12 @@ pub(crate) struct Core {
     extension_runner_ref: Option<Arc<Mutex<Option<Arc<ExtensionRunner>>>>>,
     custom_tools: Vec<ToolDefinition>,
     connection_tools: Mutex<Vec<ToolDefinition>>,
-
     extension_runner: Mutex<Option<Arc<ExtensionRunner>>>,
     extension_ui_context: Mutex<Option<Arc<dyn ExtensionUiContext>>>,
     /// 权限引擎。`None` 表示未启用（默认；设置 `KIANA_PERMISSIONS` 后在构造时启用）。
     permissions: Mutex<Option<Arc<PermissionEngine>>>,
+    /// 用户明确拒绝过的稳定效果（会话级、仅内存，子代理共享）。
+    denied_effects: Arc<Mutex<crate::denied_effects::DeniedEffectStore>>,
     workspace_confinement: Mutex<Option<crate::workspace_confinement::WorkspaceConfinement>>,
     /// 第 10 周持久记忆运行时；默认关闭，`AgentSessionConfig::memory`/`KIANA_MEMORY=1`
     /// 显式启用。load-time 快照是 system prompt `memory` section 的唯一来源。
@@ -407,13 +412,11 @@ pub(crate) struct Core {
     output_language_override: Option<String>,
     /// 第 11 周后半的连续性运行时；默认关闭。
     continuity: Option<Arc<ContinuityRuntime>>,
-    pending_checkpoints: Mutex<Vec<checkpoint_mapping::PendingCheckpoint>>,
-    side_session: Mutex<Option<side::ActiveSideSession>>,
+    side_session: Mutex<side::SideState>,
     /// 本会话准备子代理时见过的自定义隔离状态目录。
     ///
-    /// `IsolationOptions.state_dir` 是逐次调用参数，启动 sweep 必须知道它才能回收
-    /// 对应目录；这里记录本进程见过的目录，另有 Work 账本/子会话 header 推导出的
-    /// 目录由调用方传入。
+    /// `IsolationOptions.state_dir` 是逐次调用参数，启动 sweep 必须知道它才能回收对应目录；
+    /// 这里记录本进程见过的目录，另有 Work 账本/子会话 header 推导出的目录由调用方传入。
     isolation_state_dirs: Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
     /// 启动阶段 `recover_work` 的结果（`sdk` 启动时写入）。
     ///
@@ -430,8 +433,7 @@ pub(crate) struct Core {
     interruption_guard: Mutex<Option<interruption::InterruptionGuardState>>,
     /// 正在重放的 InterruptedPrompt 尾部 user（entry id + 消息键 + 原消息）。
     ///
-    /// `prepare_run` 用它代替新构造的用户消息；`MessageEnd` 用它跳过重复写
-    /// canonical user entry，但保留消息键到原 entry id 的映射。
+    /// `prepare_run` 用它代替新构造的用户消息；`MessageEnd` 用它跳过重复写 canonical user entry，但保留消息键到原 entry id 的映射。
     replay_seed: Mutex<Option<RecoveryReplaySeed>>,
     /// 执行所有权拒绝原因；`Some` 时本进程不得启动模型 run。
     execution_refusal: Option<String>,
@@ -443,16 +445,19 @@ pub(crate) struct Core {
     /// 子目录指令随会话保留，`reload` 后重新发现。
     pending_instruction_overlays: Mutex<Vec<PendingMemoryContext>>,
     nested_instructions: Mutex<nested_instructions::NestedInstructionState>,
+    rules: Mutex<rules::RuleState>,
     /// settings/env 是否显式关闭了权限检查（`permissions.off`）。
     permissions_disabled: bool,
     /// CLI `--yes`：没有外部审批处理器时自动批准 `Ask`。
     auto_approve_ask: AtomicBool,
+    /// 会话级「拒绝后继续」：开启后用户拒绝不跳过同批后续调用、也不停本轮。
+    continue_after_reject: AtomicBool,
+    /// 显式无人值守运行（print/headless）：没有交互用户回答问题或批准权限。
+    unattended: AtomicBool,
     external_permission_handler: Mutex<Option<Arc<dyn ExternalPermissionHandler>>>,
     /// `--add-dir` 追加的可写根。即使权限层关闭也保留：它同时进入沙箱策略。
     additional_writable_roots: Mutex<Vec<PathBuf>>,
-    /// 显式允许沙箱读取的单个宿主路径，例如超大 stdin 落盘的临时文件。
-    ///
-    /// 只影响子进程沙箱的读取边界，不改变文件工具的权限判断。
+    /// 显式允许沙箱读取的单个宿主路径，例如超大 stdin 落盘的临时文件。只影响子进程沙箱的读取边界，不改变文件工具的权限判断。
     additional_readable_paths: Mutex<Vec<PathBuf>>,
     /// 会话初始化时取得的配置层栈，记录工作区根的来源及已持久化的目录编辑。
     workspace_config_layers: Mutex<ConfigLayers>,
@@ -490,16 +495,15 @@ pub(crate) struct Core {
     extension_shutdown_handler: Mutex<Option<ShutdownHandler>>,
     extension_error_listener: Mutex<Option<ExtensionErrorListener>>,
     extension_error_unsubscriber: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-
     event_listeners: SessionEventListeners,
     next_listener_id: AtomicU64,
     subscription: Mutex<Option<Subscription>>,
-
     // -- 运行状态标志 ------------------------------------------------------
-    //
     // 以下原子量只表达布尔/计数，不保护其它数据；它们用 `SeqCst` 读写，跨线程可见。
     /// 是否有 run（由 `prompt` / `continue_` 驱动）在执行；`is_streaming` 直接读它。
     is_agent_run_active: AtomicBool,
+    prompt_queue_handoff: run::PromptQueueHandoff,
+    follower: follower::FollowerControl,
     /// run 期间收到的中止请求；`handle_agent_event` 在 `AgentStart` 时据此调用
     /// `agent.abort()`，`start_run` 的循环检查点也会直接读取。
     agent_run_abort_requested: AtomicBool,
@@ -515,6 +519,7 @@ pub(crate) struct Core {
     overflow_recovery_attempted: AtomicBool,
     /// 当前自动重试次数（0 表示不在重试中），与 `retry_abort` 配合。
     retry_attempt: AtomicU64,
+    content_retry_attempt: AtomicU64, // 内容重试次数（空回答、纯思考、文字工具调用），独立于 retry_attempt
     fallback_models_override: Mutex<Option<Vec<String>>>,
     fallback_turn: Mutex<post_run::FallbackTurn>,
     fast_mode: Mutex<kiana_ai::api::fast_mode::FastModeRuntime>,
@@ -537,7 +542,6 @@ pub(crate) struct Core {
     pending_bash_messages: Mutex<Vec<BashExecutionMessage>>,
 
     // -- 取消令牌 ----------------------------------------------------------
-    //
     // 这些槽位“有值”同时表示对应操作正在进行（`is_compacting` 就依赖这一点）。
     /// 手动 `compact()` 的取消令牌。
     compaction_abort: Mutex<Option<CancellationToken>>,
@@ -555,13 +559,15 @@ pub(crate) struct Core {
     next_bash_id: AtomicU64,
     /// 上一次失败的 assistant 消息，交给下一次 `prepare_request` 作为路由/重试输入。
     failed_response: Mutex<Option<AssistantMessage>>,
-
+    pending_failed_assistant: Mutex<Option<post_run::PendingFailedAssistant>>,
     // -- 消息身份与替换 ----------------------------------------------------
     //
     // TS 的 `message_end` 替换是原地改对象；Rust 的消息是值，因此用下面这些表把
     // “消息内容键 → 条目/替换值”的映射补回来。
     /// 消息内容键 → 会话条目 id；`refresh_finalized_context` 会整体重建。
     entry_ids_by_message: Mutex<IndexMap<String, String>>,
+    /// 回退截断处的最后一条 assistant 消息键；请求投影命中时剥离其思考块和签名。
+    rewind_replay_strip_key: Mutex<Option<String>>,
     /// 已派发过 `turn_end` 边界的消息键，防止 `finish_turn` 钩子与事件监听重复派发。
     boundary_dispatched_messages: Mutex<HashSet<String>>,
     /// run 内扩展 `message_end` 返回的替换消息（键为替换前消息的内容键）。
@@ -585,6 +591,8 @@ pub(crate) struct Core {
     /// 内含基础工具和适用的会话级工具。`edit` 槽的 `definition.name` 可能按模型路由为
     /// `apply_patch`（见 week 7）。需要模型可见名字时读 `definition.name`。
     base_tool_definitions: Mutex<IndexMap<String, ToolDefinition>>,
+    /// 计划工具的逻辑内建身份。重建只替换定义，不替换这个 token；同名自定义工具在 `ToolDefinitionEntry` 中不携带它。
+    builtin_plan_tool_identity: Arc<()>,
     /// 模型可见 `task` 工具的委派桥；`Core::new` 时为 `None`，由
     /// `AgentSession::new` 在构造出会话门面后安装。
     task_delegator: Mutex<Option<Arc<dyn crate::subagent::task_tool::TaskDelegator>>>,
@@ -597,10 +605,9 @@ pub(crate) struct Core {
     tool_registry: Mutex<IndexMap<String, AgentTool>>,
     /// 来自扩展/SDK 的工具名（可能覆盖内建名）。权限层据此判定「不能凭名字自动放行」。
     custom_tool_names: Mutex<HashSet<String>>,
-    /// 其中已确认来自内置扩展（`builtin:<name>` 来源）的工具名。只有这份名单里的
-    /// `internal_docs` 能获得内建只读豁免，`git_diff`/`git_status` 也只在这份名单里
-    /// 才参与子代理只读审查自动放行。
-    bundled_extension_tools: Mutex<HashSet<String>>,
+    /// 已确认来源的内建扩展及其最终执行器实例，用于绑定子代理工具池的权限快照。
+    bundled_extension_tools:
+        Mutex<HashMap<String, Arc<dyn kiana_agent_core::types::AgentToolExecute>>>,
     /// 扩展在派发期间调用 `refreshTools()` 时置位；真正的刷新推迟到安全的读取点，
     /// 避免重入 `kiana-extensions` 正在可变借用的扩展表（regression #5109）。
     pending_tool_refresh: AtomicBool,
@@ -616,25 +623,24 @@ pub(crate) struct Core {
     /// 不能存进 `Core`，因此保存注册 id，并在每次读取命令/技能/上下文文件时按 id 取回
     /// 加载器重新快照（宿主直接调用 `resourceLoader.reload()` 后也能看到新数据）。
     resource_loader_id: Option<usize>,
-
     /// 扩展后的技能定义（第 5 周）：从 live loader 的技能快照重新读取正文/frontmatter。
-    ///
     /// 与 `commands.skills`（冻结契约的 `Skill` 记录）并存：`Skill` 只含索引字段，
     /// `SkillDefinition` 含正文、`allowed-tools`、`paths` 等前端/权限所需信息。
     skill_definitions: Mutex<Vec<SkillDefinition>>,
     skill_comparison: Mutex<Option<project_checks::copies::Baseline>>,
     /// 会话级 `skill` 工具与激活台账（`allowed-tools` 权限、TTL、撤销）。
-    ///
     /// 懒构造：`refresh_tool_registry` 在建立工具表时创建；资源 reload 只更新定义。
     skill_tool: Mutex<Option<Arc<SkillTool>>>,
     skill_lookup: Mutex<skill_lookup::Lookup>,
+    skill_state: Mutex<skill_runtime::SkillRuntimeState>,
     /// 本会话已触达的路径（`paths` 技能可见性）。
     ///
     /// 权限请求构造时记录 `paths` 与 `read_paths`（bash 的虚拟读写路径也在其中）。
     touched_paths: Mutex<HashSet<PathBuf>>,
+    /// 本任务读过的私人内容（区外/敏感文件、记忆、邮件/聊天 MCP），联网或写外部前再确认；与子代理共享。
+    private_content: Arc<Mutex<private_content::PrivateTouchState>>,
     /// 当前 plan / plan-mode 状态（第 6 周 pruning 保护与压缩恢复）。
     plan_state: Mutex<SessionPlanState>,
-
     /// 会话级 artifact 存储（工具输出落盘 / JSON outline / 聚合预算）。
     ///
     /// 惰性创建：内存会话（session dir 为空）没有可写目录时保持 `None`，预算层退化为
@@ -646,9 +652,9 @@ pub(crate) struct Core {
     compaction_gate: Mutex<CompactionGate>,
     /// 压缩后待注入下一次 provider 请求的 hidden context（非 tool result）。
     pending_recovery_attachment: Mutex<Option<PendingRecoveryAttachment>>,
-    /// hook 的 `additionalContext`（`PreToolUse` / `SessionStart` / `PostCompact`），
-    /// 待注入下一次 provider 请求；每个元素已 XML 转义并包好 `<hook-context>`。
+    /// hook 的 `additionalContext`（`PreToolUse` / `SessionStart` / `PostCompact`），待注入下一次 provider 请求；每个元素已 XML 转义并包好 `<hook-context>`。
     pending_hook_contexts: Mutex<Vec<String>>,
+    pending_content_retry_reminder: Mutex<Option<String>>, // 内容重试提醒：只进下一份请求副本，不落历史、不改系统提示词
     /// 最近一次手动压缩的收敛观测（`compact()` 成功提交后写入）。
     last_condensation: Mutex<Option<CondensationEvent>>,
     /// 最近一次已组装请求的上下文版本（W-02；只读诊断，不含请求正文）。
@@ -662,10 +668,9 @@ pub(crate) struct Core {
     agent_run_span: Mutex<Option<SessionSpan>>,
     turn_span: Mutex<Option<SessionSpan>>,
     turn_tracker: Mutex<Option<TurnTracker>>,
-
     base_system_prompt_options: Mutex<Option<NormalizedBuildSystemPromptOptions>>,
     run_system_prompt_options: Mutex<Option<NormalizedBuildSystemPromptOptions>>,
-
+    prompt_snapshot: Mutex<tool_registry::prompt_snapshot::PromptSnapshotState>,
     nested_tool_calls: Mutex<Option<Arc<NestedToolCallRunner<SessionNestedHost>>>>,
     /// `message_start` 时为 toolResult 算好的替换消息（`nestedCalls` + 合并 usage），
     /// 等 `message_end` 把消息放进 agent state 后再应用；按 `tool_call_id` 索引。
@@ -693,7 +698,6 @@ pub(crate) struct Core {
     /// 构造时 `agent.streamFunction` 是否是 [`stream_simple_stream_fn`] 的规范实例
     /// （TS 的 `agent.streamFunction === streamSimple`）。
     builtin_stream_function: bool,
-    /// 虚拟模型路由失败时由 `prepareRequest` 写入、由流函数包装取出并让请求失败。
     pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>>,
     /// 编译器签发的 dispatch attestation；流包装按 digest 匹配并消费。
     pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>>,
@@ -720,21 +724,9 @@ pub(crate) struct Core {
     known_work_uids: Mutex<HashMap<(String, crate::subagent::WorkId), String>>,
     /// 调用方显式允许 Degraded 回退（用户确认后设置）。
     allow_degraded_scope: std::sync::atomic::AtomicBool,
-    /// 运行期会话持久化失败（TS 的 `SessionManager.append*` 直接抛出的 fs 异常）。
-    ///
-    /// TS 的 agent 监听器是 await 的，监听器抛错会 reject `prompt()`；Rust 的
-    /// [`AgentListener`] 没有错误通道（冻结契约），因此在监听器里记录、由 `_startRun`
-    /// 在 run 结束时 reject（见交付报告 deviations）。
+    /// 运行期会话持久化失败；在监听器里记录，由 `_startRun` 在 run 结束时 reject。
     persistence_error: Mutex<Option<String>>,
-}
-
-/// 扩展注册失败时按 TS 的同步抛出语义中断动作。
-///
-/// `kiana-ext-api` 的 provider 动作签名返回 `()`（冻结契约）；`kiana-extensions` 的 runner 把
-/// 注入的 Rust 闭包装进 `catch_item`，panic 的 payload 会经 `PROVIDER_ACTION_ERROR`
-/// 变成扩展调用点的同步 JS 异常（见 `runner/mod.rs#bind_core`）。
-fn throw_provider_error(error: impl std::fmt::Display) -> ! {
-    panic!("{error}");
+    background_model: OnceLock<Arc<background_model::BackgroundModelService>>,
 }
 
 mod setup;
@@ -742,19 +734,22 @@ pub use setup::session_config_diagnostics;
 pub(crate) use setup::{
     PREBUILT_RUNTIME_ENV_WARNING, load_session_effective_env, session_auth_context,
 };
-use setup::{
-    PendingRecoveryAttachment, SessionHookAudit, output_language_from,
-    wrap_stream_with_session_policy,
-};
+use setup::{PendingRecoveryAttachment, SessionHookAudit};
+use setup::{output_language_from, wrap_stream_with_session_policy};
 
 mod accessors;
 mod agent_events;
 mod background_events;
 mod checkpoint;
-mod telemetry_stream;
+mod follower;
+pub(crate) mod telemetry_stream;
 use checkpoint::{checkpoint_covered_ids, checkpoint_event_entry};
 mod approval;
 mod ask_user;
+mod pending_questions;
+pub use pending_questions::{PendingQuestion, PendingQuestionOutcome};
+mod notice_tool;
+mod wait_tool;
 pub use approval::AUTO_APPROVE_REASON;
 pub(crate) use approval::with_shell_command_prefix;
 use approval::{
@@ -762,6 +757,7 @@ use approval::{
     blocked_tool_result, build_permission_card_request, permission_card_choice_to_decision,
     with_apply_patch_permission_paths,
 };
+pub(crate) mod background_model;
 mod bash_api;
 mod boundary;
 mod builtin_tools;
@@ -780,21 +776,26 @@ mod hook_health;
 mod hook_runtime;
 mod model_switch_quote;
 use hook_runtime::{HookRuntime, SessionEventListeners, build_hook_runner, dispatch_session_event};
+pub mod goal;
 mod hooks;
 mod lsp;
 mod mcp_sampling;
 #[path = "../memory_dream.rs"]
 pub mod memory_dream;
 mod memory_runtime;
+mod merge_check;
 mod navigation;
 mod nested_instructions;
 mod network_approval;
 mod network_panel;
 mod permissions_api;
 mod plan_artifacts;
+mod plan_intent;
 mod plan_state;
 mod plan_tools;
 mod pm_tools;
+pub(crate) mod private_content;
+mod rules;
 use plan_artifacts::{
     assistant_error_is_retryable, plan_state_from_entries, skill_reader_for_tools,
     stop_reason_label, transcript_for_context,
@@ -814,6 +815,7 @@ mod request_compile;
 pub use project_checks::ProjectTestReceipt;
 mod request_notes;
 mod skill_lookup;
+mod skill_runtime;
 use request_compile::verify_dispatch_attestation;
 pub mod rewind;
 pub mod side;
@@ -845,7 +847,6 @@ use work_lifecycle::{
     scoped_recovery_entries, work_finish_store_error,
 };
 mod work_stages;
-
 // ============================================================================
 // AgentSession
 // ============================================================================

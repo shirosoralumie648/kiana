@@ -50,9 +50,13 @@ pub fn json_text<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<
 }
 
 /// 在 current_thread runtime + `LocalSet` 上运行测试体（扩展派发要求同线程）。
-pub async fn run<F: std::future::Future>(future: F) -> F::Output {
-    let local = tokio::task::LocalSet::new();
-    local.run_until(future).await
+pub fn run<F: std::future::Future>(future: F) -> impl std::future::Future<Output = F::Output> {
+    // 在构造外层 future 前装箱，否则它自身仍然内联保存整个测试体。
+    let future = Box::pin(future);
+    async move {
+        let local = tokio::task::LocalSet::new();
+        local.run_until(future).await
+    }
 }
 
 /// `getMessageText`。
@@ -417,6 +421,46 @@ impl Harness {
             .collect()
     }
 
+    /// Numeric-only timeline: (kind, window, stop, input, cache_read, cache_write, output).
+    /// kind: 1 = assistant response, 2 = threshold, 3 = overflow, 4 = manual.
+    pub fn compaction_diagnostics(&self) -> Vec<(u8, u64, u8, u64, u64, u64, u64)> {
+        use kiana_ext_api::events::CompactionReason;
+        lock(&self.events)
+            .iter()
+            .filter_map(|event| match event {
+                AgentSessionEvent::MessageEnd {
+                    message: AgentMessage::Standard(Message::Assistant(message)),
+                } => Some((
+                    1,
+                    self.models
+                        .iter()
+                        .find(|model| model.id == message.model)
+                        .and_then(|model| model.context_window)
+                        .unwrap_or(0),
+                    message.stop_reason as u8,
+                    message.usage.input,
+                    message.usage.cache_read,
+                    message.usage.cache_write,
+                    message.usage.output,
+                )),
+                AgentSessionEvent::CompactionStart { reason } => Some((
+                    match reason {
+                        CompactionReason::Threshold => 2,
+                        CompactionReason::Overflow => 3,
+                        CompactionReason::Manual => 4,
+                    },
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn cleanup(&self) {
         self.session.dispose();
     }
@@ -500,7 +544,13 @@ pub fn event_type_name(event: &AgentSessionEvent) -> &'static str {
 }
 
 /// `createHarness`。
-pub async fn create_harness(options: HarnessOptions) -> Harness {
+pub fn create_harness(
+    options: HarnessOptions,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Harness>>> {
+    Box::pin(build_harness(options))
+}
+
+async fn build_harness(options: HarnessOptions) -> Harness {
     let engine = Rc::new(JsEngine::new().expect("js engine"));
     {
         // Prelude evaluation shares CPU with the parallel test suite.
@@ -727,6 +777,7 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
         resource_loader: resource_loader.clone(),
         custom_tools: options.custom_tools.clone(),
         model_runtime: runtime,
+        account_bound: false,
         cache_warmer: None,
         initial_active_tool_names: options.initial_active_tool_names.clone(),
         uses_default_tools: Some(options.initial_active_tool_names.is_none()),

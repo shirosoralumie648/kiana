@@ -5,7 +5,6 @@
 //! 去重后的安装次数），等价覆盖同一组规则。
 
 #![cfg(unix)]
-#![allow(clippy::await_holding_lock)] // TestEnv 在 await 期间持有环境锁以串行化进程环境。
 
 use crate::common;
 
@@ -26,7 +25,7 @@ fn text(value: &str) -> PackageSource {
 
 #[tokio::test]
 async fn should_parse_https_url() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     package_manager
@@ -42,7 +41,7 @@ async fn should_parse_https_url() {
 
 #[tokio::test]
 async fn should_parse_ssh_url() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     package_manager
@@ -61,7 +60,7 @@ async fn should_parse_ssh_url() {
 
 #[tokio::test]
 async fn should_parse_git_at_host_path_format() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     package_manager
@@ -76,7 +75,7 @@ async fn should_parse_git_at_host_path_format() {
 
 #[tokio::test]
 async fn should_parse_host_path_shorthand() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     package_manager
@@ -90,7 +89,7 @@ async fn should_parse_host_path_shorthand() {
 
 #[tokio::test]
 async fn should_parse_shorthand_with_ref() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     package_manager
@@ -126,7 +125,7 @@ async fn should_parse_shorthand_with_ref() {
 
 #[tokio::test]
 async fn should_treat_git_at_host_path_as_local_without_git_prefix() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     let error = package_manager
@@ -143,7 +142,7 @@ async fn should_treat_git_at_host_path_as_local_without_git_prefix() {
 
 #[tokio::test]
 async fn should_treat_host_path_shorthand_as_local_without_git_prefix() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     let package_manager = env.manager(&settings_manager);
     let error = package_manager
@@ -164,7 +163,7 @@ async fn should_treat_host_path_shorthand_as_local_without_git_prefix() {
 
 #[tokio::test]
 async fn should_normalize_protocol_and_shorthand_prefixed_urls_to_same_identity() {
-    let env = TestEnv::new();
+    let env = TestEnv::new_async().await;
     let settings_manager = env.settings_manager(Settings::default());
     settings_manager.set_packages(vec![
         text("git:git@github.com:user/repo"),

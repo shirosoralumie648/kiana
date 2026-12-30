@@ -327,10 +327,10 @@ fn parse_json(path: &Path) -> Option<Value> {
 }
 
 /// `writeFileSync(path, text)`：保留已有文件权限（不存在时按 umask 创建）。
+#[expect(clippy::disallowed_methods, reason = "保留 fs.writeFile 写语义")]
 fn write_text(path: &Path, content: &str) -> std::io::Result<()> {
     std::fs::write(path, content)
 }
-
 /// `writeFileSync(path, text, { mode: 0o600 })`。
 fn write_text_mode_0600(path: &Path, content: &str) -> std::io::Result<()> {
     #[cfg(unix)]

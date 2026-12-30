@@ -1,10 +1,12 @@
 use super::*;
-use crate::catalog::{self, Model};
+use crate::catalog::Model;
 use std::collections::BTreeMap;
 
 const CONFLICT: Fault = Fault(409, "admin_revision_conflict");
 const DEFAULT_SEARCH_MAX_USES: u32 = 5;
 const MAX_SEARCH_USES: u32 = 100;
+const CONFIG_BODY_BYTES: usize = 512 * 1024;
+const MAX_HOSTED_MODELS: usize = 128;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -19,6 +21,8 @@ struct Config {
     allowlist: Vec<String>,
     #[serde(default)]
     web_search: WebSearch,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hosted_models: Vec<Model>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -116,21 +120,13 @@ async fn current(db: &D1Database) -> Api<(u64, Config)> {
     }
 }
 
-fn configured_models(env: &Env, origin: &str) -> Api<Vec<Model>> {
-    catalog::parse(
-        &value(env, "MODEL_CATALOG").unwrap_or_else(|| "[]".into()),
-        url::Url::parse(origin).is_ok_and(|url| crate::domain::loopback(&url)),
-    )
-    .ok_or(Fault(503, "models_not_configured"))
-}
-
 pub(in crate::service) async fn active_models(
     db: &D1Database,
     env: &Env,
     origin: &str,
 ) -> Api<Vec<Model>> {
     let (_, config) = current(db).await?;
-    let mut catalog = configured_models(env, origin)?;
+    let mut catalog = models::configured(env, origin, &config.hosted_models)?;
     if let Some(ids) = config.models {
         let mut result = Vec::new();
         for id in ids {
@@ -177,17 +173,63 @@ pub(in crate::service) async fn admit_registration(db: &D1Database, github: &str
     })
 }
 
+fn redact_model(value: &mut Value, env: &Env) {
+    if let Some(object) = value.as_object_mut() {
+        let configured = object
+            .get("secret")
+            .and_then(Value::as_str)
+            .is_some_and(|secret| env.secret(secret).is_ok());
+        object.remove("endpoint");
+        object.remove("secret");
+        object.insert("keyConfigured".into(), json!(configured));
+    }
+}
+
+/// 管理接口和审计里的托管模型都只留非敏感字段：删 endpoint 和 secret 名，加 keyConfigured。
+pub(super) fn redact_config(value: &mut Value, env: &Env) {
+    if let Some(hosted) = value.get_mut("hostedModels").and_then(Value::as_array_mut) {
+        for item in hosted {
+            redact_model(item, env);
+        }
+    }
+}
+
+fn admin_model(model: &Model, env: &Env) -> Value {
+    let mut value = json!(model);
+    redact_model(&mut value, env);
+    value
+}
+
+fn admin_config(config: &Config, env: &Env) -> Value {
+    let mut value = json!(config);
+    if let Some(object) = value.as_object_mut() {
+        let hosted = config
+            .hosted_models
+            .iter()
+            .map(|model| admin_model(model, env))
+            .collect::<Vec<_>>();
+        object.insert("hostedModels".into(), json!(hosted));
+    }
+    value
+}
+
 pub(super) async fn read(db: &D1Database, env: &Env, origin: &str) -> Api {
     let (revision, config) = current(db).await?;
-    let models = configured_models(env, origin)?
+    let hosted: std::collections::BTreeSet<_> = config
+        .hosted_models
+        .iter()
+        .map(|model| model.id.as_str())
+        .collect();
+    let models = models::configured(env, origin, &config.hosted_models)?
         .into_iter()
         .map(|model| {
             json!({"id":model.id,"name":model.name,"api":model.api,
           "keyConfigured":env.secret(&model.secret).is_ok(),
-          "webSearch":model.search_available(),"searchCostPer1000":model.search_price()})
+          "webSearch":model.search_available(),"searchCostPer1000":model.search_price(),
+          "hosted":hosted.contains(model.id.as_str())})
         })
         .collect::<Vec<_>>();
-    json(json!({"revision":revision,"config":config,"availableModels":models}))
+    json(json!({"revision":revision,"config":admin_config(&config, env),"availableModels":models}))
 }
 
 #[derive(Deserialize)]
@@ -195,6 +237,32 @@ pub(super) async fn read(db: &D1Database, env: &Env, origin: &str) -> Api {
 struct Edit {
     revision: u64,
     config: Option<Config>,
+}
+
+/// 管理响应不回显托管模型的 endpoint 和 secret 名；原样回传时按 id 补齐。
+fn fill_hosted_credentials(raw: &mut Value, previous: &Config) {
+    let Some(hosted) = raw
+        .get_mut("config")
+        .and_then(|config| config.get_mut("hostedModels"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for item in hosted {
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        let id = object.get("id").and_then(Value::as_str).unwrap_or_default();
+        let Some(stored) = previous.hosted_models.iter().find(|model| model.id == id) else {
+            continue;
+        };
+        if !object.contains_key("endpoint") {
+            object.insert("endpoint".into(), json!(stored.endpoint));
+        }
+        if !object.contains_key("secret") {
+            object.insert("secret".into(), json!(stored.secret));
+        }
+    }
 }
 
 pub(super) async fn write(
@@ -205,8 +273,10 @@ pub(super) async fn write(
     user: &Principal,
     rollback: bool,
 ) -> Api {
-    let edit: Edit = body(req, 32 * 1024).await?;
-    let (revision, _) = current(db).await?;
+    let mut raw: Value = body(req, CONFIG_BODY_BYTES).await?;
+    let (revision, previous) = current(db).await?;
+    fill_hosted_credentials(&mut raw, &previous);
+    let edit: Edit = serde_json::from_value(raw)?;
     if edit.revision != revision {
         return Err(CONFLICT);
     }
@@ -226,7 +296,10 @@ pub(super) async fn write(
     } else {
         edit.config.ok_or(INVALID)?
     };
-    let available = configured_models(env, origin)?;
+    if config.hosted_models.len() > MAX_HOSTED_MODELS {
+        return Err(Fault(400, "too_many_hosted_models"));
+    }
+    let available = models::configured(env, origin, &config.hosted_models)?;
     if config.models.as_ref().is_some_and(|ids| {
         ids.len() > 128 || {
             let mut seen = std::collections::BTreeSet::new();

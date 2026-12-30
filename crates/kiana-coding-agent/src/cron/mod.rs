@@ -59,7 +59,7 @@
 //!
 //! # 默认行为
 //!
-//! - 新 job 的 `next_run_at` 在第一次 tick 时初始化；
+//! - 新 job 保存时固定 `next_run_at`；旧记录缺少生效起点时保守初始化；
 //! - `grace_minutes` 表示「最晚允许启动」余量：超过 `next_run_at + grace_minutes` 才启动的槽位
 //!   记 `missed`（建议生产值 ≥ 5）。`grace_minutes = 0` 表示严格按槽位，晚一秒启动就记 `missed`。
 //!   宽限在扫描到期时和每次认领（写 `pending_slot` 或恢复 pending）前各判断一次，因此排在慢任务
@@ -71,14 +71,23 @@
 //! - `cron` 的 catch-up 半周期取相邻两次计划时间的一半。
 
 mod context;
+mod dry_run;
+mod job_state;
 pub mod runner;
 pub mod schedule;
+#[cfg(test)]
+#[path = "schedule_one_shot_tests.rs"]
+mod schedule_one_shot_tests;
 pub mod scheduler;
+mod script_protocol;
+mod script_sandbox;
 mod security_fs;
 pub mod store;
 pub mod time;
 mod turn;
 
+pub use context::{ContextReport, ContextSourceReport, ContextSourceStatus};
+pub use dry_run::{DryRunReport, DryRunSample, DryRunSampleResult};
 pub use runner::{
     ChannelTurnRunner, CronTurnEnvelope, CronTurnHost, CronTurnRequest, CronTurnRunner,
     DEFAULT_MAX_SCRIPT_OUTPUT_BYTES, DEFAULT_SCRIPT_TIMEOUT_SECS, DEFAULT_TICK_INTERVAL_SECS,
@@ -94,9 +103,11 @@ pub use scheduler::{
     CATCH_UP_MAX_SECS, CATCH_UP_MIN_SECS, CronConfig, CronScheduler, DispatchRequest,
     JobDispatcher, TickReport,
 };
+pub use script_protocol::{ScriptDecision, ScriptProtocol, parse_script_protocol};
 pub use store::{
-    CronError, CronExecution, CronJob, CronStore, CronStoreError, DeliveryRecord, ExecutionStatus,
-    FileCronStore, MemoryCronStore, ProcessFingerprint, resolve_script_path,
+    CronError, CronExecution, CronJob, CronJobReason, CronJobStatus, CronStore, CronStoreError,
+    DeliveryRecord, DispatchOutcome, ExecutionOutcome, ExecutionStatus, FileCronStore, JobNotice,
+    MemoryCronStore, ProcessFingerprint, resolve_script_path,
 };
 pub use time::{FixedOffset, TimeError, format_iso8601, now_secs, parse_iso8601};
 

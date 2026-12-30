@@ -2,10 +2,11 @@
 //! 参数无效或写出失败时返回非零退出码。
 
 use std::env;
-use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
+use kiana_config::atomic_file::{AtomicWriteMode, write_atomic};
 use kiana_config::settings::schema_meta::settings_schema_json;
 
 fn run() -> io::Result<()> {
@@ -23,7 +24,11 @@ fn run() -> io::Result<()> {
 
     let schema = settings_schema_json();
     match output {
-        Some(path) => fs::write(path, schema),
+        Some(path) => write_atomic(
+            Path::new(&path),
+            schema.as_bytes(),
+            AtomicWriteMode::ProjectShared,
+        ),
         None => io::stdout().lock().write_all(schema.as_bytes()),
     }
 }

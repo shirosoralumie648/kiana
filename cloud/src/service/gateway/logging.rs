@@ -5,13 +5,15 @@ use serde_json::json;
 use worker::{ByteStream, Context, D1Database, Delay, Response};
 
 use super::{DAY, Meter, Model};
-use crate::catalog::SearchOutcome;
+use crate::catalog::{SearchOutcome, TokenCharge, round_micros};
+use crate::domain::digest;
 use crate::service::db::{ms, run};
 use crate::service::http::{Api, now};
 
 pub(super) const TIMEOUT_MS: u64 = 120_000;
 pub(super) const SEARCH_TIMEOUT_MS: u64 = 600_000;
 pub(super) const HEADER: &str = "X-Kiana-Request-Id";
+const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
 
 struct End {
     meter: Meter,
@@ -21,6 +23,7 @@ struct End {
     finish: &'static str,
     error: Option<&'static str>,
     search_requested: bool,
+    input_estimate: u32,
 }
 
 struct BodyMeter {
@@ -31,6 +34,7 @@ struct BodyMeter {
     complete: Option<oneshot::Sender<End>>,
     timeout_ms: u64,
     search_requested: bool,
+    input_estimate: u32,
 }
 
 impl BodyMeter {
@@ -47,6 +51,7 @@ impl BodyMeter {
             finish,
             error,
             search_requested: self.search_requested,
+            input_estimate: self.input_estimate,
         });
     }
 }
@@ -85,13 +90,14 @@ pub(super) struct RequestLog<'a> {
     pub search_requested: bool,
 }
 
-pub(super) fn outgoing(
+pub(super) async fn outgoing(
     request: RequestLog<'_>,
     model: Model,
     body: ByteStream,
     sse: bool,
     mime: &str,
     timeout_ms: u64,
+    input_estimate: u32,
 ) -> Api {
     let RequestLog {
         ctx,
@@ -109,8 +115,20 @@ pub(super) fn outgoing(
         complete: Some(complete),
         timeout_ms,
         search_requested,
+        input_estimate,
     };
-    let stream = futures::stream::unfold(Some((body, state)), |value| async move {
+    if sse {
+        streamed(ctx, db, id, model, body_stream(body, state), mime, result)
+    } else {
+        buffered(ctx, db, id, model, (body, state), mime, result).await
+    }
+}
+
+fn body_stream(
+    body: ByteStream,
+    state: BodyMeter,
+) -> impl futures::Stream<Item = worker::Result<Vec<u8>>> + 'static {
+    futures::stream::unfold(Some((body, state)), |value| async move {
         let (mut body, mut state) = value?;
         match deadline(body.next(), state.started, state.timeout_ms).await {
             Some(Some(Ok(bytes))) => {
@@ -146,10 +164,26 @@ pub(super) fn outgoing(
                 ))
             }
         }
-    });
+    })
+}
+
+fn streamed(
+    ctx: &Context,
+    db: D1Database,
+    id: String,
+    model: Model,
+    stream: impl futures::Stream<Item = worker::Result<Vec<u8>>> + 'static,
+    mime: &str,
+    result: oneshot::Receiver<End>,
+) -> Api {
     let mut response = Response::from_stream(stream)?;
     response.headers_mut().set("Content-Type", mime)?;
     response.headers_mut().set(HEADER, &id)?;
+    after(ctx, db, id, model, result);
+    Ok(response)
+}
+
+fn after(ctx: &Context, db: D1Database, id: String, model: Model, result: oneshot::Receiver<End>) {
     ctx.wait_until(async move {
         if let Ok(end) = result.await {
             let _ = settle(&db, &id, &model, end).await;
@@ -158,6 +192,100 @@ pub(super) fn outgoing(
             let _ = prune(&db).await;
         }
     });
+}
+
+async fn buffered(
+    ctx: &Context,
+    db: D1Database,
+    id: String,
+    model: Model,
+    body_and_state: (ByteStream, BodyMeter),
+    mime: &str,
+    result: oneshot::Receiver<End>,
+) -> Api {
+    let (mut body, mut state) = body_and_state;
+    let mut prefix: Vec<u8> = Vec::new();
+    loop {
+        match deadline(body.next(), state.started, state.timeout_ms).await {
+            Some(Some(Ok(bytes))) => {
+                state.meter.feed(&bytes, state.stream);
+                if state.first.is_none()
+                    && (state.meter.output_started || !state.stream)
+                    && !bytes.is_empty()
+                {
+                    state.first = Some(now().saturating_sub(state.started));
+                }
+                prefix.extend_from_slice(&bytes);
+                if prefix.len() > MAX_BUFFERED_BYTES {
+                    let stream =
+                        futures::stream::once(async move { Ok::<Vec<u8>, worker::Error>(prefix) })
+                            .chain(body_stream(body, state));
+                    return streamed(ctx, db, id, model, stream, mime, result);
+                }
+            }
+            Some(Some(Err(_))) => {
+                state.finish(502, "upstream_error", Some("upstream_interrupted"));
+                return buffered_failure(ctx, db, id, model, result);
+            }
+            Some(None) => {
+                state.meter.finish();
+                if state.meter.stream_error {
+                    state.finish(502, "upstream_error", Some("upstream_stream_error"));
+                    return buffered_failure(ctx, db, id, model, result);
+                }
+                let charge = state.meter.token_charge(&model, state.input_estimate);
+                let uses = state.meter.search_uses(
+                    &model,
+                    state.search_requested,
+                    SearchOutcome::Completed,
+                );
+                let search_exact =
+                    uses.and_then(|uses| state.meter.search_cost_exact_micros(uses, &model));
+                let total = match (charge, search_exact) {
+                    (Some(charge), Some(search)) => round_micros(charge.micros + search),
+                    _ => None,
+                };
+                let estimated = charge.is_some_and(|charge| charge.estimated);
+                state.finish(200, "completed", None);
+                let mut response = Response::from_bytes(prefix)?;
+                response.headers_mut().set("Content-Type", mime)?;
+                response.headers_mut().set(HEADER, &id)?;
+                if let Some(total) = total {
+                    response
+                        .headers_mut()
+                        .set("X-Kiana-Cost-Micros", &total.to_string())?;
+                }
+                response
+                    .headers_mut()
+                    .set("X-Kiana-Price-Version", &digest(&model.price_snapshot()))?;
+                if estimated {
+                    response.headers_mut().set("X-Kiana-Cost-Estimated", "1")?;
+                }
+                after(ctx, db, id, model, result);
+                return Ok(response);
+            }
+            None => {
+                state.finish(504, "timeout", Some("upstream_timeout"));
+                let mut response =
+                    crate::service::http::finish(Err(super::Fault(504, "model_upstream_timeout")))?;
+                response.headers_mut().set(HEADER, &id)?;
+                after(ctx, db, id, model, result);
+                return Ok(response);
+            }
+        }
+    }
+}
+
+fn buffered_failure(
+    ctx: &Context,
+    db: D1Database,
+    id: String,
+    model: Model,
+    result: oneshot::Receiver<End>,
+) -> Api {
+    let mut response = crate::service::http::finish(Err(super::PROVIDER))?;
+    response.headers_mut().set(HEADER, &id)?;
+    after(ctx, db, id, model, result);
     Ok(response)
 }
 
@@ -168,38 +296,107 @@ async fn settle(db: &D1Database, id: &str, model: &Model, end: End) -> Api<()> {
             end.status == 200,
         );
     }
-    let nullable = |value: Option<u64>| value.map_or(wasm_bindgen::JsValue::NULL, ms);
-    let input = end
-        .meter
-        .has_input
-        .then(|| u64::from(end.meter.billable_input(&model.api)));
-    let output = end.meter.has_output.then_some(u64::from(end.meter.output));
+    let charge = if end.status == 502
+        && !end.meter.has_input
+        && !end.meter.has_output
+        && end.meter.visible_bytes == 0
+        && end.meter.thinking_bytes == 0
+    {
+        Some(TokenCharge {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            reasoning: 0,
+            estimated: false,
+            micros: 0.,
+        })
+    } else {
+        end.meter.token_charge(model, end.input_estimate)
+    };
     let outcome = if end.status == 200 {
         SearchOutcome::Completed
     } else {
         SearchOutcome::Aborted
     };
     let uses = end.meter.search_uses(model, end.search_requested, outcome);
-    let search_cost = uses.and_then(|uses| end.meter.search_cost_micros(uses, model));
-    let tokens = (end.status == 200)
-        .then(|| end.meter.cost_micros(model))
-        .flatten();
-    let total = match (tokens, search_cost) {
-        (Some(tokens), Some(search)) => tokens.checked_add(search),
+    let search_exact = uses.and_then(|uses| end.meter.search_cost_exact_micros(uses, model));
+    let search_cost = search_exact.and_then(round_micros);
+    let total = match (charge, search_exact) {
+        (Some(charge), Some(search)) => round_micros(charge.micros + search),
         _ => None,
     };
-    run(db, "UPDATE model_requests SET status=?, input_tokens=?, output_tokens=?, cache_read_tokens=?,
-        cache_write_tokens=?, reasoning_tokens=?, cost_micros=?, search_uses=?, search_cost_micros=?,
-        first_output_ms=?, elapsed_ms=?, finish=?, error_class=?
-        WHERE id=? AND finish IS NULL", &[
-            u32::from(end.status).into(), nullable(input), nullable(output),
-            nullable(input.map(|_| u64::from(end.meter.cache_read))),
-            nullable(input.map(|_| u64::from(end.meter.cache_write))),
-            nullable(output.map(|_| u64::from(end.meter.reasoning))),
-            nullable(total), nullable(uses.map(u64::from)), nullable(search_cost),
-            nullable(end.first), ms(end.elapsed),
-            end.finish.into(), end.error.map_or(wasm_bindgen::JsValue::NULL, Into::into), id.into(),
-        ]).await?;
+    let estimated = u32::from(charge.is_some_and(|charge| charge.estimated));
+    let (
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        write_5m_tokens,
+        write_1h_tokens,
+        reasoning_tokens,
+    ) = match charge {
+        Some(charge) => (
+            Some(u64::from(charge.input)),
+            Some(u64::from(charge.output)),
+            Some(u64::from(charge.cache_read)),
+            Some(u64::from(charge.cache_write)),
+            (charge.cache_write_5m > 0).then_some(u64::from(charge.cache_write_5m)),
+            (charge.cache_write_1h > 0).then_some(u64::from(charge.cache_write_1h)),
+            Some(u64::from(charge.reasoning)),
+        ),
+        None => {
+            let input = end
+                .meter
+                .has_input
+                .then(|| u64::from(end.meter.billable_input(&model.api)));
+            let output = end.meter.has_output.then_some(u64::from(end.meter.output));
+            (
+                input,
+                output,
+                input.map(|_| u64::from(end.meter.cache_read)),
+                input.map(|_| u64::from(end.meter.cache_write)),
+                input.and_then(|_| {
+                    (end.meter.cache_write_5m > 0).then_some(u64::from(end.meter.cache_write_5m))
+                }),
+                input.and_then(|_| {
+                    (end.meter.cache_write_1h > 0).then_some(u64::from(end.meter.cache_write_1h))
+                }),
+                output.map(|_| u64::from(end.meter.reasoning)),
+            )
+        }
+    };
+    let nullable = |value: Option<u64>| value.map_or(wasm_bindgen::JsValue::NULL, ms);
+    run(
+        db,
+        "UPDATE model_requests SET status=?, input_tokens=?, output_tokens=?, cache_read_tokens=?,
+        cache_write_tokens=?, cache_write_5m_tokens=?, cache_write_1h_tokens=?, reasoning_tokens=?,
+        cost_micros=?, cost_estimated=?, search_uses=?, search_cost_micros=?, first_output_ms=?,
+        elapsed_ms=?, finish=?, error_class=?
+        WHERE id=? AND finish IS NULL",
+        &[
+            u32::from(end.status).into(),
+            nullable(input_tokens),
+            nullable(output_tokens),
+            nullable(cache_read_tokens),
+            nullable(cache_write_tokens),
+            nullable(write_5m_tokens),
+            nullable(write_1h_tokens),
+            nullable(reasoning_tokens),
+            nullable(total),
+            estimated.into(),
+            nullable(uses.map(u64::from)),
+            nullable(search_cost),
+            nullable(end.first),
+            ms(end.elapsed),
+            end.finish.into(),
+            end.error.map_or(wasm_bindgen::JsValue::NULL, Into::into),
+            id.into(),
+        ],
+    )
+    .await?;
     Ok(())
 }
 
@@ -239,7 +436,7 @@ pub(super) fn quota_failure(request: RequestLog<'_>, window: crate::service::quo
     let mut response = crate::service::http::json(json!({"error": {
         "type":"insufficient_quota","code":"kiana_window_limit","window":window.name,
         "resetAt":window.end,
-        "message":"Kiana 托管模型额度已用完。请在该窗口恢复后再试，或用 /model 改用自己的渠道。"
+        "message":"本次请求所需额度超过 Kiana 托管模型该窗口剩余额度（金额按预占计算，次数按一次计算）。窗口恢复后可重试，在途请求结算也可能改变可用额度；或用 /model 改用自己的渠道。"
     }}))?
     .with_status(429);
     response
@@ -276,6 +473,8 @@ fn finish_failure(
         let _ = run(
             &db,
             "UPDATE model_requests SET status=?, elapsed_ms=?, finish=?, error_class=?,
+             cost_micros=CASE WHEN search_requested=1 AND ?5=1 THEN NULL ELSE 0 END,
+             cost_estimated=0,
              search_uses=CASE WHEN search_requested=1 AND ?5=1 THEN NULL ELSE 0 END,
              search_cost_micros=CASE WHEN search_requested=1 AND ?5=1 THEN NULL ELSE 0 END
              WHERE id=?6 AND finish IS NULL",
@@ -329,14 +528,4 @@ async fn prune(db: &D1Database) -> Api<()> {
     )
     .await?;
     Ok(())
-}
-
-pub(super) fn price_snapshot(model: &Model) -> String {
-    let mut snapshot = json!(model.cost);
-    if let Some(price) = model.search_price()
-        && let Some(object) = snapshot.as_object_mut()
-    {
-        object.insert("searchCostPer1000".into(), json!(price));
-    }
-    kiana_json::stringify_native(&snapshot)
 }

@@ -135,6 +135,30 @@ fn batches_tool_result_images_after_consecutive_tool_results() {
         timestamp: 2,
         ..AssistantMessage::default()
     };
+    let mut first = tool_result("tool-1", 3);
+    first.content = vec![
+        UserContentBlock::Image(kiana_ai::types::ImageContent {
+            data: "QQ==".into(),
+            mime_type: "image/png".into(),
+            ..Default::default()
+        }),
+        UserContentBlock::Text(kiana_ai::types::TextContent {
+            text: "caption-one [Image: tool result 1, block 3]".into(),
+            ..Default::default()
+        }),
+        UserContentBlock::Image(kiana_ai::types::ImageContent {
+            data: "Qg==".into(),
+            mime_type: "image/png".into(),
+            ..Default::default()
+        }),
+        UserContentBlock::Text(kiana_ai::types::TextContent {
+            text: "caption-two".into(),
+            ..Default::default()
+        }),
+    ];
+    // The same image in a separate, image-only result still has its own position.
+    let mut second = tool_result("tool-2", 4);
+    second.content = vec![first.content[0].clone()];
     let context = context(vec![
         Message::User(UserMessage {
             role: UserRole::User,
@@ -142,8 +166,8 @@ fn batches_tool_result_images_after_consecutive_tool_results() {
             timestamp: 1,
         }),
         Message::Assistant(assistant),
-        Message::ToolResult(tool_result("tool-1", 3)),
-        Message::ToolResult(tool_result("tool-2", 4)),
+        Message::ToolResult(first),
+        Message::ToolResult(second),
     ]);
     let messages = convert_messages(&model(), &context, &compat(), None).expect("convert");
     let roles: Vec<&str> = messages
@@ -162,7 +186,18 @@ fn batches_tool_result_images_after_consecutive_tool_results() {
         .iter()
         .filter(|part| part.get("type").and_then(|t| t.as_str()) == Some("image_url"))
         .count();
-    assert_eq!(images, 2);
+    assert_eq!(images, 3);
+    assert_eq!(
+        messages[2]["content"],
+        "[Image: tool result 1, block 1]\ncaption-one [Image: tool result 1, block 3]\n[Image: tool result 1, block 3]\ncaption-two"
+    );
+    assert_eq!(parts[1]["text"], "[Image: tool result 1, block 1]");
+    assert_eq!(parts[2]["image_url"]["url"], "data:image/png;base64,QQ==");
+    assert_eq!(parts[3]["text"], "[Image: tool result 1, block 3]");
+    assert_eq!(parts[4]["image_url"]["url"], "data:image/png;base64,Qg==");
+    assert_eq!(messages[3]["content"], "[Image: tool result 2, block 1]");
+    assert_eq!(parts[5]["text"], "[Image: tool result 2, block 1]");
+    assert_eq!(parts[6]["image_url"]["url"], "data:image/png;base64,QQ==");
 }
 
 #[test]

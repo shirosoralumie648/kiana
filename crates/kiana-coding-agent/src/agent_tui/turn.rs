@@ -7,23 +7,177 @@ pub(super) struct Retry {
     pub(super) ready: bool,
 }
 
+pub(super) struct SteerDraft {
+    pub(super) text: String,
+    pub(super) images: Vec<Value>,
+    pub(super) path_images: bool,
+}
+
+// Limits cover encoded image payload retained across all scopes; the editor
+// separately bounds each text draft.
+const MAX_STEER_SNAPSHOTS: usize = 32;
+const MAX_STEER_BYTES: usize = 96 * 1024 * 1024;
+
+pub(super) fn snapshot_bytes(images: &[Value]) -> usize {
+    images.iter().fold(0usize, |size, image| {
+        size.saturating_add(image["data"].as_str().map_or(0, str::len))
+    })
+}
+
+pub(super) fn fits_steer_budget(count: usize, bytes: usize, next: usize) -> bool {
+    count < MAX_STEER_SNAPSHOTS && bytes.saturating_add(next) <= MAX_STEER_BYTES
+}
+
+impl SteerDraft {
+    pub(super) fn bytes(&self) -> usize {
+        snapshot_bytes(&self.images)
+    }
+}
+
+fn attachment_notice(missing: &[String], skipped: &[String]) -> Option<String> {
+    let mut notes = Vec::new();
+    if !missing.is_empty() {
+        notes.push(format!("没找到 {}，已按原文发送。", missing.join("、")));
+    }
+    if !skipped.is_empty() {
+        notes.push(format!("没附上 {}。", skipped.join("、")));
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
 impl Ui {
+    pub(super) fn steer_budget_available(&self, images: &[Value], extra: usize) -> bool {
+        let (saved_count, saved_bytes) = self.sessions.steer_usage();
+        let count = saved_count
+            .saturating_add(self.steering.len())
+            .saturating_add(self.rejected_steering.len());
+        let bytes = self
+            .steering
+            .values()
+            .chain(self.rejected_steering.iter())
+            .fold(saved_bytes, |sum, draft| sum.saturating_add(draft.bytes()));
+        fits_steer_budget(count, bytes, snapshot_bytes(images).saturating_add(extra))
+    }
+
+    fn background_notice_seen(&mut self, packet: &Value) -> bool {
+        if packet["type"] != "hook_notification" || packet["hookEvent"] != "background_model" {
+            return true;
+        }
+        self.session.acknowledge_background_model_notice();
+        !std::mem::replace(&mut self.background_notice_shown, true)
+    }
+
     pub(super) async fn retry_turn(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        self.ensure_writable()?;
         self.idle()?;
         let request = self.retry.request.as_mut().ok_or("没有可重试的消息。")?;
         let id = Uuid::new_v4().to_string();
         request["id"] = json!(id);
         rpc.send(request).await.map_err(|e| e.to_string())?;
         self.retry.ready = false;
+        self.stopped_by_reject = false;
         self.events.start(&self.session.session_id(), &id);
         self.started = Instant::now();
         self.notifier.start();
         self.progress = Default::default();
+        self.idle.touch(Instant::now());
+        self.after_abort = None;
         self.feed.note(false, "已重试上一条消息");
         Ok(())
     }
 
+    /// 设置里选了“命令结束后让模型继续”时，直接让模型处理刚记进对话的结果。
+    async fn follow_up(&mut self, rpc: &mut Rpc, command: &str) -> Result<(), String> {
+        self.ensure_writable()?;
+        self.idle()?;
+        if readonly_commands::selected_model_id(&self.session).is_none() {
+            return Err("命令已完成。尚未选择对话模型，用 /model 选择后再让模型继续。".into());
+        }
+        if self.approval.is_some() {
+            return Err("请先完成计划确认。".into());
+        }
+        let id = Uuid::new_v4().to_string();
+        let message = format!(
+            "继续处理刚才运行的命令 `{}` 的结果。",
+            feed::one_line(command)
+        );
+        let request = json!({"type":"prompt","id":id,"message":message.clone(),"images":[]});
+        rpc.send(&request).await.map_err(|e| e.to_string())?;
+        self.retry = Retry {
+            request: Some(request),
+            ready: false,
+        };
+        self.events.start(&self.session.session_id(), &id);
+        self.started = Instant::now();
+        self.notifier.start();
+        self.progress = Default::default();
+        self.idle.touch(Instant::now());
+        self.after_abort = None;
+        self.interruption = None;
+        self.feed.user(message);
+        self.feed.note(false, "命令已结束，已让模型继续处理");
+        Ok(())
+    }
+
+    async fn finish_bash(&mut self, rpc: &mut Rpc, packet: &Value) {
+        let Some(run) = self.bash.running.take() else {
+            return;
+        };
+        if packet["id"].as_str() != Some(run.id.as_str()) {
+            self.bash.running = Some(run);
+            return;
+        }
+        if packet["success"] == false {
+            let error = packet["error"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("命令运行失败")
+                .to_owned();
+            self.feed.bash_failed(run.row, error);
+            return;
+        }
+        let data = &packet["data"];
+        self.feed.bash_done(run.row, data);
+        let cancelled = data["cancelled"].as_bool().unwrap_or(false);
+        if self.bash.follow_up
+            && !cancelled
+            && let Err(error) = self.follow_up(rpc, &run.command).await
+        {
+            self.feed.note(true, error);
+        }
+    }
+
+    fn bash_update(&mut self, packet: &Value) -> bool {
+        if packet["type"] != "bash_execution_update" {
+            return false;
+        }
+        let matching =
+            self.bash.running.as_ref().and_then(|run| {
+                (packet["id"].as_str() == Some(run.id.as_str())).then_some(run.row)
+            });
+        if let Some(row) = matching {
+            self.feed
+                .bash_delta(row, packet["delta"].as_str().unwrap_or_default());
+        }
+        true
+    }
+
+    async fn bash_response(&mut self, rpc: &mut Rpc, packet: &Value) -> bool {
+        match packet["command"].as_str() {
+            Some("bash") => {
+                self.finish_bash(rpc, packet).await;
+                true
+            }
+            Some("abort_bash") => true,
+            _ => false,
+        }
+    }
+
     pub(super) async fn send(&mut self, rpc: &mut Rpc, text: &str) -> Result<(), String> {
+        self.ensure_writable()?;
+        if self.bash.running.is_some() {
+            return Err("命令仍在运行，请等它结束或按 Esc 停止。".into());
+        }
         if text.trim().is_empty() && self.images.is_empty() {
             return Ok(());
         }
@@ -35,49 +189,103 @@ impl Ui {
             self.session.extension_runner().get_command(name).is_some()
         });
         if !extension && readonly_commands::selected_model_id(&self.session).is_none() {
-            return Err("尚未选择对话模型。用 /model 查看可用模型，/runtime 核对配置。".into());
+            return Err(kiana_config::models::resolver::model_selection_hint(
+                &self.session.model_runtime().get_available_snapshot(),
+            )
+            .unwrap_or_else(|| {
+                "尚未选择对话模型。用 /model 查看可用模型，/runtime 核对配置。".into()
+            }));
         }
         if self.approval.is_some() {
             return Err("请先完成计划确认。".into());
         }
+        if self.reclaim_paths && (files::has_inline_mention(text) || self.images.is_empty()) {
+            return Err("取回的消息曾引用路径图片，请移除 @ 路径并重新附图后发送。".into());
+        }
         let busy = self.events.active();
         let id = Uuid::new_v4().to_string();
+        let direct_images = if extension { &[][..] } else { &self.images };
+        if busy && !self.steer_budget_available(direct_images, 0) {
+            return Err("追加恢复空间已满，当前草稿已保留。请先取回或放弃被拒绝的追加；未收到回执的请求需等待回执。".into());
+        }
         // A turn can settle between the last painted delta and dispatch.
         // Let the host start a normal prompt if it is already idle when it
         // receives the request. An unconditional steer would wait forever.
-        let images: &[Value] = if extension { &[] } else { &self.images };
-        let message = if extension || self.references.is_empty() {
-            text.to_owned()
+        let attached = if extension {
+            files::Attached::text_only(text.to_owned())
         } else {
             self.expand_references(text).await?
         };
+        files::check_images(
+            extension,
+            self.images.len(),
+            attached.images.len(),
+            files::accepts_images(&self.session),
+        )?;
+        let images: Vec<Value> = if extension {
+            Vec::new()
+        } else {
+            self.images
+                .iter()
+                .cloned()
+                .chain(attached.images.iter().cloned())
+                .collect()
+        };
+        let message = attached.text;
         let mut request = json!({"type":"prompt","id":id,"message":message,"images":images});
         if busy {
             request["streamingBehavior"] = json!("steer");
         }
         rpc.send(&request).await.map_err(|e| e.to_string())?;
+        self.idle.touch(Instant::now());
+        self.after_abort = None;
         if busy {
-            self.steering.insert(id);
+            self.steering.insert(
+                id,
+                SteerDraft {
+                    text: text.to_owned(),
+                    images: if extension {
+                        Vec::new()
+                    } else {
+                        self.images.clone()
+                    },
+                    path_images: !attached.images.is_empty(),
+                },
+            );
+            self.feed.note(
+                false,
+                "追加请求等待回执；未收到回执时状态未知，不会自动重发。",
+            );
         } else {
             self.retry = Retry {
                 request: (!extension).then_some(request),
                 ready: false,
             };
+            self.stopped_by_reject = false;
             self.events.start(&self.session.session_id(), &id);
             self.started = Instant::now();
             self.notifier.start();
             self.progress = Default::default();
         }
+        self.reclaim_paths = false;
+        self.recovered_steer = false;
         if !extension {
             self.interruption = None;
             self.references.retain(|r| !r.included(text));
+            if let Some(notice) = attachment_notice(&attached.missing, &attached.skipped) {
+                self.notice = notice;
+            }
         }
         let mut label = text.to_owned();
         if !images.is_empty() {
             label.push_str(&format!("   [图片 × {}]", images.len()));
             self.images.clear();
         }
-        self.feed.user(label);
+        if busy {
+            self.feed.steer(label);
+        } else {
+            self.feed.user(label);
+        }
         if !text.trim().is_empty() && self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_owned());
         }
@@ -85,27 +293,30 @@ impl Ui {
     }
 
     pub(super) async fn receive(&mut self, rpc: &mut Rpc, packet: Value) -> io::Result<()> {
+        if self.side.receive(rpc, &packet).await || self.bash_update(&packet) {
+            return Ok(());
+        }
         self.compaction_event(&packet);
         if self.feed.extension_update(&packet) {
             return Ok(());
         }
-        let _ = self.feed.hook_notification(&packet);
+        if self.background_notice_seen(&packet) {
+            let _ = self.feed.hook_notification(&packet);
+        }
+        let _ = self.feed.fallback_switched(&packet);
+        if self.events.active() && packet["type"] != "response" {
+            self.idle.touch(Instant::now());
+        }
         if packet["type"] == "response" {
             if self.compact_reply(&packet) {
+                self.after_compact_reply(rpc, &packet).await;
+                return Ok(());
+            }
+            if self.bash_response(rpc, &packet).await {
                 return Ok(());
             }
             let id = packet["id"].as_str().unwrap_or_default();
-            if self.steering.remove(id) {
-                if packet["success"] == false {
-                    self.feed
-                        .note(true, packet["error"].as_str().unwrap_or("未能追加消息"));
-                    self.queue.pause();
-                } else if packet["data"]["disposition"] == "started" {
-                    self.events.start(&self.session.session_id(), id);
-                    self.started = Instant::now();
-                    self.notifier.start();
-                    self.progress = Default::default();
-                }
+            if self.steering_response(id, &packet) {
                 return Ok(());
             }
             if self.events.turn_id() == id && packet["success"] == false {
@@ -149,9 +360,12 @@ impl Ui {
                 }
             } else if method == "serverRequest/resolved" {
                 self.pause_auto_resume(true);
+                self.events
+                    .resolve_request(msg["params"]["requestId"].as_str().unwrap_or_default());
                 self.dialogs.retain(|d| d.id != msg["params"]["requestId"]);
             } else {
                 if method == "turn/completed" {
+                    self.goal.note_turn(&msg["params"]["turn"]);
                     self.notifier.finish(
                         &self.session,
                         msg["params"]["turn"]["status"] != "completed",
@@ -159,18 +373,25 @@ impl Ui {
                     if msg["params"]["turn"]["status"] != "completed" {
                         self.queue.pause();
                     }
+                    if self.stopped_by_reject {
+                        self.stopped_by_reject = false;
+                        self.goal.rejected = true;
+                        // 用户直接拒绝后本轮正常结束，不自动接着发排队的消息。
+                        self.queue.pause();
+                        if msg["params"]["turn"]["status"] != "interrupted" {
+                            self.feed.note(false, "本轮已停止");
+                        }
+                    }
+                    // 只清停止提示；期间出现的其它提示（错误、状态消息等）保持不动。
+                    if self.notice == "正在停止…" {
+                        self.notice.clear();
+                    }
+                    self.note_cache_miss();
                     self.context_percent.take();
                 }
                 self.feed.update(method, &msg["params"]);
                 if method == "turn/completed" {
-                    self.retry.ready =
-                        self.retry.request.is_some() && msg["params"]["turn"]["status"] == "failed";
-                    if self.retry.ready {
-                        self.feed
-                            .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
-                    } else {
-                        self.retry.request = None;
-                    }
+                    self.finish_turn(&msg["params"]["turn"]["status"]);
                 }
                 if method == "turn/completed"
                     && msg["params"]["turn"]["status"] == "failed"
@@ -183,6 +404,81 @@ impl Ui {
                 }
             }
         }
+        if !self.events.active() {
+            self.finish_after_settled(rpc).await;
+        }
         Ok(())
     }
+
+    fn finish_turn(&mut self, status: &Value) {
+        let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
+        self.retry.ready =
+            self.retry.request.is_some() && (status.as_str() == Some("failed") || keep_for_retry);
+        if self.retry.ready {
+            self.feed
+                .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
+        } else if !keep_for_retry {
+            self.retry.request = None;
+        }
+    }
+
+    async fn after_compact_reply(&mut self, rpc: &mut Rpc, packet: &Value) {
+        if packet["success"] == true {
+            self.resend_after_compaction(rpc).await;
+        } else {
+            self.restore_stale_cache_draft();
+        }
+    }
+
+    fn note_cache_miss(&mut self) {
+        if self.notice.is_empty()
+            && let Some(notice) = self.cache_miss_notice()
+        {
+            self.notice = notice;
+        }
+    }
+
+    fn steering_response(&mut self, id: &str, packet: &Value) -> bool {
+        if packet["command"] != "prompt" || !self.steering.contains_key(id) {
+            return false;
+        }
+        if packet["success"] != true && packet["success"] != false {
+            return true;
+        }
+        let draft = self.steering.remove(id).expect("checked steer id");
+        if packet["success"] == false {
+            self.rejected_steering.push_back(draft);
+            self.feed.note(
+                false,
+                "追加被拒绝。清空输入后按 ↑ 取回；空输入按 Ctrl+C 放弃一条。",
+            );
+            self.feed
+                .note(true, packet["error"].as_str().unwrap_or("未能追加消息"));
+            self.queue.pause();
+        } else if packet["data"]["disposition"] == "started" {
+            self.events.start(&self.session.session_id(), id);
+            self.started = Instant::now();
+            self.notifier.start();
+            self.progress = Default::default();
+            self.idle.touch(Instant::now());
+        }
+        true
+    }
+
+    async fn finish_after_settled(&mut self, rpc: &mut Rpc) {
+        self.idle.reset();
+        if let Some(action) = self.after_abort.take() {
+            let result = match action {
+                AfterAbort::Retry => self.retry_turn(rpc).await,
+                AfterAbort::Model => self.command(rpc, "/model").await,
+            };
+            if let Err(error) = result {
+                self.feed.note(true, error);
+            }
+        }
+        self.advance_goal(rpc).await;
+    }
 }
+
+#[cfg(test)]
+mod tests;

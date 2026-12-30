@@ -145,6 +145,10 @@ pub(super) fn wait_for_shutdown(server: &Server, writer_finished: impl Fn() -> b
 }
 
 /// A signal, a broken output pipe, or a silent client can leave the input thread blocked in read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "signal/断线/静默客户端后输入线程可能阻塞在 read，必须直接终止进程而不是等待"
+)]
 fn shutdown_process(server: &Server, code: i32, on_start: impl FnOnce(usize)) -> ! {
     begin_shutdown(server, on_start);
     wait_for_shutdown(server, || server.output.is_idle());

@@ -54,7 +54,7 @@ function list(desk, deviceList) {
   const linked = devices.some(device => aliasesOf(device).length > 0 || device.ceiling?.projects?.length > 0);
   const selected = projects.length === 1 ? projects[0] : projects.includes(chosenProject) ? chosenProject : '';
   const finished = Array.isArray(tickets) && tickets.some(ticket =>
-    ticket.access === 'read' && !ticket.network && ticket.state === 'accepted');
+    ticket.access === 'read' && !ticket.network && ['accepted','accepted_manual'].includes(ticket.state));
   const online = devices.some(device => canRead(device) && aliasesOf(device).length > 0);
   const step4 = step4State(devices, projects, selected);
   return {

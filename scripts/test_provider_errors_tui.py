@@ -24,6 +24,39 @@ def has_isolation():
 ISOLATION = has_isolation()
 
 
+def network_results(messages):
+    # Faults ends each network turn with a text reply. A permission change
+    # may append a role=user prompt snapshot note after the tool result.
+    results = []
+    for message in reversed(messages):
+        if message["role"] == "assistant" and not message.get("tool_calls"):
+            break
+        if message["role"] == "tool":
+            results.append(message)
+    return results[::-1]
+
+
+class NetworkTurnTests(unittest.TestCase):
+    def test_permission_note_does_not_repeat_command_or_hide_next_prompt(self):
+        note = ("Session context changed (the earlier system prompt and messages are unchanged):\n\n"
+                "System section environment changed:\nApproved network domains (permission grants): alpha.example.invalid")
+        update = {"role": "user", "content": [{"type": "text", "text": note}]}
+        result = {"role": "tool", "tool_call_id": "network-1", "content": "RECORDED"}
+        messages = [{"role": "user", "content": "首次询问"},
+                    {"role": "assistant", "tool_calls": [{"id": "network-1"}]}, result]
+        self.assertEqual(network_results(messages), [result])
+        messages.append(update)
+        self.assertEqual(network_results(messages), [result])
+        # A human may submit the very same text after the completed answer.
+        messages.extend([{"role": "assistant", "content": "处理完毕1"}, update])
+        self.assertEqual(network_results(messages), [])
+        refused = {"role": "tool", "tool_call_id": "network-2", "content": "保持拒绝"}
+        messages.extend([{"role": "assistant", "tool_calls": [{"id": "network-2"}]}, refused])
+        self.assertEqual(network_results(messages), [refused])
+        # Keep duplicate receipts visible to the exact ID assertion.
+        self.assertEqual(network_results(messages + [refused]), [refused, refused])
+
+
 class Faults(agent.Model):
     def do_GET(self):
         self.server.urls.append(self.path)
@@ -44,13 +77,20 @@ class Faults(agent.Model):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if messages[-1]["role"] == "tool":
+        if self.server.action == "mock_curl":
+            results = network_results(messages)
+        else:
+            _, results = agent.current_turn(messages)
+        if results:
             self.chunk({"content": f"处理完毕{self.server.index}"}, "stop")
         else:
             self.server.index += 1
             if self.server.action == "curl":
                 url = f"http://127.0.0.1:{self.server.server_port}/check{self.server.index}"
                 self.tool("bash", {"command": f"curl -s --max-time 3 {url}"})
+            elif self.server.action == "mock_curl":
+                self.tool("bash", {"command": f"./curl https://{self.server.host}/fixture"},
+                          call_id=f"network-{self.server.index}")
             elif self.server.action == "write":
                 self.tool("write", {"path": "same.txt", "content": f"revision{self.server.index}"})
             elif self.server.action == "path":
@@ -95,6 +135,7 @@ class Display(mouse.Mouse):
     def test_80_by_24_reserves_twenty_lines_for_content(self):
         frame = self.reply("检查排版")
         self.assertGreaterEqual(frame.count("ROW-"), 20, frame)
+        self.assertIn("用了", frame)
         self.assertIn("会话占用", frame)
         self.assertIn("Shift+拖动", frame)
         self.quit()
@@ -169,6 +210,9 @@ class Errors(agent.Terminal):
         data = json.loads(settings.read_text())
         data["retry"] = {"maxRetries": 1, "baseDelayMs": 480, "provider": {"maxRetries": 0}}
         settings.write_text(json.dumps(data))
+        if self._testMethodName == "test_write_path":
+            self.env["KIANA_CONTINUITY"] = "1"
+            self.env["KIANA_CONTINUITY_BACKGROUND"] = "1"
         if self._testMethodName == "test_session_file":
             self.args = ["--app", "agent", "--permission-mode", "default"]
         if self._testMethodName != "test_connect_timeout":
@@ -271,7 +315,10 @@ class Errors(agent.Terminal):
         self.assertEqual(self.server.urls, ["/check1"])
         # 只管这一次：下一条照样先问，拒绝就不联网。
         self.send("二次", "仅允许这一次")
-        self.key("\x1b", "处理完毕2")
+        view = self.key("\x1b", "本轮已停止")
+        if "描述任务" not in view:
+            self.expect("描述任务")
+        self.assertEqual(len(self.requests), 3)
         self.assertEqual(self.server.urls, ["/check1"])
         self.quit()
 
@@ -282,10 +329,141 @@ class Errors(agent.Terminal):
         folder.mkdir()
         self.server.target = folder / "result"
         self.send("写入", "仅允许这一次")
-        self.approve("1", "不允许写入目录")
+        try:
+            retry_card = self.approve("1", "不允许写入目录")
+        except AssertionError as failure:
+            # The last screen rows omit tool output. The fake provider receives
+            # the command result for this isolated fixture after the tool ends.
+            latest_result = next(
+                (
+                    message.get("content")
+                    for request in reversed(self.server.requests)
+                    for message in reversed(request["messages"])
+                    if message["role"] == "tool"
+                ),
+                None,
+            )
+            raise AssertionError(f"{failure}\nFixture tool result: {latest_result!r}") from None
+        self.assertIn(f"不允许写入目录 {folder}。", retry_card)
         self.assertFalse(self.server.target.exists())
         self.finished("1", 1)
         self.assertTrue(self.server.target.exists())
+
+        # The first retry grants no permission for the next command in the directory.
+        self.server.target = folder / "declined"
+        self.send("再次写入", "仅允许这一次")
+        self.approve("1", "不允许写入目录")
+        self.key("\x1b", "描述任务")
+        self.assertFalse(self.server.target.exists())
+        self.quit()
+
+
+@unittest.skipUnless(ISOLATION, "requires bubblewrap for per-site approvals")
+class NetworkApprovals(mouse.Mouse):
+    """Exercise the approval UI with a private executable that never connects."""
+
+    args = ["--app", "agent", "--permission-mode", "workspace"]
+    width, height = 120, 35
+
+    def launch_agent(self):
+        self.server.RequestHandlerClass = Faults
+        self.server.status = self.server.index = 0
+        self.server.action = "mock_curl"
+        self.server.host = "alpha.example.invalid"
+        settings = self.root / "agent" / "settings.json"
+        data = json.loads(settings.read_text())
+        data["defaultProjectTrust"] = "always"
+        settings.write_text(json.dumps(data))
+        fake_curl = self.project / "curl"
+        fake_curl.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> network-invocations.txt && printf "RECORDED %s\\n" "$1"\n'
+        )
+        fake_curl.chmod(0o700)
+        super().launch_agent()
+
+    def invocations(self):
+        path = self.project / "network-invocations.txt"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def ask(self, prompt, host):
+        self.server.host = host
+        before = self.invocations()
+        view = self.send(prompt, "1 仅这一次")
+        self.assertIn(f"2 本会话允许 {host}", view)
+        self.assertIn(f"3 这个项目一直允许 {host}", view)
+        self.assertIn("4 拒绝并说明原因", view)
+        self.assertEqual(self.invocations(), before)
+
+    def finish(self, number, *, scope=None, prompt=None, reason=None):
+        before = self.invocations()
+        url = f"https://{self.server.host}/fixture"
+        label = f"处理完毕{number}"
+        if scope:
+            # Keep the approval cooldown, then confirm only the painted selection.
+            time.sleep(0.45)
+            self.key(scope[0], f"› {scope} {self.server.host}")
+            self.assertEqual(self.invocations(), before)
+        elif reason:
+            self.key("4", "填写拒绝理由")
+            self.key(reason, reason)
+        try:
+            view = self.send(prompt, label) if prompt else self.key("\r", label)
+        except AssertionError as failure:
+            # The raw PTY tail only shows the composer. Report fixture progress
+            # without dumping the provider's system prompt or request headers.
+            ids = [m["tool_call_id"] for m in self.requests[-1]["messages"] if m["role"] == "tool"]
+            raise AssertionError(
+                f"{failure}\nFixture calls: {self.invocations()!r}, results: {ids!r}, "
+                f"turn: {self.server.index}, screen: {[line.rstrip() for line in self.rows().values() if line.strip()]!r}"
+            ) from None
+        if "描述任务" not in view.split(label, 1)[-1]:
+            self.expect("描述任务")
+        results = network_results(self.requests[-1]["messages"])
+        self.assertEqual([m["tool_call_id"] for m in results], [f"network-{number}"])
+        self.assertIn(reason or f"RECORDED {url}", results[0]["content"])
+        self.assertEqual(self.invocations(), before if reason else before + [url])
+
+    def revoke(self, scope, host, notice):
+        # Five modes, continue-after-reject and two grants exceed the seven
+        # visible choices. Filter before clicking the scoped row.
+        self.send("/permissions", "本会话已允许 1 项")
+        row = f"撤销 · {scope}允许网站 · {host}"
+        self.key(f"\x1b[200~{host}\x1b[201~", f"› {row}")
+        self.point(row, notice)
+        self.key("\x1b", "描述任务")
+
+    def test_scopes_rejection_and_revocation(self):
+        alpha, beta = "alpha.example.invalid", "beta.example.invalid"
+        self.ask("首次询问", alpha)
+        self.finish(1, scope="2 本会话允许")
+        self.assertEqual(self.invocations(), [f"https://{alpha}/fixture"])
+
+        self.finish(2, prompt="同站再次请求")
+        self.assertEqual(len(self.invocations()), 2)
+        self.ask("另一网站", beta)
+        self.finish(3, reason="先不要访问")
+        self.assertEqual(len(self.invocations()), 2)
+
+        self.ask("重试另一网站", beta)
+        self.finish(4, scope="3 这个项目一直允许")
+        local = self.project / ".kiana" / "settings.local.json"
+        rules = json.loads(local.read_text())["permissions"]["rules"]
+        self.assertTrue(any(rule.get("domain") == beta for rule in rules))
+        self.assertFalse(any(rule.get("domain") == alpha for rule in rules))
+        self.finish(5, prompt="项目网站再次请求")
+        self.assertEqual(self.invocations(), [f"https://{alpha}/fixture"] * 2 + [f"https://{beta}/fixture"] * 2)
+
+        self.revoke("本项目", beta, f"已撤销本项目的网站放行：{beta}")
+        rules = json.loads(local.read_text())["permissions"].get("rules", [])
+        self.assertFalse(any(rule.get("domain") == beta for rule in rules))
+        self.server.host = alpha
+        self.finish(6, prompt="会话网站仍允许")
+        self.ask("已撤销项目网站", beta)
+        self.finish(7, reason="保持拒绝")
+        self.revoke("本会话", alpha, "已撤销本会话授权")
+        self.ask("已撤销会话网站", alpha)
+        self.finish(8, reason="保持拒绝")
+        self.assertEqual(len(self.invocations()), 5)
         self.quit()
 
 

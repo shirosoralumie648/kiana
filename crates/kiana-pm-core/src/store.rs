@@ -38,7 +38,12 @@ impl Desk {
                 .tickets
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| !t.state.active())
+                .filter(|(_, t)| {
+                    !t.state.active()
+                        && t.pending_approvals.is_empty()
+                        && t.uncertain_approvals.is_empty()
+                        && t.approval_receipts.is_empty()
+                })
                 .min_by_key(|(_, t)| t.updated_at)
                 .filter(|_| self.tickets.iter().filter(|t| !t.state.active()).count() > 1)
                 .map(|(i, _)| i)
@@ -81,7 +86,54 @@ pub async fn apply_advised(
     now: u64,
     proposal: Option<Proposal>,
 ) -> Result<(Desk, Vec<Outbound>), Error> {
-    let mut desk = backend.load().await.map_err(|_| Error::Unavailable)?;
+    apply_advised_for(backend, devices, request, now, proposal, None).await
+}
+
+pub async fn apply_advised_for(
+    backend: &impl Store,
+    devices: &[Device],
+    request: Request,
+    now: u64,
+    proposal: Option<Proposal>,
+    default_model: Option<&str>,
+) -> Result<(Desk, Vec<Outbound>), Error> {
+    let desk = backend.load().await.map_err(|_| Error::Unavailable)?;
+    let model = desk.effective_model(default_model);
+    apply_advised_loaded(backend, desk, devices, request, now, proposal, model).await
+}
+
+/// `model` 是调用方已经解析过的有效规划模型。显式偏好失效、用户关掉规划或
+/// 部署默认不可用时传 `None`，这条消息就按「没有规划模型」处理。
+pub async fn apply_advised_with_model(
+    backend: &impl Store,
+    devices: &[Device],
+    request: Request,
+    now: u64,
+    proposal: Option<Proposal>,
+    model: Option<&str>,
+) -> Result<(Desk, Vec<Outbound>), Error> {
+    let desk = backend.load().await.map_err(|_| Error::Unavailable)?;
+    apply_advised_loaded(
+        backend,
+        desk,
+        devices,
+        request,
+        now,
+        proposal,
+        model.map(str::to_owned),
+    )
+    .await
+}
+
+async fn apply_advised_loaded(
+    backend: &impl Store,
+    mut desk: Desk,
+    devices: &[Device],
+    request: Request,
+    now: u64,
+    proposal: Option<Proposal>,
+    model: Option<String>,
+) -> Result<(Desk, Vec<Outbound>), Error> {
     let (mut changed, mut out) = desk.expire(now);
     if !desk.duplicate(&request.id) {
         if !valid_id(&request.id) {
@@ -90,7 +142,9 @@ pub async fn apply_advised(
         let id = request.id.clone();
         let advice = if let Some(proposal) = proposal {
             if proposal.revision != desk.revision
-                || desk.planning_request(&request, devices).is_none()
+                || desk
+                    .planning_request_for(model.as_deref(), &request, devices)
+                    .is_none()
             {
                 return Err(Error::Conflict);
             }
@@ -99,8 +153,7 @@ pub async fn apply_advised(
         } else {
             None
         };
-        let no_model =
-            desk.preferences.model.is_none() && matches!(request.action, Action::Message { .. });
+        let no_model = model.is_none() && matches!(request.action, Action::Message { .. });
         out.extend(desk.command(request, devices, now, advice)?);
         if no_model && let Some(reply) = desk.conversation.last_mut().filter(|m| m.role == "pm") {
             reply.text.push_str(" 当前未启用规划模型。");

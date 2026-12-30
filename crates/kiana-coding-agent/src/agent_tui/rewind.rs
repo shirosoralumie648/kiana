@@ -18,6 +18,7 @@ fn skipped(value: &Value) -> usize {
 
 impl Ui {
     fn may_restore(&self) -> Result<(), String> {
+        self.ensure_writable()?;
         self.idle()?;
         if self.work || !self.local_project {
             return Err("请在 Agent 项目目录中回退。".into());
@@ -34,45 +35,25 @@ impl Ui {
             .call(json!({"type":"list_checkpoints"}))
             .await
             .map_err(|e| e.to_string())?;
-        let can_undo = undo
-            && listing["canUndo"].as_bool().unwrap_or(false)
-            && listing["undoId"].as_str().is_some();
         let points = listing["points"]
             .as_array()
-            .filter(|items| !items.is_empty() || can_undo)
+            .filter(|items| !items.is_empty())
             .ok_or("当前对话没有可以回退的回合。")?;
         if undo {
-            if let Some(undo_id) = listing["undoId"].as_str().filter(|_| can_undo) {
-                let result = rpc
-                    .call(json!({
-                        "type":"undo_checkpoint",
-                        "sessionId":listing["sessionId"],
-                        "expectedLeafId":listing["leafId"],
-                        "undoId":undo_id,
-                    }))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                self.queue.pause();
-                if result["conversation"] == true {
-                    self.reset_conversation(self.scope());
-                }
-                self.feed.note(
-                    false,
-                    "已撤回上次撤销，文件和对话已复原（如需继续撤销请稍后再按 /undo）",
-                );
-                return Ok(());
+            let point = points[0].clone();
+            let has_checkpoint = point["checkpoint"].is_string();
+            self.restore = Restore { listing, point };
+            if has_checkpoint {
+                return self.restore_point(rpc, "both").await;
             }
-            let first = points[0].clone();
-            let mode = if first["checkpoint"].is_string() {
-                "both"
-            } else {
-                "conversation"
-            };
-            self.restore = Restore {
-                listing,
-                point: first,
-            };
-            return self.restore_point(rpc, mode).await;
+            self.open_panel(
+                Panel::Restore,
+                vec![
+                    Choice::new("cancel", "取消", "保留当前文件和对话"),
+                    Choice::new("conversation", "只回退对话", "这一轮没有代码快照"),
+                ],
+            );
+            return Ok(());
         }
         let rows = points
             .iter()
@@ -94,6 +75,34 @@ impl Ui {
             point: Value::Null,
         };
         self.open_panel(Panel::Rewind, rows);
+        Ok(())
+    }
+
+    pub(super) async fn redo_checkpoint(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        self.may_restore()?;
+        let listing = rpc
+            .call(json!({"type":"list_checkpoints"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let undo_id = listing["undoId"]
+            .as_str()
+            .filter(|_| listing["canUndo"] == true)
+            .ok_or("当前没有可撤回的撤销。")?;
+        let result = rpc
+            .call(json!({
+                "type":"undo_checkpoint",
+                "sessionId":listing["sessionId"],
+                "expectedLeafId":listing["leafId"],
+                "undoId":undo_id,
+            }))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.queue.pause();
+        if result["conversation"] == true {
+            self.reset_conversation(self.scope());
+        }
+        self.feed.note(false, "已撤回上次撤销。");
+        self.show_retained_originals(&result);
         Ok(())
     }
 
@@ -131,7 +140,11 @@ impl Ui {
                     first["reason"].as_str().unwrap_or_default()
                 ));
             }
-            choices.push(Choice::new("both", "回退代码和对话", &changes));
+            choices.push(Choice::new(
+                "both",
+                "回退代码和对话",
+                &format!("当前项目 · {changes}"),
+            ));
             choices.push(Choice::new("code", "只回退代码", &changes));
         }
         choices.push(Choice::new("conversation", "只回退对话", "文件保持原状"));
@@ -142,6 +155,7 @@ impl Ui {
     pub(super) async fn restore_point(&mut self, rpc: &mut Rpc, mode: &str) -> Result<(), String> {
         if mode == "cancel" {
             self.close_picker();
+            self.restore = Restore::default();
             return Ok(());
         }
         self.may_restore()?;
@@ -166,7 +180,7 @@ impl Ui {
             "文件保持原状".into()
         } else {
             format!(
-                "已恢复 {} 个文件，跳过 {} 个（含手动修改 {} 个）",
+                "已恢复 {} 个文件，跳过 {} 个（含手动修改 {} 个，范围为当前项目）",
                 count(&result, "restored"),
                 skipped(&result),
                 count(&result, "userEdits")
@@ -178,7 +192,30 @@ impl Ui {
         if let Some(lines) = unrestored_lines(&result) {
             self.feed.note(false, lines);
         }
+        self.show_retained_originals(&result);
         Ok(())
+    }
+
+    fn show_retained_originals(&mut self, result: &Value) {
+        let Some(items) = result["retainedOriginals"].as_array() else {
+            return;
+        };
+        let mut backups = String::new();
+        for item in items {
+            if let (Some(path), Some(recovery_path)) =
+                (item["path"].as_str(), item["recoveryPath"].as_str())
+            {
+                backups.push_str(&format!("\n- {path:?} → {recovery_path:?}"));
+            }
+        }
+        if !backups.is_empty() {
+            self.feed.note(
+                false,
+                format!(
+                    "已保留原文件备份。请关闭仍打开这些文件的编辑器并检查备份内容，确认后可删除备份。{backups}"
+                ),
+            );
+        }
     }
 }
 

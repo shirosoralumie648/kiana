@@ -226,6 +226,10 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Windows 的 junction/version-file 与 PowerShell launcher 语义；PowerShell 失败时仍 fallback 写版本文件，并保留精确的进程参数与错误文本"
+)]
 fn prepare_current(current: &Path, next: &Path, root: &Path, version: &str) -> io::Result<bool> {
     if has_entry(current)? {
         let metadata = current.symlink_metadata()?;
@@ -276,6 +280,10 @@ fn retire_codex(root: &Path, backup: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Windows launcher staging 需要精确的 CRLF 内容与路径语义"
+)]
 fn prepare_launchers(
     bin: &Path,
     staging: &Path,

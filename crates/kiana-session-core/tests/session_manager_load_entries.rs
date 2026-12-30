@@ -247,7 +247,7 @@ mod session_manager_in_memory_with_preloaded_entries {
             other => panic!("expected message entry, got {other:?}"),
         };
 
-        assert_eq!(session.get_header().unwrap().version, Some(3.0));
+        assert_eq!(session.get_header().unwrap().version, Some(4.0));
         assert_eq!(restored.message.role(), "custom");
         assert_eq!(restored.id, "abc12345");
     }
@@ -307,7 +307,7 @@ fn parse_session_entries_keeps_non_object_values() {
 /// 回归（评审 #7）：`[]` 作为首个可解析行时整个文件不是 kiana 会话。
 #[test]
 fn load_entries_from_file_rejects_a_non_object_first_line() {
-    let temp = temp_dir("kiana-session-nonobject-");
+    let temp = TempProject::with_prefix("kiana-session-nonobject-");
     let path = format!("{}/session.jsonl", temp.path().to_string_lossy());
     let content = "[]\n{\"type\":\"session\",\"id\":\"x\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n";
     std::fs::write(&path, content).unwrap();

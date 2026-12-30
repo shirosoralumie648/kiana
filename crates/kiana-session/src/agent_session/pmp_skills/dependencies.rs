@@ -46,7 +46,10 @@ fn tool_catalog(core: &Core) -> BTreeMap<String, String> {
         .into_iter()
         .chain(core.agent.tools())
         .filter(|t| core.trusted_pm_tool(&t.name) && core.is_allowed_tool(&t.name))
-        .map(|t| {
+        .map(|mut t| {
+            // The request applies this schema dynamically, including before the
+            // first PM loadout refresh. Hash the same effective declaration.
+            core.apply_dynamic_tool_parameters(&mut t);
             (
                 t.name.clone(),
                 digest(&json!([t.name, t.parameters, t.output_schema])),
@@ -195,8 +198,16 @@ impl Board {
             }
             v.review = Some(reason.clone());
             v.status = Status::Retired;
-            let (entry, origin) = (v.entry, v.origin.clone());
-            self.propose(entry, origin, current, Some(reason.clone()));
+            let (entry, origin, plan) = (v.entry, v.origin.clone(), v.retention.clone());
+            if self.propose(entry, origin, current, Some(reason.clone()))
+                && let Some(mut plan) = plan
+            {
+                plan.started = false;
+                self.versions
+                    .last_mut()
+                    .expect("proposal creates a version")
+                    .retention = Some(plan);
+            }
             return Ok(reason);
         }
         if v.successful.is_empty()

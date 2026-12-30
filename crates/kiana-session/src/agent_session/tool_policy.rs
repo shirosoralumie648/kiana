@@ -2,11 +2,14 @@
 
 mod authorization;
 mod confinement;
+mod denied_effect;
 mod direct;
+mod extension_input;
 mod pm;
 mod prompt;
 mod provenance;
 mod read_prompt;
+mod skill_activation;
 
 use super::*;
 use crate::provenance::ToolCapture;
@@ -30,7 +33,14 @@ impl AgentSession {
         move |tool, args, resolved_command| {
             let core = core.upgrade()?;
             Some(if resolved_command && tool == "bash" {
-                PermissionRequest::from_tool_call(tool, &args, core.bash_cwd_for_spawn())
+                let cwd = Core::permission_shell_workdir(
+                    tool,
+                    true,
+                    &args,
+                    &core.permission_project_root(),
+                )
+                .unwrap_or_else(|| core.bash_cwd_for_spawn());
+                PermissionRequest::from_tool_call(tool, &args, cwd)
             } else {
                 core.tool_permission_request(tool, args)
             })
@@ -59,6 +69,12 @@ impl Core {
         if let Some(reason) = self.admit_pm_tool(&context) {
             return Some(blocked_tool_result(reason));
         }
+        if parent_tool_call_id.is_none() {
+            self.refresh_rejection_batch(&context);
+            if let Some(reason) = self.same_batch_rejection_block(&context) {
+                return Some(blocked_tool_result(reason));
+            }
+        }
         let mut hook_allow = match self.pre_tool_hook_with_safety_floor(&context).await {
             Ok(allow) => allow,
             Err(result) => return Some(result),
@@ -70,7 +86,6 @@ impl Core {
         {
             return Some(blocked_tool_result(reason));
         }
-
         let pre_extension_args = guarded_args.clone();
         let provenance_parent = parent_tool_call_id.clone();
         let extension_result = self
@@ -94,7 +109,9 @@ impl Core {
         {
             return Some(result);
         }
-
+        if let Some(result) = self.before_tool_call_rules(&context) {
+            return Some(result);
+        }
         if let Some(result) = self
             .permission_before_tool_call(&context, hook_allow, signal)
             .await
@@ -117,22 +134,45 @@ impl Core {
         if let Some(reason) = self.check_pm_call(&context) {
             return Some(blocked_tool_result(reason));
         }
-        if provenance_parent.is_none()
-            && let Some(reason) =
-                self.record_tool_dispatch(&context.tool_call.id, &context.tool_call.name)
+        if let Err(reason) = self
+            .prepare_tool_capture(&context, provenance_parent.as_deref(), lease)
+            .await
         {
             return Some(blocked_tool_result(reason));
         }
-
-        // 第 11 周后半：权限层放行后、真正执行前做私有 git checkpoint（每 turn/目录
-        // 最多一次）。只读工具与非 mutating 工具由 is_mutating_tool 过滤。
-        self.checkpoint_before_mutating_tool(&context);
-        if let Some(lease) = lease {
-            self.begin_tool_provenance(&context, provenance_parent.as_deref(), lease)
-                .await;
-        }
-
         extension_result
+    }
+
+    /// 记录本次进入工具调用时所在的 assistant 工具批次；换批时清掉上一批的拒绝记录。
+    fn refresh_rejection_batch(&self, context: &BeforeToolCallContext) {
+        let key = structured_output::tool_batch_key(&context.assistant_message);
+        let mut state = lock(&self.invocation);
+        if state.current_batch.as_ref() != Some(&key) {
+            state.rejected_batch = None;
+            state.current_batch = Some(key);
+        }
+    }
+
+    /// 同一批前面已有用户拒绝、当前调用不是只读、且未开启「拒绝后继续」时，不再自动执行后面的非只读调用；只读调用照常。
+    fn same_batch_rejection_block(&self, context: &BeforeToolCallContext) -> Option<String> {
+        if self.continue_after_reject.load(Ordering::SeqCst) {
+            return None;
+        }
+        let (step, tool_name) = {
+            let state = lock(&self.invocation);
+            let rejected = state.rejected_batch.as_ref()?;
+            if state.current_batch.as_ref() != Some(&rejected.key) {
+                return None;
+            }
+            (rejected.step, rejected.tool_name.clone())
+        };
+        let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
+        if request.action == kiana_policy::ActionKind::Read {
+            return None;
+        }
+        Some(format!(
+            "因为前一步被拒绝，没有执行：第 {step} 步 {tool_name} 已被用户拒绝，同一批后面会改东西的调用不再自动执行；只读调用照常。"
+        ))
     }
 
     /// Recheck the interruption repeat guard after a hook, extension, or approval
@@ -193,24 +233,6 @@ impl Core {
         }
     }
 
-    /// mutating tool 前的 checkpoint 入口（continuity 关闭时是 no-op）。
-    fn checkpoint_before_mutating_tool(&self, context: &BeforeToolCallContext) {
-        let Some(continuity) = &self.continuity else {
-            return;
-        };
-        let session_id = self.session_id();
-        let turn_id = format!(
-            "{session_id}:{}:{}",
-            self.run_sequence.load(Ordering::SeqCst),
-            self.turn_index.load(Ordering::SeqCst)
-        );
-        if let Some(crate::checkpoint::CheckpointOutcome::Created(metadata)) = continuity
-            .checkpoint_before_tool(Path::new(&self.cwd), &turn_id, &context.tool_call.name)
-        {
-            self.queue_checkpoint_mapping(session_id, metadata, &context.tool_call);
-        }
-    }
-
     /// 工具是否可按“内建”分类。宿主通过 `base_tools_override` 接管的工具名不算内建：
     /// 授权决策不能只看名字，未经信任的覆盖实现不得继承内建工具特权。
     /// `internal_docs` 是扩展工厂注册的，只有确认来自内置扩展的注册才算内建；
@@ -224,7 +246,7 @@ impl Core {
             return false;
         }
         if tool_name == "internal_docs" {
-            return lock(&self.bundled_extension_tools).contains(tool_name);
+            return lock(&self.bundled_extension_tools).contains_key(tool_name);
         }
         !lock(&self.custom_tool_names).contains(tool_name)
     }
@@ -246,8 +268,10 @@ impl Core {
             .flatten();
         let args = Self::tool_permission_args(tool_name, builtin, args, shell_prefix.as_deref());
         if let Some(remote) = self.remote_tools.as_ref().filter(|_| builtin) {
-            let mut request =
-                PermissionRequest::from_tool_call_with(tool_name, &args, remote.cwd(), true);
+            let cwd =
+                Self::permission_shell_workdir(tool_name, true, &args, Path::new(remote.cwd()))
+                    .unwrap_or_else(|| PathBuf::from(remote.cwd()));
+            let mut request = PermissionRequest::from_tool_call_with(tool_name, &args, cwd, true);
             if matches!(
                 tool_name,
                 "read" | "write" | "edit" | "ls" | "find" | "grep"
@@ -257,12 +281,73 @@ impl Core {
             }
             return request.with_remote();
         }
-        let cwd = if builtin {
+        let cwd = self
+            .native_git_cwd(tool_name)
+            .unwrap_or_else(|| self.permission_request_cwd(tool_name, builtin, &args));
+        PermissionRequest::from_tool_call_with(tool_name, &args, cwd, builtin)
+    }
+
+    /// 文件工具和权限检查使用的项目根：活动作用域覆盖优先，否则为会话工作区执行目录。
+    pub(crate) fn permission_project_root(&self) -> PathBuf {
+        kiana_extensions::current_cwd_override()
+            .unwrap_or_else(|| PathBuf::from(self.workspace_execution_cwd()))
+    }
+
+    /// 内建 shell 工具本次调用的 `workdir`（相对项目根解析）；未指定时返回 `None`。
+    pub(crate) fn permission_shell_workdir(
+        tool_name: &str,
+        builtin: bool,
+        args: &JsonValue,
+        project_root: &Path,
+    ) -> Option<PathBuf> {
+        if !builtin || !matches!(tool_name, "bash" | "powershell") {
+            return None;
+        }
+        let workdir = args
+            .get("workdir")
+            .and_then(JsonValue::as_str)
+            .filter(|workdir| !workdir.is_empty())?;
+        Some(kiana_tools::path_utils::resolve_to_cwd(
+            workdir,
+            &project_root.to_string_lossy(),
+        ))
+    }
+
+    /// 权限请求解析出的实际执行目录：文件工具固定项目根，bash 无 `workdir` 时跟随 shell 当前目录。
+    pub(crate) fn permission_request_cwd(
+        &self,
+        tool_name: &str,
+        builtin: bool,
+        args: &JsonValue,
+    ) -> PathBuf {
+        let project_root = self.permission_project_root();
+        if let Some(workdir) =
+            Self::permission_shell_workdir(tool_name, builtin, args, &project_root)
+        {
+            return workdir;
+        }
+        if !builtin {
+            return PathBuf::from(&self.cwd);
+        }
+        if tool_name == "bash" {
             kiana_extensions::current_cwd_override().unwrap_or_else(|| self.bash_cwd_for_spawn())
         } else {
-            PathBuf::from(&self.cwd)
-        };
-        PermissionRequest::from_tool_call_with(tool_name, &args, cwd, builtin)
+            project_root
+        }
+    }
+
+    /// 合并后检查由会话自己的内建 shell 执行，不经过可能覆盖 `bash` 的扩展工具。
+    ///
+    /// 因此权限请求固定按内建 bash 和检查所在目录构造，不能沿用会话原始 cwd。
+    pub(super) fn merge_check_permission_request(
+        &self,
+        command: &str,
+        cwd: &Path,
+    ) -> PermissionRequest {
+        let args = serde_json::json!({ "command": command });
+        let shell_prefix = self.settings_manager.get_shell_command_prefix();
+        let args = Self::tool_permission_args("bash", true, args, shell_prefix.as_deref());
+        PermissionRequest::from_tool_call_with("bash", &args, cwd, true)
     }
 
     /// 权限层：`Allow` 放行，`Deny` 阻止，`Ask` 通过交互式 UI 确认（无 UI 时失败关闭）。
@@ -283,12 +368,16 @@ impl Core {
             return Some(blocked_tool_result(reason));
         }
         let Some(engine) = lock(&self.permissions).clone() else {
+            if let Some(message) = denied_effect::refusal(self, &request).await {
+                return Some(blocked_tool_result(message));
+            }
+            let refusal = self.space_no_engine_refusal(&request);
             return self
-                .space_no_engine_refusal(&request)
+                .record_private_after(&request, refusal, true)
                 .map(blocked_tool_result);
         };
         crate::agent_session::network_approval::refresh_project_domains(self, &engine);
-        self.refusal_for(
+        self.refusal_for_recorded(
             &engine,
             &request,
             hook_allowed,
@@ -323,8 +412,7 @@ impl Core {
                 }
             }
         };
-        // 记忆写入门禁在 Core::new 时可能因为权限层未启用而拿到 deny-all；CLI 的
-        // `--permission-mode` 到此时才创建引擎，必须同步接线。
+        // 记忆写入门禁在 Core::new 时可能因为权限层未启用而拿到 deny-all；CLI 的 `--permission-mode` 到此时才创建引擎，必须同步接线。
         if let Some(engine) = created
             && let Some(memory) = self.active_memory()
         {
@@ -336,8 +424,7 @@ impl Core {
 
     /// 替换全部权限规则。
     pub(super) fn set_permission_rules(&self, rules: Vec<PermissionRule>) {
-        // settings/env 明确关闭权限层时，只有 `set_permission_mode` 可以重新启用；
-        // 规则注入不能顺手把引擎带回来。
+        // settings/env 明确关闭权限层时，只有 `set_permission_mode` 可以重新启用；规则注入不能顺手把引擎带回来。
         let _workspace_edit = lock(&self.workspace_edit_lock);
         if self.permissions_disabled && lock(&self.permissions).is_none() {
             return;
@@ -509,6 +596,22 @@ impl Core {
     ///
     /// 返回拒绝/未确认时的提示文本。
     pub(super) async fn bash_refusal(&self, command: &str, cwd: &Path) -> Option<String> {
+        self.bash_refusal_for(command, cwd, false).await
+    }
+
+    /// 用户亲手输入的 bash（`!cmd` / `userInitiated` RPC）的权限检查。
+    ///
+    /// 与模型发起的检查共用安全地板、沙箱与显式 `Deny`；`Ask` 不再弹审批，
+    /// 因为命令本身来自用户输入。授权过期或被撤销仍按 `authorization_denial` 拒绝。
+    pub(super) async fn bash_user_refusal(&self, command: &str, cwd: &Path) -> Option<String> {
+        self.bash_refusal_for(command, cwd, true).await
+    }
+    async fn bash_refusal_for(
+        &self,
+        command: &str,
+        cwd: &Path,
+        user_initiated: bool,
+    ) -> Option<String> {
         if self.side_active() {
             return Some(side::SIDE_TOOLS_DENIED.to_string());
         }
@@ -524,10 +627,32 @@ impl Core {
             return Some(reason);
         }
         let Some(engine) = lock(&self.permissions).clone() else {
-            return self.space_no_engine_refusal(&request);
+            if !user_initiated && let Some(message) = denied_effect::refusal(self, &request).await {
+                return Some(message);
+            }
+            let refusal = self.space_no_engine_refusal(&request);
+            return self.record_private_after(&request, refusal, !user_initiated);
         };
         crate::agent_session::network_approval::refresh_project_domains(self, &engine);
-        self.refusal_for(&engine, &request, false, None, None).await
+        if !user_initiated {
+            return self
+                .refusal_for_recorded(&engine, &request, false, None, None)
+                .await;
+        }
+        let decision = self.tool_permission_decision(&engine, &request);
+        let decision = if decision.is_ask() {
+            engine.authorization_denial(&request).unwrap_or(decision)
+        } else {
+            decision
+        };
+        match decision {
+            PermissionDecision::Deny { reason } => {
+                self.report_permission_denial(&request, "policy", &reason)
+                    .await;
+                Some(self.permission_denied_message(&request, reason).await)
+            }
+            PermissionDecision::Allow { .. } | PermissionDecision::Ask { .. } => None,
+        }
     }
 
     /// 在拒绝原因后追加 `PermissionDenied` hook 的提示；hook 不能把拒绝改成允许。
@@ -559,7 +684,7 @@ impl Core {
     ///
     /// 显式 `bypass` 模式是用户关闭全部检查的授权；没有权限引擎的默认会话仍受地板
     /// 保护。地板的拒绝同样运行 `PermissionDenied` hook 并写结构化审计。
-    async fn safety_floor_refusal(&self, request: &PermissionRequest) -> Option<String> {
+    pub(super) async fn safety_floor_refusal(&self, request: &PermissionRequest) -> Option<String> {
         let allow_bypass = lock(&self.permissions)
             .as_ref()
             .is_some_and(|engine| engine.mode().is_bypass());
@@ -569,7 +694,6 @@ impl Core {
             .await;
         Some(self.permission_denied_message(request, reason).await)
     }
-
     pub(super) async fn report_permission_denial(
         &self,
         request: &PermissionRequest,
@@ -653,14 +777,7 @@ impl Core {
         request: &PermissionRequest,
     ) -> PermissionDecision {
         // 活动技能的规则在权限引擎内评估，MCP annotations 再应用工具提示。
-        let decision = match lock(&self.skill_tool).as_ref() {
-            Some(tool) => {
-                let now = now_utc();
-                tool.activations().prune_expired(now);
-                evaluate_with_activations(engine, tool.activations(), request, now)
-            }
-            None => engine.evaluate(request),
-        };
+        let decision = self.skill_activation_decision(engine, request);
         let decision = if request.action == kiana_policy::ActionKind::Mcp {
             let annotations = self.tool_annotations(&request.tool_name);
             let explicit_deny = engine.policy().rules.iter().any(|rule| {
@@ -675,7 +792,22 @@ impl Core {
         } else {
             decision
         };
-        self.space_decision(engine, request, decision)
+        let decision = if !decision.is_deny() && self.native_git_cwd(&request.tool_name).is_some() {
+            use crate::integrations::git::inspection::{
+                git_inspection_restriction, primary_git_dir, require_known_git_scope,
+            };
+
+            let workspace = self.permission_project_root();
+            let git_dir = primary_git_dir(&request.cwd, &workspace);
+            let known = git_dir.is_some();
+            let decision = git_inspection_restriction(engine, request, &workspace, git_dir)
+                .unwrap_or(decision);
+            require_known_git_scope(request, known, decision)
+        } else {
+            decision
+        };
+        let decision = self.space_decision(engine, request, decision);
+        self.gate_tool_permission_decision(engine, request, decision)
     }
 
     async fn permission_refusal_inner(
@@ -683,6 +815,7 @@ impl Core {
         engine: &PermissionEngine,
         request: &PermissionRequest,
         decision: PermissionDecision,
+        force_once: bool,
         tool_call: Option<(&str, &ToolArguments)>,
         signal: Option<&CancellationToken>,
     ) -> Option<String> {
@@ -700,8 +833,9 @@ impl Core {
                 {
                     return Some(error);
                 }
+                let messages = (prompt, reason);
                 let outcome = self
-                    .ask_tool_permission(engine, request, prompt, reason, tool_call, signal)
+                    .ask_tool_permission(engine, request, messages, force_once, tool_call, signal)
                     .await;
                 if let Some(id) = call_id
                     && let Err(error) = self.record_approval_wait(id, "end")
@@ -746,20 +880,12 @@ impl Core {
             );
         }
         let mut event = tool_call_event_from_json(value)?;
-        match runner.emit_tool_call(&mut event).await {
-            Ok(result) => {
-                // handler 的就地修改写回共享参数（TS 的 event.input 就是同一个对象）。
-                if let Ok(serde_json::Value::Object(object)) = serde_json::to_value(&event)
-                    && let Some(input) = object.get("input")
-                {
-                    context.args.set(input.clone());
-                }
-                result.map(|result| BeforeToolCallResult {
-                    block: result.block,
-                    reason: result.reason,
-                    terminate: result.terminate,
-                })
-            }
+        match extension_input::dispatch(&runner, &mut event, &context.args).await {
+            Ok(result) => result.map(|result| BeforeToolCallResult {
+                block: result.block,
+                reason: result.reason,
+                terminate: result.terminate,
+            }),
             // TS `_beforeToolCall`：Error 实例原样 rethrow（agent-loop 取 `err.message`），
             // 只有非 Error 的抛出值才加 "Extension failed, blocking execution: " 前缀。
             Err(error) => Some(BeforeToolCallResult {
@@ -786,6 +912,7 @@ impl Core {
         // 第 11 周后半：先按运行时看到的完整结果采集验收证据并记录 agent 写入，
         // 再做 PostToolUse / 扩展钩子（钩子只影响反馈，不能撤销副作用）。
         self.record_tool_effects(&context, lease).await;
+        self.sync_skill_runtime();
         // PostToolUse / PostToolUseFailure：在扩展 `tool_result` 之前看到执行结果，
         // 其结果只做反馈合并（不能撤销已执行的副作用）。
         let post_hook = self
@@ -808,7 +935,6 @@ impl Core {
             }
             _ => None,
         };
-
         let mut content = match &hook_result {
             Some(result) => match &result.content {
                 kiana_ext_api::events::OptionalPatch::Value(content) => content.clone(),
@@ -1180,11 +1306,9 @@ fn details_with_report_basis(base: JsonValue, check: &ReportBasisCheck) -> JsonV
     let mut object = match base {
         JsonValue::Object(object) => object,
         JsonValue::Null => serde_json::Map::new(),
-        other => {
-            let mut object = serde_json::Map::new();
-            object.insert("originalDetails".to_string(), other);
-            object
-        }
+        other => [("originalDetails".to_string(), other)]
+            .into_iter()
+            .collect(),
     };
     object.insert("reportBasisCheck".to_string(), check.details());
     JsonValue::Object(object)
@@ -1240,10 +1364,7 @@ fn tool_result_payload(
     });
     if let Some(object) = value.as_object_mut() {
         if let Some(parent) = &parent_tool_call_id {
-            object.insert(
-                "parentToolCallId".to_string(),
-                serde_json::Value::String(parent.clone()),
-            );
+            object.insert("parentToolCallId".into(), parent.clone().into());
         }
         if !context.result.details.is_null() {
             object.insert("details".to_string(), context.result.details.clone());

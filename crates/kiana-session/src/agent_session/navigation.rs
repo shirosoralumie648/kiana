@@ -24,17 +24,12 @@ impl AgentSession {
     /// `branch`/`resetLeaf` 落盘 → 重建上下文与工具 → 发 `session_tree`。摘要结果为空
     /// 字符串时按 TS 的 truthiness 处理（视为没有摘要）。所有 `SessionManager` 写入失败
     /// 都会作为错误返回（TS 同样没有 catch）。
-    pub async fn navigate_tree(
+    pub(super) async fn navigate_tree_inner(
         &self,
         target_id: String,
         options: NavigateTreeOptions,
     ) -> Result<TreeNavigationResult, AgentSessionError> {
-        if self.core.is_streaming_active() {
-            return Err(AgentSessionError::TreeWhileStreaming);
-        }
-        if self.core.is_compacting() {
-            return Err(AgentSessionError::TreeWhileCompacting);
-        }
+        self.check_navigation_access(&options)?;
         let old_leaf_id = self
             .core
             .with_session(|manager| manager.get_leaf_id().map(str::to_string));
@@ -112,6 +107,7 @@ impl AgentSession {
                 }
             }
 
+            self.check_navigation_label(&label)?;
             let mut summary_text: Option<String> = None;
             let mut summary_details: Option<serde_json::Value> = None;
             let mut summary_usage: Option<Usage> = None;
@@ -193,13 +189,8 @@ impl AgentSession {
                         })
                         .map_err(|error| AgentSessionError::other(error.to_string()))?;
                 }
-            } else if new_leaf_id.is_none() {
-                // `resetLeaf()` 只改内存 leaf（不落盘）。
-                self.core.with_session_mut(|manager| manager.reset_leaf());
-            } else if let Some(new_leaf_id) = &new_leaf_id {
-                self.core
-                    .with_session_mut(|manager| manager.branch(new_leaf_id))
-                    .map_err(|error| AgentSessionError::other(error.to_string()))?;
+            } else {
+                self.select_navigation_branch(new_leaf_id.as_deref())?;
             }
             if let (Some(label), None) = (&label, &summary_entry) {
                 self.core
@@ -209,6 +200,8 @@ impl AgentSession {
                     .map_err(|error| AgentSessionError::other(error.to_string()))?;
             }
             self.core.refresh_finalized_context();
+            // 树导航截断后旧的思考签名不再保证有效，显式剥离而不是等接口 400。
+            self.core.strip_replay_signatures_from_finalized();
             self.restore_tools_from_transcript(&[]);
             if let Some(runner) = self.core.runner() {
                 let new_leaf = self
@@ -314,6 +307,18 @@ impl AgentSession {
     /// `getContextUsage()`。
     pub fn get_context_usage(&self) -> Option<kiana_ext_api::types::ContextUsage> {
         self.core.get_context_usage_inner()
+    }
+
+    /// 当前会话的运行时性能快照，供 `/status` 和性能测试读取。
+    pub fn runtime_metrics(
+        &self,
+    ) -> kiana_agent_core::session_telemetry::runtime_metrics::RuntimeMetricsSnapshot {
+        self.core.telemetry.runtime_metrics()
+    }
+
+    /// 记录 TUI 空闲窗口实测的单核 CPU 百分比。
+    pub fn record_idle_cpu_percent(&self, percent: f64) {
+        self.core.telemetry.record_idle_cpu_percent(percent);
     }
 
     /// `exportToJsonl(outputPath?)`。

@@ -106,6 +106,49 @@ impl AgentSession {
         portfolio::ticket_watch_command(&self.client_desk()?, args)
     }
 
+    pub(crate) fn pr_watch_command(&self, args: &[&str]) -> Result<String, String> {
+        portfolio::pr_watch_command(&self.client_desk()?, args)
+    }
+
+    /// Refresh pending PR notices using only read-only GitHub queries.
+    pub async fn refresh_pr_watch_notifications(
+        &self,
+        owner: String,
+        visible: std::collections::BTreeSet<String>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<portfolio::PrWatchRefresh, portfolio::PrWatchError> {
+        let root = self.client_desk()?;
+        portfolio::refresh_pr_watches(&root, &owner, &visible, &cancel)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Recheck the exact PR and current head before presenting a notice.
+    pub async fn review_pr_watch_notification(
+        &self,
+        owner: String,
+        event: String,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<String, portfolio::PrWatchError> {
+        let root = self.client_desk()?;
+        portfolio::review_pr_watch(&root, &owner, &event, &cancel)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Explicitly acknowledge a pending local PR notice.
+    pub async fn dismiss_pr_watch_notification(
+        &self,
+        owner: String,
+        event: String,
+    ) -> Result<(), portfolio::PrWatchError> {
+        let root = self.client_desk()?;
+        tokio::task::spawn_blocking(move || portfolio::dismiss_pr_watch(&root, &owner, &event))
+            .await
+            .map_err(|_| portfolio::PrWatchError::from("PR 提醒确认中断。".to_owned()))?
+            .map_err(Into::into)
+    }
+
     /// A notification is not a ticket claim. This only marks the local
     /// notification delivered, without dispatching any work.
     pub async fn take_ticket_notifications(
@@ -161,7 +204,7 @@ impl AgentSession {
         }
         Ok(self
             .core
-            .queue_message(PendingMessageKind::Steering, text.to_owned(), None))
+            .queue_message(PendingMessageKind::Steering, text.to_owned(), None, None))
     }
 
     /// A literal, local turn in the existing Personal PM Home. Bypass the
@@ -219,6 +262,15 @@ impl AgentSession {
         tokio::task::spawn_blocking(move || agenda::poll_reminders(&root, &owner))
             .await
             .map_err(|_| "本机提醒检查中断。".to_owned())?
+    }
+
+    /// Same rule as above, for the replies the user is waiting on. Reading the
+    /// saved thread can be slow, so it stays off the drawing thread.
+    pub async fn claim_reply_reminders(&self, owner: String) -> Result<Vec<String>, String> {
+        let root = self.client_desk()?;
+        tokio::task::spawn_blocking(move || agenda::poll_replies(&root, &owner))
+            .await
+            .map_err(|_| "回信检查中断。".to_owned())?
     }
 
     pub fn desk_agenda(&self, owner: &str) -> Result<JsonValue, String> {

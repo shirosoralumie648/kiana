@@ -14,13 +14,13 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 
 use kiana_coding_agent::cli::setup::Output;
 use kiana_coding_agent::package_manager_cli::{
-    PackageCommandOutcome, PackageCommandRuntimeOptions, cleanup_managed_install,
-    handle_config_command, handle_package_command,
+    PackageCommandOutcome, PackageCommandRuntimeOptions, UpdateTarget, cleanup_managed_install,
+    handle_config_command, handle_package_command, parse_package_command,
 };
 use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_core::config::{PACKAGE_NAME, VERSION};
@@ -29,72 +29,37 @@ use kiana_ext_api::events::{
     ProjectTrustEventDecision, ProjectTrustEventResult, ProjectTrustHandler,
 };
 use kiana_ext_api::types::{ExtensionFactory, InlineExtension};
+use kiana_test_support::env::EnvGuard;
+use kiana_test_support::temp::TempProject;
 use serde_json::Value;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-/// 串行化的进程环境守卫：保存并恢复所有被改动的变量。
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(&'static str, Option<OsString>)>,
+/// 共享的环境变量守卫；照 TS 的 `beforeEach` 清掉继承来的 `KIANA_OFFLINE`。
+fn env_guard() -> EnvGuard {
+    let mut guard = EnvGuard::new();
+    guard.remove("KIANA_OFFLINE");
+    guard
 }
 
-impl EnvGuard {
-    fn new() -> Self {
-        let lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut guard = Self {
-            _lock: lock,
-            saved: Vec::new(),
-        };
-        // TS 的 `beforeEach` 调用 `allowNetwork()`（`vi.stubEnv("KIANA_OFFLINE", undefined)`）；
-        // 继承来的离线模式会让 `getLatestKianaRelease` 直接返回 None，自更新用例因此失败。
-        guard.remove("KIANA_OFFLINE");
-        guard
-    }
-
-    fn set(&mut self, key: &'static str, value: impl AsRef<std::ffi::OsStr>) {
-        if !self.saved.iter().any(|(saved, _)| *saved == key) {
-            self.saved.push((key, std::env::var_os(key)));
-        }
-        unsafe { std::env::set_var(key, value) };
-    }
-
-    fn remove(&mut self, key: &'static str) {
-        if !self.saved.iter().any(|(saved, _)| *saved == key) {
-            self.saved.push((key, std::env::var_os(key)));
-        }
-        unsafe { std::env::remove_var(key) };
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in self.saved.drain(..).rev() {
-            match value {
-                Some(value) => unsafe { std::env::set_var(key, value) },
-                None => unsafe { std::env::remove_var(key) },
-            }
-        }
-    }
+/// 异步测试用的环境变量守卫：拿异步锁，可以跨 `.await` 持有。
+async fn env_guard_async() -> EnvGuard {
+    let mut guard = EnvGuard::new_async().await;
+    guard.remove("KIANA_OFFLINE");
+    guard
 }
 
 struct Workspace {
-    _temp: tempfile::TempDir,
+    _temp: TempProject,
     agent_dir: PathBuf,
     project_dir: PathBuf,
 }
 
 impl Workspace {
     fn new() -> Self {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let agent_dir = temp.path().join("agent");
-        let project_dir = temp.path().join("project");
-        std::fs::create_dir_all(&agent_dir).expect("agent dir");
-        std::fs::create_dir_all(&project_dir).expect("project dir");
+        let temp = TempProject::new();
+        let agent_dir = temp.agent_dir().to_path_buf();
+        let project_dir = temp.project_dir().to_path_buf();
         Self {
             _temp: temp,
             agent_dir,
@@ -199,7 +164,7 @@ fn realpath(path: &Path) -> PathBuf {
 
 #[tokio::test]
 async fn shows_install_subcommand_help_verbatim() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let (outcome, stdout, stderr) = run(&workspace, &["install", "--help"]).await;
     assert_eq!(outcome, PackageCommandOutcome::HANDLED);
@@ -212,7 +177,7 @@ async fn shows_install_subcommand_help_verbatim() {
 
 #[tokio::test]
 async fn shows_all_subcommand_help_verbatim() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     for (command, golden) in [
         ("remove", include_str!("golden/package_help/remove.txt")),
@@ -228,7 +193,7 @@ async fn shows_all_subcommand_help_verbatim() {
 
 #[tokio::test]
 async fn shows_config_subcommand_help_verbatim() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let output = Output::capture();
     let outcome =
@@ -261,7 +226,7 @@ async fn shows_packages_help_verbatim() {
 
 #[tokio::test]
 async fn shows_a_friendly_error_for_unknown_install_options() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let (outcome, stdout, stderr) = run(&workspace, &["install", "--unknown"]).await;
     assert_eq!(outcome.exit_code, 1);
@@ -274,7 +239,7 @@ async fn shows_a_friendly_error_for_unknown_install_options() {
 
 #[tokio::test]
 async fn shows_a_friendly_error_for_missing_install_source() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let (outcome, _, stderr) = run(&workspace, &["install"]).await;
     assert_eq!(outcome.exit_code, 1);
@@ -284,7 +249,7 @@ async fn shows_a_friendly_error_for_missing_install_source() {
 
 #[tokio::test]
 async fn rejects_unexpected_arguments_and_missing_option_values() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
 
     let (outcome, _, stderr) = run(&workspace, &["install", "a", "b"]).await;
@@ -302,7 +267,7 @@ async fn rejects_unexpected_arguments_and_missing_option_values() {
 
 #[tokio::test]
 async fn returns_not_handled_for_other_commands() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let (outcome, stdout, stderr) = run(&workspace, &["auth", "login"]).await;
     assert_eq!(outcome, PackageCommandOutcome::NOT_HANDLED);
@@ -316,7 +281,7 @@ async fn returns_not_handled_for_other_commands() {
 
 #[tokio::test]
 async fn persists_global_relative_local_package_paths_relative_to_settings_json() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let relative_pkg_dir = workspace.project_dir.join("packages").join("local-package");
     std::fs::create_dir_all(&relative_pkg_dir).expect("package dir");
@@ -338,7 +303,7 @@ async fn persists_global_relative_local_package_paths_relative_to_settings_json(
 
 #[tokio::test]
 async fn removes_local_packages_using_a_path_with_a_trailing_slash() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let package_dir = workspace.project_dir.join("local-package");
     std::fs::create_dir_all(&package_dir).expect("package dir");
@@ -370,7 +335,7 @@ async fn removes_local_packages_using_a_path_with_a_trailing_slash() {
 
 #[tokio::test]
 async fn skips_untrusted_project_package_settings() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     workspace.write_project_settings(&serde_json::json!({ "packages": ["npm:@project/pkg"] }));
 
@@ -384,7 +349,7 @@ async fn skips_untrusted_project_package_settings() {
 
 #[tokio::test]
 async fn uses_remembered_project_trust_for_list() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     workspace.write_project_settings(&serde_json::json!({ "packages": ["npm:@project/pkg"] }));
     ProjectTrustStore::new(&workspace.agent_dir.to_string_lossy())
@@ -401,7 +366,7 @@ async fn uses_remembered_project_trust_for_list() {
 
 #[tokio::test]
 async fn overrides_remembered_trust_for_list_with_no_approve() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     workspace.write_project_settings(&serde_json::json!({ "packages": ["npm:@project/pkg"] }));
     ProjectTrustStore::new(&workspace.agent_dir.to_string_lossy())
@@ -416,7 +381,7 @@ async fn overrides_remembered_trust_for_list_with_no_approve() {
 
 #[tokio::test]
 async fn approves_project_trust_for_list_with_approve() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     workspace.write_project_settings(&serde_json::json!({ "packages": ["npm:@project/pkg"] }));
 
@@ -428,7 +393,7 @@ async fn approves_project_trust_for_list_with_approve() {
 
 #[tokio::test]
 async fn uses_default_project_trust_for_list() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     workspace.write_global_settings(&serde_json::json!({ "defaultProjectTrust": "always" }));
     workspace.write_project_settings(&serde_json::json!({ "packages": ["npm:@project/pkg"] }));
@@ -441,7 +406,7 @@ async fn uses_default_project_trust_for_list() {
 
 #[tokio::test]
 async fn lets_trust_json_override_default_project_trust() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     workspace.write_global_settings(&serde_json::json!({ "defaultProjectTrust": "always" }));
     workspace.write_project_settings(&serde_json::json!({ "packages": ["npm:@project/pkg"] }));
@@ -457,7 +422,7 @@ async fn lets_trust_json_override_default_project_trust() {
 
 #[tokio::test]
 async fn blocks_local_package_changes_when_project_is_untrusted() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     workspace.write_project_settings(&serde_json::json!({}));
 
@@ -470,7 +435,7 @@ async fn blocks_local_package_changes_when_project_is_untrusted() {
 
 #[tokio::test]
 async fn allows_local_package_install_to_initialize_fresh_project_settings() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let package_dir = workspace.project_dir.join("local-package");
     std::fs::create_dir_all(&package_dir).expect("package dir");
@@ -495,7 +460,7 @@ async fn allows_local_package_install_to_initialize_fresh_project_settings() {
 /// `""` 交给 package manager。
 #[tokio::test]
 async fn treats_an_empty_install_source_as_missing() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let (outcome, stdout, stderr) = run(&workspace, &["install", ""]).await;
     assert_eq!(outcome.exit_code, 1);
@@ -528,7 +493,7 @@ fn install_extension_engine() -> std::rc::Rc<kiana_extensions::engine::JsEngine>
 /// `project_trust` 扩展返回 `trusted: "yes"` 时，`kiana list` 应按已信任项目读取项目包。
 #[test]
 fn uses_project_trust_extensions_for_package_commands() {
-    let _env = EnvGuard::new();
+    let _env = env_guard();
     let _engine = install_extension_engine();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -563,7 +528,7 @@ fn uses_project_trust_extensions_for_package_commands() {
 #[cfg(unix)]
 #[tokio::test]
 async fn does_not_prompt_or_ask_extensions_for_project_trust_during_update() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let record_path = workspace._temp.path().join("project-update.txt");
     let npm_path = workspace._temp.path().join("fake-project-npm.sh");
@@ -604,7 +569,7 @@ async fn does_not_prompt_or_ask_extensions_for_project_trust_during_update() {
 #[cfg(unix)]
 #[tokio::test]
 async fn uses_saved_project_trust_during_update() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let record_path = workspace._temp.path().join("trusted-project-update.txt");
     let npm_path = workspace._temp.path().join("fake-trusted-npm.sh");
@@ -638,7 +603,7 @@ async fn uses_saved_project_trust_during_update() {
 #[cfg(unix)]
 #[tokio::test]
 async fn suggests_the_configured_source_when_update_input_omits_the_npm_prefix() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     workspace.write_global_settings(&serde_json::json!({ "packages": ["npm:kiana-formatter"] }));
 
@@ -743,17 +708,17 @@ fn managed_env(
     install: &ManagedInstall,
     server: &MockServer,
 ) {
-    guard.set("KIANA_MANAGED_INSTALL_ROOT", &install.managed_root);
-    guard.set(
+    guard.set_value("KIANA_MANAGED_INSTALL_ROOT", &install.managed_root);
+    guard.set_value(
         "KIANA_INSTALLER_API_BASE",
         format!("{}/api/installer/releases", server.uri()),
     );
-    guard.set("KIANA_PACKAGE_DIR", &install.self_package_dir);
+    guard.set_value("KIANA_PACKAGE_DIR", &install.self_package_dir);
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut combined = OsString::from(install.bin_dir.as_os_str());
     combined.push(":");
     combined.push(path);
-    guard.set("PATH", combined);
+    guard.set_value("PATH", combined);
     let _ = workspace;
 }
 
@@ -788,7 +753,7 @@ async fn mount_latest_version(server: &MockServer, version: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn updates_installer_managed_kiana_through_a_staged_immutable_release() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -860,7 +825,7 @@ async fn updates_installer_managed_kiana_through_a_staged_immutable_release() {
 async fn reports_mkdtemp_failures_with_the_node_mkdtemp_syscall() {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -906,7 +871,7 @@ async fn reports_mkdtemp_failures_with_the_node_mkdtemp_syscall() {
 #[cfg(unix)]
 #[tokio::test]
 async fn reports_stale_lock_removal_failures_with_the_rmdir_syscall() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -941,7 +906,7 @@ async fn reports_stale_lock_removal_failures_with_the_rmdir_syscall() {
 #[cfg(unix)]
 #[tokio::test]
 async fn accepts_a_managed_install_marker_with_a_utf8_bom() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -980,7 +945,7 @@ async fn accepts_a_managed_install_marker_with_a_utf8_bom() {
 #[cfg(unix)]
 #[tokio::test]
 async fn removes_older_managed_releases_after_an_update() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -1019,7 +984,7 @@ async fn removes_older_managed_releases_after_an_update() {
 #[cfg(unix)]
 #[tokio::test]
 async fn rejects_a_concurrent_managed_update() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -1054,7 +1019,7 @@ async fn rejects_a_concurrent_managed_update() {
 #[cfg(unix)]
 #[tokio::test]
 async fn rejects_forced_managed_reinstalls() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -1083,7 +1048,7 @@ async fn rejects_forced_managed_reinstalls() {
 #[cfg(unix)]
 #[tokio::test]
 async fn keeps_the_managed_release_active_when_its_update_fails() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 23);
@@ -1126,7 +1091,7 @@ async fn keeps_the_managed_release_active_when_its_update_fails() {
 #[cfg(unix)]
 #[tokio::test]
 async fn reports_invalid_managed_install_markers() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -1149,7 +1114,7 @@ async fn reports_invalid_managed_install_markers() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cleanup_managed_install_skips_a_locked_staging_directory() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -1160,8 +1125,8 @@ async fn cleanup_managed_install_skips_a_locked_staging_directory() {
     std::fs::create_dir_all(&staging).expect("staging");
     std::fs::write(staging.join("partial"), "partial").expect("partial");
     std::fs::create_dir_all(install.managed_root.join("update.lock")).expect("lock");
-    env.set("KIANA_MANAGED_INSTALL_ROOT", &install.managed_root);
-    env.set("KIANA_PACKAGE_DIR", &install.self_package_dir);
+    env.set_value("KIANA_MANAGED_INSTALL_ROOT", &install.managed_root);
+    env.set_value("KIANA_PACKAGE_DIR", &install.self_package_dir);
 
     cleanup_managed_install();
 
@@ -1171,7 +1136,7 @@ async fn cleanup_managed_install_skips_a_locked_staging_directory() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cleanup_managed_install_cleans_staging_with_a_stale_lock() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -1187,8 +1152,8 @@ async fn cleanup_managed_install_cleans_staging_with_a_stale_lock() {
     file.set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
         .expect("stale mtime");
     drop(file);
-    env.set("KIANA_MANAGED_INSTALL_ROOT", &install.managed_root);
-    env.set("KIANA_PACKAGE_DIR", &install.self_package_dir);
+    env.set_value("KIANA_MANAGED_INSTALL_ROOT", &install.managed_root);
+    env.set_value("KIANA_PACKAGE_DIR", &install.self_package_dir);
 
     cleanup_managed_install();
 
@@ -1198,7 +1163,7 @@ async fn cleanup_managed_install_cleans_staging_with_a_stale_lock() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cleanup_managed_install_is_silent_for_invalid_markers() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let target_version = newer_patch_version();
     let install = prepare_managed_install(&workspace, &target_version, 0);
@@ -1207,8 +1172,8 @@ async fn cleanup_managed_install_is_silent_for_invalid_markers() {
         "not json",
     )
     .expect("invalid marker");
-    env.set("KIANA_MANAGED_INSTALL_ROOT", &install.managed_root);
-    env.set("KIANA_PACKAGE_DIR", &install.self_package_dir);
+    env.set_value("KIANA_MANAGED_INSTALL_ROOT", &install.managed_root);
+    env.set_value("KIANA_PACKAGE_DIR", &install.self_package_dir);
 
     // 不 panic、不打印。
     cleanup_managed_install();
@@ -1218,10 +1183,208 @@ async fn cleanup_managed_install_is_silent_for_invalid_markers() {
 // 自更新计划
 // ---------------------------------------------------------------------------
 
+/// 裸 `kiana update --check` 不要求 `--self`，但带其它独立版开关时仍按原规则报冲突。
+#[test]
+fn bare_update_check_does_not_require_self() {
+    let args =
+        |values: &[&str]| -> Vec<String> { values.iter().map(|value| value.to_string()).collect() };
+    let options = parse_package_command(&args(&["update", "--check"])).expect("parsed options");
+    assert!(options.native_update.check);
+    assert_eq!(options.update_target, Some(UpdateTarget::SelfOnly));
+    assert!(options.conflicting_options.is_none());
+    assert!(!options.show_extensions_skipped_note);
+    for values in [
+        &["update", "--check", "--force"][..],
+        &["update", "--check", "--extensions"][..],
+        &["update", "--check", "--json"][..],
+    ] {
+        let options = parse_package_command(&args(values)).expect("parsed options");
+        assert_eq!(
+            options.conflicting_options.as_deref(),
+            Some(
+                "Standalone update options require --self and cannot be combined with --force or other update targets"
+            ),
+            "{values:?}"
+        );
+    }
+    let options = parse_package_command(&args(&["update", "--self", "--check", "--yes"]))
+        .expect("parsed options");
+    assert_eq!(
+        options.conflicting_options.as_deref(),
+        Some("--check cannot be combined with --yes")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bare_update_check_reports_versions_and_npm_update_command() {
+    let mut env = env_guard_async().await;
+    env.remove("KIANA_MANAGED_INSTALL_ROOT");
+    env.remove("KIANA_SKIP_VERSION_CHECK");
+    let workspace = Workspace::new();
+    let install = prepare_npm_install(&workspace, PACKAGE_NAME, false);
+    env.set_value("KIANA_PACKAGE_DIR", &install.package_dir);
+    let target_version = newer_patch_version();
+    let server = MockServer::start().await;
+    mount_latest_version(&server, &target_version).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
+        "{}/api/latest-version",
+        server.uri()
+    )));
+
+    let (outcome, stdout, stderr) = run(&workspace, &["update", "--check"]).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(None);
+
+    assert_eq!(outcome.exit_code, 10, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Kiana {target_version} is available (installed {VERSION})"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "Update with: npm install -g {PACKAGE_NAME}@{target_version}"
+        )),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Extensions are skipped"), "{stdout}");
+    assert!(
+        install.fake.calls().is_empty(),
+        "check must not run npm install: {:?}",
+        install.fake.calls()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bare_update_check_reports_latest_version_when_up_to_date() {
+    let mut env = env_guard_async().await;
+    env.remove("KIANA_MANAGED_INSTALL_ROOT");
+    env.remove("KIANA_SKIP_VERSION_CHECK");
+    let workspace = Workspace::new();
+    let install = prepare_npm_install(&workspace, PACKAGE_NAME, false);
+    env.set_value("KIANA_PACKAGE_DIR", &install.package_dir);
+    let server = MockServer::start().await;
+    mount_latest_version(&server, VERSION).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
+        "{}/api/latest-version",
+        server.uri()
+    )));
+
+    let (outcome, stdout, stderr) = run(&workspace, &["update", "--check"]).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(None);
+
+    assert_eq!(outcome.exit_code, 0, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(
+        stdout.contains(&format!("Kiana {VERSION} is up to date (latest {VERSION})")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Update with:"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_check_on_non_standalone_reports_update_command() {
+    let mut env = env_guard_async().await;
+    env.remove("KIANA_MANAGED_INSTALL_ROOT");
+    env.remove("KIANA_SKIP_VERSION_CHECK");
+    let workspace = Workspace::new();
+    let install = prepare_npm_install(&workspace, PACKAGE_NAME, false);
+    env.set_value("KIANA_PACKAGE_DIR", &install.package_dir);
+    let target_version = newer_patch_version();
+    let server = MockServer::start().await;
+    mount_latest_version(&server, &target_version).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
+        "{}/api/latest-version",
+        server.uri()
+    )));
+
+    let (outcome, stdout, stderr) = run(&workspace, &["update", "--self", "--check"]).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(None);
+
+    assert_eq!(outcome.exit_code, 10, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Update with: npm install -g {PACKAGE_NAME}@{target_version}"
+        )),
+        "{stdout}"
+    );
+}
+
+#[tokio::test]
+async fn bare_update_check_falls_back_to_release_page_for_unknown_install() {
+    let mut env = env_guard_async().await;
+    env.remove("KIANA_MANAGED_INSTALL_ROOT");
+    env.remove("KIANA_SKIP_VERSION_CHECK");
+    let workspace = Workspace::new();
+    env.set_value("KIANA_PACKAGE_DIR", workspace._temp.path());
+    let target_version = newer_patch_version();
+    let server = MockServer::start().await;
+    mount_latest_version(&server, &target_version).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
+        "{}/api/latest-version",
+        server.uri()
+    )));
+
+    let (outcome, stdout, stderr) = run(&workspace, &["update", "--check"]).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(None);
+
+    assert_eq!(outcome.exit_code, 10, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Kiana {target_version} is available (installed {VERSION})"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Update instructions: https://github.com/shirosoralumie648/kiana/releases"),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_update_check_reports_self_update_command() {
+    let mut env = env_guard_async().await;
+    env.remove("KIANA_SKIP_VERSION_CHECK");
+    let workspace = Workspace::new();
+    let target_version = newer_patch_version();
+    let install = prepare_managed_install(&workspace, &target_version, 0);
+    let server = MockServer::start().await;
+    mount_latest_version(&server, &target_version).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
+        "{}/api/latest-version",
+        server.uri()
+    )));
+    env.set_value("KIANA_MANAGED_INSTALL_ROOT", &install.managed_root);
+    env.set_value("KIANA_PACKAGE_DIR", &install.self_package_dir);
+
+    let (outcome, stdout, stderr) = run(&workspace, &["update", "--check"]).await;
+    kiana_core::changelog::set_latest_version_url_for_tests(None);
+
+    assert_eq!(outcome.exit_code, 10, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Kiana {target_version} is available (installed {VERSION})"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Update with: kiana update --self"),
+        "{stdout}"
+    );
+}
+
 #[tokio::test]
 async fn allows_explicit_self_update_checks_when_automatic_checks_are_disabled() {
-    let mut env = EnvGuard::new();
-    env.set("KIANA_SKIP_VERSION_CHECK", "1");
+    let mut env = env_guard_async().await;
+    env.set_value("KIANA_SKIP_VERSION_CHECK", "1");
     env.remove("KIANA_MANAGED_INSTALL_ROOT");
     let workspace = Workspace::new();
     let server = MockServer::start().await;
@@ -1244,7 +1407,7 @@ async fn allows_explicit_self_update_checks_when_automatic_checks_are_disabled()
 
 #[tokio::test]
 async fn reports_self_update_check_failures() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     env.remove("KIANA_MANAGED_INSTALL_ROOT");
     env.remove("KIANA_SKIP_VERSION_CHECK");
     let workspace = Workspace::new();
@@ -1271,7 +1434,7 @@ async fn reports_self_update_check_failures() {
 #[ignore = "live network: model catalog refresh requires api.anthropic.com/models.dev access"]
 #[tokio::test]
 async fn refreshes_only_model_catalogs_with_update_models() {
-    let _env = EnvGuard::new();
+    let _env = env_guard_async().await;
     let workspace = Workspace::new();
     let server = MockServer::start().await;
     kiana_core::changelog::set_latest_version_url_for_tests(Some(format!(
@@ -1408,7 +1571,7 @@ fn prepare_npm_install(
 #[cfg(unix)]
 #[tokio::test]
 async fn keeps_npm_self_updates_non_managed_when_the_managed_environment_is_inherited() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let install = prepare_npm_install(&workspace, PACKAGE_NAME, false);
     let project_prefix = workspace._temp.path().join("project-prefix");
@@ -1426,8 +1589,8 @@ async fn keeps_npm_self_updates_non_managed_when_the_managed_environment_is_inhe
         .to_string(),
     )
     .expect("marker");
-    env.set("KIANA_MANAGED_INSTALL_ROOT", &inherited_root);
-    env.set("KIANA_PACKAGE_DIR", &install.package_dir);
+    env.set_value("KIANA_MANAGED_INSTALL_ROOT", &inherited_root);
+    env.set_value("KIANA_PACKAGE_DIR", &install.package_dir);
 
     workspace.write_global_settings(
         &serde_json::json!({ "npmCommand": install.fake.command(&install.prefix) }),
@@ -1466,11 +1629,11 @@ async fn keeps_npm_self_updates_non_managed_when_the_managed_environment_is_inhe
 #[cfg(unix)]
 #[tokio::test]
 async fn uses_the_current_package_name_when_the_update_check_omits_package_name() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let install = prepare_npm_install(&workspace, PACKAGE_NAME, false);
     env.remove("KIANA_MANAGED_INSTALL_ROOT");
-    env.set("KIANA_PACKAGE_DIR", &install.package_dir);
+    env.set_value("KIANA_PACKAGE_DIR", &install.package_dir);
     workspace.write_global_settings(
         &serde_json::json!({ "npmCommand": install.fake.command(&install.prefix) }),
     );
@@ -1499,11 +1662,11 @@ async fn uses_the_current_package_name_when_the_update_check_omits_package_name(
 #[cfg(unix)]
 #[tokio::test]
 async fn installs_the_active_package_name_from_the_update_check_during_self_update() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let install = prepare_npm_install(&workspace, PACKAGE_NAME, false);
     env.remove("KIANA_MANAGED_INSTALL_ROOT");
-    env.set("KIANA_PACKAGE_DIR", &install.package_dir);
+    env.set_value("KIANA_PACKAGE_DIR", &install.package_dir);
     workspace.write_global_settings(
         &serde_json::json!({ "npmCommand": install.fake.command(&install.prefix) }),
     );
@@ -1543,11 +1706,11 @@ async fn installs_the_active_package_name_from_the_update_check_during_self_upda
 #[cfg(unix)]
 #[tokio::test]
 async fn fails_self_update_when_renamed_npm_package_installation_fails() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let install = prepare_npm_install(&workspace, PACKAGE_NAME, true);
     env.remove("KIANA_MANAGED_INSTALL_ROOT");
-    env.set("KIANA_PACKAGE_DIR", &install.package_dir);
+    env.set_value("KIANA_PACKAGE_DIR", &install.package_dir);
     workspace.write_global_settings(
         &serde_json::json!({ "npmCommand": install.fake.command(&install.prefix) }),
     );
@@ -1587,7 +1750,7 @@ async fn fails_self_update_when_renamed_npm_package_installation_fails() {
 #[cfg(unix)]
 #[tokio::test]
 async fn prints_a_pnpm_metadata_hint_when_self_update_fails() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     let workspace = Workspace::new();
     let global_root = workspace
         ._temp
@@ -1614,9 +1777,9 @@ async fn prints_a_pnpm_metadata_hint_when_self_update_fails() {
     let mut combined = OsString::from(bin_dir.as_os_str());
     combined.push(":");
     combined.push(path);
-    env.set("PATH", combined);
+    env.set_value("PATH", combined);
     env.remove("KIANA_MANAGED_INSTALL_ROOT");
-    env.set("KIANA_PACKAGE_DIR", &package_dir);
+    env.set_value("KIANA_PACKAGE_DIR", &package_dir);
     let target_version = newer_patch_version();
 
     let server = MockServer::start().await;
@@ -1662,7 +1825,7 @@ async fn retries_a_transient_self_update_version_check() {
         }
     }
 
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     env.remove("KIANA_MANAGED_INSTALL_ROOT");
     env.remove("KIANA_SKIP_VERSION_CHECK");
     let workspace = Workspace::new();
@@ -1700,11 +1863,11 @@ async fn retries_a_transient_self_update_version_check() {
 /// 可执行文件自身，即 `current_exe()`）。
 #[tokio::test]
 async fn reports_self_update_unavailable_with_the_executable_location() {
-    let mut env = EnvGuard::new();
+    let mut env = env_guard_async().await;
     env.remove("KIANA_MANAGED_INSTALL_ROOT");
     let workspace = Workspace::new();
     // 不在 node_modules/npm/pnpm 路径下 → 安装方式未知 → 无法自更新。
-    env.set("KIANA_PACKAGE_DIR", workspace._temp.path());
+    env.set_value("KIANA_PACKAGE_DIR", workspace._temp.path());
     let target_version = newer_patch_version();
     let server = MockServer::start().await;
     mount_latest_version(&server, &target_version).await;

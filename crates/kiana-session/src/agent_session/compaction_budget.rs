@@ -55,6 +55,10 @@ pub(super) fn prepare_history(
     let mut requests = 0;
     let mut has_tool = false;
     for message in active {
+        // System state is not summary input and cannot consume the fallback retention budget.
+        if message.role() == "system" {
+            continue;
+        }
         has_tool |= message.role() == "toolResult";
         if message.role() == "user" {
             requests += 1;
@@ -267,6 +271,7 @@ impl Core {
     /// are identical on cold start and after each successful compaction.
     pub(super) fn refresh_after_compaction(&self) {
         *lock(&self.request_notes) = Default::default();
+        self.reset_prompt_snapshot();
         if let Some(loader) = self.resource_loader_id.and_then(lookup_loader) {
             loader.refresh_project_instructions();
             if !self.refresh_memory_after_compaction()
@@ -321,6 +326,9 @@ impl Core {
             return None;
         }
         context.messages.truncate(end);
+        // 截断后的前缀会作为新的摘要请求上下文发送；提前清掉旧思考块和签名，
+        // 不让被截断的绑定关系触发 400。
+        super::fallback_models::strip_replay_signatures(&mut context.messages);
         self.replay_summary_notes(&scope, &mut context.messages);
         let messages = self.visible_declarations(context.messages);
         // Tool declarations are part of the projected system history. Using
@@ -420,32 +428,40 @@ impl AgentSession {
 }
 
 impl Core {
-    pub(super) fn exceeds_compaction_threshold(
+    /// 使用当前请求已经选好的历史判断阈值，避免重复解析 Work 作用域。
+    pub(super) fn exceeds_compaction_threshold_with_scoped(
         &self,
         model: &Model,
         projection: &SessionProjection,
+        scoped: &crate::work_context::ScopedProjection,
     ) -> bool {
         let context_window = model.context_window.unwrap_or(0);
         if context_window == 0 {
             return false;
         }
         let settings = self.compaction_settings(Some(model));
-        let branch = self.branch();
-        // Applied 下按当前 Work 的视图估算：其它 Work 的片段不会推高阈值。
-        let (tokens, in_chain) = match self.resolve_scope_sync(projection) {
-            Ok(mut scope) if scope.status.is_filtered() => {
-                self.select_desk_history(projection, &mut scope);
-                (
-                    self.scoped_token_count(&scope, &branch),
-                    tool_chain(&scope.messages),
-                )
-            }
-            Ok(_) => (
+        let branch = self.with_session(SessionManager::current_branch_shared);
+        let (tokens, in_chain) = if scoped.status.is_filtered() {
+            (
+                self.scoped_token_count(scoped, &branch),
+                tool_chain(&scoped.messages),
+            )
+        } else {
+            (
                 estimate_projected_context_tokens(projection, &branch).tokens,
                 tool_chain(&projection.messages),
-            ),
-            Err(_) => return false,
+            )
         };
+        self.compaction_threshold_reached(tokens, in_chain, context_window, &settings)
+    }
+
+    fn compaction_threshold_reached(
+        &self,
+        tokens: u64,
+        in_chain: bool,
+        context_window: u64,
+        settings: &CompactionSettings,
+    ) -> bool {
         // A normal threshold crossing waits until the chain finishes. An
         // unsendable continuation still needs preflight overflow recovery.
         if in_chain
@@ -454,7 +470,7 @@ impl Core {
         {
             return false;
         }
-        should_compact(tokens, context_window, &settings)
+        should_compact(tokens, context_window, settings)
     }
 
     pub(super) fn compaction_settings(&self, model: Option<&Model>) -> CompactionSettings {
@@ -469,6 +485,57 @@ impl Core {
                 keep_recent_tokens: settings.keep_recent_tokens as u64,
             },
             Err(_) => CompactionSettings::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_budget_excludes_system_messages_in_chat_and_work() {
+        let mut manager = SessionManager::in_memory("/", None, None).unwrap();
+        manager
+            .append_message(AgentMessage::Standard(Message::System(SystemMessage {
+                role: SystemRole::System,
+                content: SystemContent::Text("system ".repeat(20_000)),
+                sections: None,
+                tools_added: None,
+                tools_removed: None,
+                timestamp: 1,
+            })))
+            .unwrap();
+        for n in 0..3 {
+            manager
+                .append_message(AgentMessage::Standard(Message::User(UserMessage {
+                    role: UserRole::User,
+                    content: UserContent::Text(format!("request {n}: {}", "detail ".repeat(300))),
+                    timestamp: n + 2,
+                })))
+                .unwrap();
+        }
+        let entries = manager.current_branch_shared();
+        let settings = CompactionSettings::default();
+        let config = PruneConfig::default();
+        let ids = entries.iter().map(|entry| entry.id().to_owned()).collect();
+        let work = (None, Vec::new(), ids);
+        for scope in [None, Some(&work)] {
+            let (_, candidate) = prepare_history(&entries, scope, &settings, &config);
+            let candidate = candidate.expect("older conversation should be summarized");
+            assert!(!candidate.messages_to_summarize.is_empty());
+            assert!(
+                candidate
+                    .messages_to_summarize
+                    .iter()
+                    .all(|m| m.role() != "system")
+            );
+            assert!(
+                candidate
+                    .messages_to_summarize
+                    .iter()
+                    .any(|m| m.role() == "user")
+            );
         }
     }
 }

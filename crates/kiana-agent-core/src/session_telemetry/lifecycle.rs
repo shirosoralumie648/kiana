@@ -6,16 +6,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kiana_ai::types::{AssistantMessage, TranscriptContext};
 use kiana_telemetry::error_class;
+use kiana_telemetry::names;
 use kiana_telemetry::otel::{derive_span_id, derive_trace_id};
 use kiana_telemetry::w3c::{SpanId, TraceContext, TraceId, TraceParent};
-use kiana_telemetry::{AttributeValue, SpanAttributes, names};
 use serde_json::Value;
 
 use super::{
     ApiCallRecord, CompactionRecord, HookRunRecord, SessionSpan, SessionTelemetry, ToolCallRecord,
 };
 use crate::session_telemetry::content;
-use crate::session_telemetry::records::{api_call_attributes, tool_call_attributes};
+use crate::session_telemetry::gen_ai;
+use crate::session_telemetry::gen_ai::{api_call_attributes, tool_call_attributes};
 use crate::session_telemetry::timing::{in_time_window, time_window};
 
 /// 一个尚未收尾的模型请求 span 及其模型标识。
@@ -63,43 +64,10 @@ pub(crate) fn span_w3c_context(span: &dyn kiana_telemetry::TelemetrySpan) -> Opt
     })
 }
 
-fn tool_initial_attributes(tool_name: &str, tool_call_id: &str) -> SpanAttributes {
-    let mut attributes = SpanAttributes::new();
-    attributes.insert(
-        "gen_ai.operation.name".into(),
-        AttributeValue::String("execute_tool".into()),
-    );
-    attributes.insert(
-        "gen_ai.tool.name".into(),
-        AttributeValue::String(tool_name.to_string()),
-    );
-    attributes.insert(
-        "gen_ai.tool.call.id".into(),
-        AttributeValue::String(tool_call_id.to_string()),
-    );
-    attributes.insert(
-        "kiana.tool.kind".into(),
-        AttributeValue::String(names::tool_kind(tool_name).to_string()),
-    );
-    attributes
-}
-
 impl SessionTelemetry {
     /// 模型请求发出时立即开启 `chat <model>` span，记入待收尾队列。
     pub async fn begin_api_call(&self, context: &TranscriptContext, provider: &str, model: &str) {
-        let mut attributes = SpanAttributes::new();
-        attributes.insert(
-            "gen_ai.operation.name".into(),
-            AttributeValue::String("chat".into()),
-        );
-        attributes.insert(
-            "gen_ai.provider.name".into(),
-            AttributeValue::String(provider.to_string()),
-        );
-        attributes.insert(
-            "gen_ai.request.model".into(),
-            AttributeValue::String(model.to_string()),
-        );
+        let attributes = gen_ai::chat_start_attributes(provider, model);
         if let Ok(span) = self
             .start_session_span(format!("chat {model}"), attributes)
             .await
@@ -181,7 +149,7 @@ impl SessionTelemetry {
         tool_name: &str,
         args: Option<&Value>,
     ) {
-        let mut attributes = tool_initial_attributes(tool_name, tool_call_id);
+        let mut attributes = gen_ai::tool_initial_attributes(tool_name, tool_call_id);
         if let Some(args) = args {
             attributes.extend(content::tool_arguments_attributes(self.capture, args));
         }

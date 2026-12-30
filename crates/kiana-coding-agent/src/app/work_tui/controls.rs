@@ -39,7 +39,7 @@ impl Ui {
             self.close_preferences();
         }
     }
-    pub(super) async fn shared_updates(&mut self) -> bool {
+    pub(super) async fn shared_updates(&mut self, screen: &Screen) -> bool {
         let mut draw = false;
         if let Some(controls) = &mut self.controls {
             draw |= controls.poll().await;
@@ -61,6 +61,7 @@ impl Ui {
             )
             .await;
         if let Some(cmd) = link.command(&mut self.message) {
+            screen.begin_submission();
             if self.form.is_some()
                 || self.cmd.is_some()
                 || self.search.is_some()
@@ -106,7 +107,11 @@ impl Ui {
         if self.session.permission_mode() != Some(mode) {
             return Err("当前策略不允许这个权限档位。".into());
         }
-        self.message = format!("已切到{} · {}", mode.ui_label(), mode.ui_summary());
+        self.message = format!(
+            "已切到{} · {}",
+            self.locale.permission(Some(mode)),
+            mode.ui_summary()
+        );
         Ok(())
     }
 

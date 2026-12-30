@@ -1,6 +1,9 @@
 //! Portfolio commands run without loading a model or trusting project settings.
 //! Only "take" enters the normal Work execution pipeline.
 
+#[path = "schedule_policy.rs"]
+mod schedule_policy;
+
 use super::*;
 use kiana_session::personal_home::portfolio;
 
@@ -10,9 +13,23 @@ pub(super) async fn dispatch(
     output: &Output,
 ) -> Option<i32> {
     let command = args.first()?.as_str();
+    if command == "schedule-policy" {
+        return Some(schedule_policy::run(&args[1..], output).await);
+    }
+    if command == "schedule-history" {
+        return Some(schedule_history::run(&args[1..], output).await);
+    }
     if !matches!(
         command,
-        "link" | "unlink" | "dispatch" | "portfolio" | "team" | "cancel" | "charter" | "report"
+        "link"
+            | "unlink"
+            | "dispatch"
+            | "portfolio"
+            | "team"
+            | "cancel"
+            | "charter"
+            | "report"
+            | "export"
     ) {
         return None;
     }
@@ -122,6 +139,20 @@ async fn execute(args: &[String], policy: SettingsLoadPolicy) -> Result<String, 
             portfolio::cancel(&root, id)?;
             Ok(format!("已取消派工 {id}"))
         }
+        ["export", "--verify", path] => {
+            let bundle = fs::read_to_string(path)
+                .map_err(|error| format!("Could not read work run receipt: {error}"))?;
+            portfolio::RunReceiptRecorder::verify(&bundle)?;
+            Ok(canonical_lexical_json(&json!({"valid": true})))
+        }
+        ["export", run_id] => portfolio::RunReceiptRecorder::export(&root, run_id),
+        ["export", run_id, "--out", path] => {
+            let raw = portfolio::RunReceiptRecorder::export(&root, run_id)?;
+            write_audit_bundle_atomic(Path::new(path), &format!("{raw}\n"), true)
+                .map_err(|error| format!("Could not write work run receipt: {error}"))?;
+            Ok(raw)
+        }
+        ["export", ..] => Err(HELP.into()),
         ["portfolio", args @ ..] => {
             let json = args.last() == Some(&"--json");
             let selector = args.strip_suffix(&["--json"]).unwrap_or(args);

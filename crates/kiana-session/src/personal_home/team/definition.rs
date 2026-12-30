@@ -222,6 +222,7 @@ impl Flow {
         }
         required_inputs::validate(self)?;
         agreement::validate(self)?;
+        source_writing::validate(self)?;
         // A valid schedule can consume every vertex. The editor is free to reorder rows.
         let mut done = BTreeSet::new();
         for _ in &self.steps {

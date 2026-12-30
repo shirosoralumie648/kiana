@@ -47,6 +47,9 @@ pub fn estimate_plain_text_tokens(text: &str) -> u64 {
 /// legacy ASCII estimate, but use a typical CJK cost for retention
 /// instead of the deliberately conservative transport safety margin.
 pub(super) fn text_units(text: &str) -> u64 {
+    if text.is_ascii() {
+        return text.len() as u64;
+    }
     text.chars()
         .map(|c| match c {
             '\u{1100}'..='\u{11ff}'
@@ -255,6 +258,49 @@ pub fn estimate_tool_result_tokens(result: &ToolResultMessage) -> u64 {
     }
 }
 
+/// 助手标准内容块的字符数（四分之一 token 单位），供 [`estimate_tokens_f64`] 复用。
+fn assistant_blocks_chars(content: &[AssistantContentBlock]) -> u64 {
+    let mut chars = 0u64;
+    for block in content {
+        match block {
+            AssistantContentBlock::Text(text) => {
+                chars = chars.saturating_add(text_units(&text.text));
+            }
+            AssistantContentBlock::Thinking(thinking) => {
+                chars = chars.saturating_add(text_units(&thinking.thinking));
+            }
+            AssistantContentBlock::ToolCall(call) => {
+                chars = chars.saturating_add(text_units(&call.name));
+                chars = chars
+                    .saturating_add(json_stringify_len(&json_object_to_value(&call.arguments)));
+            }
+            AssistantContentBlock::ServerToolUse(call) => {
+                chars = chars.saturating_add(text_units(&call.name));
+                chars =
+                    chars.saturating_add(json_stringify_len(&json_object_to_value(&call.input)));
+            }
+            AssistantContentBlock::WebSearchToolResult(result) => {
+                chars = chars.saturating_add(json_stringify_len(&result.content));
+            }
+            AssistantContentBlock::WebSearchCall(call) => {
+                if let Some(action) = &call.action {
+                    chars = chars.saturating_add(json_stringify_len(action));
+                }
+            }
+            AssistantContentBlock::Citation(citation) => {
+                chars = chars.saturating_add(text_units(&citation.url));
+                if let Some(title) = &citation.title {
+                    chars = chars.saturating_add(text_units(title));
+                }
+                if let Some(cited) = &citation.cited_text {
+                    chars = chars.saturating_add(text_units(cited));
+                }
+            }
+        }
+    }
+    chars
+}
+
 /// [`estimate_tokens`] 的 JS 数值版本：保留 TS 在畸形消息上产生的 `NaN`。
 ///
 /// `prepareBranchEntries` 的预算比较 `totalTokens + tokens > tokenBudget` 在 TS 里遇到
@@ -293,24 +339,7 @@ pub(crate) fn estimate_tokens_f64(message: &AgentMessage) -> f64 {
         },
         "assistant" => match message {
             AgentMessage::Standard(Message::Assistant(assistant)) => {
-                let mut chars = 0u64;
-                for block in &assistant.content {
-                    match block {
-                        AssistantContentBlock::Text(text) => {
-                            chars = chars.saturating_add(text_units(&text.text));
-                        }
-                        AssistantContentBlock::Thinking(thinking) => {
-                            chars = chars.saturating_add(text_units(&thinking.thinking));
-                        }
-                        AssistantContentBlock::ToolCall(call) => {
-                            chars = chars.saturating_add(text_units(&call.name));
-                            chars = chars.saturating_add(json_stringify_len(
-                                &json_object_to_value(&call.arguments),
-                            ));
-                        }
-                    }
-                }
-                ceil_div4_f64(chars as f64)
+                ceil_div4_f64(assistant_blocks_chars(&assistant.content) as f64)
             }
             AgentMessage::Custom(object) => {
                 // `for (const block of assistant.content)`：数组逐块统计；JS 字符串可迭代，

@@ -9,7 +9,10 @@ use kiana_config::models::{
     runtime::{CatalogRefresh, FieldSource, ModelProfile, ModelRuntime},
 };
 use kiana_session::{AgentSession, readonly_commands};
-use std::fmt::Write;
+use std::{
+    fmt::Write,
+    time::{Duration, Instant},
+};
 use tokio::task::JoinHandle;
 
 mod provenance;
@@ -96,6 +99,12 @@ impl Refresh {
                 .await)
         }));
         Ok(())
+    }
+
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.pending
+            .as_ref()
+            .map(|_| now + Duration::from_millis(25))
     }
 
     pub(crate) async fn poll(&mut self) -> Option<String> {
@@ -235,12 +244,40 @@ pub(crate) fn effort_label(id: &str) -> &str {
     }
 }
 
-pub(crate) fn effort_options(session: &AgentSession) -> Vec<(String, bool)> {
+/// 模型不能关闭思考（`off: None`）时，最低支持档显示成「最少思考」。
+pub(crate) fn is_minimum_thinking_level(model: &Model, level: ModelThinkingLevel) -> bool {
+    if model.reasoning != Some(true) || level == ModelThinkingLevel::Off {
+        return false;
+    }
+    let levels = kiana_ai::models::get_supported_thinking_levels(model);
+    !levels.contains(&ModelThinkingLevel::Off)
+        && levels
+            .into_iter()
+            .find(|candidate| *candidate != ModelThinkingLevel::Off)
+            == Some(level)
+}
+
+pub(crate) fn effort_display_label(model: Option<&Model>, level: ModelThinkingLevel) -> String {
+    if model.is_some_and(|model| is_minimum_thinking_level(model, level)) {
+        "最少思考".to_owned()
+    } else {
+        effort_label(&format!("{level:?}").to_lowercase()).to_owned()
+    }
+}
+
+pub(crate) fn effort_options(session: &AgentSession) -> Vec<(String, String, bool)> {
     let current = session.thinking_level();
+    let model = session.model();
     session
         .get_available_thinking_levels()
         .into_iter()
-        .map(|level| (format!("{level:?}").to_lowercase(), level == current))
+        .map(|level| {
+            (
+                format!("{level:?}").to_lowercase(),
+                effort_display_label(model.as_ref(), level),
+                level == current,
+            )
+        })
         .collect()
 }
 
@@ -254,7 +291,8 @@ pub(crate) fn set_effort(session: &AgentSession, key: &str) -> Result<String, St
     if session.thinking_level() != level {
         return Err("推理强度未生效，请重新选择模型后再试。".into());
     }
-    Ok(format!("推理强度已调整为 {}", effort_label(key)))
+    let label = effort_display_label(session.model().as_ref(), level);
+    Ok(format!("推理强度已调整为 {label}"))
 }
 
 fn levels<'a>(values: impl IntoIterator<Item = &'a ModelThinkingLevel>) -> String {
@@ -331,6 +369,16 @@ pub(crate) fn details(session: &AgentSession, id: &str) -> Result<String, String
         capability(profile.tools, fields.tools),
         capability(model.reasoning, fields.reasoning)
     );
+    if fields.context_window == FieldSource::Unknown
+        && let Some(estimate) = profile
+            .gateway
+            .as_ref()
+            .and_then(|g| g.declared.as_ref())
+            .and_then(|d| d.estimated_context_window)
+    {
+        write!(text, "\n上下文参考   {estimate} · 估算，未确认，不用于预算")
+            .expect("writing to a String cannot fail");
+    }
     if kiana_config::cloud::is_hosted_model(&model) || fields.cost != FieldSource::Unknown {
         let cost = &model.cost;
         let _ = write!(

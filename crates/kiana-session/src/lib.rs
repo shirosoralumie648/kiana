@@ -38,10 +38,12 @@ pub mod background;
 pub mod checkpoint;
 pub mod cockpit_projection;
 pub mod command_registry;
+mod confined_fs;
 pub mod context_command;
 pub mod context_edits;
 pub mod context_shadow;
 pub mod continuity;
+mod denied_effects;
 pub mod doctor;
 pub(crate) mod durable_store;
 pub mod execution;
@@ -60,10 +62,12 @@ pub mod panel_commands;
 mod permission_audit;
 pub mod personal_home;
 mod process_identity;
+pub mod project_rules;
 pub mod projections;
 pub mod provenance;
 pub mod readonly_commands;
 pub mod receipt;
+pub mod requirements;
 pub mod resource_panels;
 pub mod role_charter;
 pub mod sdk;
@@ -86,6 +90,7 @@ pub use index::*;
 pub use memory_admin::{AuditRecord, MemoryScope};
 
 pub use agent_session::PendingMessageKind as QueuedDeliveryMode;
+pub use agent_session::background_model::{BackgroundTaskUsage, BackgroundUsageSummary};
 
 /// A drained user message with the content needed to restore it in an editor.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,3 +107,10 @@ pub use agent_session::recovery_protocol::{
     AppliedRecovery, RecoveryEngine, RecoveryError, RecoveryReport, RecoveryTrigger,
 };
 pub use subagent::work_store::{ReconciliationFact, ReconciliationResolution};
+
+/// Transfer an exclusively built local loader into the shared session API.
+fn share_resource_loader(
+    loader: Box<dyn kiana_resources::loader::ResourceLoader>,
+) -> std::sync::Arc<dyn kiana_resources::loader::ResourceLoader> {
+    std::sync::Arc::from(loader)
+}

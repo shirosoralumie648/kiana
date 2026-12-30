@@ -1,4 +1,5 @@
 import type { Dialog, Planning } from './planning';
+import type { ProvenanceResponse, RecordResponse, RecordStepResponse } from './record';
 // The webview never has a network connection. All bearer-authorized
 // requests and foreground recovery live in the trusted extension host.
 import { randomUUID } from 'node:crypto';
@@ -49,6 +50,11 @@ export type Frame = {
     output?: string;
     error?: { code?: string };
     aborted?: boolean;
+    from?: string;
+    to?: string;
+    reason?: string;
+    attempts?: number;
+    warning?: string;
   };
 };
 export type Interruption = {
@@ -68,6 +74,29 @@ export type RecoverResult = {
   turn_id?: string | null;
   draft?: string | null;
   last_message?: string | null;
+};
+export type SessionHeader = {
+  session_id: string;
+  name?: string | null;
+  created_at_ms?: number;
+  updated_at_ms?: number;
+};
+export type ContextUsage = {
+  tokens: number;
+  context_window?: number;
+  contextWindow?: number;
+  percent: number;
+};
+export type SessionStats = {
+  sessionId?: string;
+  userMessages?: number;
+  assistantMessages?: number;
+  toolCalls?: number;
+  toolResults?: number;
+  totalMessages?: number;
+  tokens?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number };
+  cost?: number;
+  contextUsage?: ContextUsage | null;
 };
 export type Snapshot = {
   session_id: string;
@@ -116,6 +145,17 @@ export type ProjectEnvironment = {
   envrc_present: boolean;
   envrc_preview?: string | null;
 };
+export type RuleOrigin = 'project' | 'global' | 'claude';
+export type RuleInfo = {
+  path: string;
+  origin: RuleOrigin;
+  patterns: string[];
+  eager: boolean;
+  bytes: number;
+};
+export type RuleDiagnostic = { file: string; line: number | null; message: string };
+export type RuleList = { rules: RuleInfo[]; diagnostics: RuleDiagnostic[] };
+export type SavedRule = { path: string; etag: string };
 export type Approval = {
   approval_id: string;
   decision_seq: number;
@@ -128,6 +168,7 @@ export type Approval = {
   decision_scope?: object;
   payload: { truncated: boolean };
 };
+export type PromptAttachment = { attachment_ref: string; media_type: string };
 export type ModelInfo = { provider: string; id: string; name?: string; input: string[] };
 export type SessionModelInfo = {
   model: ModelInfo | null;
@@ -143,6 +184,8 @@ export type Message = {
   images?: { entryId: string; blockIndex: number; dataUrl?: string; note?: string }[];
   imageNotice?: string;
   canSwitchVision?: boolean;
+  errorText?: string;
+  errorDetail?: string;
   usage?:
     | {
         input: number | undefined;
@@ -329,31 +372,203 @@ export function isVisionCapabilityError(raw: string): boolean {
   );
 }
 
-export function describeModelError(raw: string): string {
-  const code = effectiveStatusOf(raw);
-  if (code === 401 || code === 403) return '密钥无效或没有权限；请重新填写 API 密钥后重试。';
-  if (code === 429) return '模型请求被限流或额度不足；请稍后重试或检查套餐额度。';
-  if (isVisionCapabilityError(raw)) {
-    return '当前模型不支持图片输入；历史中的原图已保留，换用支持图片的模型后重试。';
-  }
-  const lower = raw.toLowerCase();
-  if (
-    (code === 400 || code === 415 || code === 422) &&
-    (lower.includes('image') || lower.includes('vision'))
-  ) {
-    return IMAGE_REJECTED_TEXT;
-  }
-  if (code === undefined || code === 400 || code === 415 || code === 422) {
-    const modality =
-      ['audio', 'sound', 'voice', 'pdf', 'attachment', 'modality'].some((w) => lower.includes(w)) ||
-      hasWord(lower, 'file');
-    const rejected = ['not support', 'unsupported', 'not allowed', 'invalid', 'cannot process'].some((w) =>
-      lower.includes(w),
-    );
-    if (modality && rejected) {
-      return '当前模型不支持该附件类型（如声音或文件）；对话中的内容已保留，可换用支持该类型的模型或改用文字描述后重试。';
+function quotaWindow(message: string): string | undefined {
+  if (message.startsWith('Kiana Cloud ')) {
+    const rest = message.slice('Kiana Cloud '.length);
+    const at = rest.indexOf(' quota reached (HTTP 429)');
+    if (at >= 0) {
+      const name = rest.slice(0, at);
+      const mapped =
+        name === 'daily'
+          ? '今日请求'
+          : name === 'five-hour'
+            ? '当前五小时'
+            : name === 'weekly'
+              ? '本周'
+              : name === 'monthly'
+                ? '本月'
+                : undefined;
+      if (mapped) return mapped;
     }
   }
+  if (message.includes('kiana_daily_limit') || message.includes('Kiana 托管模型今日请求额度已用完')) {
+    return '今日请求';
+  }
+  return undefined;
+}
+
+export function kianaQuotaHint(message: string): string | undefined {
+  const window = quotaWindow(message);
+  if (!window) return undefined;
+  return `Kiana 托管模型${window}额度已用完。运行 kiana devices usage 查看用量，或换用自己的上游。`;
+}
+
+function isBalanceError(code: number | undefined, lower: string): boolean {
+  return (
+    code === 402 ||
+    [
+      'insufficient balance',
+      'insufficient_balance',
+      'payment required',
+      'credit balance',
+      'available balance',
+      'out of budget',
+      'billing',
+    ].some((word) => lower.includes(word))
+  );
+}
+
+function isQuotaError(code: number | undefined, lower: string): boolean {
+  const phrase = [
+    'insufficient_quota',
+    'insufficient quota',
+    'quota exceeded',
+    'quota_exceeded',
+    'quota exhausted',
+    'quota_exhausted',
+    'quota reached',
+    'quota_reached',
+    'quota depleted',
+    'quota_depleted',
+  ].some((word) => lower.includes(word));
+  return phrase && (code === undefined || code === 429 || code === 402 || code === 403);
+}
+
+function isContentBlocked(message: string): boolean {
+  const code = effectiveStatusOf(message);
+  if (code !== 400 && code !== 403 && code !== 451) return false;
+  const lower = message.toLowerCase();
+  return [
+    'content policy',
+    'content filter',
+    'content_filter',
+    'moderation',
+    'safety',
+    'blocked',
+    'inappropriate',
+    'policy violation',
+  ].some((word) => lower.includes(word));
+}
+
+function isRegionRestricted(message: string): boolean {
+  const code = effectiveStatusOf(message);
+  if (code !== 403 && code !== 451) return false;
+  const lower = message.toLowerCase();
+  return ['region', 'country', 'geographic', 'unsupported location', 'unsupported_country'].some((word) =>
+    lower.includes(word),
+  );
+}
+
+function isContextError(code: number | undefined, lower: string): boolean {
+  if (code !== undefined && code !== 400 && code !== 413 && code !== 422) return false;
+  return [
+    'context window',
+    'context_window',
+    'context length',
+    'context_length',
+    'too many tokens',
+    'maximum context',
+    'max context',
+    'prompt is too long',
+  ].some((word) => lower.includes(word));
+}
+
+function isOfflineError(code: number | undefined, lower: string): boolean {
+  return (
+    code === 404 ||
+    [
+      'model not found',
+      'no such model',
+      'model does not exist',
+      'decommissioned',
+      'deprecated',
+      'model_not_found',
+    ].some((word) => lower.includes(word))
+  );
+}
+
+function isNetworkError(code: number | undefined, lower: string, raw: string): boolean {
+  if (code !== undefined) return false;
+  if (lower.includes('aborted')) return false;
+  return (
+    [
+      'timed out',
+      'timeout',
+      'connection refused',
+      'refused connection',
+      'connection reset',
+      'reset by peer',
+      'dns',
+      'error sending request',
+      'network error',
+      'network is unreachable',
+      'tls certificate',
+      'tls negotiation',
+      'broken pipe',
+      'unexpected eof',
+      'stream ended',
+      'ended without',
+      'without finish_reason',
+      'stream disconnected',
+      'connection closed',
+      'socket hang up',
+      'other side closed',
+      'lost connection',
+      'fetch failed',
+      'getaddrinfo',
+      'enotfound',
+      'eai_again',
+      'upstream connect',
+      'reset before headers',
+      'pending stream canceled',
+      'http2 stream failed',
+    ].some((word) => lower.includes(word)) || raw.includes('Target endpoint ')
+  );
+}
+
+function isOverloadError(message: string): boolean {
+  const lower = message.trim().toLowerCase();
+  let previous = '';
+  let status: number | undefined;
+  for (const word of lower.split(/[\s():,{}[\]"]+/).filter(Boolean)) {
+    const prefix = previous;
+    previous = word;
+    if (
+      word.length === 3 &&
+      (['', 'error', 'status', 'code', 'statuscode', 'status_code', 'http'].includes(prefix) ||
+        prefix.startsWith('http/')) &&
+      /^\d{3}$/.test(word)
+    ) {
+      const parsed = Number(word);
+      if (parsed >= 400 && parsed <= 599) {
+        status = parsed;
+        break;
+      }
+    }
+  }
+  if (status === 529) return true;
+  if (status === 429 || status === 503) return false;
+  return lower.includes('overloaded');
+}
+
+function imageRejected(code: number | undefined, lower: string): boolean {
+  return (
+    (code === 400 || code === 415 || code === 422) && (lower.includes('image') || lower.includes('vision'))
+  );
+}
+
+function modalityUnsupported(code: number | undefined, lower: string): boolean {
+  if (code !== undefined && code !== 400 && code !== 415 && code !== 422) return false;
+  const modality =
+    ['audio', 'sound', 'voice', 'pdf', 'attachment', 'modality'].some((w) => lower.includes(w)) ||
+    hasWord(lower, 'file');
+  const rejected = ['not support', 'unsupported', 'not allowed', 'invalid', 'cannot process'].some((w) =>
+    lower.includes(w),
+  );
+  return modality && rejected;
+}
+
+function invalidRequestReason(code: number | undefined): string | undefined {
   if (code === 400 || code === 415 || code === 422) {
     return `模型拒绝了本次请求的内容或参数（HTTP ${code}）；请调整输入或换用其他模型后重试。`;
   }
@@ -366,31 +581,59 @@ export function describeModelError(raw: string): string {
   if (code !== undefined) {
     return `模型服务返回错误（HTTP ${code}）；请稍后重试或换用其他模型。`;
   }
-  if (!lower.includes('aborted')) {
-    const networkWords = [
-      'timed out',
-      'timeout',
-      'connection refused',
-      'refused connection',
-      'connection reset',
-      'dns',
-      'error sending request',
-      'network error',
-      'network is unreachable',
-      'tls certificate',
-      'tls negotiation',
-    ];
-    if (networkWords.some((word) => lower.includes(word))) {
-      return '网络连接失败或超时；请检查网络连接、代理和服务地址后重试。';
-    }
+  return undefined;
+}
+
+// Mirror kiana_ai::provider_failure::diagnose and explain so the IDE, Agent TUI
+// and script mode tell the user the same thing for the same provider failure.
+export function describeModelError(raw: string): string {
+  const code = effectiveStatusOf(raw);
+  const lower = raw.toLowerCase();
+  const aborted = lower.includes('aborted');
+  const quota = kianaQuotaHint(raw);
+  if (quota) return quota;
+  if (isBalanceError(code, lower)) return '账户余额不足，无法继续请求；请充值或换用其他模型。';
+  if (isQuotaError(code, lower)) return '请求额度已用完，请等待额度重置或换用其他模型。';
+  if (isContentBlocked(raw)) {
+    return '请求内容被服务方拦截，可能触发了内容安全限制；请修改内容后重试或换用其他模型。';
   }
+  if (isRegionRestricted(raw)) return '当前地区不支持这个模型或服务；请换用其他模型或服务地址。';
+  if (isContextError(code, lower)) {
+    return '当前对话太长，超过了模型上下文；请压缩上下文或换用上下文更大的模型。';
+  }
+  if (isOfflineError(code, lower)) {
+    if (code === 404) {
+      return '这个模型在上游不存在，或者服务地址不对（HTTP 404）；请换一个模型，或检查服务地址。';
+    }
+    return '这个模型已下线或在上游不存在；请换用其他模型。';
+  }
+  if (code === 401 || code === 403) return '密钥无效或没有权限；请重新填写 API 密钥后重试。';
+  if (isVisionCapabilityError(raw)) {
+    return '当前模型不支持图片输入；历史中的原图已保留，换用支持图片的模型后重试。';
+  }
+  if (imageRejected(code, lower)) return IMAGE_REJECTED_TEXT;
+  if (modalityUnsupported(code, lower)) {
+    return '当前模型不支持该附件类型（如声音或文件）；对话中的内容已保留，可换用支持该类型的模型或改用文字描述后重试。';
+  }
+  if (code === 429) return '上游限流，请稍后重试或换用其他模型。';
+  if (isOverloadError(raw)) return '模型服务当前过载，请稍后重试或换用其他模型。';
+  if (code !== undefined && code >= 500 && code <= 599) {
+    return '模型服务持续出错，请稍后重试或换用其他模型。';
+  }
+  if (isNetworkError(code, lower, raw)) {
+    return '无法连接到模型服务，请检查网络、代理和服务地址后重试。';
+  }
+  if (aborted) return sanitizedModelFallback(raw);
+  const invalid = invalidRequestReason(code);
+  if (invalid) return invalid;
   return sanitizedModelFallback(raw);
 }
 
 const IMAGE_REJECTED_TEXT =
   '当前模型或上游拒绝了图片输入；原图已保留，可换用支持图片的模型重试，或调整图片尺寸/格式后重试。';
 
-function sanitizedModelFallback(message: string): string {
+/** 脱敏并截断原始失败信息，只作为“错误详情”展示。 */
+export function sanitizeModelDetail(message: string): string {
   const cleaned = message.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
   const cBraces = [cleaned.indexOf('{'), cleaned.indexOf('[')].filter((n) => n >= 0);
   const cCut = cBraces.length ? Math.min(...cBraces) : cleaned.length;
@@ -429,8 +672,11 @@ function sanitizedModelFallback(message: string): string {
   const cut = braces.length ? Math.min(...braces) : joined.length;
   const trimmed = joined.slice(0, cut).trimEnd();
   const head = Array.from(trimmed).slice(0, 120).join('').trim();
-  const base = head || '模型请求未完成';
-  return `${base}；请根据上述原因调整后重试，或换用其他模型`;
+  return head || '模型请求未完成';
+}
+
+function sanitizedModelFallback(message: string): string {
+  return `${sanitizeModelDetail(message)}；请根据上述原因调整后重试，或换用其他模型`;
 }
 
 export function asMessage(entry: Entry): Message[] {
@@ -464,12 +710,13 @@ export function asMessage(entry: Entry): Message[] {
     role === 'assistant' && entry.message.rawStopReason === 'loopDetected' && entry.message.errorMessage
       ? String(entry.message.errorMessage)
       : '';
-  const body =
-    loopStopError ||
-    text ||
-    (role === 'assistant' && entry.message.errorMessage
-      ? describeModelError(entry.message.errorMessage)
-      : '');
+  const modelError =
+    role === 'assistant' && !loopStopError && entry.message.errorMessage
+      ? String(entry.message.errorMessage)
+      : '';
+  const errorText = modelError ? describeModelError(modelError) : '';
+  const errorDetail = modelError ? sanitizeModelDetail(modelError) : '';
+  const body = loopStopError || text || errorText;
   const messages: Message[] = [];
   if (body || imageRefs.length > 0) {
     const raw = entry.message;
@@ -491,6 +738,10 @@ export function asMessage(entry: Entry): Message[] {
       timestamp: entry.message.timestamp,
     };
     if (imageRefs.length) msg.images = images;
+    if (errorText) {
+      if (text) msg.errorText = errorText;
+      msg.errorDetail = errorDetail;
+    }
     messages.push(msg);
   }
   if (role === 'assistant') {
@@ -519,7 +770,41 @@ export function displayArgs(item: Approval) {
     item.affected_resources.some((r) => r.includes('"edit_preview_json":true'))
       ? value.arguments_json
       : JSON.stringify(value, null, 2);
-  return notice ? notice + '\n\n' + body : body;
+  const preview = body === value.arguments_json ? editLines(body) : '';
+  return [notice, preview, preview ? '完整原始参数：\n' + body : body].filter(Boolean).join('\n\n');
+}
+
+// The raw JSON remains visible and is still required reading before approval.
+// Quoted lines make whitespace and control characters unambiguous.
+function editLines(raw: string): string {
+  try {
+    const args: unknown = JSON.parse(raw);
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return '';
+    const value = args as Record<string, unknown>;
+    const quote = (line: string) =>
+      JSON.stringify(line).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => {
+        const point = char.codePointAt(0)!;
+        return point <= 0xffff
+          ? '\\u' + point.toString(16).padStart(4, '0')
+          : '\\u{' + point.toString(16) + '}';
+      });
+    const lines = (label: string, text: string) =>
+      text
+        .split('\n')
+        .map((line) => label + ' ' + quote(line))
+        .join('\n');
+    if (typeof value.content === 'string') return '写入内容（逐行预览）：\n' + lines('+', value.content);
+    if (!Array.isArray(value.edits) || !value.edits.length) return '';
+    const edits = value.edits.map((edit: unknown) => {
+      if (!edit || typeof edit !== 'object' || Array.isArray(edit)) return '';
+      const pair = edit as Record<string, unknown>;
+      if (typeof pair.oldText !== 'string' || typeof pair.newText !== 'string') return '';
+      return lines('-', pair.oldText) + '\n' + lines('+', pair.newText);
+    });
+    return edits.every(Boolean) ? '编辑内容（逐行预览，非完整文件差异）：\n' + edits.join('\n\n') : '';
+  } catch {
+    return '';
+  }
 }
 
 function spaceUnverifiedNotice(item: Approval): string {
@@ -590,6 +875,12 @@ export class Host {
   private link: Endpoint | undefined;
   private space = '';
   private synced = false;
+  private initializing = false;
+  private syncEpoch = 0;
+  private resyncController: AbortController | undefined;
+  private pendingResync:
+    | { accepts: (session: string) => boolean; finish: (ok: boolean) => void }
+    | undefined;
   constructor(
     readonly bin: string,
     readonly root: string,
@@ -597,8 +888,14 @@ export class Host {
     this.native = require(join(bin, 'desktop.node')) as Native;
     this.supervisor = new this.native.DesktopHost();
   }
-  get ready() {
+  get readable() {
     return this.synced && !this.lifetime.signal.aborted;
+  }
+  get ready() {
+    return this.readable && !this.initializing;
+  }
+  get syncVersion() {
+    return this.syncEpoch;
   }
   get location() {
     return this.native.pmLocation();
@@ -607,7 +904,13 @@ export class Host {
     await this.supervisor.start(executable(this.bin, 'kiana-host'), this.root);
   }
 
-  private async request(path: string, body?: object, stream = false, method: 'POST' | 'PUT' = 'POST') {
+  private async request(
+    path: string,
+    body?: object,
+    stream = false,
+    method: 'POST' | 'PUT' = 'POST',
+    signal?: AbortSignal,
+  ) {
     const link = this.link;
     if (!link || !path.startsWith('/') || path.startsWith('//')) throw new HostError('E_UNAVAILABLE');
     const lifetime = this.lifetime.signal;
@@ -619,7 +922,7 @@ export class Host {
     const options: RequestInit = {
       headers,
       redirect: 'error',
-      signal: stream ? lifetime : AbortSignal.any([lifetime, AbortSignal.timeout(15000)]),
+      signal: signal ?? (stream ? lifetime : AbortSignal.any([lifetime, AbortSignal.timeout(15000)])),
     };
     if (body) {
       options.method = method;
@@ -693,6 +996,12 @@ export class Host {
     if (!this.space) throw new HostError('E_UNAVAILABLE');
     return (await (await this.request('/api/v1/spaces/' + this.space + '/' + route, body)).json()) as T;
   }
+  rules() {
+    return this.project<RuleList>('rules');
+  }
+  saveRule(request: { name: string; content: string; paths: string[] }) {
+    return this.project<SavedRule>('rules', request);
+  }
   async environment(cwd = '') {
     if (!this.space) throw new HostError('E_UNAVAILABLE');
     const query = cwd ? '?cwd=' + encodeURIComponent(cwd) : '';
@@ -750,6 +1059,64 @@ export class Host {
     const page = await this.rpc<{ items: Entry[] }>('sessions.messages', { session_id, limit: 100 });
     return page.items;
   }
+  async record(session_id: string): Promise<RecordResponse> {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    const query = '?session_id=' + encodeURIComponent(session_id);
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/record' + query)
+    ).json()) as RecordResponse;
+  }
+  async recordStep(session_id: string, entry_id: string): Promise<RecordStepResponse> {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    const query = '?session_id=' + encodeURIComponent(session_id) + '&step=' + encodeURIComponent(entry_id);
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/record' + query)
+    ).json()) as RecordStepResponse;
+  }
+  async provenance(): Promise<ProvenanceResponse> {
+    if (!this.space) throw new HostError('E_UNAVAILABLE');
+    return (await (
+      await this.request('/api/v1/spaces/' + this.space + '/provenance?limit=1000')
+    ).json()) as ProvenanceResponse;
+  }
+  async sessions(): Promise<SessionHeader[]> {
+    const page = await this.rpc<{ items?: SessionHeader[] }>('sessions.list', {});
+    return Array.isArray(page?.items) ? page.items : [];
+  }
+  async newSession() {
+    const result = await this.rpc<{ cancelled?: boolean }>('new_session', {});
+    if (result?.cancelled) throw new HostError('E_CONFLICT');
+  }
+  async switchSession(sessionPath: string) {
+    const result = await this.rpc<{ cancelled?: boolean }>('switch_session', { sessionPath });
+    if (result?.cancelled) throw new HostError('E_CONFLICT');
+  }
+  async fork(entryId: string) {
+    const result = await this.rpc<{ text?: string | null; cancelled?: boolean }>('fork', { entryId });
+    if (result?.cancelled) throw new HostError('E_CONFLICT');
+    return result ?? {};
+  }
+  setSessionName(name: string) {
+    return this.rpc('set_session_name', { name });
+  }
+  async sessionStats(): Promise<SessionStats | undefined> {
+    try {
+      return await this.rpc<SessionStats>('get_session_stats', {});
+    } catch {
+      return undefined;
+    }
+  }
+  compact(view: Snapshot, instructions?: string) {
+    return this.rpc<{ summary?: string; tokens_before?: number; estimated_tokens_after?: number }>(
+      'session.compact',
+      {
+        session_id: view.session_id,
+        expected_focus_epoch: view.focus.focus_epoch ?? 0,
+        idempotency_key: randomUUID(),
+        ...(instructions ? { custom_instructions: instructions } : {}),
+      },
+    );
+  }
   async active() {
     return (await (await this.request('/api/v1/models/active')).json()) as Active;
   }
@@ -794,7 +1161,12 @@ export class Host {
   async selectModel(provider: string, model_id: string, thinking_level?: string) {
     if (!this.ready) throw new HostError('E_UNAVAILABLE');
     return (await (
-      await this.request('/api/v1/models/active', { provider, model_id, thinking_level }, false, 'PUT')
+      await this.request(
+        '/api/v1/models/active',
+        { provider, model_id, thinking_level, apply_to: 'unconfigured' },
+        false,
+        'PUT',
+      )
     ).json()) as Active;
   }
   settings() {
@@ -826,15 +1198,31 @@ export class Host {
       idempotency_key: randomUUID(),
     });
   }
-  prompt(view: Snapshot, text: string) {
+  prompt(view: Snapshot, text: string, attachments: PromptAttachment[] = []) {
     if (!this.ready || view.incomplete || view.active_turn || view.focus.resolution !== 'none')
       throw new HostError('E_CONFLICT');
     return this.rpc<{ turn_id: string; accepted_seq: number }>('session.prompt', {
       session_id: view.session_id,
       text,
-      attachments: [],
+      attachments,
       expected_focus_epoch: view.focus.focus_epoch ?? 0,
       idempotency_key: randomUUID(),
+    });
+  }
+  steer(
+    sessionId: string,
+    text: string,
+    expectedTurnId: string,
+    expectedScope: object,
+    anchors: unknown[] = [],
+  ) {
+    if (!this.ready) throw new HostError('E_UNAVAILABLE');
+    return this.rpc<{ accepted: boolean; queued: boolean; anchors?: unknown[] }>('steer', {
+      session_id: sessionId,
+      text,
+      expected_turn_id: expectedTurnId,
+      expected_scope: expectedScope,
+      anchors,
     });
   }
   recover(view: Snapshot, action: 'continue' | 'discard' | 'restart', interruption: Interruption) {
@@ -860,22 +1248,55 @@ export class Host {
   // HTTP hosts can restart with the same journal but a fresh event counter.
   // A cursor belongs to one session. History, approval state and turn fences
   // always come from the latest snapshot, never inferred from cached text.
+  /** 切换会话后重新订阅，让事件流跟上新的 session_id。 */
+  resync(accepts: (session: string) => boolean): Promise<boolean> {
+    const previous = this.resyncController;
+    if (!this.ready || !previous || this.pendingResync) return Promise.resolve(false);
+    this.syncEpoch++;
+    this.synced = false;
+    return new Promise((resolve) => {
+      // Include the time waiting for subscription headers in the switch deadline.
+      const timer = setTimeout(() => {
+        finish(false);
+        this.resyncController?.abort();
+      }, 45000);
+      const finish = (ok: boolean) => {
+        if (this.pendingResync?.finish !== finish) return;
+        clearTimeout(timer);
+        this.pendingResync = undefined;
+        resolve(ok);
+      };
+      this.pendingResync = { accepts, finish };
+      previous.abort();
+    });
+  }
+
   async watch(
     cursor: Cursor | undefined,
     connected: (view: Snapshot) => Promise<void>,
     frame: (event: Frame, cursor: Cursor) => void,
     lost: () => void,
+    health: (checking: boolean, lastSync: number) => void,
   ) {
     const { signal } = this.lifetime;
     let delay = 250;
     while (!signal.aborted) {
+      this.syncEpoch++;
+      const pending = this.pendingResync;
+      const resync = new AbortController();
+      this.resyncController = resync;
+      const streamSignal = AbortSignal.any([signal, resync.signal]);
+      let healthRecovery = false;
       try {
         this.link = validatedEndpoint(await this.supervisor.endpoint());
-        const hello = await this.rpc<{ protocol: number }>('hello', {
-          protocol: { min: 1, max: 1 },
-          protocol_schema: { min: 3, max: 3 },
-          client: { purpose: 'daemon-rpc' },
-        });
+        const hello = await this.rpc<{ protocol: number; effective_limits?: { heartbeat_ms: number } }>(
+          'hello',
+          {
+            protocol: { min: 1, max: 1 },
+            protocol_schema: { min: 3, max: 3 },
+            client: { purpose: 'daemon-rpc' },
+          },
+        );
         if (hello.protocol !== 1) throw new HostError('E_UNAVAILABLE');
         const spaces = (await (await this.request('/api/v1/spaces')).json()) as {
           space_id: string;
@@ -885,6 +1306,7 @@ export class Host {
         if (!project) throw new HostError('E_NOT_FOUND');
         this.space = encodeURIComponent(project.space_id);
         const view = await this.snapshot();
+        if (pending && !pending.accepts(view.session_id)) throw new HostError('E_CONFLICT');
         const state = new this.native.Foreground();
         state.install(JSON.stringify(view));
         const since =
@@ -898,44 +1320,175 @@ export class Host {
             since,
           }),
           true,
+          'POST',
+          streamSignal,
         );
         if (!response.body) throw new HostError('E_UNAVAILABLE');
         const reader = response.body.getReader();
-        try {
+        const advertised = hello.effective_limits?.heartbeat_ms;
+        const heartbeat =
+          typeof advertised === 'number' && Number.isFinite(advertised) && advertised > 0
+            ? advertised
+            : 15000;
+        let lastSync = Date.now();
+        let streamWatermark = view.watermark_seq;
+        let checking = false;
+        let checkGeneration = 0;
+        let seenActivity = false;
+        let seenUpdate = false;
+        let checkWatermark = streamWatermark;
+        let checkedView: Snapshot | undefined;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let closed = false;
+        const finishCheck = () => {
+          if (!checking || !seenActivity || !checkedView) return;
+          if (checkedView.session_id !== view.session_id || checkedView.watermark_seq > streamWatermark)
+            return;
+          // Updates observed while the panel was paused need a fresh Project
+          // snapshot. Reuse the existing single reconnect path to install it.
+          if (seenUpdate || checkedView.watermark_seq > checkWatermark) {
+            healthRecovery = true;
+            resync.abort();
+            return;
+          }
+          checking = false;
           this.synced = true;
-          await connected(view);
+          health(false, lastSync);
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(check, heartbeat * 3);
+        };
+        const activity = (update = false) => {
+          lastSync = Date.now();
+          this.initializing = false;
+          if (checking) {
+            seenActivity = true;
+            seenUpdate ||= update;
+            finishCheck();
+            return;
+          }
+          health(false, lastSync);
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(check, heartbeat * 3);
+        };
+        const check = () => {
+          if (closed || streamSignal.aborted) return;
+          checking = true;
+          this.syncEpoch++;
+          seenActivity = false;
+          seenUpdate = false;
+          checkWatermark = streamWatermark;
+          checkedView = undefined;
+          const generation = ++checkGeneration;
+          this.synced = false;
+          health(true, lastSync);
+          // A successful HTTP snapshot alone does not establish stream health.
+          // Wait for stream activity and compare its cursor to the snapshot.
+          void this.snapshot()
+            .then((current) => {
+              if (!closed && !streamSignal.aborted && checking && generation === checkGeneration) {
+                checkedView = current;
+                finishCheck();
+              }
+            })
+            .catch(() => {});
+          timer = setTimeout(() => {
+            if (checking) {
+              healthRecovery = true;
+              resync.abort();
+            }
+          }, heartbeat);
+        };
+        try {
+          if (streamSignal.aborted) throw new HostError('E_UNAVAILABLE');
+          this.synced = true;
+          this.initializing = true;
+          let initialTimer: ReturnType<typeof setTimeout> | undefined;
+          let onAbort: (() => void) | undefined;
+          try {
+            await Promise.race([
+              connected(view),
+              new Promise<never>((_, reject) => {
+                onAbort = () => reject(new HostError('E_UNAVAILABLE'));
+                streamSignal.addEventListener('abort', onAbort, { once: true });
+                initialTimer = setTimeout(() => {
+                  healthRecovery = true;
+                  this.syncEpoch++;
+                  this.synced = false;
+                  resync.abort();
+                }, heartbeat * 3);
+                if (streamSignal.aborted) onAbort();
+              }),
+            ]);
+          } finally {
+            if (initialTimer) clearTimeout(initialTimer);
+            if (onAbort) streamSignal.removeEventListener('abort', onAbort);
+          }
+          if (streamSignal.aborted) throw new HostError('E_UNAVAILABLE');
+          // A successful subscription response is not stream activity. Wait
+          // for a valid frame before exposing the snapshot as live.
+          timer = setTimeout(() => {
+            healthRecovery = true;
+            this.syncEpoch++;
+            this.synced = false;
+            resync.abort();
+          }, heartbeat * 3);
           delay = 250;
           const decoder = new TextDecoder();
           let carry = '';
           for (;;) {
             const part = await reader.read();
-            if (part.done) break;
+            if (part.done || streamSignal.aborted) break;
             carry += decoder.decode(part.value, { stream: true });
             const lines = carry.split('\n');
             carry = lines.pop()!;
             if (carry.length > 8_388_608) throw new HostError('E_UNAVAILABLE');
             for (const line of lines) {
+              if (streamSignal.aborted) break;
               if (!line.startsWith('data: ')) continue;
               const raw = line.slice(6);
-              const event = JSON.parse(raw) as Frame & { error?: unknown; kind?: string };
+              const event = JSON.parse(raw) as Frame & {
+                error?: unknown;
+                kind?: string;
+                watermark?: number;
+              };
               if (event.error) throw new HostError('E_CONFLICT');
               if (event.kind !== 'event') continue;
               state.receive(raw + '\n', Date.now());
+              if (typeof event.watermark === 'number')
+                streamWatermark = Math.max(streamWatermark, event.watermark);
               const watermark = JSON.parse(state.snapshot()) as Snapshot;
-              if (event.type === 'server.heartbeat' || event.seq <= view.watermark_seq) continue;
-              cursor = { session: view.session_id, seq: watermark.watermark_seq };
-              frame(event, cursor);
+              if (!checking && event.type !== 'server.heartbeat' && event.seq > view.watermark_seq) {
+                cursor = { session: view.session_id, seq: watermark.watermark_seq };
+                frame(event, cursor);
+              }
+              if (streamSignal.aborted) break;
+              activity(event.type !== 'server.heartbeat');
+              if (this.ready) pending?.finish(true);
             }
           }
         } finally {
+          this.synced = false;
+          this.initializing = false;
+          closed = true;
+          if (timer) clearTimeout(timer);
           await reader.cancel().catch(() => {});
         }
       } catch {
         // Reconnect with a full snapshot on gaps, a changed endpoint, a
         // malformed stream, or a stale cursor. Never retry a mutation.
         cursor = undefined;
+      } finally {
+        pending?.finish(false);
+        if (this.resyncController === resync) this.resyncController = undefined;
+      }
+      if (resync.signal.aborted && !signal.aborted && !healthRecovery) {
+        // 主动切换会话时立即重订阅，直到目标流的首帧到达才重新就绪。
+        cursor = undefined;
+        delay = 250;
+        continue;
       }
       this.synced = false;
+      this.syncEpoch++;
       this.link = undefined;
       if (signal.aborted) break;
       lost();
@@ -945,12 +1498,19 @@ export class Host {
   }
 
   async restart() {
+    if (this.pendingResync) {
+      this.pendingResync.finish(false);
+      this.resyncController?.abort();
+    }
+    this.syncEpoch++;
     this.synced = false;
     await this.supervisor.stop();
     if (!this.lifetime.signal.aborted) await this.start();
   }
 
   async stop() {
+    this.pendingResync?.finish(false);
+    this.syncEpoch++;
     this.lifetime.abort();
     this.synced = false;
     await this.supervisor.stop();

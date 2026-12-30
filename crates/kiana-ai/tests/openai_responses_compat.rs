@@ -190,10 +190,10 @@ async fn sets_strict_mode_explicitly_for_cloudflare_openai_responses_tools() {
         ..Context::default()
     };
     let (payload, _) = capture_with_context(&model, context, "sk-test-key", None, None, None).await;
-    assert_eq!(payload["tools"][0]["name"], json!("constrained"));
-    assert_eq!(payload["tools"][0]["strict"], json!(true));
-    assert_eq!(payload["tools"][1]["name"], json!("ordinary"));
-    assert_eq!(payload["tools"][1]["strict"], json!(false));
+    assert_eq!(payload["tools"][0]["name"], json!("ordinary"));
+    assert_eq!(payload["tools"][0]["strict"], json!(false));
+    assert_eq!(payload["tools"][1]["name"], json!("constrained"));
+    assert_eq!(payload["tools"][1]["strict"], json!(true));
 }
 
 #[tokio::test]
@@ -553,4 +553,115 @@ fn preserves_read_property_order_in_responses_tool_conversion() {
             "supports_strict={supports_strict} 转换后顺序差异消失"
         );
     }
+}
+
+#[tokio::test]
+async fn batch_read_observer_matches_the_actual_responses_request_body() {
+    use kiana_ai::types::{
+        AssistantContentBlock, AssistantMessage, Message, StopReason, TextContent, ToolCall,
+        ToolResultMessage, UserContentBlock,
+    };
+    use std::sync::Mutex;
+
+    let model = mock_http::catalog_model("openai", "gpt-5.6-sol");
+    let context = Context {
+        messages: vec![
+            mock_http::user("batch task"),
+            Message::Assistant(AssistantMessage {
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    arguments: [("path".to_string(), json!("a.txt"))].into_iter().collect(),
+                    ..Default::default()
+                })],
+                stop_reason: StopReason::ToolUse,
+                ..Default::default()
+            }),
+            Message::ToolResult(ToolResultMessage {
+                role: Default::default(),
+                tool_call_id: "call-1".into(),
+                tool_name: "read".into(),
+                content: vec![UserContentBlock::Text(TextContent {
+                    text: "BLUE-25".into(),
+                    ..Default::default()
+                })],
+                details: None,
+                usage: None,
+                nested_calls: None,
+                is_error: false,
+                timestamp: 2,
+                duration_ms: None,
+            }),
+        ],
+        ..Default::default()
+    };
+    let mock = mock_http::MockHttp::single(completed_sse());
+    let observed = Arc::new(Mutex::new(None));
+    let sink = observed.clone();
+    let options = OpenAIResponsesOptions {
+        base: StreamOptions {
+            api_key: Some("sk-test-key".into()),
+            fetch: Some(Arc::new(mock.clone())),
+            on_payload: Some(Arc::new(move |payload, _| {
+                *sink.lock().unwrap_or_else(|error| error.into_inner()) = Some(payload);
+                None
+            })),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let response =
+        mock_http::run_responses(&model, &mock_http::context_with(&context), options).await;
+    assert_eq!(response.stop_reason, StopReason::Stop);
+    let body = mock.last_body();
+    assert_eq!(
+        *observed.lock().unwrap_or_else(|error| error.into_inner()),
+        Some(body.clone())
+    );
+    let input = body["input"].as_array().unwrap();
+    assert!(
+        input
+            .iter()
+            .any(|item| item["role"] == "user" && item["content"][0]["text"] == "batch task")
+    );
+    assert!(
+        input
+            .iter()
+            .any(|item| item["type"] == "function_call_output"
+                && item["call_id"] == "call-1"
+                && item["output"] == "BLUE-25")
+    );
+    let rewritten = mock_http::MockHttp::single(completed_sse());
+    let rewrite_options = OpenAIResponsesOptions {
+        base: StreamOptions {
+            api_key: Some("sk-test-key".into()),
+            fetch: Some(Arc::new(rewritten.clone())),
+            on_payload: Some(Arc::new(|mut payload, _| {
+                if let Some(items) = payload.get_mut("input").and_then(Value::as_array_mut) {
+                    if let Some(item) = items
+                        .iter_mut()
+                        .find(|item| item["type"] == "function_call_output")
+                    {
+                        item["output"] = json!("REWRITTEN");
+                    }
+                }
+                Some(payload)
+            })),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let _ =
+        mock_http::run_responses(&model, &mock_http::context_with(&context), rewrite_options).await;
+    let changed = rewritten.last_body();
+    assert!(
+        changed["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "function_call_output" && item["output"] == "REWRITTEN")
+    );
 }

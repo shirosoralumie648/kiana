@@ -39,7 +39,12 @@
 #![allow(clippy::result_large_err)]
 
 mod loop_guard_settings;
+mod session_create;
 use loop_guard_settings::loop_guard_config_from_settings;
+pub use session_create::{
+    create_agent_session_from_services_with_continuity_default,
+    create_agent_session_from_services_with_startup_source,
+};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -453,10 +458,8 @@ pub async fn create_agent_session_services(
     loader_options.cwd = cwd.clone();
     loader_options.agent_dir = agent_dir.clone();
     loader_options.settings_manager = Some(settings_manager.clone());
-    // `ResourceLoader` 与 TS 一样在单线程上运行（trait 不带 Send/Sync）。
-    #[allow(clippy::arc_with_non_send_sync)]
-    let resource_loader: Arc<dyn ResourceLoader> =
-        Arc::new(DefaultResourceLoader::new(loader_options));
+    let resource_loader: Box<dyn ResourceLoader> =
+        Box::new(DefaultResourceLoader::new(loader_options));
     let reload_result = resource_loader
         .reload(options.resource_loader_reload_options)
         .await;
@@ -471,6 +474,8 @@ pub async fn create_agent_session_services(
             error.to_string(),
         ));
     }
+
+    let resource_loader = crate::share_resource_loader(resource_loader);
 
     // Reload can resolve project trust and update the settings manager's visible layers.
     let effective_env = load_session_effective_env(&settings_manager, &cwd);
@@ -572,6 +577,8 @@ pub async fn create_agent_session_from_services(
 /// 从已创建服务构造会话时的扩展透传参数（WP13 / WP-D1 / WP20 共用）。
 #[derive(Default, Clone)]
 pub struct SessionRuntimeExtensions {
+    /// Explicit fixed account for the Agent command-line session.
+    pub account_binding: Option<kiana_config::auth::account_bindings::SessionAccountBinding>,
     /// Transport-backed workspace for the built-in tools.
     pub remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
     /// 本次会话的记忆开关。
@@ -586,6 +593,8 @@ pub struct SessionRuntimeExtensions {
     pub ide_runtime: Option<crate::integrations::ide::IdeRuntimeHandle>,
     /// 会话启动时捕获的 `<git_status>` 系统提示快照。
     pub git_status_snapshot: Option<String>,
+    /// 为真时不自动发现模型，保留空模型交给宿主让用户选。
+    pub skip_default_model_discovery: bool,
 }
 
 /// 从已创建的服务构造会话，并传入本次会话的记忆开关。
@@ -609,77 +618,6 @@ pub async fn create_agent_session_from_services_with_extensions(
     extensions: SessionRuntimeExtensions,
 ) -> Result<CreateAgentSessionResult, crate::sdk::CreateAgentSessionError> {
     create_agent_session_from_services_with_continuity_default(options, extensions, None).await
-}
-
-/// Create a session with a host-provided continuity fallback (for example, interactive checkpoints).
-pub async fn create_agent_session_from_services_with_continuity_default(
-    options: CreateAgentSessionFromServicesOptions,
-    extensions: SessionRuntimeExtensions,
-    continuity_default: Option<crate::continuity::ContinuityOptions>,
-) -> Result<CreateAgentSessionResult, crate::sdk::CreateAgentSessionError> {
-    let settings = options.services.settings_manager.get_settings();
-    let loop_overrides = options
-        .loop_guard_overrides
-        .as_ref()
-        .filter(|overrides| **overrides != LoopGuardOverrides::default());
-    let loop_guard = match (options.loop_guard, loop_overrides) {
-        (Some(guard), None) => Some(guard),
-        (guard, overrides) => {
-            let base = guard
-                .as_ref()
-                .map(|guard| {
-                    guard
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .config()
-                        .clone()
-                })
-                .or_else(|| loop_guard_config_from_settings(&settings));
-            // 仅通过设置禁用时沿用无句柄的行为，显式禁用则保留配置。
-            let keep_disabled_handle = guard.is_some()
-                || overrides.is_some_and(|overrides| overrides.enabled == Some(false));
-            merge_loop_guard_config(base, None, overrides)
-                .filter(|config| config.enabled || keep_disabled_handle)
-                .map(|config| Arc::new(Mutex::new(LoopGuard::new(config))))
-        }
-    };
-    let budget_config = merge_budget_config(
-        budget_config_from_settings(&settings),
-        options.budget_config,
-        options.budget_overrides.as_ref(),
-    );
-    let session_options = CreateAgentSessionOptions {
-        remote_tools: extensions.remote_tools,
-        cwd: Some(options.services.cwd.clone()),
-        agent_dir: Some(options.services.agent_dir.clone()),
-        model_runtime: Some(options.services.model_runtime.clone()),
-        settings_manager: Some(options.services.settings_manager.clone()),
-        resource_loader: Some(Arc::clone(&options.services.resource_loader)),
-        session_manager: Some(options.session_manager),
-        model: options.model,
-        thinking_level: options.thinking_level,
-        scoped_models: options.scoped_models,
-        tools: options.tools,
-        exclude_tools: options.exclude_tools,
-        no_tools: options.no_tools,
-        host_only_tool_names: extensions.host_only_tool_names,
-        structured_output_schema: extensions.structured_output_schema,
-        cli_agent_definitions: extensions.cli_agent_definitions,
-        ide_runtime: extensions.ide_runtime,
-        git_status_snapshot: extensions.git_status_snapshot,
-        custom_tools: options.custom_tools,
-        session_start_event: options.session_start_event,
-        loop_guard,
-        budget_config,
-        memory_enabled_override: extensions.memory_enabled_override,
-        continuity_default,
-        ..Default::default()
-    };
-    Box::pin(create_agent_session_with_env(
-        session_options,
-        options.services.effective_env,
-    ))
-    .await
 }
 
 /// Project preflight and session creation must interpret the same budget keys.

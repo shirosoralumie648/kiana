@@ -289,6 +289,24 @@ pub trait AgentSessionFacade: Send + Sync {
             .await
     }
 
+    /// `session.userBashPermissionRefusal(command)`：用户亲手输入的 bash。
+    ///
+    /// 默认委托旧入口，保持未覆写门面的行为不变。
+    async fn user_bash_permission_refusal(&self, command: &str) -> Option<String> {
+        self.bash_permission_refusal(command).await
+    }
+
+    /// `session.executeUserBash(command, undefined, options)`：用户亲手输入的 bash。
+    ///
+    /// 默认委托旧入口，保持未覆写门面的行为不变。
+    async fn execute_user_bash(
+        &self,
+        command: String,
+        options: ExecuteBashOptions,
+    ) -> Result<kiana_ext_api::tool_result::BashResult, AgentSessionError> {
+        self.execute_bash(command, options).await
+    }
+
     /// `session.recordBashResult(command, result, { excludeFromContext })`。
     fn record_bash_result(
         &self,
@@ -448,6 +466,18 @@ pub trait RpcSessionHost: Send + Sync {
         session_path: String,
         options: Option<SwitchSessionOptions>,
     ) -> Result<SessionReplacementResult, String>;
+
+    /// Switch sessions and report whether the replacement opened as a read-only follower.
+    ///
+    /// Hosts that only support writable switches can use the default implementation.
+    async fn switch_session_with_access(
+        &self,
+        session_path: String,
+    ) -> Result<(SessionReplacementResult, bool), String> {
+        self.switch_session(session_path, None)
+            .await
+            .map(|result| (result, false))
+    }
 
     /// `runtimeHost.fork(entryId, options?)`。
     async fn fork(

@@ -2,8 +2,25 @@
 //! contains no directory, confirmation capability or project binding. Clients
 //! may return a token but cannot supply replacement project or policy fields.
 use super::*;
+mod editing;
 
 const STALE: &str = "项目、工单或前置条件已改变，请重新核对。";
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct CardEditError(String);
+
+impl From<String> for CardEditError {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for CardEditError {
+    fn from(value: &str) -> Self {
+        Self(value.into())
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,11 +29,16 @@ pub struct DispatchCard {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) suggestion: Option<String>,
     objective: String,
+    objective_item: opinions::Item,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    origin: Vec<Quote>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery: Option<plan::Delivery>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     parallel: Vec<plan::Peer>,
     checks: Vec<String>,
+    check_items: Vec<opinions::Item>,
+    opinions: Vec<opinions::Opinion>,
     coverage: Vec<coverage::Row>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     parallel_coverage: Vec<Vec<coverage::Row>>,
@@ -32,6 +54,10 @@ pub struct DispatchCard {
     pin: String,
     #[serde(skip)]
     pub(crate) draft: Option<String>,
+    #[serde(skip)]
+    follow_up: Option<Quote>,
+    #[serde(skip)]
+    base_origin: Vec<Quote>,
 }
 
 /// Only the host can turn the exact reviewed ID/key into a child process.
@@ -40,6 +66,29 @@ pub struct ConfirmedDispatch {
     pub id: String,
     pub review_key: Option<String>,
     pub parallel_ids: Vec<String>,
+    /// 对 Running 工单追加要求时，追加后的 `origin` 长度（回执据此等 ack）；新派工为 `None`。
+    pub follow_up_origin_len: Option<usize>,
+    /// 这条追加要求与工单里已有的一模一样，没有新增 quote。
+    pub follow_up_duplicate: bool,
+}
+
+/// Identity belongs to the immutable desk draft. Rebuild the card and its
+/// project binding on every review, keeping edits local to each review.
+pub(crate) struct ProposalItems {
+    objective: opinions::Item,
+    checks: Vec<opinions::Item>,
+}
+
+impl ProposalItems {
+    pub(crate) fn new(request: &plan::Proposal) -> Self {
+        Self {
+            objective: opinions::Item {
+                id: uuid::Uuid::new_v4().to_string(),
+                text: request.objective.clone(),
+            },
+            checks: opinions::items(&request.acceptance_criteria),
+        }
+    }
 }
 
 impl DispatchCard {
@@ -59,6 +108,29 @@ impl DispatchCard {
         self.ticket.is_none() && (!self.after.is_empty() || !self.parallel.is_empty())
     }
 
+    /// Ultra candidates do not run under the receiving Work's contract.
+    /// Check the complete host data, never a truncated list of coverage rows.
+    pub fn allows_comparison(&self) -> bool {
+        use crate::work_d0::control::manual_acceptance::is_manual_review_criterion;
+        self.draft.is_some()
+            && !self.origin.is_empty()
+            && self
+                .origin
+                .iter()
+                .all(|quote| quote.valid() && quote.excerpt.is_none())
+            && self
+                .delivery
+                .as_ref()
+                .is_some_and(|plan| plan.valid() && plan.out_of_scope.is_empty())
+            && self.charter.as_ref().is_none_or(|c| c.must_not.is_empty())
+            && self.opinions.is_empty()
+            && !self.checks.is_empty()
+            && !self
+                .checks
+                .iter()
+                .any(|check| is_manual_review_criterion(check))
+    }
+
     pub fn sources(&self) -> &[String] {
         &self.sources
     }
@@ -67,6 +139,7 @@ impl DispatchCard {
         self.charter = state.charters.get(&self.project).cloned();
         self.coverage = coverage::preview(
             &self.objective,
+            &self.origin,
             &self.checks,
             self.charter.as_ref(),
             self.delivery.as_ref(),
@@ -77,6 +150,7 @@ impl DispatchCard {
             .map(|p| {
                 coverage::preview(
                     &p.objective,
+                    &self.origin,
                     &p.checks,
                     state.charters.get(&p.project),
                     Some(&p.delivery),
@@ -115,6 +189,7 @@ impl DispatchCard {
             .collect::<Vec<_>>();
         let bytes = private_json(&(
             &self.delivery,
+            &self.origin,
             peers,
             &state.profile,
             state.projects.get(&self.project),
@@ -126,12 +201,32 @@ impl DispatchCard {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn proposal(
         root: &Path,
         request: &plan::Proposal,
         key: &str,
         view: &DeskView,
     ) -> Result<Self> {
+        Self::review_proposal(root, request, key, view, &ProposalItems::new(request))
+    }
+
+    pub(crate) fn review_proposal(
+        root: &Path,
+        request: &plan::Proposal,
+        key: &str,
+        view: &DeskView,
+        items: &ProposalItems,
+    ) -> Result<Self> {
+        if !opinions::valid(
+            Some(&items.objective),
+            &request.objective,
+            &items.checks,
+            &[],
+            &request.acceptance_criteria,
+        ) {
+            return Err(STALE.into());
+        }
         check_proposal(root, &request.project, &request.after, view)?;
         let state = projection::snapshot(root)?;
         let mut card = Self {
@@ -140,9 +235,13 @@ impl DispatchCard {
             parallel_coverage: vec![],
             project: request.project.clone(),
             objective: request.objective.clone(),
+            objective_item: items.objective.clone(),
+            origin: request.origin.clone(),
             delivery: Some(request.delivery.clone()),
             parallel: request.parallel.clone(),
             checks: request.acceptance_criteria.clone(),
+            check_items: items.checks.clone(),
+            opinions: Vec::new(),
             after: request.after.clone(),
             draft: Some(key.into()),
             ticket: None,
@@ -152,6 +251,8 @@ impl DispatchCard {
             charter: None,
             sources: Vec::new(),
             pin: String::new(),
+            follow_up: None,
+            base_origin: Vec::new(),
         };
         card.seal(&state)?;
         Ok(card)
@@ -174,9 +275,16 @@ impl DispatchCard {
             parallel_coverage: vec![],
             project: t.project.clone(),
             objective: t.objective.clone(),
+            objective_item: opinions::Item {
+                id: uuid::Uuid::new_v4().to_string(),
+                text: t.objective.clone(),
+            },
+            origin: t.origin.clone(),
             delivery: t.delivery.clone(),
             parallel: Vec::new(),
             checks: t.acceptance_criteria.clone(),
+            check_items: opinions::items(&t.acceptance_criteria),
+            opinions: Vec::new(),
             after: t.after.clone(),
             draft: None,
             ticket: None,
@@ -186,21 +294,33 @@ impl DispatchCard {
             charter: None,
             sources: Vec::new(),
             pin: String::new(),
+            follow_up: None,
+            base_origin: t.origin.clone(),
         };
         if let Some(note) = instructions {
-            if !matches!(
-                t.state,
-                State::Accepted | State::NeedsReview | State::Failed
-            ) || !valid_text(note, 2048)
-            {
-                return Err("请为已交付、待核对或失败的工单填写要求。".into());
+            if t.state == State::Cancelled || !valid_text(note, 2048) {
+                return Err("请为未取消的工单填写追加要求。".into());
             }
             if t.assignment.is_some() {
                 return Err("团队成员的工具权限由原分工限定，请在团队任务中重新分派。".into());
             }
-            card.parent = Some(id.to_owned());
-            card.objective = format!("{}\n\n追加要求：{}", t.objective, note.trim());
-            validate_brief(&card.objective, &card.checks)?;
+            let task = task_text(&t.objective, &t.acceptance_criteria);
+            let quote = origin::capture(timestamp(), "follow-up", note, &task)
+                .ok_or("请填写有效的追加要求。")?;
+            match t.state {
+                State::Accepted | State::NeedsReview | State::Failed => {
+                    card.parent = Some(id.to_owned());
+                    card.objective = format!("{}\n\n追加要求：{}", t.objective, quote.text);
+                    validate_brief(&card.objective, &card.checks)?;
+                    card.origin.push(quote);
+                }
+                State::Queued | State::Running => {
+                    card.ticket = Some(id.to_owned());
+                    card.origin.push(quote.clone());
+                    card.follow_up = Some(quote);
+                }
+                _ => return Err("此工单不能在这里追加要求。".into()),
+            }
             dispatch_target(state, &t.project, &t.after, None)?;
         } else {
             if t.state != State::Queued || !dependencies::waiting_for(state, t).is_empty() {
@@ -209,6 +329,7 @@ impl DispatchCard {
             card.assignment = t.assignment.clone();
             card.ticket = Some(id.to_owned());
         }
+        card.objective_item.text = card.objective.clone();
         card.seal(state)?;
         Ok(card)
     }
@@ -227,18 +348,45 @@ impl DispatchCard {
             if !self.linked || previous != self.pin || self.draft.is_some() != view.is_some() {
                 return Err(STALE.into());
             }
-            let wait = self.waits_for_review();
+            let wait_parallel = self.waits_for_review();
             if !self.parallel.is_empty() {
                 plan::validate_group(state, &self.project, &self.parallel, view.ok_or(STALE)?)?;
             }
-            let id = match self.ticket {
-                Some(id) => id,
+            let follow_up = self.follow_up.clone();
+            let track_items = self.draft.is_some();
+            let id = match self.ticket.clone() {
+                Some(id) => {
+                    let index = state.tickets.iter().position(|t| t.id == id).ok_or(STALE)?;
+                    if state.tickets[index].origin != self.base_origin {
+                        return Err(STALE.into());
+                    }
+                    if let Some(quote) = follow_up {
+                        if let FollowUp::Running {
+                            origin_len,
+                            duplicate,
+                        } = apply_follow_up(state, index, quote)?
+                        {
+                            return Ok(ConfirmedDispatch {
+                                id,
+                                review_key: None,
+                                parallel_ids: Vec::new(),
+                                follow_up_origin_len: Some(origin_len),
+                                follow_up_duplicate: duplicate,
+                            });
+                        }
+                    } else if state.tickets[index].state != State::Queued {
+                        return Err("已有同样的委托正在执行。".into());
+                    }
+                    id
+                }
                 None => {
                     let prior: BTreeSet<_> = state.tickets.iter().map(|t| t.id.clone()).collect();
+                    let origin = self.origin.clone();
+                    let device = parent_device(state, self.parent.as_deref());
                     let id = queue::enqueue_locked(
                         state,
                         Request {
-                            device: None,
+                            device,
                             alias: &self.project,
                             objective: &self.objective,
                             delivery: self.delivery,
@@ -247,13 +395,22 @@ impl DispatchCard {
                             after: self.after,
                             view,
                             team: None,
+                            origin: origin.clone(),
                         },
                     )?;
+                    if track_items {
+                        editing::persist(
+                            state,
+                            &prior,
+                            &id,
+                            &self.objective,
+                            self.objective_item,
+                            self.check_items,
+                            self.opinions,
+                        )?;
+                    }
                     if let Some(parent) = self.parent {
-                        if prior.contains(&id) {
-                            return Err("已有同样的委托，请查看原工单。".into());
-                        }
-                        state.activity.entry(id.clone()).or_default().parent = Some(parent);
+                        link_rework(state, &prior, &id, parent)?;
                     }
                     id
                 }
@@ -262,6 +419,7 @@ impl DispatchCard {
             if t.state != State::Queued || t.outdated {
                 return Err("已有同样的委托正在执行。".into());
             }
+            let wait = wait_parallel || !dependencies::waiting_for(state, t).is_empty();
             let review_key = (!wait).then(|| dependencies::review_key(state, t));
             if !wait && launch {
                 state
@@ -270,39 +428,125 @@ impl DispatchCard {
                     .or_default()
                     .confirm_requested = true;
             }
-            let mut parallel_ids = Vec::new();
-            // The group and every binding were checked in this same writer
-            // transaction. A failure discards the complete uncommitted state.
-            for peer in self.parallel {
-                let peer_id = queue::enqueue_locked(
-                    state,
-                    Request {
-                        alias: &peer.project,
-                        objective: &peer.objective,
-                        checks: peer.checks,
-                        delivery: Some(peer.delivery),
-                        incoming: None,
-                        after: Vec::new(),
-                        view: None,
-                        team: None,
-                        device: None,
-                    },
-                )?;
-                if !state
-                    .tickets
-                    .iter()
-                    .any(|t| t.id == peer_id && t.state == State::Queued && !t.outdated)
-                {
-                    return Err("同行任务已有执行中的工单，整组未提交。".into());
-                }
-                parallel_ids.push(peer_id);
-            }
+            let parallel_ids = enqueue_peers(state, self.parallel, &self.origin)?;
             Ok(ConfirmedDispatch {
                 id,
                 review_key,
                 parallel_ids,
+                follow_up_origin_len: None,
+                follow_up_duplicate: false,
             })
         })
+    }
+}
+
+// The group and bindings were checked in the same writer transaction. Any
+// failure discards the complete uncommitted state.
+fn enqueue_peers(
+    state: &mut Portfolio,
+    peers: Vec<plan::Peer>,
+    origin: &[Quote],
+) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for peer in peers {
+        let id = queue::enqueue_locked(
+            state,
+            Request {
+                alias: &peer.project,
+                objective: &peer.objective,
+                checks: peer.checks,
+                delivery: Some(peer.delivery),
+                incoming: None,
+                after: Vec::new(),
+                view: None,
+                team: None,
+                device: None,
+                origin: origin.to_vec(),
+            },
+        )?;
+        if !state
+            .tickets
+            .iter()
+            .any(|t| t.id == id && t.state == State::Queued && !t.outdated)
+        {
+            return Err("同行任务已有执行中的工单，整组未提交。".into());
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn link_rework(
+    state: &mut Portfolio,
+    prior: &BTreeSet<String>,
+    id: &str,
+    parent: String,
+) -> Result<()> {
+    if !state.tickets.iter().any(|ticket| ticket.id == parent) {
+        return Err("工单清单已满，无法保留原工单。".into());
+    }
+    if prior.contains(id) {
+        return Err("已有同样的委托，请查看原工单。".into());
+    }
+    state.activity.entry(id.to_owned()).or_default().parent = Some(parent);
+    Ok(())
+}
+
+fn parent_device(state: &Portfolio, parent: Option<&str>) -> Option<DeviceScope> {
+    parent.and_then(|id| state.tickets.iter().find(|ticket| ticket.id == id)?.device)
+}
+
+enum FollowUp {
+    Appended,
+    Running { origin_len: usize, duplicate: bool },
+}
+
+/// 跨时间戳的同一句追加要求算重复：比 source 和（capture 已 trim/脱敏的）text，不比 at_ms。
+fn same_follow_up(a: &Quote, b: &Quote) -> bool {
+    a.source == b.source && a.text == b.text
+}
+
+fn has_follow_up(origin: &[Quote], quote: &Quote) -> bool {
+    origin
+        .iter()
+        .any(|existing| same_follow_up(existing, quote))
+}
+
+fn apply_follow_up(state: &mut Portfolio, index: usize, quote: Quote) -> Result<FollowUp> {
+    match state.tickets[index].state {
+        State::Cancelled => Err("已取消的工单不能追加要求，请重新派工。".into()),
+        State::Running => {
+            let duplicate = has_follow_up(&state.tickets[index].origin, &quote);
+            {
+                let ticket = &mut state.tickets[index];
+                if !duplicate {
+                    ticket.origin.push(quote);
+                    ticket.updated_at_ms = timestamp();
+                }
+            }
+            state.version = state.version.max(origin::VERSION);
+            Ok(FollowUp::Running {
+                origin_len: state.tickets[index].origin.len(),
+                duplicate,
+            })
+        }
+        State::AcceptedManual | State::Reworked => {
+            Err("已人工验收或退回返工的工单不能在这里追加要求。".into())
+        }
+        State::Accepted | State::NeedsReview | State::Failed => {
+            Err("工单已结束，请重新核对返工卡。".into())
+        }
+        State::Queued => {
+            {
+                let ticket = &mut state.tickets[index];
+                if !has_follow_up(&ticket.origin, &quote) {
+                    ticket.origin.push(quote);
+                    ticket.updated_at_ms = timestamp();
+                }
+            }
+            state.version = state.version.max(origin::VERSION);
+            Ok(FollowUp::Appended)
+        }
     }
 }
 

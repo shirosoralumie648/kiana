@@ -1,7 +1,9 @@
 //! Fleet runs local agents with scoped authority, isolated workspaces, and a shared task board.
 
 mod activity;
+mod admission;
 mod authority;
+pub(crate) mod batch_read;
 mod context;
 mod control;
 mod delivery;
@@ -66,6 +68,7 @@ struct FleetInner {
     registry: RefCell<RoleRegistry>,
     authority: FleetAuthority,
     executor: Rc<dyn FleetExecutor>,
+    native_session: RefCell<Option<crate::AgentSession>>,
     entries: RefCell<BTreeMap<AgentId, AgentEntry>>,
     audit: RefCell<Vec<FleetAuditEvent>>,
     deliveries: RefCell<delivery::DeliveryLog>,
@@ -163,6 +166,7 @@ impl Fleet {
             registry: RefCell::new(registry),
             authority,
             executor,
+            native_session: RefCell::new(None),
             entries: RefCell::new(BTreeMap::new()),
             audit: RefCell::new(Vec::new()),
             deliveries: RefCell::new(delivery::DeliveryLog::default()),
@@ -172,6 +176,18 @@ impl Fleet {
             event_sinks: RefCell::new(Vec::new()),
         }));
         fleet.0.tasks.bind(Rc::downgrade(&fleet.0));
+        fleet
+    }
+
+    pub(crate) fn native(
+        registry: RoleRegistry,
+        workspace: impl Into<PathBuf>,
+        authority: FleetAuthority,
+        executor: Rc<dyn FleetExecutor>,
+        session: crate::AgentSession,
+    ) -> Self {
+        let fleet = Self::new(registry, workspace, authority, executor);
+        *fleet.0.native_session.borrow_mut() = Some(session);
         fleet
     }
 
@@ -224,103 +240,6 @@ impl Fleet {
     pub fn set_workspace_trusted(&self, trusted: bool) {
         self.0.registry.borrow_mut().set_workspace_trusted(trusted);
     }
-    /// Admits one agent using the same scope and authority checks as batch dispatch.
-    pub async fn spawn(&self, request: SpawnRequest) -> Result<AgentId, FleetError> {
-        Ok(self.spawn_many(vec![request]).await?.remove(0))
-    }
-
-    /// Prepare the whole fan-out before dispatching any agent. A failed admission
-    /// removes previously prepared worktrees and starts no agent from the batch.
-    pub async fn spawn_many(
-        &self,
-        requests: Vec<SpawnRequest>,
-    ) -> Result<Vec<AgentId>, FleetError> {
-        if requests.is_empty() || requests.len() > MAX_FAN_OUT {
-            return Err(FleetError::Invalid(format!(
-                "fan-out must contain 1..={MAX_FAN_OUT} agents"
-            )));
-        }
-        let admissions = self.plan_fan_out(requests)?;
-        let mut entries = Vec::with_capacity(admissions.len());
-        for (request, role, prepared, isolation) in admissions {
-            match self.new_entry(request, role, prepared, isolation) {
-                Ok(entry) => entries.push(entry),
-                Err(error) => return Err(rollback(entries, error)),
-            }
-        }
-        let audit_length = self.0.audit.borrow().len();
-        let ids = entries
-            .iter()
-            .map(|entry| self.insert(entry, AuditKind::Spawn))
-            .collect::<Vec<_>>();
-        if let Err(error) = self.flush_checkpoint() {
-            self.0
-                .entries
-                .borrow_mut()
-                .retain(|id, _| !ids.contains(id));
-            self.0.audit.borrow_mut().truncate(audit_length);
-            return Err(rollback(entries, error));
-        }
-        for entry in entries {
-            let (agent_id, role, parent_id) = {
-                let state = entry.state.borrow();
-                (
-                    state.id,
-                    state.prepared.config.role.clone(),
-                    state.request.parent_id,
-                )
-            };
-            self.launch(entry);
-            self.emit(FleetEvent::Spawned {
-                agent_id,
-                role,
-                parent_id,
-            });
-        }
-        Ok(ids)
-    }
-
-    fn plan_fan_out(&self, requests: Vec<SpawnRequest>) -> Result<Vec<Admission>, FleetError> {
-        let mut admissions: Vec<Admission> = Vec::with_capacity(requests.len());
-        for request in requests {
-            let (role, prepared) = self.prepare(&request, true)?;
-            let mut isolation = request.isolation.unwrap_or(role.isolation);
-            if role.isolation == IsolationMode::Worktree {
-                isolation = IsolationMode::Worktree;
-            }
-            if isolation == IsolationMode::Shared
-                && self.has_shared_conflict(None, &prepared.config.write_scope)
-            {
-                isolation = IsolationMode::Worktree;
-            }
-            admissions.push((request, role, prepared, isolation));
-        }
-        let conflicting = admissions
-            .iter()
-            .enumerate()
-            .map(|(index, (_, _, candidate, isolation))| {
-                *isolation == IsolationMode::Shared
-                    && admissions
-                        .iter()
-                        .enumerate()
-                        .any(|(other_index, (_, _, other, mode))| {
-                            index != other_index
-                                && *mode == IsolationMode::Shared
-                                && overlaps(
-                                    &candidate.config.write_scope,
-                                    &other.config.write_scope,
-                                )
-                        })
-            })
-            .collect::<Vec<_>>();
-        for ((_, _, _, isolation), conflict) in admissions.iter_mut().zip(conflicting) {
-            if conflict {
-                *isolation = IsolationMode::Worktree;
-            }
-        }
-        Ok(admissions)
-    }
-
     pub fn list(&self) -> Vec<AgentTree> {
         let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for entry in self.0.entries.borrow().values() {
@@ -356,6 +275,7 @@ impl Fleet {
         if request.task.trim().is_empty() {
             return Err(FleetError::Invalid("agent task must not be empty".into()));
         }
+        batch_read::reject_child(self, request)?;
         if let Some(parent) = request.parent_id
             && self.entry(parent)?.state.borrow().request.work_uid != request.work_uid
         {
@@ -572,25 +492,6 @@ fn tree(
             AgentTree { agent, children }
         })
         .collect()
-}
-
-fn rollback(entries: Vec<AgentEntry>, error: FleetError) -> FleetError {
-    let mut failures = Vec::new();
-    for entry in entries {
-        if let Some(workspace) = &entry.state.borrow().workspace
-            && let Err(err) = workspace.cleanup()
-        {
-            failures.push(err.to_string());
-        }
-    }
-    if failures.is_empty() {
-        error
-    } else {
-        FleetError::Invalid(format!(
-            "{error}; worktree rollback failed: {}",
-            failures.join(", ")
-        ))
-    }
 }
 
 fn bad_status(operation: &str, status: AgentStatus) -> FleetError {

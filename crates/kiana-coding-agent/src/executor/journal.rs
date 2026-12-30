@@ -8,7 +8,82 @@ use std::{fs, io::ErrorKind};
 use kiana_server::mesh_client::MAX_PENDING_TASKS as MAX_TASKS;
 const INVALID: &str = "无法读取执行者状态。请检查本机 executor 目录。";
 
+#[derive(Debug, thiserror::Error)]
+#[error("无法读写执行者审批回执。")]
+pub(super) struct ApprovalStoreError;
+
+fn approval_filename(owner: &str) -> Result<String, ApprovalStoreError> {
+    if owner.len() != 64 || !owner.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ApprovalStoreError);
+    }
+    Ok(format!("approval-receipts-v1-{owner}.json"))
+}
+
 pub(super) struct Files(PathBuf);
+
+/// Separate versioned outbox: older executors continue to read state.json.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ApprovalOutbox {
+    pub version: u32,
+    pub owner: String,
+    #[serde(default)]
+    pub watermark: u64,
+    pub receipts: Vec<ApprovalReceipt>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Replay {
+    New,
+    Repeat,
+    Conflict,
+}
+
+impl ApprovalOutbox {
+    pub(super) fn replay(
+        &self,
+        task: &str,
+        request: &str,
+        id: &str,
+        instance: &str,
+        decision: kiana_protocol::mesh_sync::relay::work::WorkDecision,
+    ) -> Replay {
+        match self
+            .receipts
+            .iter()
+            .find(|r| r.task_id == task && r.request_id == request)
+        {
+            None => Replay::New,
+            Some(r)
+                if r.decision_id == id && r.instance_id == instance && r.decision == decision =>
+            {
+                Replay::Repeat
+            }
+            Some(_) => Replay::Conflict,
+        }
+    }
+    pub(super) fn prune_expired(&mut self, now: u64) -> bool {
+        let before = self.receipts.len();
+        let previous = self.watermark;
+        self.watermark = self.watermark.max(now);
+        self.receipts.retain(|r| r.expires_at > self.watermark);
+        before != self.receipts.len() || previous != self.watermark
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ApprovalReceipt {
+    pub task_id: String,
+    pub request_id: String,
+    pub decision_id: String,
+    #[serde(default)]
+    pub instance_id: String,
+    pub outcome: kiana_protocol::mesh_sync::relay::work::WorkApprovalOutcome,
+    pub decision: kiana_protocol::mesh_sync::relay::work::WorkDecision,
+    pub expires_at: u64,
+    pub acknowledged: bool,
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -127,6 +202,30 @@ impl Files {
             "state.json",
             kiana_json::stringify_native(&json!(state)).as_bytes(),
         )
+    }
+    pub(super) fn load_approvals(&self, owner: &str) -> Result<ApprovalOutbox, ApprovalStoreError> {
+        let name = approval_filename(owner)?;
+        let Some(bytes) = self.read(&name).map_err(|_| ApprovalStoreError)? else {
+            return Ok(ApprovalOutbox {
+                version: 1,
+                owner: owner.into(),
+                ..Default::default()
+            });
+        };
+        let outbox: ApprovalOutbox =
+            serde_json::from_slice(&bytes).map_err(|_| ApprovalStoreError)?;
+        if outbox.version != 1 || outbox.owner != owner {
+            return Err(ApprovalStoreError);
+        }
+        Ok(outbox)
+    }
+    pub(super) fn save_approvals(&self, outbox: &ApprovalOutbox) -> Result<(), ApprovalStoreError> {
+        let name = approval_filename(&outbox.owner)?;
+        self.write(
+            &name,
+            kiana_json::stringify_native(&json!(outbox)).as_bytes(),
+        )
+        .map_err(|_| ApprovalStoreError)
     }
     pub fn paused(&self) -> Result<bool, String> {
         match self.read("accept")?.as_deref() {

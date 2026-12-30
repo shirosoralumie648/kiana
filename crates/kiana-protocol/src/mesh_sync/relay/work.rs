@@ -64,9 +64,13 @@ pub fn answer_text_holds(output: Option<&Value>) -> Option<bool> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkDispatch {
+    /// 工单所属的项目标识。
     pub project: String,
+    /// 这次 Work 要达成的目标说明。
     pub objective: String,
+    /// 验收条件列表；机器可判定的条件会在派工卡上提前提示。
     pub acceptance_criteria: Vec<String>,
+    /// 这项 Work 是否允许访问网络。
     #[serde(default)]
     pub network: bool,
 }
@@ -76,35 +80,116 @@ pub struct WorkDispatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkDecision {
+    /// 只批准这一次调用。
     Once,
+    /// 批准在本次工单运行期间复用，工单结束即作废。
     Ticket,
+    /// 拒绝这次操作。
     Deny,
+}
+
+/// Reject text the local approval endpoint cannot safely accept unchanged.
+/// Match the local endpoint’s credential redaction before sending the message.
+pub fn valid_deny_reason(reason: &str) -> bool {
+    if reason
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        .is_empty()
+        || reason.len() > 512
+        || reason.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return false;
+    }
+    let lower = reason.to_ascii_lowercase();
+    let prefixes = [
+        "authorization:",
+        "bearer ",
+        "api_key=",
+        "api_key:",
+        "access_token=",
+        "refresh_token=",
+        "token=",
+        "token:",
+        "password=",
+        "password:",
+        "secret=",
+        "secret:",
+        "ghp_",
+        "github_pat_",
+        "ksh:",
+    ];
+    !lower.char_indices().any(|(i, _)| {
+        let boundary = i == 0
+            || !lower[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if !boundary {
+            return false;
+        }
+        let tail = &lower[i..];
+        if prefixes.iter().any(|prefix| tail.starts_with(prefix)) {
+            return true;
+        }
+        tail.strip_prefix("sk-").is_some_and(|tail| {
+            let tail = tail.trim_start();
+            if matches!(tail.chars().next(), Some('\'' | '"')) {
+                return true;
+            }
+            let end = tail
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '\'' | '"' | '}' | ']')
+                })
+                .unwrap_or(tail.len());
+            end >= 12
+        })
+    })
 }
 
 /// Local and relayed views use the same redacted, action-bound projection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkApproval {
+    /// 这条审批请求的 ID，审批决定必须回显它。
     pub request_id: String,
+    /// Opaque identity of the approval instance; absent on legacy devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// 所属工单的 ID。
     pub ticket_id: String,
+    /// 所属项目标识。
     pub project: String,
+    /// 这条 Work 的数值 ID。
     pub work_id: i64,
+    /// 所属运行实例的 ID。
     pub run_id: String,
+    /// 待审批操作使用的工具名。
     pub tool: String,
+    /// 面向用户的动作摘要。
     pub summary: String,
+    /// 为什么需要这次审批。
     pub reason: String,
+    /// 审批请求失效的 Unix 毫秒时间戳。
     pub expires_at: u64,
     /// A redacted or ambiguous operation is deny-only. Dangerous operations
     /// are never eligible for a ticket grant.
     pub allow_once: bool,
+    /// 是否允许用 Ticket 方式批准。
     pub allow_ticket: bool,
 }
 
+/// 工单在本地与转发的状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkState {
+    /// 工单正在执行。
     Running,
+    /// 工单已被接受。
     Accepted,
+    /// 工单结果需要人工复核。
     NeedsReview,
 }
 
@@ -113,9 +198,24 @@ pub enum WorkState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkResult {
+    /// 工单 ID。
     pub ticket_id: String,
+    /// 工单当前状态。
     pub state: WorkState,
+    /// 执行账本产出的已批准聚合字段；没有时省略。
     pub receipt: Option<Value>,
+}
+
+/// Outcome of a decision observed by the executor. Unknown is never proof of application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkApprovalOutcome {
+    /// The local endpoint confirmed the decision.
+    Applied,
+    /// The executor can prove the request was not pending before attempting it.
+    NotPending,
+    /// The endpoint may have applied the decision but its response was lost.
+    Unknown,
 }
 
 /// Structured stream messages, carried by the existing StreamChunk frame.
@@ -128,20 +228,64 @@ pub struct WorkResult {
     deny_unknown_fields
 )]
 pub enum WorkMessage {
+    /// 工单状态变化的消息。
     TaskStatus {
+        /// 工单状态。
         state: WorkState,
+        /// 工单 ID。
         ticket_id: String,
+        /// 工单所属项目。
         project: String,
     },
+    /// 一条待处理的审批请求。
     ApprovalRequest(WorkApproval),
+    /// 对某条审批请求的决定。
     ApprovalDecision {
+        /// 被回应的审批请求 ID。
         request_id: String,
+        /// 审批决定。
         decision: WorkDecision,
+        /// 可选的理由；没有时省略。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Probe support only after the account service has upgraded.
+    ApprovalCapabilityProbeV2 {},
+    /// Device supports decision identities and durable receipts for this connection.
+    ApprovalCapabilityV2 {},
+    /// A decision with an account-generated stable identity.
+    ApprovalDecisionV2 {
+        /// Approval identity.
+        request_id: String,
+        /// Identity of the exact approval instance shown to the user.
+        instance_id: String,
+        /// Stable identity for this decision attempt.
+        decision_id: String,
+        /// Requested decision.
+        decision: WorkDecision,
+        /// Original user reason, never included in the receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Durable executor outcome for the identified decision.
+    ApprovalResultV2 {
+        /// Approval identity.
+        request_id: String,
+        /// Decision identity.
+        decision_id: String,
+        /// Actual observed outcome.
+        outcome: WorkApprovalOutcome,
+    },
+    /// Account has durably recorded this receipt.
+    ApprovalReceiptAckV2 {
+        /// Approval identity.
+        request_id: String,
+        /// Decision identity.
+        decision_id: String,
+    },
     /// Close sibling cards after either the project or the PM decides.
     ApprovalClosed {
+        /// 要关闭的审批请求 ID。
         request_id: String,
     },
     /// Sent only by the relay after durably accepting a terminal receipt.
@@ -189,6 +333,7 @@ mod tests {
     fn approval_round_trip_keeps_task_and_request_identity() {
         let message = WorkMessage::ApprovalRequest(WorkApproval {
             request_id: "req".into(),
+            instance_id: None,
             ticket_id: "ticket".into(),
             project: "docs".into(),
             work_id: 2,
@@ -220,6 +365,23 @@ mod tests {
         let mut unsafe_number = body;
         unsafe_number["expiresAt"] = json!(1_u64 << 55);
         assert!(WorkMessage::parse(&kiana_json::js_object::stringify(&unsafe_number)).is_err());
+    }
+
+    #[test]
+    fn approval_receipt_v2_round_trips_without_a_reason() {
+        let message = WorkMessage::ApprovalResultV2 {
+            request_id: "request".into(),
+            decision_id: "decision".into(),
+            outcome: WorkApprovalOutcome::Unknown,
+        };
+        let MeshWireFrame::StreamChunk { content, .. } = message.frame("task").unwrap() else {
+            panic!("stream");
+        };
+        assert_eq!(WorkMessage::parse(&content).unwrap(), message);
+        let value = kiana_json::parse(&content).unwrap();
+        assert_eq!(value["outcome"], "unknown");
+        assert!(value.get("reason").is_none());
+        assert!(WorkMessage::parse(&content.replace("unknown", "maybe")).is_err());
     }
 
     #[test]

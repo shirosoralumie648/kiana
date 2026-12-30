@@ -105,6 +105,43 @@ pub fn resolve_to_cwd(file_path: &str, cwd: &str) -> PathBuf {
     PathBuf::from(resolve_path(file_path, cwd, &tool_path_options()))
 }
 
+/// 把已解析的路径显示为相对 `cwd`（项目根）的路径；不在 `cwd` 下时保持原路径。
+///
+/// 先做词法前缀比较；路径或 `cwd` 经过符号链接时再按父目录的 canonical 形式比较，
+/// 使新文件（尚未落盘、自身无法 canonicalize）也能得到相对路径。
+pub fn display_path_relative_to(path: &Path, cwd: &str) -> String {
+    let cwd_path = Path::new(cwd);
+    if path == cwd_path {
+        return ".".to_string();
+    }
+    if let Ok(relative) = path.strip_prefix(cwd_path)
+        && !relative.as_os_str().is_empty()
+    {
+        return relative.display().to_string();
+    }
+    if let Ok(canonical_cwd) = cwd_path.canonicalize()
+        && let Ok(canonical_path) = path.canonicalize()
+    {
+        if canonical_path == canonical_cwd {
+            return ".".to_string();
+        }
+        if let Ok(relative) = canonical_path.strip_prefix(&canonical_cwd) {
+            return relative.display().to_string();
+        }
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let (Ok(canonical_cwd), Ok(canonical_parent)) =
+            (cwd_path.canonicalize(), parent.canonicalize())
+        && let Ok(relative_parent) = canonical_parent.strip_prefix(&canonical_cwd)
+    {
+        let relative = relative_parent.join(name);
+        if !relative.as_os_str().is_empty() {
+            return relative.display().to_string();
+        }
+    }
+    path.display().to_string()
+}
+
 /// `resolveReadPath(filePath, cwd)`：同步版，额外尝试 macOS 命名变体。
 ///
 /// 顺序严格为：原路径 → AM/PM 窄空格 → NFD → 弯引号 → NFD+弯引号；全不命中时返回原解析结果。

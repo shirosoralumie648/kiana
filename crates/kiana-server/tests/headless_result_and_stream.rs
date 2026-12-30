@@ -3,16 +3,19 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kiana_agent_core::budget::{
     BudgetConfig, BudgetController, BudgetSnapshot, BudgetStatus, BudgetStopReason,
 };
 use kiana_agent_core::{Agent, AgentMessage, AgentOptions};
+use kiana_ai::model_refusal::MODEL_REFUSAL_DIAGNOSTIC;
 use kiana_ai::types::{
-    AssistantContentBlock, AssistantMessage, Message, StopReason, TextContent, TextKind,
+    AssistantContentBlock, AssistantMessage, AssistantMessageDiagnostic, Message, StopReason,
+    TextContent, TextKind,
 };
 use kiana_config::auth::storage::AuthStorage;
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
@@ -132,6 +135,9 @@ struct Turn {
     error: bool,
     structured: Option<Value>,
     exhausted: bool,
+    refused: bool,
+    reply_prefix: Option<&'static str>,
+    replace_history: bool,
     cost: f64,
     wait: Wait,
     denials: Vec<PermissionDenial>,
@@ -145,6 +151,9 @@ impl Default for Turn {
             error: false,
             structured: None,
             exhausted: false,
+            refused: false,
+            reply_prefix: None,
+            replace_history: false,
             cost: 0.25,
             wait: Wait::None,
             denials: Vec::new(),
@@ -232,6 +241,7 @@ impl PrintSession for ScriptedSession {
                 cache_read: 7.0 * turns,
                 cache_write: 11.0 * turns,
                 total: 26.0 * turns,
+                cache_read_evidence: None,
             },
             cost: state.cost,
             context_usage: None,
@@ -300,7 +310,7 @@ impl PrintSession for ScriptedSession {
                 state.permission.clone(),
             )
         };
-        if let Some(listener) = listener {
+        if let Some(listener) = &listener {
             listener(&AgentSessionEvent::AgentStart);
         }
         self.prompt_started.notify_one();
@@ -336,13 +346,17 @@ impl PrintSession for ScriptedSession {
             }
         }
         let mut state = self.state.lock().unwrap();
+        if turn.replace_history {
+            state.messages.clear();
+        }
         state.denials.extend(turn.denials);
         state.structured = turn.structured;
         state.exhausted = turn.exhausted;
         if let Some(stop_reason) = turn.stop {
             let content = turn
-                .reply
+                .reply_prefix
                 .into_iter()
+                .chain(turn.reply)
                 .map(|text| {
                     AssistantContentBlock::Text(TextContent {
                         kind_text: TextKind::Text,
@@ -351,18 +365,31 @@ impl PrintSession for ScriptedSession {
                     })
                 })
                 .collect();
-            state
-                .messages
-                .push(AgentMessage::Standard(Message::Assistant(
-                    AssistantMessage {
-                        content,
-                        stop_reason,
-                        error_message: turn.error.then(|| "provider secret error".into()),
+            let message = AgentMessage::Standard(Message::Assistant(AssistantMessage {
+                content,
+                stop_reason,
+                diagnostics: turn.refused.then(|| {
+                    vec![AssistantMessageDiagnostic {
+                        kind: MODEL_REFUSAL_DIAGNOSTIC.into(),
+                        details: Some(kiana_ai::types::JsonObject::from([(
+                            "contentIndex".to_owned(),
+                            json!(usize::from(turn.reply_prefix.is_some())),
+                        )])),
                         ..Default::default()
-                    },
-                )));
+                    }]
+                }),
+                error_message: turn.error.then(|| "provider secret error".into()),
+                ..Default::default()
+            }));
+            state.messages.push(message.clone());
             state.turns += 1;
             state.cost += turn.cost;
+            drop(state);
+            if turn.refused
+                && let Some(listener) = listener
+            {
+                listener(&AgentSessionEvent::MessageEnd { message });
+            }
         }
         if turn.error {
             Err(AgentSessionError::Other("provider secret error".into()))
@@ -439,7 +466,7 @@ fn result_success_and_error_exit_codes_for_json_and_json_result() {
     run(async {
         for mode in [PrintOutputMode::Json, PrintOutputMode::JsonResult] {
             for (stop, reason, error, code) in [
-                (Some(StopReason::Stop), json!("stop"), false, 0),
+                (Some(StopReason::Stop), json!("stop"), false, 1),
                 (Some(StopReason::Length), json!("length"), false, 1),
                 (Some(StopReason::Aborted), json!("aborted"), false, 1),
                 (Some(StopReason::Error), json!("error"), false, 1),
@@ -447,7 +474,7 @@ fn result_success_and_error_exit_codes_for_json_and_json_result() {
                 (Some(StopReason::ToolUse), json!("toolUse"), false, 0),
                 (Some(StopReason::Deferred), json!("deferred"), false, 0),
                 (None, Value::Null, true, 1),
-                (None, Value::Null, false, 0),
+                (None, Value::Null, false, 1),
             ] {
                 let (exit, output) = print(
                     Arc::new(ScriptedSession::scripted([Turn {
@@ -490,7 +517,14 @@ fn result_success_and_error_exit_codes_for_json_and_json_result() {
                     }
                 );
                 assert_eq!(result["stop_reason"], reason);
-                assert_eq!(result["result"], "");
+                assert_eq!(
+                    result["result"],
+                    if stop == Some(StopReason::Stop) {
+                        kiana_core::content_retry::no_answer_failure_message(0)
+                    } else {
+                        String::new()
+                    }
+                );
                 assert_eq!(result["num_turns"], u64::from(stop.is_some()));
                 assert_eq!(result["total_cost_usd"], 0);
                 assert!(output.errors().is_empty());
@@ -547,6 +581,27 @@ fn result_success_and_error_exit_codes_for_json_and_json_result() {
         .await;
         assert_eq!(exit, 0);
         assert_eq!(*output.lines.lock().unwrap(), ["  answer\u{feff}\n"]);
+        assert!(output.errors().is_empty());
+    });
+}
+
+#[test]
+fn text_output_keeps_the_decisions_section_from_the_final_reply() {
+    run(async {
+        let reply =
+            "做完了。\n\n我替你决定了什么\n- 用 SQLite：影响：无需安装数据库；不同意可改 config。";
+        let (exit, output) = print(
+            Arc::new(ScriptedSession::scripted([Turn {
+                reply: Some(reply),
+                ..Default::default()
+            }])),
+            PrintOutputMode::Text,
+            &["prompt"],
+            None,
+        )
+        .await;
+        assert_eq!(exit, 0);
+        assert_eq!(*output.lines.lock().unwrap(), [format!("{reply}\n")]);
         assert!(output.errors().is_empty());
     });
 }
@@ -859,8 +914,8 @@ fn last_message_writes_on_success_structured_fallback_and_skips_on_error() {
                     reply: None,
                     ..Default::default()
                 },
-                "",
-                0,
+                "old",
+                1,
             ),
         ] {
             let exhausted = turn.exhausted;
@@ -955,6 +1010,76 @@ fn user(content: Value) -> Value {
 
 fn control(id: &str, subtype: &str) -> Value {
     json!({"type": "control_request", "requestId": id, "request": {"subtype": subtype}})
+}
+
+#[test]
+fn stream_input_backpressures_fast_producer_while_host_turn_is_blocked() {
+    run(async {
+        let gate = Arc::new(Notify::new());
+        let mut turns = vec![Turn {
+            reply: Some("reply zero"),
+            wait: Wait::Gate(gate.clone()),
+            ..Default::default()
+        }];
+        turns.extend((1..1000).map(|_| Turn {
+            reply: Some("reply rest"),
+            ..Default::default()
+        }));
+        let session = Arc::new(ScriptedSession::scripted(turns));
+        let output = Arc::new(Output::default());
+        let (mut input, task) = stream(session.clone(), output.clone(), false, None);
+        let written = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let written = Arc::clone(&written);
+            let done = Arc::clone(&done);
+            tokio::task::spawn_local(async move {
+                for index in 0..1000 {
+                    send(&mut input, user(json!(index.to_string()))).await;
+                    written.fetch_add(1, Ordering::SeqCst);
+                }
+                done.store(true, Ordering::SeqCst);
+                input
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), session.prompt_started.notified())
+            .await
+            .expect("first prompt should start");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "fast producer should be backpressured while the host turn is blocked"
+        );
+        let written_before = written.load(Ordering::SeqCst);
+        assert!(written_before > 0);
+        assert!(
+            written_before < 500,
+            "input queues should bound accepted frames, got {written_before}"
+        );
+
+        gate.notify_one();
+        let mut input = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("writer should finish after gate release")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.prompts().len() < 1000 {
+            assert!(
+                Instant::now() < deadline,
+                "accepted frames were not all processed, got {}",
+                session.prompts().len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            session.prompts(),
+            (0..1000).map(|index| index.to_string()).collect::<Vec<_>>()
+        );
+        send(&mut input, control("end", "end_session")).await;
+        assert_eq!(task.await.unwrap(), 0);
+        assert_eq!(output.results().len(), 1000);
+        assert!(output.errors().is_empty());
+    });
 }
 
 #[test]
@@ -1204,5 +1329,183 @@ fn stream_permission_response_cancel_and_eof_wake_pending_requests() {
                 1
             );
         }
+    });
+}
+
+#[test]
+fn refusal_remains_a_failure_with_structured_output_enabled() {
+    run(async {
+        const REFUSAL: &str = "模型拒答：无法完成这个虚构请求。";
+        for stop_reason in [StopReason::Error, StopReason::Length] {
+            let session = Arc::new(ScriptedSession {
+                schema: true,
+                ..ScriptedSession::scripted([Turn {
+                    reply: Some(REFUSAL),
+                    reply_prefix: Some("普通正文"),
+                    stop: Some(stop_reason),
+                    refused: true,
+                    ..Default::default()
+                }])
+            });
+            let (exit, output) = print(
+                session.clone(),
+                PrintOutputMode::JsonResult,
+                &["prompt"],
+                None,
+            )
+            .await;
+            assert_eq!(exit, 1);
+            assert_eq!(session.prompts(), ["prompt"]);
+            let results = output.results();
+            assert_eq!(results[0]["is_error"], true);
+            assert!(results[0]["result"].as_str().unwrap().contains(REFUSAL));
+            assert_eq!(
+                results[0]["content_blocks"],
+                json!([
+                    {"kind": "text", "text": "普通正文"},
+                    {"kind": "refusal", "text": REFUSAL}
+                ])
+            );
+            assert!(results[0]["structured_output"].is_null());
+        }
+        let (exit, output) = print(
+            Arc::new(ScriptedSession::scripted([Turn {
+                reply: Some(REFUSAL),
+                stop: Some(StopReason::Error),
+                refused: true,
+                ..Default::default()
+            }])),
+            PrintOutputMode::Json,
+            &["prompt"],
+            None,
+        )
+        .await;
+        assert_eq!(exit, 1);
+        let event = output
+            .values()
+            .into_iter()
+            .find(|value| value["type"] == "message_end")
+            .expect("stream-json assistant event");
+        let message = &event["message"];
+        assert_eq!(message["diagnostics"][0]["type"], MODEL_REFUSAL_DIAGNOSTIC);
+        assert_eq!(message["diagnostics"][0]["details"]["contentIndex"], 0);
+        assert_eq!(message["content"][0]["text"], REFUSAL);
+
+        let (exit, output) = print(
+            Arc::new(ScriptedSession::scripted([Turn {
+                reply: Some(REFUSAL),
+                stop: Some(StopReason::Error),
+                refused: true,
+                ..Default::default()
+            }])),
+            PrintOutputMode::Text,
+            &["prompt"],
+            None,
+        )
+        .await;
+        assert_eq!(exit, 1);
+        assert_eq!(*output.lines.lock().unwrap(), [format!("{REFUSAL}\n")]);
+    });
+}
+
+#[test]
+fn prior_refusal_is_not_reused_when_next_invocation_fails_before_assistant() {
+    run(async {
+        for mode in [PrintOutputMode::Json, PrintOutputMode::JsonResult] {
+            let session = Arc::new(ScriptedSession::scripted([
+                Turn {
+                    reply: Some("模型拒答：first"),
+                    refused: true,
+                    ..Default::default()
+                },
+                Turn {
+                    stop: None,
+                    error: true,
+                    ..Default::default()
+                },
+            ]));
+            let (first_exit, _) = print(session.clone(), mode, &["first"], None).await;
+            assert_eq!(first_exit, 1);
+            let (exit, output) = print(session, mode, &["second"], None).await;
+            assert_eq!(exit, 1);
+            let result = &output.results()[0];
+            assert_eq!(result["is_error"], true);
+            assert_eq!(result["result"], "");
+            assert!(result.get("content_blocks").is_none());
+        }
+    });
+}
+
+#[test]
+fn prior_refusal_is_not_reused_after_empty_aborted_assistant() {
+    run(async {
+        for mode in [PrintOutputMode::Json, PrintOutputMode::JsonResult] {
+            let session = Arc::new(ScriptedSession::scripted([
+                Turn {
+                    reply: Some("模型拒答：first"),
+                    refused: true,
+                    ..Default::default()
+                },
+                Turn {
+                    reply: None,
+                    stop: Some(StopReason::Aborted),
+                    ..Default::default()
+                },
+            ]));
+            let (first_exit, _) = print(session.clone(), mode, &["first"], None).await;
+            assert_eq!(first_exit, 1);
+            let (exit, output) = print(session, mode, &["second"], None).await;
+            assert_eq!(exit, 1);
+            let result = &output.results()[0];
+            assert_eq!(result["result"], "");
+            assert!(result.get("content_blocks").is_none());
+        }
+    });
+}
+
+#[test]
+fn legacy_host_with_replaced_history_fails_closed() {
+    run(async {
+        for (answer, refused) in [("new", false), ("模型拒答：new", true)] {
+            let session = Arc::new(ScriptedSession::scripted([
+                Turn {
+                    reply: Some("prior"),
+                    ..Default::default()
+                },
+                Turn {
+                    reply: Some(answer),
+                    refused,
+                    replace_history: true,
+                    ..Default::default()
+                },
+            ]));
+            let _ = print(
+                session.clone(),
+                PrintOutputMode::JsonResult,
+                &["first"],
+                None,
+            )
+            .await;
+            let (exit, output) =
+                print(session, PrintOutputMode::JsonResult, &["second"], None).await;
+            assert_eq!(exit, 1);
+            assert_eq!(output.results()[0]["is_error"], true);
+            assert_eq!(output.results()[0]["result"], "");
+        }
+    });
+}
+
+#[test]
+fn legacy_host_without_a_completed_assistant_cannot_report_success() {
+    run(async {
+        let session = Arc::new(ScriptedSession::scripted([Turn {
+            stop: None,
+            error: false,
+            ..Default::default()
+        }]));
+        let (exit, output) = print(session, PrintOutputMode::JsonResult, &["prompt"], None).await;
+        assert_eq!(exit, 1);
+        assert_eq!(output.results()[0]["is_error"], true);
+        assert_eq!(output.results()[0]["result"], "");
     });
 }

@@ -3,17 +3,19 @@
 
 use super::*;
 use crate::agent_session::AgentSession;
-use crate::subagent::task_tool::{TaskRequest, run_delegation_and_reply};
+use crate::subagent::task_tool::TaskRequest;
 use crate::subagent::work_store::{WorkHeader, WorkLifecycle};
 use crate::subagent::{RunId, WorkOptions, new_run_id};
 
 mod decision;
+mod record;
 mod reply;
 pub(crate) use decision::decision;
 pub use decision::{
     ProjectQuestion, answer_decision, answer_decision_with_sources, review_decision,
 };
-pub use reply::{ProjectReply, project_reply};
+use record::{begin_run, record, record_after_run};
+pub use reply::{HandoffReplyUnavailable, ProjectReply, project_handoff_reply, project_reply};
 
 fn project(session: &AgentSession) -> Result<(PathBuf, PathBuf)> {
     session.with_session_manager_mut(|manager| {
@@ -103,38 +105,8 @@ async fn claim(
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or("Unknown handoff.")?;
-        ticket.state = State::Running;
-        ticket.reserved_run_id = Some(new_run_id().0);
-        ticket.updated_at_ms = timestamp();
+        begin_run(ticket);
         Ok((ticket.clone(), policy))
-    })
-}
-
-fn record(root: &Path, ticket: &Ticket, status: State, receipt: Option<Receipt>) -> Result<()> {
-    update(root, |state| {
-        let current = state
-            .tickets
-            .iter_mut()
-            .find(|t| t.id == ticket.id && t.binding == ticket.binding)
-            .ok_or("Handoff binding changed.")?;
-        if current.state != State::Running || current.reserved_run_id != ticket.reserved_run_id {
-            return Err("Handoff is no longer running. Reconcile with the Work ledger.".into());
-        }
-        if current.reserved_run_id.is_some()
-            && receipt
-                .as_ref()
-                .and_then(|r| r.run_id.as_ref())
-                .is_some_and(|id| Some(id) != current.reserved_run_id.as_ref())
-        {
-            return Err("The worker Run did not match the claimed handoff.".into());
-        }
-        if status != State::Running {
-            current.reserved_run_id = None;
-        }
-        current.receipt = receipt;
-        current.state = status;
-        current.updated_at_ms = timestamp();
-        Ok(())
     })
 }
 
@@ -190,10 +162,28 @@ fn classify_failure(error: &str, stop_reason: Option<&str>) -> Option<&'static s
     None
 }
 
-fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receipt {
+fn receipt(
+    session: &AgentSession,
+    work: &WorkHeader,
+    ticket: &Ticket,
+    policy: Option<&charter::Charter>,
+) -> Receipt {
     let report = session.project_report(work);
     let run = work.tip_run();
     let result = run.and_then(|r| r.terminal_result());
+    let execution = run
+        .zip(result)
+        .filter(|(run, result)| {
+            result.work_id == work.work_id
+                && result.run_id.as_ref() == Some(&run.run_id)
+                && run.request.acceptance_criteria == ticket.acceptance_criteria
+                && ticket
+                    .reserved_run_id
+                    .as_deref()
+                    .is_none_or(|id| id == run.run_id.0.as_str())
+                && same_contract(ticket, policy, work)
+        })
+        .and_then(|(_, result)| result.execution);
     let acceptance = result
         .filter(|r| {
             r.work_id == work.work_id
@@ -201,13 +191,7 @@ fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receip
                 && work.acceptance_criteria == ticket.acceptance_criteria
         })
         .and_then(|r| r.acceptance.as_ref());
-    let failure = result.and_then(|r| match &r.terminal {
-        crate::subagent::WorkTerminal::TimedOut { .. } => Some(kiana_pm_core::reasons::TIMEOUT),
-        crate::subagent::WorkTerminal::Failed { error, stop_reason } => {
-            classify_failure(error, stop_reason.as_deref())
-        }
-        _ => None,
-    });
+    let failure = record::failure_reason(session, work);
     let unverified = acceptance
         .is_some_and(|a| a.report.status == crate::acceptance::AcceptanceStatus::Unverified);
     let reason_code = failure
@@ -246,6 +230,12 @@ fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receip
                 crate::subagent::WorkTerminal::Failed {
                     stop_reason: Some(code),
                     ..
+                } if code == "approval_expired" => {
+                    Some(crate::subagent::SubagentStopReason::PermissionDenied)
+                }
+                crate::subagent::WorkTerminal::Failed {
+                    stop_reason: Some(code),
+                    ..
                 } => serde_json::from_value(serde_json::Value::String(code.clone())).ok(),
                 _ => None,
             }),
@@ -268,6 +258,7 @@ fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receip
             tool_calls: result.map(|r| r.usage.tool_calls),
             operations: result.map(|r| activity::Operations::from_evidence(&r.evidence)),
             reason_code,
+            execution,
         }),
     }
 }
@@ -373,12 +364,14 @@ pub async fn take_reviewed_with_sources(
         &root,
         &ticket,
         State::Running,
-        Some(receipt(session, &work, &ticket)),
+        Some(receipt(session, &work, &ticket, policy.as_ref())),
     )?;
     let prompt = ticket.delivery.as_ref().map_or_else(
         || ticket.objective.clone(),
         |plan| plan.prompt(&ticket.objective),
     );
+    let prompt = super::origin::append_prompt(prompt, &ticket.origin);
+    let prompt = super::opinions::append_prompt(prompt, &ticket.opinions);
     execute_claimed(session, &root, &ticket, policy.as_ref(), &work, prompt).await
 }
 
@@ -417,20 +410,17 @@ async fn execute_claimed(
         options = options.with_event_sink(display.event_sink());
     }
     let device_tools = ticket.device.map(DeviceScope::tools);
-    let (outcome, reply) = match Box::pin(run_delegation_and_reply(
+    let (outcome, reply, delivered) = super::follow_up::run_with_follow_up(
+        root,
+        ticket,
         session,
         request,
-        None,
         options,
         device_tools
             .as_deref()
             .or_else(|| ticket.assignment.as_ref().map(|a| a.tools.as_slice())),
-    ))
-    .await
-    {
-        Ok((result, reply)) => (Ok(result), reply),
-        Err(error) => (Err(error), None),
-    };
+    )
+    .await;
     let latest = session
         .work_engine()
         .status(work.work_id)
@@ -439,8 +429,9 @@ async fn execute_claimed(
     if latest.work_uid != work.work_uid || !latest.is_writable_by(&session.session_id()) {
         return Err("The receiving Work changed ownership. Reconciliation required.".into());
     }
-    let mut summary = receipt(session, &latest, ticket);
+    let mut summary = receipt(session, &latest, ticket, policy);
     if let (Err(error), Some(progress)) = (&outcome, &mut summary.progress)
+        && progress.reason_code.as_deref() != Some(kiana_pm_core::reasons::APPROVAL_EXPIRED)
         && let Some(code) = classify_failure(&error.to_string(), None)
     {
         progress.reason_code = Some(code.to_owned());
@@ -474,18 +465,19 @@ async fn execute_claimed(
         summary.progress.as_ref().is_some_and(|p| p.escalated),
         outcome.is_err() && summary.run_id.is_none(),
     );
+    let persisted = record_after_run(root, ticket, status, Some(summary), delivered);
+    if let Some(display) = display {
+        display.finish().await;
+    }
+    let status = persisted?;
+    let undelivered = status == State::Queued;
     // The optional, local answer is never proof of delivery. If its write
     // fails, still commit the independent verdict and do not retry execution.
-    if status == State::Accepted
+    if matches!(status, State::Accepted | State::NeedsReview | State::Failed)
         && let Some(text) = reply
     {
         reply::save(session, ticket, &latest, &text);
     }
-    let persisted = record(root, ticket, status, Some(summary));
-    if let Some(display) = display {
-        display.finish().await;
-    }
-    persisted?;
     let message = format!(
         "Handoff {id} · Work {} · {}",
         work.work_id.0,
@@ -493,8 +485,13 @@ async fn execute_claimed(
     );
     match outcome {
         Ok(_) if status == State::Accepted => Ok(message),
-        Ok(_) => Err(format!(
-            "{message}. Review the project's Work before continuing."
+        Ok(_) if undelivered => Err(format!(
+            "{message}. The follow-up requirement was not delivered in time."
+        )),
+        Ok(outcome) if outcome.is_error => Err(format!("{message}. {}", outcome.content)),
+        Ok(_) => Err(message + ". Review the project's Work before continuing."),
+        Err(e) if undelivered => Err(format!(
+            "{message}. {e}. The follow-up requirement was not delivered in time."
         )),
         Err(e) => Err(format!("{message}. {e}")),
     }
@@ -520,11 +517,16 @@ pub async fn reconcile(session: &AgentSession, id: &str) -> Result<String> {
         .into_iter()
         .find(|t| t.id == id && t.binding == target)
         .ok_or("No such handoff in this project.")?;
-    if !matches!(ticket.state, State::Running | State::NeedsReview) {
-        return Err("Only running or unresolved handoffs can be reconciled.".into());
-    }
     if ticket.outdated {
         return Err("The project or a prerequisite changed. Review the original Work and issue a new handoff.".into());
+    }
+    // A worker can publish acceptance just before releasing the project lease.
+    // Reopening after release confirms the same accepted handoff without a new run.
+    if ticket.state == State::Accepted {
+        return Ok(format!("Handoff {id} · accepted"));
+    }
+    if !matches!(ticket.state, State::Running | State::NeedsReview) {
+        return Err("Only running or unresolved handoffs can be reconciled.".into());
     }
     let (state, latest) = match &ticket.receipt {
         None => (State::NeedsReview, None),
@@ -548,7 +550,7 @@ pub async fn reconcile(session: &AgentSession, id: &str) -> Result<String> {
                         .into(),
                 );
             }
-            let latest = receipt(session, &work, &ticket);
+            let latest = receipt(session, &work, &ticket, view.charters.get(&ticket.project));
             // A reserved ID is not evidence that any worker ran. It only
             // permits matching the actual Run in the original Work ledger.
             let matches_reservation = prior.run_id.is_none()
@@ -584,16 +586,17 @@ pub async fn reconcile(session: &AgentSession, id: &str) -> Result<String> {
             .ok_or("Handoff changed during reconciliation. Read it again.")?;
         current.state = state;
         current.reserved_run_id = None;
+        current.archive_receipt(latest.as_ref());
         current.receipt = latest;
         current.updated_at_ms = timestamp();
         Ok(())
     })?;
-    Ok(format!(
-        "Handoff {id} · {}",
-        if state == State::Accepted {
-            "accepted"
-        } else {
-            "needs_review"
-        }
-    ))
+    let result = match state {
+        State::Accepted => "accepted",
+        _ => "needs_review",
+    };
+    Ok(format!("Handoff {id} · {result}"))
 }
+
+#[cfg(test)]
+mod tests;

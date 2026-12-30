@@ -2,7 +2,9 @@
 
 mod definitions;
 mod projection;
+mod requests;
 use projection::{status_fields, terminal};
+use requests::{ReplayRequest, ResumeRequest, RunAction, RunRequest};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,32 +54,8 @@ struct Run {
     engine: WorkflowRun,
     checkpoints: WorkflowCheckpointStore,
     driving: Cell<bool>,
-    pause_requested: Cell<bool>,
     failure: RefCell<Option<String>>,
     published: RefCell<Option<Value>>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RunRequest {
-    expected_run_id: Option<String>,
-    expected_graph_revision: Option<u64>,
-    #[serde(default)]
-    action: RunAction,
-    inputs: Option<Value>,
-    output: Option<Value>,
-    work: Option<WorkStart>,
-    target: Option<WorkWorkflowTarget>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum RunAction {
-    #[default]
-    Start,
-    Pause,
-    Resume,
-    ApproveGate,
 }
 
 #[derive(Deserialize)]
@@ -134,14 +112,6 @@ impl From<WireEdit> for GraphEdit {
             },
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReplayRequest {
-    expected_run_id: Option<String>,
-    expected_graph_revision: Option<u64>,
-    node_id: String,
 }
 
 impl Workflows {
@@ -211,6 +181,7 @@ impl Workflows {
         state: &State,
         run_id: &str,
         action: CheckpointAction,
+        body: &[u8],
     ) -> Result<Value, IdeError> {
         let actual = state
             .engine
@@ -231,25 +202,37 @@ impl Workflows {
             }
             CheckpointAction::Resume => {
                 state.ensure_execution()?;
+                let request: ResumeRequest = if body.is_empty() {
+                    ResumeRequest::default()
+                } else {
+                    parse(body)?
+                };
                 let run = self.attach(state, run_id)?;
                 state
                     .engine
-                    .resume_workflow_checked(&state.fleet, &run.id)
+                    .resume_workflow_checked_at(
+                        &state.fleet,
+                        &run.id,
+                        request.expected_pause_id.as_deref(),
+                    )
                     .await
                     .map_err(engine_error)?;
-                run.pause_requested.set(false);
                 run.failure.take();
                 self.drive(run.engine.definition().id(), &run, state);
             }
         }
-        let status = state.engine.workflow_status(run_id).map_err(engine_error)?;
+        let snapshot = state
+            .engine
+            .workflow_snapshot(run_id)
+            .map_err(engine_error)?;
+        let status = snapshot.status;
         let work_uid = state
             .engine
             .workflow_work_uid(run_id)
             .map_err(engine_error)?;
         let (status, node_id, message, outcome) = status_fields(status);
         Ok(
-            json!({"run_id": run_id, "work_uid": work_uid, "status": status, "node_id": node_id, "message": message, "outcome": outcome}),
+            json!({"run_id": run_id, "work_uid": work_uid, "status": status, "node_id": node_id, "message": message, "outcome": outcome, "pause_id": snapshot.pause_id}),
         )
     }
 
@@ -307,6 +290,14 @@ impl Workflows {
             WorkflowAction::ReplayNode => {
                 state.ensure_execution()?;
                 let replay: ReplayRequest = parse(body)?;
+                if replay.continue_downstream == Some(false)
+                    || (replay.expected_pause_id.is_some()
+                        && replay.continue_downstream != Some(true))
+                {
+                    return Err(IdeError::invalid(
+                        "Replay of a paused run requires confirmation that downstream execution will continue; single-step replay is not supported.",
+                    ));
+                }
                 let run = self
                     .get(
                         state,
@@ -316,17 +307,21 @@ impl Workflows {
                     )
                     .await?;
                 run.engine
-                    .replay_node_async(&replay.node_id)
+                    .replay_node_at_pause_async(
+                        &replay.node_id,
+                        replay.expected_pause_id.as_deref(),
+                    )
                     .await
                     .map_err(workflow_error)?;
-                run.engine.resume_downstream();
-                run.pause_requested.set(false);
+                run.engine
+                    .resume_downstream_at(replay.expected_pause_id.as_deref())
+                    .map_err(workflow_error)?;
                 run.failure.take();
                 self.drive(id, &run, state);
                 run
             }
         };
-        let view = run.project(id, &state.feed);
+        let view = run.project(id, &state.feed)?;
         Ok(json!({"id": id, "run": view, "run_definition": run.engine.definition().as_value()}))
     }
 
@@ -393,16 +388,18 @@ impl Workflows {
             .await?;
         match request.action {
             RunAction::Pause => {
-                run.engine.pause_downstream();
-                run.pause_requested.set(true);
+                run.engine.try_pause_downstream().map_err(workflow_error)?;
             }
             RunAction::Resume => {
                 state
                     .engine
-                    .resume_workflow_checked(&state.fleet, &run.id)
+                    .resume_workflow_checked_at(
+                        &state.fleet,
+                        &run.id,
+                        request.expected_pause_id.as_deref(),
+                    )
                     .await
                     .map_err(engine_error)?;
-                run.pause_requested.set(false);
                 run.failure.take();
                 self.drive(id, &run, state);
             }
@@ -556,11 +553,11 @@ impl Workflows {
                     }
                     event = wf_events.recv(), if !wf_events_closed => {
                         match event {
-                            Ok(_) | Err(RecvError::Lagged(_)) => { run.project(&id, &feed); }
+                            Ok(_) | Err(RecvError::Lagged(_)) => { if run.project(&id, &feed).is_err() { kiana_core::tracing::warn!("workflow projection unavailable"); } }
                             Err(RecvError::Closed) => wf_events_closed = true,
                         }
                     }
-                    _ = updates.tick() => { run.project(&id, &feed); }
+                    _ = updates.tick() => { if run.project(&id, &feed).is_err() { kiana_core::tracing::warn!("workflow projection unavailable"); } }
                 }
             }
             run.driving.set(false);
@@ -577,7 +574,9 @@ impl Workflows {
                     }),
                 );
             }
-            run.project(&id, &feed);
+            if run.project(&id, &feed).is_err() {
+                kiana_core::tracing::warn!("workflow projection unavailable");
+            }
         });
     }
 }
@@ -591,6 +590,9 @@ pub(super) fn workflow_error(error: WorkflowError) -> IdeError {
         }
         WorkflowError::Execution { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "E_WORKFLOW_NODE"),
         WorkflowError::Io(error) => return error.into(),
+        WorkflowError::Checkpoint(
+            kiana_core::storage::workflow_checkpoint::WorkflowCheckpointError::PauseChanged(_),
+        ) => (StatusCode::CONFLICT, "E_WORKFLOW_STATE"),
         WorkflowError::Checkpoint(_) => return IdeError::internal(),
     };
     wire_error(status, code, error)

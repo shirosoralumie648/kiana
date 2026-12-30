@@ -49,14 +49,30 @@ kiana telemetry clear
 | `first_turn` | `durationMs` | 首次成功完成对话，耗时从发出当轮请求开始计算 |
 | `command` | `command`、`count` | 对话或斜杠命令，分类限 chat、work、model、settings、help、auth、session、tool、other |
 | `error` | `category` | auth、network、timeout、quota、model、tool、permission 或 other |
-| `crash` | `stack` | panic 钩子提取最多 16 个函数名的 SHA-256 前 8 字节，用十六进制表示 |
+| `crash` | `stack`、`buildId`（可缺省） | panic 钩子取最多 16 个程序内相对偏移（16 位十六进制，大端 u64，即运行时地址减主模块加载基址）。带 `buildId` 的正式版事件是相对偏移；未注入构建编号的 dev 构建没有 `buildId`，也记相对偏移但无法用符号包还原；更早的旧事件仍是函数名 SHA-256 前 8 字节 |
 | `session` | `durationMs`、`turns` | 会话结束，从首次请求开始计时 |
 | `tool` | `count` | 本轮启动工具的总次数 |
 | `provider` | `provider`、`protocol` | 固定枚举中的渠道与协议，自定义值映射到 `other` |
 
-[事件定义](../../../crates/kiana-telemetry/src/product_events.rs)不接受自由文本或额外字段。事件不保存提示词、回答、文件内容、路径、命令原文、密钥、请求地址、堆栈地址、设备或账号标识。接收服务仍能像其他 HTTPS 服务一样看到网络来源。
+[事件定义](../../../crates/kiana-telemetry/src/product_events.rs)不接受自由文本或额外字段。事件不保存提示词、回答、文件内容、路径、命令原文、密钥、请求地址、绝对堆栈地址、设备或账号标识。`crash` 的 `stack` 只是程序内相对偏移，`buildId` 是正式版构建编号，都不含路径或用户名。接收服务仍能像其他 HTTPS 服务一样看到网络来源。
 
-队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体包含 `version` 和 `events`。第 2 版另含 `release`，仅接受由三个规范整数构成的正式版本号，其他归为 `other`。请求不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按 UTC 日聚合，保留最近 90 天。管理员仪表板将少于 5 个样本的细分合并或隐藏。部署可通过公开的 `/telemetry-privacy` 页面查看字段。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则依次读取构建时的 `KIANA_DEFAULT_CLOUD_ORIGIN` 和兼容变量 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
+队列为 `<agentDir>/product-queue.json`，最多保留最近 512 条。安装和首次成功的记录标记只留在本机。普通会话退出时每次尝试发送一批，最多 64 条。请求体包含 `version` 和 `events`。第 2 版另含 `release`，仅接受由三个规范整数构成的正式版本号，其他归为 `other`。请求不带登录凭据，不跟随重定向。接收端为 [Worker](../../../cloud/src/service/telemetry.rs) 的 `POST /v1/telemetry/product`，按 UTC 日聚合，保留最近 90 天。管理员仪表板将少于 5 个样本的细分合并或隐藏。部署可通过公开的 `/telemetry-privacy` 页面查看字段。优先用 `KIANA_API_BASE_URL` 指定自托管地址，否则使用 `kiana cloud deploy` 保存的 `cloud-origin`，再依次读取构建时的 `KIANA_DEFAULT_CLOUD_ORIGIN` 和兼容变量 `KIANA_CLOUD_ORIGIN`。未配置地址时只保存在本地。只有收到 HTTP 204 回执才移除该批，丢失回执后重试可能重复计数。
+
+## 用符号包还原崩溃
+
+正式版程序编译时用 `KIANA_BUILD_ID` 编入构建编号，`crash` 事件的 `buildId` 与它相同；`stack` 是最多 16 个程序内相对偏移（16 位十六进制，大端 u64，等于运行时地址减主模块加载基址）。没有 `buildId` 的旧事件仍是函数名 SHA-256 前 8 字节，无法还原；未注入构建编号的 dev 构建也没有 `buildId`，它记录的是相对偏移，同样无法用符号包还原。
+
+每个正式版 Release 另附符号包：Linux 与 macOS 是 `kiana-<tag>-<platform>.symbols.tar.gz`，Windows 是 `.symbols.zip`。包内有 `BUILD-ID`、`platform` 和该平台的调试文件（Linux `.dwp`/`.debug`、macOS `kiana.dSYM`、Windows `.pdb`），不进安装包，安装器也不下载。调试信息只有行号表，不含源码，构建机路径已重映射。
+
+在本机用 `scripts/symbolize_crash.py` 还原：
+
+```bash
+python3 scripts/symbolize_crash.py \
+  --symbols kiana-v0.2.0-linux-x86_64.symbols.tar.gz \
+  --crash crash.json [--index N] [--symbolizer /path/to/llvm-symbolizer]
+```
+
+`--crash` 接受单个 crash 事件 JSON，也接受 `kiana telemetry show` 的队列 JSON（裸数组或 `{"events": [...]}`），`-` 从标准输入读。多个 crash 事件用 `--index` 选择，默认第一个。工具会核对事件的 `buildId` 与符号包的 `BUILD-ID`，不一致时打印两边的值并退出。每帧输出一行 `#<序号> 0x<偏移> <函数名> at <文件>:<行号>`；有未还原的帧时退出码为 1，参数或编号不匹配为 2。需要本机装有 LLVM 的 `llvm-symbolizer`（或用 `--symbolizer` 指定路径）。只有带 `buildId` 的新事件能还原，旧格式事件会直接报错。
 
 ## 旧版安装上报
 
@@ -143,7 +159,7 @@ kiana telemetry clear
 | 功能 | 端点 |
 | --- | --- |
 | 签名公共模型目录 | 账号服务的 `/api/models/catalog/manifest.json` 和清单指定的数据对象。每个渠道的账号发现使用各自的模型接口。详见[目录来源](models-and-providers.md#模型目录的来源)。 |
-| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。账号服务仅在运营者配置 `PUBLIC_LATEST_VERSION` 时发布提示。 |
+| 最新版本检查 | `{KIANA_API_BASE_URL}/api/latest-version`。`npm run deploy:setup`（包括 `--name` 自定义部署）默认把当前版本写入 `PUBLIC_LATEST_VERSION`：发行包优先读取根目录 `VERSION`，仓库模式才回退仓库根 `Cargo.toml` 的 `[workspace.package]` 版本；部署前设置同名环境变量可显式覆盖。手动部署未设置该变量时返回 404。 |
 | 安装遥测 | 新版仅通过明确启用的 `/v1/telemetry/product` 计数。旧 `/api/report-install` 回应 204，无计数。 |
 | MCP Client ID Metadata（CIMD） | `/oauth/client.json` 或 `/oauth/<callback-id>/client.json`。运营者设置 `MCP_CIMD_LOOPBACK_PORT` 后提供固定回环端口的文档，客户端须用相同端口和默认回调地址。也可选择授权服务支持的 DCR。 |
 | 分享查看器 | 此账号服务不托管分享。需要显式配置 `KIANA_SHARE_VIEWER_URL`。 |
@@ -164,7 +180,7 @@ kiana telemetry clear
 
 ## 会话导出
 
-用 `/export` 或命令行 `--export` 将会话保存到本地文件。导出不会触发上传。文件中的命令输出和路径可能包含私人信息，请在转发前检查。旧设置 `sessionShareDestination` 仍可读取，当前终端导出使用本地文件。[查看导出方式](sessions.md#导出会话)。
+用 `/export` 或命令行 `--export` 将会话保存到本地文件。`/export share` 在写文件前先检查要分享的内容并遮罩疑似敏感内容，预览确认后才写入本地文件；它只写本地文件，不生成链接、不发网络请求，也没有云端分享页。导出和分享都不会触发上传。文件中的命令输出和路径可能包含私人信息，请在转发前检查。旧设置 `sessionShareDestination` 仍可读取，当前终端导出使用本地文件。[查看导出方式](sessions.md#导出会话)。
 
 ## 离线模式
 
@@ -252,6 +268,26 @@ kiana
 - 会话被取消或中途退出时，尚未结束的模型与工具 span 会被收尾，状态记为 `interrupted` 并带 `kiana.span.interrupted=true` 属性。
 - 没有配置 OTLP 端点时 span 只留在内存，不产生额外网络请求。
 
+#### GenAI 语义约定字段
+
+追踪字段对齐 OpenTelemetry GenAI 语义约定（`open-telemetry/semantic-conventions-genai`，当前对照 2026-12-23 版）。该约定仍在 Development 阶段，字段可能随版本变化；Kiana 的字段名与转换集中在[映射文件](../../../crates/kiana-agent-core/src/session_telemetry/gen_ai.rs)，版本号写在文件头。
+
+| 字段 / 行为 | Kiana 写法 |
+| --- | --- |
+| `gen_ai.usage.input_tokens` | 含缓存的总输入：`input + cache_read + cache_write`。例如净输入 100、缓存命中 900 时写 1000 |
+| `gen_ai.usage.cache_read.input_tokens` | 缓存命中（读）token |
+| `gen_ai.usage.cache_write.input_tokens` | 缓存写入 token；旧名 `gen_ai.usage.cache_creation.input_tokens` 已停用 |
+| `gen_ai.usage.output_tokens` | 输出 token（含推理） |
+| `gen_ai.usage.reasoning.output_tokens` | 渠道报告推理 token 时写入 |
+| `gen_ai.response.finish_reasons` | 字符串数组（如 `["stop"]`），不再是单个字符串 |
+| span 类型 | 模型调用 `chat <model>` 导出为 `CLIENT`，其余 span 为 `INTERNAL` |
+| `gen_ai.conversation.id` | 每个 span 都写，值为会话编号；同一会话的 turn、模型请求、工具调用共用 |
+| 子代理 | 子代理用子会话编号作为 `gen_ai.conversation.id`，父会话编号写 `kiana.conversation.parent_id`；子代理 span 挂在父会话当时活跃的 turn 下，与父会话在同一 trace |
+| Work 工单 | Work 派出的子代理 span 额外写 `kiana.work.id` 与 `kiana.work.run_id`，可按工单归集花费；普通会话不写这两个属性 |
+| 首个 token 时间 | 直方图指标 `gen_ai.client.inference.time_to_first_chunk`，单位 `ms`；旧属性 `kiana.api.ttft_ms` 保留一个版本作过渡，计划移除 |
+
+`kiana.*` 属性与指标名保留一个版本作过渡，依赖它们的看板请先改用 `gen_ai.*`。
+
 ### 错误类型、运行状态与重试
 
 - 模型调用失败的 `error.type` 归到固定 10 类：`authentication`、`rate_limit`、`overloaded`、`timeout`、`network`、`context_length`、`invalid_request`、`content_refusal`、`cancelled`、`other`。渠道返回的原始报错先按内容脱敏规则清理（例如 `sk-…` 换成 `[REDACTED]`）、压缩空白并截断到 500 字符，只放进 span 状态说明，不写进 `error.type`。
@@ -282,6 +318,49 @@ HTTP 导出遇到 `429`、`502`、`503` 或 `504` 时会检查 `Retry-After`，�
 OTLP 默认对本地路径做脱敏处理。显式设置 `KIANA_OTLP_REDACT_LOCAL_PATHS=false` 会关闭这项保护。排查时优先保留默认值，内容捕获和路径脱敏是两项独立设置。
 
 实现见[导出重试](../../../crates/kiana-telemetry/src/otel/exporter/retry.rs)和[属性处理](../../../crates/kiana-telemetry/src/otel/exporter/privacy.rs)。
+
+### 接 Langfuse 和 Phoenix
+
+Kiana 的 OTLP 导出可以直接发到 Langfuse 或 Arize Phoenix，不需要额外的转换网关。两家都接收 OTLP over HTTP；通用 endpoint 会自动在基址后补 `/v1/traces`、`/v1/metrics`、`/v1/logs`，如果后端只提供单个信号的完整路径，改用 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 或 `telemetry.traces.endpoint` 按原值填写。协议建议保持默认的 `http/protobuf`（也支持 `http/json`）。
+
+**Langfuse（自托管版）**
+
+- 地址：`https://<langfuse-host>/api/public/otel`（官方文档给出的 OTLP endpoint，Kiana 会补成 `.../api/public/otel/v1/traces`）。
+- 协议：只支持 OTLP over HTTP，官方文档明确当前不支持 `gRPC`；请使用 `http/protobuf` 或 `http/json`，不要设成 `grpc`。
+- 请求头：当前官方文档使用 `Authorization: Bearer sk-lf-...`、`langfuse-project-id=<project-id>`，并建议加 `x-langfuse-ingestion-version: 4`（不加时新数据入库可能延迟）。较早的示例和部分自建版本使用 `Authorization: Basic <base64(public_key:secret_key)>`。请按所用 Langfuse 版本的接入页说明二选一，不要同时带两种认证头。
+- 会话归组：Langfuse 把 `gen_ai.conversation.id` 映射为 trace 的 `sessionId`（优先级 `langfuse.session.id` → `session.id` → `gen_ai.conversation.id`），并要求该属性出现在 trace 内所有 span 上。Kiana 在每个 span 都写 `gen_ai.conversation.id`，同一会话的 turn、模型请求和工具调用会归到同一个 Langfuse session；子代理另有自己的会话编号。
+
+示例（Bearer 认证）：
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://langfuse.example.com/api/public/otel"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer sk-lf-...,langfuse-project-id=<project-id>,x-langfuse-ingestion-version=4"
+kiana
+```
+
+用 Basic 认证时把 `OTEL_EXPORTER_OTLP_HEADERS` 换成 `Authorization=Basic <base64(public_key:secret_key)>`（例如 `printf '%s' 'pk-lf-...:sk-lf-...' | base64`）。请求头含凭据，建议写进用户设置文件的 `telemetry.traces.headers`（JSON 对象，键值对形式），不要留在 shell 历史里。
+
+**Arize Phoenix**
+
+- 地址：默认本地 `http://localhost:6006`，线上部署换成对应地址。Phoenix 官方 SDK 用 `PHOENIX_COLLECTOR_ENDPOINT` 指向该地址，Kiana 不读取这个变量，请改用 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `telemetry.traces.endpoint`。通用 endpoint 会自动补 `/v1/traces` 等路径，填基址即可。
+- 协议：HTTP（默认 `http/protobuf`）。Phoenix 也提供 OTLP gRPC 端点，但官方文档说明 gRPC 端点不读取 `x-project-name` 头，无法按项目分组；用 HTTP 更稳妥。
+- 请求头：`x-project-name=<项目名>` 指定 Phoenix 里的项目，通过 `OTEL_EXPORTER_OTLP_HEADERS="x-project-name=<name>"` 或 `telemetry.traces.headers` 设置。
+
+示例：
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:6006"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_HEADERS="x-project-name=kiana"
+kiana
+```
+
+注意：
+
+- 两家都是外部服务，发送前确认数据敏感性；`--offline` 或 `KIANA_OFFLINE=1` 会停用已配置的导出。
+- 默认只导出模型、工具名、用量、耗时等元数据，不含提示词与工具内容；需要在后端看到消息正文时，按上文开启 `telemetry.contentCapture`。
+- 会话归组依赖 `gen_ai.conversation.id`，后端是否把指标（例如 `gen_ai.client.inference.time_to_first_chunk`）一起展示取决于其 OTLP metrics 支持。导出默认每 30 秒一次，正常退出时也会刷新。
 
 ## 限制与排查
 

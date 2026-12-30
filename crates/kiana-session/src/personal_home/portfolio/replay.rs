@@ -59,7 +59,12 @@ fn a_received_offer_outlives_ticket_rotation_and_profile_reopen() {
         );
         assert_eq!(fs::read(&file).unwrap(), rotated);
         let mut broken: serde_json::Value = serde_json::from_slice(&rotated).unwrap();
-        assert_eq!(broken["version"], VERSION);
+        let expected_version = if version == VERSION {
+            VERSION
+        } else {
+            origin::VERSION
+        };
+        assert_eq!(broken["version"], expected_version);
         broken.as_object_mut().unwrap().remove("consumed_offers");
         fs::write(&file, kiana_json::stringify(&broken)).unwrap();
         assert!(inspect(root).is_err());
@@ -85,4 +90,22 @@ fn failed_import_does_not_spend_the_offer() {
     cancel(root, &pending).unwrap();
     assert!(receive(root, "malformed").is_err());
     assert_eq!(receive(root, &id).unwrap(), id);
+}
+
+// Prepare a claimed ticket through the portfolio transaction without starting a worker.
+pub(crate) fn claim_for_team_test(root: &Path, id: &str) -> Result<()> {
+    update(root, |state| {
+        let ticket = state
+            .tickets
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or("missing ticket")?;
+        ticket.archive_receipt(None);
+        ticket.state = State::Running;
+        ticket.reserved_run_id = Some(crate::subagent::new_run_id().0);
+        ticket.receipt = None;
+        ticket.site_check = None;
+        ticket.updated_at_ms = timestamp();
+        Ok(())
+    })
 }

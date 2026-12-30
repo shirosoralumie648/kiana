@@ -1,7 +1,7 @@
 //! The native terminal shares its initial language across both views.
-use kiana_ai::types::ModelThinkingLevel;
+use kiana_ai::types::{Model, ModelThinkingLevel};
 use kiana_policy::PermissionMode;
-use kiana_selectors::render_core::i18n::{Translator, builtin_pack, resolve_supported_locale};
+use kiana_selectors::render_core::i18n::{Translator, builtin_pack};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -13,23 +13,10 @@ pub(crate) enum Locale {
 
 impl Locale {
     pub(crate) fn from_session(session: &kiana_session::AgentSession) -> Self {
-        let settings = session.settings_manager().get_settings();
-        let raw_ui = settings.raw("ui");
-        let legacy = settings.raw("language");
-        let environment = std::env::var("KIANA_LANG").ok();
-        let preferences = [
-            settings.ui.as_ref().and_then(|ui| ui.locale.as_deref()),
-            raw_ui.as_ref().and_then(|ui| ui["locale"].as_str()),
-            legacy.as_ref().and_then(|value| value.as_str()),
-            environment.as_deref(),
-        ];
-        match preferences
-            .into_iter()
-            .flatten()
-            .find_map(resolve_supported_locale)
-        {
-            Some("en") => Self::English,
-            _ => Self::Chinese,
+        if session.ui_uses_english() {
+            Self::English
+        } else {
+            Self::Chinese
         }
     }
 
@@ -70,6 +57,69 @@ impl Locale {
         self.text(key)
     }
 
+    pub(crate) fn title_waiting(self) -> String {
+        self.text("native.title.waiting")
+    }
+
+    pub(crate) fn title_working(self, minutes: u64) -> String {
+        if minutes == 0 {
+            self.text("native.title.working")
+        } else {
+            self.format(
+                "native.title.working_minutes",
+                &[("minutes", &minutes.to_string())],
+            )
+        }
+    }
+
+    pub(crate) fn title_done(self) -> String {
+        self.text("native.title.done")
+    }
+
+    pub(crate) fn title_needs(self, count: usize) -> String {
+        self.format("native.title.needs", &[("count", &count.to_string())])
+    }
+
+    /// Agent 标签标题：等你确认优先于后台仍在运行的工作。
+    pub(crate) fn agent_title(
+        self,
+        enabled: bool,
+        waiting: bool,
+        busy: bool,
+        minutes: u64,
+    ) -> Option<String> {
+        if !enabled {
+            return None;
+        }
+        Some(if waiting {
+            self.title_waiting()
+        } else if busy {
+            self.title_working(minutes)
+        } else {
+            self.title_done()
+        })
+    }
+
+    /// Work 标签标题：待处理决定优先于正在做的工作。
+    pub(crate) fn work_title(
+        self,
+        enabled: bool,
+        pending: usize,
+        working: bool,
+        minutes: u64,
+    ) -> Option<String> {
+        if !enabled {
+            return None;
+        }
+        Some(if pending > 0 {
+            self.title_needs(pending)
+        } else if working {
+            self.title_working(minutes)
+        } else {
+            self.title_done()
+        })
+    }
+
     pub(crate) fn effort(self, effort: ModelThinkingLevel) -> String {
         use ModelThinkingLevel::*;
         let key = match effort {
@@ -82,5 +132,14 @@ impl Locale {
             Max => "shell.effort.max",
         };
         self.format("native.thinking", &[("level", &self.text(key))])
+    }
+
+    /// 模型不能关闭思考时，最低档直接显示「最少思考」。
+    pub(crate) fn effort_for(self, model: Option<&Model>, effort: ModelThinkingLevel) -> String {
+        if model.is_some_and(|model| super::model_catalog::is_minimum_thinking_level(model, effort))
+        {
+            return self.text("shell.effort.minimum");
+        }
+        self.effort(effort)
     }
 }

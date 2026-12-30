@@ -1,15 +1,16 @@
 //! Writes the session journal and validates its on-disk identity.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::session_writer_lease::{SessionWriterLease, SessionWriterLeaseError};
 
 use super::super::file_backup::create_session_backup;
-use super::super::jsonl::load_stored_entries_from_file;
+use super::super::jsonl::{load_stored_entries_from_file, parse_session_entry_value};
+use super::super::stored_entry::StoredFileEntry;
 use super::super::{FileEntry, SessionEntry, SessionManagerError, node_fs_error};
 use super::{LeafPointer, SessionManager};
 
@@ -17,6 +18,9 @@ impl SessionManager {
     /// 为一个**已存在**的会话文件获取 writer lease；新会话在第一次写入时再取，
     /// 避免为从未落盘的会话留下锁文件。
     pub fn acquire_existing_writer_lease(&mut self) -> Result<(), SessionManagerError> {
+        if self.read_only {
+            return Ok(());
+        }
         if self.persist
             && self
                 .session_file
@@ -39,6 +43,9 @@ impl SessionManager {
         let Some(session_file) = self.session_file.clone() else {
             return Ok(());
         };
+        if self.read_only {
+            return Err(SessionManagerError::ReadOnly { path: session_file });
+        }
         let key = crate::session_writer_lease::lease_key(Path::new(&session_file));
         if self
             .writer_lease
@@ -47,28 +54,13 @@ impl SessionManager {
         {
             return Ok(());
         }
-        let lease =
-            SessionWriterLease::acquire(Path::new(&session_file)).map_err(|error| match error {
-                SessionWriterLeaseError::Busy { path } => SessionManagerError::SessionBusy { path },
-                SessionWriterLeaseError::Io { error, path } => node_fs_error(error, "open", &path),
-            })?;
+        let lease = SessionWriterLease::acquire_for_session(
+            Path::new(&session_file),
+            (!self.session_id.is_empty()).then_some(self.session_id.as_str()),
+        )
+        .map_err(lease_error_to_session_error)?;
         self.writer_lease = Some(lease);
         Ok(())
-    }
-
-    /// 在同一进程内串行化磁盘采纳、写入校验和实际写入。
-    pub(crate) fn with_refreshed_writer<T, E>(
-        &mut self,
-        write: impl FnOnce(&mut Self) -> Result<T, E>,
-    ) -> Result<T, E>
-    where
-        E: From<SessionManagerError>,
-    {
-        self.ensure_writer_lease()?;
-        let lease = self.writer_lease.clone();
-        let _guard = lease.as_ref().map(SessionWriterLease::lock);
-        self.refresh_file_identity()?;
-        write(self)
     }
 
     /// 在持锁且尚未修改内存前观察磁盘身份；外部 append/rewrite 时 adopt 其条目。
@@ -113,7 +105,11 @@ impl SessionManager {
     }
 
     /// 从磁盘重新装载条目并重建索引；只接受同 session id 的文件。
-    fn adopt_entries_from_disk(&mut self, path: &str) -> Result<(), SessionManagerError> {
+    pub(super) fn adopt_entries_from_disk(
+        &mut self,
+        path: &str,
+    ) -> Result<(), SessionManagerError> {
+        self.invalidate_projection();
         let entries = load_stored_entries_from_file(path)?;
         let Some(header) = entries.iter().find(|entry| entry.kind() == "session") else {
             return Err(SessionManagerError::SessionFileConflict {
@@ -147,7 +143,20 @@ impl SessionManager {
                 reason: "selected branch no longer exists".to_string(),
             });
         }
+        let old_version = entries
+            .iter()
+            .find(|entry| entry.kind() == "session")
+            .map(super::super::migration::stored_session_version);
         self.file_entries = entries;
+        self.needs_migration = false;
+        if self.read_only
+            && old_version.is_some_and(|version| {
+                version < super::super::CURRENT_SESSION_VERSION || version.is_nan()
+            })
+            && super::super::migration::migrate_stored_to_current_version(&mut self.file_entries)
+        {
+            self.needs_migration = true;
+        }
         self.build_index();
         if let Some(leaf) = selected {
             self.leaf_id = leaf;
@@ -227,13 +236,23 @@ impl SessionManager {
                 .get_ref()
                 .sync_all()
                 .map_err(|error| node_fs_error(error, "fsync", &temp_display))?;
-            drop(writer);
-            // 保留原文件权限（会话文件通常是 0600）；失败不阻断替换。
+            // Keep the staged handle alive until its published identity has been
+            // checked; a selected-session migration must not adopt a replacement.
+            let staged_file = writer.into_inner().map_err(|error| error.into_error())?;
             if let Ok(metadata) = std::fs::metadata(path) {
                 let _ = std::fs::set_permissions(&temp_path, metadata.permissions());
             }
+            let published = self
+                .selected_snapshot
+                .as_ref()
+                .map(|_| super::super::SessionFileSnapshot::from_file(&staged_file))
+                .transpose()?;
             std::fs::rename(&temp_path, path)
                 .map_err(|error| node_fs_error(error, "rename", &session_file))?;
+            if let Some(snapshot) = published {
+                Self::verify_selection_snapshot(&session_file, &snapshot)?;
+                self.selected_snapshot = Some(snapshot);
+            }
             sync_parent_dir(path);
             Ok(())
         })();
@@ -244,6 +263,115 @@ impl SessionManager {
         self.update_file_identity_after_write(&session_file)?;
         Ok(())
     }
+    /// Publish a complete branch selection while holding the refreshed writer lock.
+    pub(super) fn publish_branch_selection(
+        &mut self,
+        entry: &StoredFileEntry,
+    ) -> Result<(), SessionManagerError> {
+        let Some(path) = self.writer_lease.as_ref().map(SessionWriterLease::key) else {
+            return Ok(());
+        };
+        if !self.flushed {
+            // An unopened conversation has no journal for a later resume to find.
+            return Ok(());
+        }
+        let display = path.to_string_lossy();
+        let conflict = |reason: &str| SessionManagerError::SessionFileConflict {
+            path: display.to_string(),
+            reason: reason.to_owned(),
+        };
+        let mut source =
+            std::fs::File::open(path).map_err(|error| node_fs_error(error, "open", &display))?;
+        let metadata = source.metadata()?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(conflict("expected a nonempty session journal"));
+        }
+        #[cfg(unix)]
+        {
+            if metadata.nlink() != 1 {
+                return Err(conflict("session journal has multiple hard links"));
+            }
+            // Copying mode bits from a shared file can turn its ACL mask into
+            // plain group permissions on the replacement inode.
+            if metadata.permissions().mode() & 0o7077 != 0 {
+                return Err(conflict(
+                    "branch selection requires a private session journal",
+                ));
+            }
+        }
+        #[cfg(windows)]
+        if windows_branch_safety::link_count(&source)? != 1 {
+            return Err(conflict("session journal has multiple hard links"));
+        }
+        let identity = file_identity_from_metadata(&metadata);
+        if self.file_identity.as_ref() != Some(&identity) {
+            return Err(conflict(
+                "session journal changed before selecting a branch",
+            ));
+        }
+
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        cleanup_stale_session_temps(path);
+        let mut staged = tempfile::Builder::new()
+            .prefix(&session_temp_prefix(path))
+            .tempfile_in(parent)?;
+        #[cfg(unix)]
+        {
+            let stage_metadata = staged.as_file().metadata()?;
+            if metadata.uid() != stage_metadata.uid() || metadata.gid() != stage_metadata.gid() {
+                return Err(conflict("session journal ownership would change"));
+            }
+        }
+        source.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8];
+        source.read_exact(&mut last)?;
+        source.rewind()?;
+        if last[0] == b'\n' {
+            std::io::copy(&mut source, staged.as_file_mut())?;
+        } else {
+            // Accept old journals whose final valid entry lacks a newline, but
+            // do not turn an interrupted write into a permanent interior line.
+            let mut reader = BufReader::new(&mut source);
+            let mut line = Vec::new();
+            while reader.read_until(b'\n', &mut line)? != 0 {
+                if !line.ends_with(b"\n") {
+                    let tail = String::from_utf8_lossy(&line);
+                    if !tail.trim().is_empty() && parse_session_entry_value(&tail).is_none() {
+                        return Err(conflict("session journal ends in an incomplete entry"));
+                    }
+                    line.push(b'\n');
+                }
+                staged.write_all(&line)?;
+                line.clear();
+            }
+        }
+        staged.write_all(entry.json_string().as_bytes())?;
+        staged.write_all(b"\n")?;
+        staged.as_file().set_permissions(metadata.permissions())?;
+        staged.as_file().sync_all()?;
+        let published_identity = file_identity_from_metadata(&staged.as_file().metadata()?);
+        #[cfg(windows)]
+        {
+            if windows_branch_safety::link_count(&source)? != 1 {
+                return Err(conflict("session journal has multiple hard links"));
+            }
+            if windows_branch_safety::security_descriptor(&source)?
+                != windows_branch_safety::security_descriptor(staged.as_file())?
+            {
+                return Err(conflict("session journal security would change"));
+            }
+        }
+        drop(source);
+        if stat_session_file(path)? != identity {
+            return Err(conflict("session journal changed while selecting a branch"));
+        }
+        // After rename, the caller must keep the files it already restored.
+        staged.persist(path).map_err(|error| error.error)?;
+        sync_parent_dir(path);
+        self.file_identity = Some(published_identity);
+        Ok(())
+    }
+
     /// `_hasConversation()`：是否已有 user/assistant 消息。
     ///
     /// 只统计能解析成 typed message 的条目。用于决定是否允许首次落盘：只有 setup 条目
@@ -313,10 +441,16 @@ impl SessionManager {
                 .sync_all()
                 .map_err(|error| node_fs_error(error, "fsync", &session_file))?;
             drop(writer);
+            let published_identity = file_identity_from_metadata(&staged.as_file().metadata()?);
             staged
                 .persist_noclobber(&session_file)
                 .map_err(|error| node_fs_error(error.error, "open", &session_file))?;
+            // The new file is now visible. A post-publication error would make
+            // append_entry roll back memory for a row already published to disk.
+            sync_parent_dir(Path::new(&session_file));
             self.flushed = true;
+            self.file_identity = Some(published_identity);
+            return Ok(());
         } else {
             let Some(entry) = self.file_entries.last() else {
                 return Ok(());
@@ -354,6 +488,14 @@ impl SessionManager {
     }
 }
 
+/// 将 writer lease 错误映射为会话数据层错误。
+pub(super) fn lease_error_to_session_error(error: SessionWriterLeaseError) -> SessionManagerError {
+    match error {
+        SessionWriterLeaseError::Busy { path } => SessionManagerError::SessionBusy { path },
+        SessionWriterLeaseError::Io { error, path } => node_fs_error(error, "open", &path),
+    }
+}
+
 /// 会话文件在磁盘上的身份快照。
 ///
 /// `dev`/`ino` 只有 Unix 有；所有平台记录长度与可用的修改时间。用它发现外部替换/追加/截断，
@@ -373,20 +515,26 @@ pub(super) enum SessionFileIdentity {
     },
 }
 
-pub(super) fn stat_session_file(path: &str) -> Result<SessionFileIdentity, SessionManagerError> {
+pub(super) fn stat_session_file(
+    path: impl AsRef<Path>,
+) -> Result<SessionFileIdentity, SessionManagerError> {
     match std::fs::metadata(path) {
-        Ok(metadata) => Ok(SessionFileIdentity::Present {
-            #[cfg(unix)]
-            dev: metadata.dev(),
-            #[cfg(unix)]
-            ino: metadata.ino(),
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        }),
+        Ok(metadata) => Ok(file_identity_from_metadata(&metadata)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(SessionFileIdentity::Absent)
         }
         Err(error) => Err(SessionManagerError::Io(error)),
+    }
+}
+
+fn file_identity_from_metadata(metadata: &std::fs::Metadata) -> SessionFileIdentity {
+    SessionFileIdentity::Present {
+        #[cfg(unix)]
+        dev: metadata.dev(),
+        #[cfg(unix)]
+        ino: metadata.ino(),
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
     }
 }
 
@@ -395,11 +543,16 @@ pub(super) fn stat_session_file(path: &str) -> Result<SessionFileIdentity, Sessi
 /// 不以 `.jsonl` 结尾，会话发现/列表按 `*.jsonl` 扫描时会忽略残留文件。
 fn atomic_temp_path(session_file: &Path) -> PathBuf {
     let parent = session_file.parent().unwrap_or_else(|| Path::new("."));
-    let name = session_file.file_name().unwrap_or_default();
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
+    let mut temp_name = session_temp_prefix(session_file);
+    temp_name.push(uuid::Uuid::new_v4().simple().to_string());
     parent.join(temp_name)
+}
+
+fn session_temp_prefix(session_file: &Path) -> std::ffi::OsString {
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(session_file.file_name().unwrap_or_default());
+    prefix.push(".tmp.");
+    prefix
 }
 
 /// 清理同一会话的陈旧临时文件。
@@ -410,12 +563,7 @@ fn cleanup_stale_session_temps(session_file: &Path) {
     let Some(parent) = session_file.parent() else {
         return;
     };
-    let Some(name) = session_file.file_name() else {
-        return;
-    };
-    let mut prefix = std::ffi::OsString::from(".");
-    prefix.push(name);
-    prefix.push(".tmp.");
+    let prefix = session_temp_prefix(session_file);
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
@@ -442,3 +590,6 @@ pub(super) fn sync_parent_dir(path: &Path) {
 
 #[cfg(not(unix))]
 pub(super) fn sync_parent_dir(_path: &Path) {}
+
+#[cfg(windows)]
+mod windows_branch_safety;

@@ -4,14 +4,14 @@
 | --- | --- |
 | 页面范围 | 版本来源、发布门禁、发行工件、协议兼容和升级责任 |
 | 负责维护者 | 发布负责人协调流程。CLI、Host、兼容客户端、VS Code 扩展、Kiana IDE、Cloud 和 SDK 维护者负责各自的交付物 |
-| 最后核对 | 2026-12-26，核对下载入口、包管理器元数据与模型目录 |
+| 最后核对 | 2026-12-27，核对下载入口、包管理器元数据与 SDK 发布配置 |
 | 权威性 | 当前发布行为以 `.github/workflows/release.yml`、门禁工作流、安装脚本和版本检查器为准；本页说明责任与兼容边界 |
 
 ## 本版交付范围
 
 [最新 Release](https://github.com/shirosoralumie648/kiana/releases/latest) · [安装与核验](user/getting-started.md#1-安装) · [变更记录](../../CHANGELOG.md)
 
-这次发行包括四个平台的 CLI、跨平台 VS Code 扩展、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不会向 crates.io、PyPI、npm 或 VS Code Marketplace 推送包。
+这次发行包括四个平台的 CLI、跨平台 VS Code 扩展、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不向 crates.io 或 VS Code Marketplace 推送包；Python 和 TypeScript SDK 在配置凭证后随 GitHub Release 发布到 PyPI 和 npm（配置见 [SDK 包发布](11-extensions-and-sdk.md#sdk-包发布)）。
 
 下表 `{tag}` 是带 `v` 的完整发布标签（如 `v0.1.0`），`{版本}` 是不带 `v` 的三段式版本号。仓库内轻量下载引导页 `docs/download.html` 与终端 / IDE 的区分说明会随发布文档一起更新。
 
@@ -67,15 +67,45 @@ tail -n 1 target/evidence-v010/evidence/CI/nextest.log
 
 项目组合按使用的功能保存。基础清单使用 v5，团队工单至少使用 v6，新增派工活动和汇报使用 v7。v0.1.0 不能打开 v7 文件。升级前备份，避免多个版本交替写入。旧登记不会自动获得目录提示，在原项目重新运行 `work link <别名>` 即可启用终端单张派工卡。网页授权方式不变。
 
+**在做**（#439，最后核对 2026-12-29）：普通单项目派工卡保存稳定条目和意见后，项目组合使用 v9；旧版上限为 v8 的程序会拒绝读取 v9。新程序仍读取原有版本，升级前应备份；不要用旧程序与新程序交替写同一份组合。旧版互操作尚未实测。
+
+Work 账本按 Run 记录执行事实，并独立保存验收结果。记录新增执行证据时，单条 Run 版本由 v1 升为 v2，账本文档和 Work 信封版本不变。旧 Run 及进程丢失的中断记录缺少执行证据时，保持原终态和验收结果，动作是否发生仍未知。首次保存带执行证据的工单回执时，项目组合升到 v11。旧版项目组合读取器会拒绝 v11，旧版 Work 读取器无法保留新增事实。升级前备份项目会话和项目组合，并停止旧程序写入。回退使用升级前的备份。
+
+项目管家收到的 Worker 终态新增 Rust 枚举值 `SubagentStopReason::ApprovalExpired`，穷举匹配需补这一项。Work 账本沿用已有的 `approval_expired` 停止码，工单回执仍以 `permission_denied` 阻止自动重试。项目组合首次写入带审批过期原因（`reasonCode` 为 `approval_expired`）的当前或历史回执时升到 v12。旧回执不补写原因。旧程序无法读取 v12，回退前请恢复升级前的备份。
+
+显式迁移到 v3 账本时，这些事实保留在迁移备份中。v3 活动投影仍只读取原有终态。
+
+新回执只保存与原 Work、Run 和工单合同匹配的执行证据。运行器正常结束时仍以账本的独立验收记录为准。模型失败只保存固定类别及主机证实的动作状态。独立 token 上限只保存该运行实际获配和消耗的额度，以及停止时已开始的模型轮数。现有回执与历史回执使用相同的校验规则。
+
 [团队文件](16-work-teams.md)单独维护 v1 和 v2。首次排入 `staff` 请求时写入限定范围的 `planning`，团队文件升到 v2。打开技能列表、手动建组和只读查看本地交接不触发迁移。旧程序不能处理 v2 团队请求，删除最后一轮也不会自动降级。只创建团队或运行纯文字流程不需要升级项目组合。升级前要备份用户的 `personal-pm` 和会话目录，同时停用旧客户端写入。新程序可读取项目组合 v1 到 v7，第一次成功修改才会迁移旧数据。已移出旧清单的远端提议编号无法补回。回退需使用升级前的副本，新增章程和变更后的派工不能直接降版。原始 Work 账本仍由项目管理。参见[数据边界与版本表](08-data-and-memory.md)。
 
 新版接单可以在项目会话中留下[本地答复记录](08-data-and-memory.md#work-数据)，该答复机制本身不改变项目组合版本。旧记录缺少答复时，`work result` 会拒绝读取。备份原项目会话时按含敏感数据的文件处理。网页启动选项 `--project-dir` 也会授权本次链接按需读取相应项目的已验收答复。
+
+**在做**（#439，最后核对 2026-12-29）：工单需核对或失败时，若执行已正常结束并留下完整答复，项目会话也会保存有界的本地答复；工单交接卡在当前项目、会话写者及 Work、Run 和修订均匹配时才能显式读取。它不把未验收答复视为验收通过；原有 `work result` 仍只读取已验收答复。旧记录没有答复时不会补造。
 
 `work report <别名>` 与网页的“核对项目版本”会写入本机项目组合。`siteCheck` 是带时间的版本对照，不能替代已有的验收或用于自动放行。命令行的模型登录引导使用 `kiana auth login`。旧客户端依赖的 SDK 错误文本和 RPC 响应格式继续保留。
 
 跨项目的 `--after` 接单要求能核对直接前置的确切 Git 版本。此前只依赖验收顺序的流程，应把缺席上游的路径作为本次命令的 `--source-dir`。旧回执缺少确切版本时，需要重新验收上游。目录不会写入项目组合。派工与批次的 JSON 输出新增 `sourceProjects` 别名列表，批次可能报告 `check_upstream`。用法见[跨项目复核](user/agent-and-work.md#让集成检查等待上游交付)。
 
 网关模型发现缓存使用 `gateway:v2` 身份。旧缓存不会按相同地址直接复用。可在联网时按当前身份重新发现。安装包无需单独部署浏览器资源，个人工作台网页随 CLI 编译。该界面不增加公网监听、远端控制能力或通用主机协议路由。
+
+Rust 源码中直接构造 `kiana_ai::types::Usage` 或 `SessionStatsTokens` 完整结构体的调用方需补 `cache_read_evidence: None` 或使用默认字段展开；新字段为可选，缺省代表历史未知。旧 JSON 可由新版读取，新字段在缺省时不写出；旧版读取新证据的保留能力取决于客户端，不应交替写入。会话 v3 升级 v4 前备份原件。协议流中的用量仍由 SDK 以通用 JSON 承载；独立 headless 结果差分不提供证据。
+
+## Rust 检查点错误兼容
+
+`master` 和 `dev` 的 `3f4462d3d` 尚无 `CheckpointError::RestoreRecovery`。直接依赖 `next` 源码的 Rust 调用方构造该变体时，将原来的 `PathBuf` 和 `String` 分别写成 `path: path.into()` 和 `reason: reason.into()`。按值匹配后得到 `Box<Path>` 和 `Box<str>`，可用 `path.into_path_buf()` 和 `reason.into_string()` 取回原类型。`recovery` 仍是 `PathBuf`。已发布的 `RewindError::Rollback` 两个字段类型不变。三个 SDK 均未导出该检查点错误，协议和存盘格式不变。
+
+## Rust 测试与评测代码兼容
+
+直接依赖仓库源码的 Rust 调用方，构造 `kiana_ai::providers::mock::MockStep::Respond` 时需传入 `Box::new(response)`，按值匹配后用 `*response` 取出 `MockResponse`。`MockTrajectory::push(response)` 和 `MockStep::from(response)` 仍接收原值。该类型未通过三个 SDK 导出，协议和存盘格式不变。
+
+## 账号审批回执兼容（在做 #784）
+
+账号审批决定增加 `instanceId`，旧客户端不传时会被拒绝，请升级客户端或在执行设备处理。Rust 调用方构造 `Action::Decide` 时须提供所见实例；终端命令从状态输出复制审批实例。账号快照升级至 v3，旧程序不能读取或写回 v3；升级前备份并停止旧版本写入，回退需恢复升级前备份。设备未协商新回执协议、回执丢失或请求已过期时保留未知，不能把发送成功当成应用成功。
+
+## Work 人工确认记录兼容
+
+新版接受经宿主核查的主观文本交付时，在现有 Work 账本写入带版本的人工确认记录。旧记录缺少该字段时仍可读，保留原人工结论和旧证据。新版会拒绝缺少候选和修订绑定的旧确认请求。旧程序读取时可能忽略新版确认明细，升级前应备份原账本，并避免两个版本交替写入同一份账本。
 
 ## 版本一致性
 
@@ -87,16 +117,17 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
 ## 开发分支的分包格式
 
-[构建工作流](../../.github/workflows/release.yml)对每个平台只编译、签名并压缩一份 Kiana 主程序。它按启动文件名分派 RPC 与 Host，也支持 `kiana rpc` 和 `kiana host`。Host 调用独立库的同一个入口，保留其协议与退出语义。开发用的 Cargo 目标和旧版整包安装逻辑仍可测试。工作流沿用去符号的 Release 配置，打包前仅从允许列表读取程序和文本。这样可以剔除两份重复链接的运行时以及构建目录里的调试文件。
+[构建工作流](../../.github/workflows/release.yml)对每个平台只编译、签名并压缩一份 Kiana 主程序。它按启动文件名分派 RPC 与 Host，也支持 `kiana rpc` 和 `kiana host`。Host 调用独立库的同一个入口，保留其协议与退出语义。开发用的 Cargo 目标和旧版整包安装逻辑仍可测试。构建使用 `line-tables-only` 调试信息和 `split-debuginfo=packed`：Linux 产出 `.dwp`，macOS 产出 `kiana.dSYM`，Windows 产出 `.pdb`，主程序本身仍 strip。调试信息先经 `--remap-path-prefix` 去掉构建机路径，再单独打成 Release 附件 `kiana-<tag>-<platform>.symbols.tar.gz`（Linux、macOS）或 `.symbols.zip`（Windows）；包内固定有 `BUILD-ID`、`platform` 和该平台的调试文件，不进安装包，也不被安装器下载。每个平台的正式程序由 `KIANA_BUILD_ID` 编入唯一构建编号，与符号包的 `BUILD-ID` 一致。打包前仅从允许列表读取程序和文本，这样可以剔除两份重复链接的运行时以及构建目录里的其他调试文件。
 
 | 归档 | 验证条件 |
 | --- | --- |
 | `kiana-<tag>-<平台>` | 单个主程序，`KIANA-MULTICALL` 精确列出 RPC 与 Host，包含发布摘要和许可文件。Linux 压缩后须小于 120,000,000 字节，其他平台小于 160,000,000 字节 |
 | `kiana-codex-<tag>-<平台>` | 固定版本的兼容客户端及 `CODEX-LICENSE`、`CODEX-NOTICE`、`CODEX-REVISION`，包含发布摘要和许可文件。压缩后须小于 380,000,000 字节 |
+| `kiana-<tag>-<平台>.symbols` | 单独 Release 附件，含 `BUILD-ID`、`platform` 和该平台的调试文件（Linux `.dwp`/`.debug`、macOS `.dSYM`、Windows `.pdb`）。不进入安装包，进入 `distribution` 与 `SHA256SUMS`，不得含构建机私人路径 |
 
-[工件检查器](../../scripts/check_release_artifacts.py)要求两个归档使用相同的版本与平台，两者都进入 `SHA256SUMS`、清单的 `artifacts` 和 `distribution`。安装器只在明确请求时下载第二个归档，单独验证、解压，仅复制四个允许的兼容文件。Unix 的 `bin` 软链接与 Windows 的 `.cmd` 指向激活版本的三个硬链接，切换时只改变版本指针。显式安装兼容客户端会写入 `.codex-sha256`，启用了签名更新的客户端后续会一并校验并更新它。直接从首版升级请运行[新版安装脚本](user/getting-started.md#使用安装脚本)，旧自更新程序不认识分包。
+[工件检查器](../../scripts/check_release_artifacts.py)要求两个归档使用相同的版本与平台，两者都进入 `SHA256SUMS`、清单的 `artifacts` 和 `distribution`。四个符号包也进入 `SHA256SUMS` 和 `distribution`，但不进入 `artifacts`；检查器核对 `BUILD-ID` 互不相同、`platform` 匹配且不含构建机私人路径。安装器只在明确请求时下载第二个归档，单独验证、解压，仅复制四个允许的兼容文件。Unix 的 `bin` 软链接与 Windows 的 `.cmd` 指向激活版本的三个硬链接，切换时只改变版本指针。显式安装兼容客户端会写入 `.codex-sha256`，启用了签名更新的客户端后续会一并校验并更新它。直接从首版升级请运行[新版安装脚本](user/getting-started.md#使用安装脚本)，旧自更新程序不认识分包。
 
-在 Linux x86_64 上按发布工作流的参数重新打包，原 v0.1.0 归档为 332,930,060 字节。分包改动的本地验证中，默认归档为 69,106,846 字节，兼容归档为 145,855,672 字节。主程序已剥离符号，解压后为 177,085,000 字节。主要节省来自移出可选客户端，且 RPC、Host 与 CLI 共享同一份依赖和程序文件。安装时创建的入口指向同一份文件。后续版本以实际归档和上表的检查上限为准。
+在 Linux x86_64 上按发布工作流的参数重新打包，原 v0.1.0 归档为 332,930,060 字节。分包改动的本地验证中，默认归档为 69,106,846 字节，兼容归档为 145,855,672 字节。主程序已剥离符号，解压后为 177,085,000 字节。主要节省来自移出可选客户端，且 RPC、Host 与 CLI 共享同一份依赖和程序文件。安装时创建的入口指向同一份文件。后续版本以实际归档和上表的检查上限为准。符号包是独立附件，不计入上表安装归档的大小上限；扫描不得含 `/home/runner` 等构建机私人路径。
 
 ## Kiana IDE 的构建与发布
 
@@ -194,6 +225,8 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 | 3. 更新 `master`（启用自动公开后） | 再核对一次检查结果，只前进，不强推。目录数据有变化时另行触发模型目录工作流 | 不打标签 |
 | 4. 发布（启用自动公开后） | 打标签，复用刚验证过的文件，生成构建证明后公开 | 保留草稿，可以重跑失败的任务 |
 
+发布前运行 `python3 -B scripts/live_models.py release-checklist`，核对[真模型渠道通过表](12-validation.md#真模型测试与回放)里每个渠道最后一次通过日期；没有记录或超过 90 天的渠道按“没测”处理。
+
 任何一步失败，会开一条带 `release-failed` 标签的 issue，写明停在哪里，发布成功后自动关闭。
 
 - **没排到机器**：GitHub 的 macOS 机器常常不够，任务一步没跑就被取消。这种会自动重跑，最多跑 4 次，PR 和 `dev` 上也一样。真正失败的任务不会自动重跑。
@@ -212,7 +245,7 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 
 维护者在仓库根目录操作。下面使用 `v0.1.0` 演示命名，发布新版本时改用尚未占用的版本号。不要移动或重建已公开的标签。
 
-1. **检查提交。** 先合入要发行的功能，用 `release.py bump` 更新版本和变更记录，再更新当前安装示例和本页平台表。用 Python 3.11 以上版本检查。修正锁文件差异并提交，确保没有未跟踪的构建输入或未提交的修复。
+1. **检查提交。** 先合入要发行的功能，用 `release.py bump` 更新版本和变更记录，再更新当前安装示例和本页平台表。用 Python 3.11 以上版本检查。修正锁文件差异并提交，确保没有未跟踪的构建输入或未提交的修复。发布前运行 `python3 -B scripts/live_models.py release-checklist`，核对[真模型渠道通过表](12-validation.md#真模型测试与回放)里每个渠道最后一次通过日期；没有记录或超过 90 天的渠道按“没测”处理。
 
    ```bash
    tag=v0.1.0
@@ -289,6 +322,16 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 ## 依赖维护
 
 `cargo audit` 独立检查全部锁定依赖。当前 [chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) 与 [chrono-tz](https://rustsec.org/advisories/RUSTSEC-2026-0555.html) 的停维护通知没有可直接升级的修复版本。[`deny.toml`](../../deny.toml) 仅对这两条通知设置到 2027-03-01 的例外。迁移前核对持久时间戳、定时任务与夏令时切换。漏洞公告和撤回版本照常阻止发布。审计仍可报告间接依赖的停维护或不健全性警告，随版本逐项评估。
+
+[`deny.toml`](../../deny.toml) 的 `[bans]` 把 `multiple-versions` 设为 `deny`：新增依赖带入重复版本时，`supply-chain-audit` 会失败并打印依赖链。当前的重复版本以精确版本列在 `[bans] skip` / `skip-tree` 例外里，每条 `reason` 写明带入方；上游升级去掉重复版本后，`cargo deny check bans` 会提示未匹配的例外，届时删掉对应条目。
+
+## Headless 明确拒答
+
+`json` 与 `stream-json` 的终态在模型明确拒答时报告失败，并以可选 `content_blocks` 按顺序提供 `kind`（`text` 或 `refusal`）和 `text`，保留正文与拒答的边界；`text` 是展示文本，可能含拒答前缀；未拒答时维持既有载荷。停止原因仍保留上游原因，旧 JSON 客户端可忽略新增字段；Rust 源码中直接构造 `ResultObject` 的 struct literal 需要补充该字段。当前调用未产生 assistant 时不沿用上一轮的拒答和文本。内建会话从本次完成事件读取消息；旧的自定义宿主若未实现本轮消息接口，只在同一会话的旧消息前缀不变时识别追加消息，若调用中改写或压缩历史，无法确认本次消息时终态返回失败且文本为空。
+
+## Rust 扩展的工具输入（#1167）
+
+`kiana_ext_api::tool_types` 里的内置工具输入和 `ReplaceEdit` 用 `extra` 保留其余参数。它们在 JSON 里仍按原名放在同一层，JS 扩展可以直接读写 `event.input.workdir` 等字段。Rust 代码用完整结构体字面量构造这些输入时，需补 `..Default::default()`，替换文本也可用 `ReplaceEdit::new(old, new)`。旧版能读取原有字段，经过旧版扩展回调时仍可能丢失新增参数。
 
 ## 兼容性责任矩阵
 

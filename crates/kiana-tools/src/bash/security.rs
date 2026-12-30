@@ -7,7 +7,7 @@ use kiana_core::shell::{
     untrack_detached_child_pid,
 };
 use kiana_sandbox::env_policy::redact_proxy_credentials;
-use kiana_sandbox::{ExecutionStatus, RelayedChild};
+use kiana_sandbox::{ExecutionStatus, RelayedChild, SandboxManager};
 use tokio::process::Child;
 use tokio::runtime::Handle;
 
@@ -35,6 +35,67 @@ pub(super) fn shell_invocation() -> ShellInvocation {
             home_from_settings: false,
             sandbox_configured: false,
         })
+}
+
+tokio::task_local! {
+    static BACKGROUND_TASK: ();
+}
+
+fn background_task() -> bool {
+    BACKGROUND_TASK.try_with(|_| ()).is_ok()
+}
+
+/// Run a background task whose commands outlive the foreground process.
+pub async fn with_background_task<F: std::future::Future>(execution: F) -> F::Output {
+    BACKGROUND_TASK.scope((), execution).await
+}
+
+/// Keep a foreground command's process group tied to the Kiana process that
+/// started it. The shell is a session leader, so killing its process group
+/// stops the command and its descendants even when Kiana dies from SIGKILL
+/// (macOS has no parent-death signal).
+///
+/// The watchdog starts inside a command substitution, so it is not a job of the
+/// user's shell: a bare `wait` in the command would otherwise never return, and
+/// `$!` and `jobs` would show it.
+pub(super) fn guard_parent_death(script: &str, sandboxed: bool) -> String {
+    if sandboxed || !cfg!(unix) || background_task() {
+        return script.to_owned();
+    }
+    let parent = std::process::id();
+    format!(
+        "__kiana_parent_pid={parent}\n\
+         __kiana_self_pid=$$\n\
+         __kiana_watchdog_pid=$( (\n\
+           trap '' INT HUP QUIT\n\
+           while command kill -0 \"$__kiana_parent_pid\" 2>/dev/null && command kill -0 \"$__kiana_self_pid\" 2>/dev/null; do command sleep 0.1; done\n\
+           if ! command kill -0 \"$__kiana_parent_pid\" 2>/dev/null; then command kill -KILL \"-$__kiana_self_pid\" 2>/dev/null; fi\n\
+         ) </dev/null >/dev/null 2>&1 & echo $!)\n\
+         unset __kiana_parent_pid __kiana_self_pid\n\
+         {script}\n\
+         __kiana_status=$?\n\
+         command kill \"${{__kiana_watchdog_pid-}}\" 2>/dev/null || :\n\
+         exit \"$__kiana_status\"\n"
+    )
+}
+
+/// The sandbox relay runs on the host and can watch the Kiana parent directly.
+/// A background task carries an empty marker so the relay and spawner leave its
+/// process group alone when Kiana exits.
+pub(super) fn apply_relay_parent(
+    env: &mut Vec<(OsString, OsString)>,
+    sandbox: Option<&SandboxManager>,
+) {
+    env.retain(|(key, _)| key != OsStr::new("KIANA_RELAY_PARENT"));
+    if sandbox.is_none() || !cfg!(unix) {
+        return;
+    }
+    let parent = if background_task() {
+        String::new()
+    } else {
+        std::process::id().to_string()
+    };
+    env.push((OsString::from("KIANA_RELAY_PARENT"), OsString::from(parent)));
 }
 
 /// The sandbox relay also owns the out-of-band command exit status.
@@ -67,7 +128,11 @@ pub(crate) struct ChildCleanupGuard {
 
 impl ChildCleanupGuard {
     pub(crate) fn new(mut child: RunningChild) -> Self {
-        let pid = child.child_mut().id();
+        let pid = if background_task() {
+            None
+        } else {
+            child.child_mut().id()
+        };
         if let Some(pid) = pid {
             track_detached_child_pid(pid);
         }

@@ -7,8 +7,10 @@ use kiana_resources::system_prompt::PromptMode;
 use crate::agent_session::pm_tools;
 
 fn management_tool(name: &str) -> bool {
-    matches!(name, "ls" | "AskUserQuestion" | "update_plan")
-        || pm_tools::is_pm_tool(name)
+    matches!(
+        name,
+        "ls" | "AskUserQuestion" | "update_plan" | "wait" | "send_message_to_user"
+    ) || pm_tools::is_pm_tool(name)
         || crate::subagent::task_tool::TASK_TOOL_FAMILY.contains(&name)
 }
 
@@ -38,7 +40,7 @@ impl Core {
         // only a focused Work can edit its management notes.
         if self.in_personal_workspace() {
             let allowed = match name {
-                "AskUserQuestion" | "peek_artifact" => true,
+                "AskUserQuestion" | "peek_artifact" | "wait" | "send_message_to_user" => true,
                 "dispatch_project" => self.on_pm_home(),
                 "edit_workbench" | "propose_context_edit" | "update_plan" => {
                     self.active_work_id().is_some()
@@ -87,7 +89,50 @@ impl Core {
         }
     }
 
+    pub(in crate::agent_session) fn background_available(&self) -> bool {
+        self.continuity
+            .as_ref()
+            .and_then(|continuity| continuity.background_manager())
+            .is_some()
+    }
+
+    pub(in crate::agent_session) fn task_parameters_schema_now(&self) -> serde_json::Value {
+        crate::subagent::task_tool::task_parameters_schema_for(
+            self.is_pm(),
+            self.background_available(),
+        )
+    }
+
+    pub(in crate::agent_session) fn apply_dynamic_tool_parameters(&self, tool: &mut AgentTool) {
+        if tool.name == crate::subagent::task_tool::TASK_TOOL_NAME {
+            tool.parameters = self.task_parameters_schema_now();
+        }
+    }
+
+    pub(in crate::agent_session) fn apply_dynamic_tool_declaration(
+        &self,
+        tool: &mut kiana_ai::types::Tool,
+    ) {
+        if tool.name == crate::subagent::task_tool::TASK_TOOL_NAME {
+            tool.parameters = self.task_parameters_schema_now();
+        }
+    }
+
+    pub(in crate::agent_session) fn apply_dynamic_tool_definition(
+        &self,
+        definition: &mut ToolDefinition,
+    ) {
+        if definition.name == crate::subagent::task_tool::TASK_TOOL_NAME {
+            definition.parameters = self.task_parameters_schema_now();
+        }
+    }
+
     pub(in crate::agent_session) fn restrict_pm_request(&self, context: &mut AgentContext) {
+        if let Some(tools) = &mut context.tools {
+            for tool in tools.iter_mut() {
+                self.apply_dynamic_tool_parameters(tool);
+            }
+        }
         if self.is_pm() {
             // Apply before scoped system declarations are rebuilt. The
             // second pass also covers tools added by a preparation hook.
@@ -161,6 +206,8 @@ mod tests {
             "edit_workbench",
             "update_plan",
             "AskUserQuestion",
+            "wait",
+            "send_message_to_user",
         ] {
             assert!(management_tool(tool), "{tool}");
         }

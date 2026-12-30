@@ -2,10 +2,10 @@
 //! file paths. Plain messages default to a read-only request and an
 //! unverifiable check requires a human, never an automatic pass.
 use super::routing::mentions;
-use super::*;
-use kiana_protocol::mesh_sync::relay::{
-    MeshCapability, MeshOperation, MeshTaskDispatch, work::WorkDispatch,
+use super::timing::{
+    has_time_words, has_wait_condition, needs_start_confirmation, time_expiry, valid_time,
 };
+use super::*;
 use std::collections::BTreeSet;
 
 pub(super) struct Draft {
@@ -15,6 +15,9 @@ pub(super) struct Draft {
     pub network: bool,
     pub acceptance_criteria: Vec<String>,
     pub timeout_seconds: u32,
+    pub explicit_timeout: Option<u32>,
+    pub time: Option<TicketTime>,
+    pub time_unresolved: bool,
 }
 
 impl Draft {
@@ -97,46 +100,6 @@ impl Draft {
     }
 }
 
-impl Ticket {
-    pub(super) fn dispatch(&mut self, choice: Choice, now: u64) -> Outbound {
-        self.updated_at = now;
-        self.project = Some(choice.project.clone());
-        self.device = Some(choice.device.clone());
-        self.attention = None;
-        self.reason_code = None;
-        self.reason = None;
-        let mut capabilities = vec![MeshCapability::Filesystem];
-        if self.access == Access::Execute {
-            capabilities.push(MeshCapability::Shell);
-        }
-        let payload = WorkDispatch {
-            project: choice.project,
-            objective: self.objective.clone(),
-            acceptance_criteria: self.acceptance_criteria.clone(),
-            network: self.network,
-        };
-        Outbound {
-            device: choice.device.clone(),
-            frame: Frame::TaskDispatch(MeshTaskDispatch {
-                task_id: self.task_id.clone(),
-                device_id: choice.device,
-                expires_at: self.expires_at,
-                ephemeral: false,
-                capability: *capabilities.last().expect("file capability"),
-                required_capabilities: capabilities,
-                operation: if self.access == Access::Read {
-                    MeshOperation::Read
-                } else {
-                    MeshOperation::Write
-                },
-                summary: "Personal PM Work".into(),
-                payload: json!(payload).as_object().cloned(),
-                envelope: None,
-            }),
-        }
-    }
-}
-
 impl Desk {
     fn clear_history(&mut self, project: String, confirmed: bool, now: u64) -> Result<(), Error> {
         if !confirmed
@@ -175,6 +138,7 @@ impl Desk {
                 access,
                 network,
                 timeout_seconds,
+                time,
             } => {
                 let draft = Draft {
                     project,
@@ -183,9 +147,19 @@ impl Desk {
                     access,
                     network,
                     timeout_seconds: timeout_seconds.unwrap_or(3600),
+                    explicit_timeout: timeout_seconds,
+                    // Structured advice assigns event conditions per task in execute_plan.
+                    time_unresolved: time.is_none() && has_time_words(&text)
+                        || advice.is_none() && has_wait_condition(&text),
+                    time,
                 };
                 return self.command_message(&request.id, &text, draft, devices, now, advice);
             }
+            Action::SetTime {
+                task_id,
+                time,
+                confirmed,
+            } => self.set_time(&task_id, time, confirmed, now)?,
             Action::Redispatch {
                 task_id,
                 objective,
@@ -195,54 +169,19 @@ impl Desk {
                 network,
                 confirmed,
             } => {
-                if !confirmed
-                    || !super::store::valid_id(&task_id)
-                    || !valid_alias(&project)
-                    || network && access != Access::Execute
-                {
-                    return Err(Error::Invalid);
-                }
-                let draft = Draft {
-                    project: Some(project),
-                    device: None,
+                self.redispatch(
+                    &request.id,
+                    &task_id,
+                    objective,
+                    project,
                     acceptance_criteria,
                     access,
                     network,
-                    timeout_seconds: 3600,
-                };
-                let id = format!("pm-{}-0", request.id);
-                let mut ticket = self.new_ticket(&id, &objective, &draft, now)?;
-                let needs_criteria = ticket.attention.as_deref() == Some("needs_criteria");
-                if !needs_criteria {
-                    ticket.attention = Some("choose_device".into());
-                }
-                let notice = if needs_criteria {
-                    planner::explain("needs_criteria")
-                } else {
-                    "已建立新的工单，核对要求并选择设备后再派工。"
-                };
-                self.tickets.push(ticket);
-                self.record(now, "pm", notice.into(), Some(&id));
-            }
-            Action::Choose {
-                task_id,
-                device,
-                project,
-                confirmed,
-                acceptance_criteria,
-            } => {
-                if !confirmed && self.requires_confirmation(&task_id) {
-                    return Err(Error::Conflict);
-                }
-                out.push(self.choose(
-                    &task_id,
-                    &device,
-                    &project,
-                    &acceptance_criteria,
-                    devices,
+                    confirmed,
                     now,
-                )?);
+                )?;
             }
+            action @ Action::Choose { .. } => out.push(self.choose_action(action, devices, now)?),
             Action::ClearHistory { project, confirmed } => {
                 self.clear_history(project, confirmed, now)?
             }
@@ -250,24 +189,43 @@ impl Desk {
             Action::Decide {
                 task_id,
                 request_id,
+                instance_id,
                 decision,
                 reason,
                 confirmed,
+            } => out.push(self.decide(
+                (&task_id, &request_id, &request.id, instance_id.as_deref()),
+                decision,
+                reason,
+                confirmed,
+                now,
+            )?),
+            Action::Review {
+                task_id,
+                decision,
+                reason,
+                confirmed,
+                actor,
+                actor_kind,
+                actor_device,
             } => {
-                out.push(self.decide(&task_id, &request_id, decision, reason, confirmed, now)?);
+                out.extend(self.review(
+                    &request.id,
+                    &task_id,
+                    decision,
+                    reason,
+                    confirmed,
+                    actor,
+                    actor_kind,
+                    actor_device,
+                    devices,
+                    now,
+                )?);
             }
             Action::Cancel { task_id } => {
                 out.extend(self.cancel_ticket(&task_id, now)?);
             }
-            Action::Model { model } => {
-                if model
-                    .as_deref()
-                    .is_some_and(|m| !text_ok(m, 128) || m.chars().any(char::is_whitespace))
-                {
-                    return Err(Error::Invalid);
-                }
-                self.preferences.model = model;
-            }
+            Action::Model { model } => self.set_model(model)?,
             Action::Preferences { project } => {
                 if project.as_deref().is_some_and(|name| !valid_alias(name)) {
                     return Err(Error::Invalid);
@@ -276,6 +234,72 @@ impl Desk {
             }
         }
         Ok(out)
+    }
+
+    fn set_model(&mut self, model: Option<String>) -> Result<(), Error> {
+        if model
+            .as_deref()
+            .is_some_and(|m| !text_ok(m, 128) || m.chars().any(char::is_whitespace))
+        {
+            return Err(Error::Invalid);
+        }
+        self.preferences.model = model;
+        self.preferences.model_disabled = self.preferences.model.is_none();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn redispatch(
+        &mut self,
+        request_id: &str,
+        task_id: &str,
+        objective: String,
+        project: String,
+        acceptance_criteria: Vec<String>,
+        access: Access,
+        network: bool,
+        confirmed: bool,
+        now: u64,
+    ) -> Result<(), Error> {
+        if !confirmed
+            || !super::store::valid_id(task_id)
+            || !valid_alias(&project)
+            || network && access != Access::Execute
+        {
+            return Err(Error::Invalid);
+        }
+        let draft = Draft {
+            project: Some(project),
+            device: None,
+            acceptance_criteria,
+            access,
+            network,
+            timeout_seconds: 3600,
+            explicit_timeout: None,
+            time: None,
+            time_unresolved: needs_start_confirmation(&objective)
+                || self
+                    .ticket(task_id)
+                    .is_none_or(|t| t.time.is_some() || t.time_unresolved),
+        };
+        let id = format!("pm-{request_id}-0");
+        let mut ticket = self.new_ticket(&id, &objective, &draft, now)?;
+        let needs_criteria = ticket.attention.as_deref() == Some("needs_criteria");
+        if ticket.time_unresolved {
+            ticket.attention = Some("choose_time".into());
+        } else if !needs_criteria {
+            ticket.attention = Some("choose_device".into());
+        }
+        let notice = if ticket.time_unresolved {
+            planner::explain("choose_time")
+        } else if needs_criteria {
+            planner::explain("needs_criteria")
+        } else {
+            "已建立新的工单，核对要求并选择设备后再派工。"
+        };
+        self.tickets.push(ticket);
+        self.record(now, "pm", notice.into(), Some(&id));
+        Ok(())
     }
 
     fn cancel_ticket(&mut self, task_id: &str, now: u64) -> Result<Vec<Outbound>, Error> {
@@ -321,7 +345,11 @@ impl Desk {
             self.record(now, "pm", reply, None);
             return Ok(Vec::new());
         }
-        if !(30..=604800).contains(&draft.timeout_seconds)
+        if draft
+            .time
+            .as_ref()
+            .is_some_and(|time| !valid_time(time, now))
+            || !(30..=604800).contains(&draft.timeout_seconds)
             || draft.network && draft.access != Access::Execute
             || draft
                 .project
@@ -354,10 +382,41 @@ impl Desk {
 
     fn requires_confirmation(&self, task_id: &str) -> bool {
         self.ticket(task_id).is_some_and(|t| {
-            t.plan.is_some()
+            t.time.is_some()
+                || t.time_unresolved
+                || t.plan.is_some()
                 || t.acceptance_criteria.is_empty()
                 || t.attention.as_deref() == Some("needs_criteria")
         })
+    }
+
+    fn choose_action(
+        &mut self,
+        action: Action,
+        devices: &[Device],
+        now: u64,
+    ) -> Result<Outbound, Error> {
+        let Action::Choose {
+            task_id,
+            device,
+            project,
+            confirmed,
+            acceptance_criteria,
+        } = action
+        else {
+            return Err(Error::Invalid);
+        };
+        if !confirmed && self.requires_confirmation(&task_id) {
+            return Err(Error::Conflict);
+        }
+        self.choose(
+            &task_id,
+            &device,
+            &project,
+            &acceptance_criteria,
+            devices,
+            now,
+        )
     }
 
     fn choose(
@@ -370,7 +429,14 @@ impl Desk {
         now: u64,
     ) -> Result<Outbound, Error> {
         let ticket = self.active(task_id, now)?;
-        if ticket.device.is_some() || ticket.state != State::Queued || !ticket.candidate(project) {
+        if ticket.device.is_some()
+            || ticket.state != State::Queued
+            || !ticket.candidate(project)
+            || ticket.time.as_ref().is_some_and(|time| {
+                time.earliest_start.is_some_and(|start| now < start)
+                    || time.deadline.is_some_and(|deadline| now >= deadline)
+            })
+        {
             return Err(Error::Conflict);
         }
         if ticket.attention.as_deref() == Some("needs_criteria")
@@ -390,11 +456,16 @@ impl Desk {
         )
         .map_err(|_| Error::Conflict)?;
         let name = choice.name.clone();
-        let dispatch = ticket.dispatch(choice, now);
+        let timed = ticket.time.is_some();
+        let dispatch = ticket.dispatch(choice, now)?;
         self.record(
             now,
             "pm",
-            format!("已将 {project} 交给 {name}，等待接单。"),
+            if timed {
+                format!("已将 {project} 交给 {name}，等待接单。时间任务的预算与耗时尚未证实。")
+            } else {
+                format!("已将 {project} 交给 {name}，等待接单。")
+            },
             Some(task_id),
         );
         Ok(dispatch)
@@ -404,9 +475,8 @@ impl Desk {
         match text.trim_end_matches(['。','？','?','！','!']).to_ascii_lowercase().as_str(){
             "你好"|"hello"|"hi"|"帮助"|"/help"=>Some("告诉我项目和验收条件，例如「@gallery 请检查 README.md 是否存在」。多项工作可以分行写，每行以 @项目名 开头。".into()),
             "进度"|"查看进度"|"现在进度怎么样"|"status"|"/status"|"进行中"=>{
-                let active=self.tickets.iter().filter(|t|t.state.active()).count();
-                let waiting=self.tickets.iter().filter(|t|t.attention.is_some()||!t.approvals.is_empty()).count();
-                Some(format!("有 {active} 张工单进行中，{waiting} 张需要你处理。"))
+                let english=matches!(text.trim_end_matches(['。','？','?','！','!']).to_ascii_lowercase().as_str(),"status"|"/status");
+                Some(super::progress::reply(&self.tickets, english))
             }
             "有哪些项目"|"项目列表"|"/projects"=>{
                 let labels=devices.iter().filter(|d|d.online).flat_map(|d|d.ceiling.projects.iter().cloned()).collect::<BTreeSet<_>>();
@@ -458,7 +528,14 @@ impl Desk {
             network: draft.network,
             state: State::Queued,
             attention: needs_criteria.then(|| "needs_criteria".into()),
-            expires_at: now + u64::from(draft.timeout_seconds) * 1000,
+            time: draft.time.clone(),
+            time_unresolved: draft.time_unresolved,
+            timeout_seconds: draft.explicit_timeout,
+            expires_at: if draft.time_unresolved {
+                now.saturating_add(7 * 86_400_000)
+            } else {
+                time_expiry(draft.time.as_ref(), now, draft.explicit_timeout)
+            },
             updated_at: now,
             ticket_id: None,
             approvals: Vec::new(),
@@ -467,7 +544,12 @@ impl Desk {
             reason: None,
             cancellation_requested_at: None,
             late_result: None,
+            manual_review: None,
+            rework_of: None,
             answered: Vec::new(),
+            pending_approvals: Vec::new(),
+            uncertain_approvals: Vec::new(),
+            approval_receipts: Vec::new(),
         })
     }
 
@@ -483,6 +565,10 @@ impl Desk {
         let (project, selected) =
             draft.route(text, devices, &self.preferences, &self.outcomes())?;
         ticket.project = project;
+        if self.defer_for_time(&mut ticket, &selected, now, id) {
+            self.tickets.push(ticket);
+            return Ok(None);
+        }
         if ticket.attention.as_deref() == Some("needs_criteria") {
             self.record(
                 now,
@@ -496,7 +582,7 @@ impl Desk {
         let (reply, out) = match selected {
             Ok(choice) => {
                 let info = format!("已将 {} 交给 {}，等待接单。", choice.project, choice.name);
-                (info, Some(ticket.dispatch(choice, now)))
+                (info, Some(ticket.dispatch(choice, now)?))
             }
             Err(reason) => {
                 ticket.attention = Some(reason.into());

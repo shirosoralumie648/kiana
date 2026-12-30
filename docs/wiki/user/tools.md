@@ -36,6 +36,8 @@ kiana --no-builtin-tools
 | --- | --- | --- |
 | `read` | 读取文本、图片、PDF 或 Jupyter Notebook | 是 |
 | `bash` | 在当前目录执行 shell 命令 | 是 |
+| `background_task` | 查看、读取输出或等待本会话的后台 bash 任务 | 是，continuity 的 `background` 启用时（本地交互和 `--serve` 默认启用） |
+| `cancel_background_task` | 停止本会话运行中的后台任务 | 同上 |
 | `powershell` | 执行 PowerShell 命令（仅 Windows 可用） | 否 |
 | `edit` | 用精确文本替换编辑单个文件 | 是 |
 | `write` | 新建文件或整文件覆盖 | 是 |
@@ -50,6 +52,8 @@ kiana --no-builtin-tools
 | `task_resume` | 为可恢复的 Work 启动后续运行 | 同上 |
 | `apply_patch` | 用补丁修改一个或多个文件 | 当前模型命中配置时替换 `edit` |
 | `lsp` | 查询语言服务器的符号、位置和调用关系 | 否 |
+| `wait` | 等超时、用户消息或后台任务变化，等待期间不发模型请求 | 是 |
+| `send_message_to_user` | 边干边给用户发一条不结束 turn 的进度消息 | 是 |
 
 标准会话默认激活上表标为「是」的工具。`powershell` 不在默认集合，也不在 coding / read-only 工具组里，需要按名启用。
 
@@ -122,6 +126,13 @@ kiana --tools +find,-bash
 - 配置分层合并时，项目层的普通名单替换全局名单；项目层只有修饰符时追加到继承来的名单之后。
 - `defaultTools` 的普通名单决定初始激活集合：列出的内建工具会替换内建默认集合，列出的扩展工具名也会被点名激活。没有列出的扩展工具是否激活仍由扩展自己的 `default_active` 决定（例如 `web_fetch` 在默认情况下仍会激活）。要一并关闭扩展工具，使用 `--exclude-tools` 或 `--no-tools`。
 - 例外：只要对应 MCP 服务器启用，且 `codemode`/`tool_search` 没有被工具过滤排除，内置 MCP 扩展会自动激活它们（前者可用 `mcp.json` 顶层 `autoEnableCodemode: false` 关闭），见 [MCP 服务器](mcp.md)。
+- `codemode` 按模型默认开启的名单目前为空：未列入名单的模型默认不激活；可用 `--tools +codemode` 或 `defaultTools` 显式开启。`-codemode`、`--exclude-tools codemode`、`--no-tools`、`--no-builtin-tools` 和不含 `codemode` 的 `defaultTools` 都会保持关闭。名单由真实模型对比结果决定，不是设置项。
+
+### 否定查询与重复候选
+
+`tool_search` 对含“不、未、没、無、无”或独立英文词 `not`、`without`、`excluding`、`exclude` 的查询，先按 BM25 排序，再优先保留每组检索文本、完整描述和完整参数 schema 一致的候选各一项，余位按原排名补满。比较检索文本时忽略工具名；参数约定不同时不会把它们归为一组。默认上限仍为 8，原有可信字段前置补位继续生效。普通查询和 codemode 排序不变。
+
+这只是对完全相同文本和约定的候选进行多样化，不理解否定的语义，也不能保证不同描述的相似工具被分组或正确入口一定入选；分组后的工具仍可能被上限截断。新增的中英文正反查询、目录反转及参数差异用例尚未运行，真实模型效果和额外开销尚未测量。
 
 ### `tool_search` 的可信字段前置提示
 
@@ -151,21 +162,44 @@ kiana --tools +find,-bash
 可以排除其中某项。宿主还须提供派工能力，具体调用继续按权限和 Work 状态检查。
 接续已有工作需要相应的持久 Work 记录。见[子代理](subagents.md)。
 
+`task` 的参数说明随调用角色和宿主能力变化，模型只会看到当前可用的字段：
+
+- 普通 Agent 只看到通用字段（`description`、`prompt`、`subagent_type`、`thoroughness`、`resumable`、`acceptance_criteria`，以及可用时的 `run_in_background`），不暴露 Work 专用的 `work_id`、`final_submission` 和 `sub_pm`，schema 中也不会出现 “Project PM only” 说明。
+- `run_in_background` 只在 `continuity.background` 提供后台任务管理器时出现；关闭后台任务时不展示该参数。
+- Project PM 额外看到 `work_id`、`final_submission` 与 `sub_pm`（含 `worker`、`token_budget`），并且 `acceptance_criteria` 必填。
+- `acceptance_criteria` 对普通 Agent 可选：只读助手（`explore`、`plan`、`reviewer`）和无自动检查条件的任务可以省略，结果记为 `Unverified` 而不是失败；Project PM 派工仍必须提供非空验收标准。
+- `task_send`、`task_wait`、`task_interrupt`、`task_resume` 的定位和消息/超时/提示参数也都有说明，`task_wait` 超时后任务仍可继续。
+
 ## Web 工具
 
 `web-tools` 内联扩展默认激活 `web_fetch`，并在至少一个搜索引擎具备凭据时默认激活 `web_search`。抓取参数、域级权限和搜索引擎配置见 [Web 工具指南](web.md)。
+
+使用官方 Claude 或 OpenAI 渠道时，请求还可能附带模型服务自带的联网搜索工具。它不是本地工具，不经过本地工具权限、审批和域名过滤；当前会话已经提供本地 `web_search` 工具时不会再附带。详见 [模型自带的联网搜索](web.md#模型自带的联网搜索)。
+
+## 参数自动修复与错误提示
+
+模型写错参数名或 JSON 有轻微语法问题时，执行前会先做有限修复，再进入校验、权限判断和审批：
+
+- **别名**：只在正确参数未提供、且别名不会产生歧义时映射。支持 `path` ← `file_path` / `filePath` / `filepath` / `file`，`command` ← `cmd`，`pattern` ← `query`，`content` ← `contents` / `text` / `body`，`limit` ← `max_results` / `maxResults` / `max_entries` / `maxEntries`。`edit` 的顶层参数和 `edits` 项接受 `old_string` / `oldString` / `old_text` 和 `new_string` / `newString` / `new_text`。`bash` / `powershell` 的 `command` 写成非空字符串数组时用空格拼接成一个字符串。
+- **不猜冲突**：正确参数和别名同时给出且值不同，或两个别名给出不同值，直接报 `Conflicting arguments` / `Ambiguous arguments` 错误并附正确写法示例，不执行工具。值相同时删掉多余的别名。
+- **只修小语法错**：JSON 只有尾逗号这类不影响内容完整性的错误时，删掉尾逗号后重新解析。被截断的 JSON（写文件、命令等参数不完整）不会补全、不会执行，直接返回错误和可照抄的 `Example:`。参数别名也不会应用到解析失败的截断调用上。
+- **先修后用**：修复后的参数写回会话历史，后续校验、权限规则、审批卡和权限事件都按修复后的参数判断。用别名不能绕过 `Deny` 等路径规则。
+- **结果里说明修了什么**：工具结果末尾附 `Note: arguments were repaired automatically (...). Correct call: {...}`；修复后在校验或审批阶段失败时，错误里也带修复说明和 `Example:`。
+- **错误示例**：参数校验失败、修复冲突或歧义时，错误末尾给出该工具的最小正确调用示例；调用不存在的工具时列出当前可用的工具名。
 
 ## 各工具行为
 
 ### read
 
-读取文本、图片、PDF 和 Jupyter Notebook。jpg、png、gif、webp、bmp 图片以附件形式返回。
+读取文本、图片、PDF、Jupyter Notebook 以及 Word（.docx）、Excel（.xlsx）、PowerPoint（.pptx）文档。jpg、png、gif、webp、bmp 图片以附件形式返回。
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `path` | string，必填 | 文件路径，可以是绝对路径或相对工作目录的路径 |
 | `offset` | number | 文本起始行号，从 1 开始，默认第 1 行 |
 | `limit` | number | 最多读取的文本行数 |
+| `byteStart` | number | 片段起始字节偏移（从 0 开始，含）。必须和 `byteEnd`、`offset`（行号）与 `limit: 1` 一起用，只支持本地文件 |
+| `byteEnd` | number | 片段结束字节偏移（从 0 开始，不含）。必须和 `byteStart`、`offset`（行号）与 `limit: 1` 一起用，只支持本地文件 |
 | `pages` | string | PDF 页码，从 1 开始。支持 `"5"`、`"1-5"`（含首尾）和 `"3-"`（直到末页） |
 
 - `offset` 从 1 开始。标准会话默认在文本正文的每行前加上原文件行号和一个制表符，例如 `12<TAB>内容`。行号只用于定位，复制或修改原文时应保留首个制表符之后的内容。工具说明会随行号开关和文本输出字节上限更新。
@@ -173,8 +207,11 @@ kiana --tools +find,-bash
 - 文本选区默认最多输出 2000 行或 50 KiB，先到者触发截断。一次读取始终从请求位置连续给出，不把首尾拼在一起；没读完时写明当前行范围、文件总行数和下一次 `offset`。源码大纲放不下时按语法层级收起，并保留省略行数标记，不静默丢掉中段。
 - `read` 的每次文本结果已经是按上述上限形成的一页，进入历史时不再被通用输出存档二次截成首尾预览；按 `artifact://` 引用读取存档时仍按行分页。
 - 普通文本选区按 UTF-8 字节数除以 4 并向上取整估算 token。上限优先取 `tools.read.maxOutputTokens`，其次取 `KIANA_FILE_READ_MAX_OUTPUT_TOKENS`，缺省为 25,000。超过上限时用 `offset` 和 `limit` 缩小选区。支持语法分析的源码还可按结构提供截断预览。
-- 默认 `auto` 编码会探测 UTF-8、UTF-16LE 或 UTF-16BE 的 BOM，无 BOM 时按 UTF-8 严格解码。无效字节和被识别为二进制的文本输入会报错。
+- 默认 `auto` 编码逐个文件判断：先看 BOM，再按严格 UTF-8 解码，再尝试无 BOM 的 UTF-16 与 GBK/GB18030。`tools.read.encoding` 只作为当前文件的提示，不影响同一项目里的其他文件；提示猜不出来时会说明猜不准，不拿猜测结果去改文件。文本结果会告诉模型文件编码，例如 `GBK，按 UTF-8 显示`、`UTF-16LE，按 UTF-8 显示`。二进制内容仍报错（`.docx`/`.xlsx`/`.pptx` 除外，见下）；`.ipynb` 请用 `notebook_edit` 修改，`edit` 遇到 `.ipynb` 会直接提示改用 `notebook_edit`。
 - 会话内重复读取同一文件和选区时，若路径、文件标识、mtime、大小及内容指纹均匹配，文本或 Notebook 读会返回 `File unchanged since last read.` 开头的占位符。
+- 传 `byteStart` / `byteEnd` 时只读 `offset` 指定的那一行（必须同时设 `limit: 1`）在解码后 UTF-8 行正文里的字节区间，输出行号、命中附近约 200 字节的上下文和左右是否截断。偏移会夹到行长度并吸附到 UTF-8 字符边界。带上 `grep` 截断行提示里的 `previewVersion` 时会校验该行内容是否已变化，不带时读取当前片段。片段读取不算完整读过该行，不触发重复读取占位，也不能代替写前读取。
+- 传入的路径是目录时，直接列出目录内容：按名称排序，子目录带 `/` 后缀，最多 500 项并受 50 KiB 上限约束（先到者为准，超出时在末尾说明）；空目录返回 `(empty directory)`。被路径规则拦截的目录返回权限拒绝，被拦截的条目不会出现。
+- 文件不存在时，在错误后列出最多三个相近路径（`Did you mean:`），从当前目录或最近的已存在上级目录开始有限扫描；被路径规则隐藏的文件不会出现在建议里。
 
 [标准会话](../../../crates/kiana-session/src/agent_session/builtin_tools/read_options.rs)会读取 `tools.read` 的 `lineNumbers`、`maxFileBytes`、`maxOutputBytes`、`maxOutputTokens`、`encoding` 和 `unchangedStub`。例如小模型经常把行号当作文件里的数字时，可在已有 `settings.json` 中合并下列设置，重新启动 Agent。关闭行号不会改动磁盘内容，也不改变先读后写的要求。
 
@@ -186,11 +223,22 @@ kiana --tools +find,-bash
 }
 ```
 
-SDK 自定义工具可以传入 `ReadToolOptions.text`。兼容旧版的 `create_read_tool_definition(cwd, None)` 默认不显示行号。用 `encoding_rs` 支持的 `gbk` 可读取无 BOM 文本，未知编码标签会产生诊断并回退 UTF-8。
+SDK 自定义工具可以传入 `ReadToolOptions.text`。兼容旧版的 `create_read_tool_definition(cwd, None)` 默认不显示行号。`encoding_rs` 支持的编码标签可用作当前读取的提示；未知编码标签会产生诊断并回退自动检测。
 
 PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先用 `pdftotext -layout` 提取文字，只对连续无文字/乱码页区间（含纯页码或短图注不足 20 个非空白字符的图表页）调用 `pdftoppm` 渲染 PNG 附件，并按页码交错排列文字块与图片；整份都没有可用文字时渲染全部选中页。文字与混排输出共用 120,000 字符预算（混排先为标题行留出 128 字符，纯文字的标题和截断提示另计）：预算耗尽或某页未写全时停止输出后续页，后续无字页也不再附加图片；纯文字标题为 `Read PDF pages 起-止 of 总页数 as text (已写入页数 pages).`，混排未截断时标题为 `Read PDF pages 起-止 of 总页数.`，截断时改为实际写入范围 `Read PDF pages 起-止 of 总页数 (已写入页数 pages).`；截断时另附提示「…(已截断，请用 pages 参数分段读取)」（纯文字附在末尾，混排紧跟标题）。默认在总页数超过 10 页时要求填写 `pages`，单次最多 20 页。`pdfinfo` 或 `pdftotext` 因密码失败时返回中文密码提示且不渲染图片；只缺 `pdftotext` 时回退整段渲染图片，只缺 `pdftoppm` 时纯文字 PDF 仍返回文字、遇到无字页才返回 Poppler 安装提示（Debian/Ubuntu 的 `poppler-utils`）。
 
 `.ipynb` 分支读取 UTF-8 Notebook JSON，返回带 ID 的单元格源码、保存的文本输出、错误输出和 PNG 附件。缺失 ID 的单元格显示为从 0 开始的 `cell-N`。过长的单元格输出以提示代替。
+
+`.docx`、`.xlsx`、`.pptx` 按 ZIP 结构只读解析为带位置标注的文本：Word 按 `第 N 段` 输出段落和标题层级，表格按 `Table T R行C列` 输出（含合并单元格标注），另有图片占位（文件名与替代文字）、批注和修订（插入/删除及作者、日期）；Excel 按 `Sheet!A1: 值` 输出每个非空单元格，公式写成 `=公式 => 缓存值`（共享公式按 `si` 展开时只平移公式中的 A1、整行和整列引用，字符串、工作表限定符（包括三维工作表范围）、定义名称和结构化引用（含嵌套及转义方括号，并在引用结束处恢复处理后续公式）内容保持不变；无法可靠平移时保留主公式原文，找不到主公式时标注“共享公式无法还原”，箭头右侧仍是缓存值），并列出合并单元格、隐藏行和隐藏列，隐藏工作表标注 `hidden` / `veryHidden`；PowerPoint 按 `Slide N` 输出幻灯片顺序、占位符和文本框、布局名、备注、图表（类型、系列、分类、数值）和图片占位。只读，不改原文件，不依赖外部程序。整个压缩包和条目大小受 ZIP 上限约束（最多 4096 个条目、单条 32 MiB、总量 128 MiB），原始文件仍受 256 KiB 上限约束，输出受 2000 行 / 50 KiB 截断。旧版二进制格式（.doc/.xls/.ppt）或加密的 Office 文件会提示另存为 .docx/.xlsx/.pptx 或解密，其他非 ZIP 文件头报不是有效的 Office 文档。
+
+PowerPoint 原生表格按幻灯片对象顺序输出表号、行列、空格及合并位置；未读取的图形对象会明确提示。
+
+Office 解析文本按实际输出行使用 `offset` / `limit`，行号从 1 开始并包含表名和页标题；截断提示给出下一位置。超长单行使用提示中的同一 `offset`、`limit=1` 和 `byteStart` / `byteEnd` 按 UTF-8 边界续读，字节位置以该解析行计；源文件变化后应从头读取。单次输出包括续读提示在内受行数、字节和 token 配置限制。
+
+Word 嵌套表格按外层单元格与内层表、行、列的路径输出（例如 `Table 1 R1C1 Table 1 R1C2`），保留段落顺序和插入、删除修订标记；解析文本超过 32 MiB 时明确报错。
+
+
+在持久化会话中读取 PDF 时，`read` 还会把本次页码、逐页状态和文字片段记录到会话旁边的资料记录文件 `<会话文件名>.pdf-reads.jsonl`（不写入会话 JSONL，也不修改原 PDF）。状态包括 `rendered`（已渲染）、`not_selected`（本次 `pages` 未覆盖）、`over_budget`（文字预算耗尽）和 `failed`（渲染或提取失败，附原因）。文字页按 `pdftotext -layout` 的行生成稳定片段编号 `p{页码}-{序号}`（例如 `p3-2`）；扫描页/图片页保留页码和原图，不提取文字。重复读取同一文件版本会合并已有记录，片段编号不变，未覆盖的页不会被当成已读。读取结果会附一段资料记录摘要：列出已渲染页的片段编号、未选页、截断页、超预算页和失败页，并说明「已渲染不代表已理解」；后续提问或新一轮对话可再用 `read(path, pages="页码")` 回到同一页同一段。若文件内容、大小或修改时间变化，旧版本记录会标记为 `stale` 并保留，摘要提示「文件已换版，旧引用失效，请重新读取」，不会把旧页内容套到新页。文字页若含颜色高亮，当前只保留页码和原文，不提取高亮颜色或坐标，请打开原页查看；高亮位置可在后续版本补充。资料记录只保存页内可回溯的最小行锚点，文件权限为 `0600`；可用 `kiana_tools::read::clear_pdf_records` 清除单个文件或整个会话的记录，清除只改资料记录文件，不碰原 PDF。
 
 `read` 还会记录会话内的读取历史，供 `edit`/`write` 的“先读后写”门禁使用：
 
@@ -198,6 +246,8 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 - `write` 要求本会话完整读过已存在的普通文件；新建文件不需要预先读取。
 - `edit` 判断文件是否变过以内容为准，不只比较 mtime：只被 touch 过（内容未变）的文件可以直接修改；文件别处被外部改动、但待修改的那段仍唯一匹配且内容未变时，`edit` 会直接修改并在结果里说明文件在外面变过，外部改动会保留；要修改的那段本身被改过时仍然拒绝并要求重新读取。
 - `write` 和 `notebook_edit` 整份覆盖时仍要求重新读取：读取后只要 mtime 或内容变化就会拒绝。
+- 宽松匹配整段替换时逐行检查非空白内容；中间行内容不一致则拒绝，给出相近原文，文件保持原样。
+- 宽松匹配保留行内空白的原始字符；无法可靠对齐的行内空白或长文本标点会拒绝写入并返回相近原文。
 
 ### notebook_edit
 
@@ -213,6 +263,14 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 
 工具随标准会话的默认工具集激活。已有显式 `defaultTools` 配置的会话需要在普通名单中加上 `notebook_edit`，或在修饰符名单中加入 `+notebook_edit`。命令行普通名单也需按名选择。使用 `kiana --tools read,notebook_edit` 可以同时启用先读后写所需的两个工具。
 
+### codemode（脚本模式）
+
+`codemode` 是内置扩展工具，普通改代码会话可用：未列入模型默认名单的模型默认不激活；用 `--tools +codemode` 或 `defaultTools` 显式开启。按模型默认开启的名单由真实模型对比决定，目前为空；`-codemode`、`--exclude-tools codemode`、`--no-tools`、`--no-builtin-tools` 和不含 `codemode` 的 `defaultTools` 都会保持关闭。已有历史或冻结的提示词快照不会在打开旧会话时改变原有工具集合。
+
+脚本里独立步骤用 `Promise.allSettled` 批量并发，依赖前一步结果的步骤按顺序 `await` 链式执行，大输出在脚本内过滤或汇总后再返回，避免把整份内容回灌给模型。
+
+嵌套调用仍逐个经过权限审批和检查点。脚本中途失败时，结果会列出之前已执行的步骤（写操作等已发生，不会自动撤销）。脚本内的大输出返回头尾预览、总行数、退出码和 `artifact` 存档地址。TUI 工具列表、审批卡标题和历史回放会把嵌套调用标为“脚本第 N 步”；每步独立撤销和每步独立会话记录当前尚未支持，检查点仍按 turn/工作目录，会话记录只保存父工具结果。
+
 ### bash
 
 执行 shell 命令，合并 stdout 与 stderr 返回。
@@ -220,16 +278,41 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `command` | string，必填 | 要执行的命令 |
-| `timeout` | number | 可选的超时秒数。省略时使用 `shell.defaultTimeoutMs`（默认 120 秒），上限由 `shell.maxTimeoutMs` 设置（默认 600 秒） |
-| `background` | boolean | 仅当 continuity 启用时出现在 schema 中 |
+| `timeout` | number | 可选的超时秒数。省略时使用 `shell.defaultTimeoutMs`（默认 120 秒），上限由 `shell.maxTimeoutMs` 设置（默认 600 秒）；显式传入超过上限的值时按上限执行，并在结果里说明 |
+| `background` | boolean | 仅当 continuity 启用且 `background` 分项开启时出现在 schema 中（本地交互和 `--serve` 默认开启，`-p` 需显式开启） |
 
 输出截断与结果：
 
-- 文本结果截断到**最后** 2000 行或 50 KiB（先到者为准）；被截断时完整输出写入临时文件，脚注给出路径。
+- 文本结果截断到**最后** 2000 行或 50 KiB（先到者为准）；被截断时完整输出写入 `<agentDir>/outputs/kiana-bash-<随机>.log`（Unix 权限 `0600`），脚注给出路径。
+- 完整输出单文件上限 64 MiB：超过时保留开头和结尾，中间写入 `[... N bytes omitted ...]` 标记，模型仍能看到头尾和退出码。运行期间文件持有独占锁；启动时和 `kiana sessions purge --apply` 会按 `sessionRetention.cleanupPeriodDays` 清理过期输出文件，正在使用的文件不会被删。
 - 非零退出码不是工具级错误：结果带 `is_error: true`，文本末尾追加 `Command exited with code <N>`，同时保留结构化输出。
 - 模型可见的 `structuredContent` 字段为 `output`、`truncated`、`full_output_path`（仅截断时）、`exit_code`、`wall_time_seconds`。
+- 在 codemode 脚本里调用 `bash` 时，超过存档阈值的输出仍以头尾预览作为 `output`，同时返回总行数 `lines`、退出码 `exit_code` 和完整存档地址 `artifact`（`artifact://...`）；脚本可直接检查预览里的最后一行，不需要再发一次请求。
 
-`background: true` 需要 continuity 开启（`continuity` 设置或 `KIANA_CONTINUITY=1`）。未开启时工具返回明确错误，不会静默改成前台执行；开启时立即返回 task id，任务在父 turn 结束后继续运行，终态输出随后投递回父会话。
+超时与后台行为：
+
+- 前台命令到达 `timeout`（省略时为默认 120 秒）后不再被杀掉，而是转成后台任务继续运行。结果以 `Background task started: <task-id>` 开头，给出输出文件路径和已产生的输出尾部（最多 4 KiB），命令只启动一次。continuity 或 `background` 关闭时保持旧行为：到时间终止命令并返回 `Command timed out after N seconds`。
+- `background: true` 启动的任务立即返回 task id，不受工具自身 `timeout` 或默认 120 秒限制，不会被工具超时杀掉；非法 `timeout` 参数仍按前台同样的规则报错。任务在父 turn 结束后继续运行，终态输出随后投递回父会话（通知正文末尾附最后 2 KiB 输出尾部）。
+- `background: true` 需要 continuity 开启（`continuity` 设置或 `KIANA_CONTINUITY=1`，且 `background` 分项开启）。未开启时工具返回明确错误，不会静默改成前台执行。
+- 两个后台管理工具只操作本会话创建的任务，其他会话或不存在的 id 返回 `Background task not found: <task-id>`；子代理不继承它们；显式配置 `defaultTools` 且不含它们时需要按名加入。
+
+### background_task
+
+查看、读取输出或等待后台 bash 任务。
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `task_id` | string，必填 | 启动结果里的后台任务 id |
+| `action` | string | `status`（默认）返回状态、退出码、原因、输出路径和字节数；`output` 返回输出文件最后 16 KiB；`wait` 轮询到终态或超时 |
+| `timeout_ms` | integer | 仅 `wait` 使用，默认 30000，范围 0 到 300000；等待超时只返回当前状态并标明 `terminal: false`，不会取消任务 |
+
+### cancel_background_task
+
+请求停止本会话运行中的后台任务并返回最终状态；已完成的任务返回 `already finished with status ...`，不会报错。
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `task_id` | string，必填 | 要停止的后台任务 id |
 
 ### 防死循环保护与等待长任务
 
@@ -238,13 +321,13 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 - **先提醒再停止**：普通阈值会先提醒模型换办法；到达停止线时，大多数工具类检测会先给一次“下次重复必停”的最终提醒，再重复才硬停。文本复读与工具调用数预算仍会直接触发。
 - **停下时写明原因和次数**：硬停消息带 `loopDetected`、触发动作摘要（命令或路径）与重复次数，写入会话消息、终端界面、`loopDetected` 结果、IDE 展示和 ACP 错误详情。`-p` 退出码非 0（通常为 1），`--json` / `--json-result` 输出的 `subtype` 为 `error_during_execution`、`stop_reason` 为 `error`、`result` 带具体原因，不会写成成功。
 - **改文件后重新计数**：`edit` / `write` / `apply_patch` / `multi_edit` / `notebook_edit` 实际修改文件成功后，累计的重复次数从 0 重新算（`no changes`、`No files were modified.` 或报错不算），所以“改代码再跑同一条测试”的正常迭代不会被当成死循环。
-- **CI 与巡检宽免**：工具输出出现 `status: "in_progress"`、`queued`、`pending` 等仍在进行的信号时，该动作开始一轮轮询并获得 20 次宽免查询额度；额度只在轮询开始时发一次，不会每次 pending 都补回满额，拿到完成或报错结果后本轮结束、下次 pending 重新计算。同时提醒改用 `bash` 的 `background: true`（需开启 continuity）或带 `sleep` 与超时的 shell 循环一次等到底；宽免用完后仍密集快查同一条命令才会按普通重复处理。同一动作两次调用间隔达到 60 秒时也不计入连续重复。验收里前 10 次返回 `in_progress`、第 11 次成功的 CI 轮询可以正常走完。
+- **CI 与巡检宽免**：工具输出出现 `status: "in_progress"`、`queued`、`pending` 等仍在进行的信号时，该动作开始一轮轮询并获得 20 次宽免查询额度；额度只在轮询开始时发一次，不会每次 pending 都补回满额，拿到完成或报错结果后本轮结束、下次 pending 重新计算。同时提醒改用 `bash` 的 `background: true`（本地交互和 `--serve` 默认开启，`-p` 需开启 continuity）或用 `background_task` 的 `wait`，也可用带 `sleep` 与超时的 shell 循环一次等到底；宽免用完后仍密集快查同一条命令才会按普通重复处理。同一动作两次调用间隔达到 60 秒时也不计入连续重复。验收里前 10 次返回 `in_progress`、第 11 次成功的 CI 轮询可以正常走完。
 - **误停后输入“继续”**：在交互会话里回复“继续”（或任意下一条用户消息开始新一轮）后，刚触发硬停的那个动作在接下来 8 次重复动作内会被放行（同一次动作的调用检测和结果检测合计只扣一次额度），不会一上来又被停；历史里的硬停消息和工具结果会成对保留，模型能接着看之前的输出。若确实还想终止，可再改配置或用 `--no-loop-guard` 排查。
-- **子助手限制**：子助手内部暂未接入这一层保护（见 #427）。
+- **子助手继承**：子助手使用同一套防死循环规则（继承父会话的 loop guard 配置，每个子助手独立计数，见 [子代理](subagents.md#防死循环轮数上限与结果收尾)）。
 
 ### powershell
 
-与 `bash` 共用参数 schema、超时、输出截断、临时文件和结构化输出，只是可执行文件与调用行前缀（`PS>`）不同。默认操作会在命令前注入 UTF-8 输出编码设置。
+与 `bash` 共用参数 schema、超时、输出截断、完整输出文件（`<agentDir>/outputs`、64 MiB 上限和清理）和结构化输出，只是可执行文件与调用行前缀（`PS>`）不同。默认操作会在命令前注入 UTF-8 输出编码设置。
 
 当前仅在 Windows 可用；在其它平台调用会失败，错误文本为 `The powershell tool is only available on Windows.`。它不在默认工具集，需要 `--tools powershell` 或 `defaultTools`。
 
@@ -266,7 +349,8 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 - `oldText` 与 `newText` 内容相同时不改文件，直接提示“两段内容相同，没有改动”。
 - 同一文件的多处修改应放在一次 `edit` 调用里；相近的改动应合并成一个 edit，而不是拆成多条。
 - 已存在的普通文件必须先被本会话读取；截断读取只能修改实际看到过的行。只被 touch 过（内容未变）的文件可以直接改；文件别处被外部改动但目标段仍唯一匹配时会保留外部改动并提示“文件在外面变过”（`details` 带 `externalChange: true`）；目标段本身被改过则报错。
-- 写回时保留原文件的 BOM 与检测到的行尾风格；`details` 中包含 diff/patch，成功文本为 `Successfully replaced <N> block(s) in <path>.`
+- 写回时按原文件的编码、BOM 与检测到的行尾风格写回；GBK、UTF-16 等编码改一行时，未改动的行保持原字节。新内容含原编码写不出的字符时不写盘，错误里指出具体是哪个字。编码猜不准时不拿猜测结果改文件，先读清楚或明确设置编码。`details` 中包含 diff/patch，成功文本为 `Successfully replaced <N> block(s) in <path>.`
+- 路径是符号链接且指向项目内文件时，修改真实文件，链接本身保持不变，结果写明实际改了哪个文件；指向项目外时按项目外权限询问。真正成环的符号链接报 `ELOOP`。`.ipynb` 不能直接用 `edit`，会提示改用 `notebook_edit`。
 - 同一真实路径的编辑通过文件变更队列串行执行，避免并发写互相覆盖。
 
 ### write
@@ -284,6 +368,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 - 已存在的普通文件必须在本会话中被完整读取过；新文件没有这个要求。
 - 成功文本为 `Successfully wrote to <path>`；没有 `structuredContent`。若覆盖后行数比原文件减少超过一半（或净减少 ≥20 行且减少达到 30%），成功文本末尾会附上 `(original X lines, now Y lines；原文件 X 行，现写入 Y 行)` 提醒行数大减。
 - 占位省略保护（`write`、`edit`、`apply_patch` 共用）：写盘前若发现新内容里有原文件没有的**整行占位省略行**（如 `# ... rest of code unchanged ...`、`// ... existing code ...`、`// 其余代码不变`、`<!-- ... rest unchanged ... -->`），工具直接报错且不写盘（原文件保持原字节），提示模型给出完整内容或改用 `edit` 精确替换。原文件本来就有该行（包括单独一行 `// ...`）时照常放行；Markdown 等文档里的散文句（如“这里的规则是其余不变即可”）不算整行占位，不会被拦。代码文件覆盖后行数减少超过一半时，新写入的整行省略号（如单独一行 `...`、`…`、`// ...`、`<!-- ... -->`）同样会被拦（Markdown 等文档不拦）。确实要写入占位文本本身时，原文件已有该行照常放行；新写入的行被拒后，把同一调用原样再提交一次即可确认写入（仅放行一次）。
+- 按原文件编码、BOM 和行尾风格写回；新内容有原编码写不出的字符时不写盘并指出具体字符，编码猜不准时不写。符号链接指向项目内文件时写真实文件并保留链接，结果写明实际目标；指向项目外按项目外权限询问，真环报 `ELOOP`。
 - 与 `edit` 共用同一套执行策略与文件变更队列。
 
 ### grep
@@ -301,9 +386,10 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | `limit` | number | 最多返回的匹配数；默认 100 |
 
 - 遵守 `.gitignore`（Git 仓库外同样生效）。
-- 结果按文件路径固定排序（传给 `rg --sort=path`），同一搜索多次运行的结果和顺序一致。输出截断到 100 个匹配或 50 KiB（先到者为准）；单行超过 500 字符会被截断，并提示用 `read` 查看完整行。
+- 结果按文件路径固定排序（传给 `rg --sort=path`），同一搜索多次运行的结果和顺序一致。输出截断到 100 个匹配或 50 KiB（先到者为准）；单行超过 500 字符会被截断。截断行带命中位置（`rg --json` 的 `submatches`）时，通知里按命中逐条列出可照抄的 `read` 片段入口（`path:line offset=行号 limit=1 byteStart=… byteEnd=… previewVersion=… (hit i/n)`），重复命中分别列出，最多 8 条，超出部分写明还有多少条未列出；没有命中位置的截断行仍只提示用 `read` 查看完整行。
 - 达到匹配数 `limit` 后继续统计剩余匹配：能确认总数时，通知末尾会写明还有多少条没给出（例如 `; 12 more matches not shown`）；远端搜索提前停止、总数未知时保持原提示。
 - 正则写错（如未闭合分组）时，错误里给出 `rg` 的具体原因和改法：搜字面文本设 `literal: true`；不支持前后查找（look-around）时提示改写模式并配合 `read` 核对；匹配跨行换行符时报按行搜索的限制，并提示先搜其中一行再用 `read` 读相邻行。被路径规则隐藏的文件名不会出现在任何错误里；非正则错误在启用路径过滤时只报错误类别（如 glob 无效、权限不足、路径不存在），文件名里伪造的 `error:` 或 `rg: regex parse error:` 行不会被当作正则诊断回显。
+- 能搜索 GBK、UTF-16 等非 UTF-8 文本文件；搜不了的文件（二进制或无法判断编码）会跳过，并在结果末尾提示跳过了几个文件。
 - 默认实现调用 `rg`（ripgrep）。本地找不到时会尝试下载；仍不可用则报 `ripgrep (rg) is not available and could not be downloaded`。
 
 ### find
@@ -390,7 +476,13 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | `TodoWrite` | `todos` 数组，每项含非空 `content`、`activeForm` 和 `status` | 替换列表，全部完成或传 `[]` 时清空。支持 `pending`、`in_progress`、`completed`，成功返回确认文本 |
 | `EnterPlanMode` | `{}` | 进入计划模式并切换到只读权限，返回确认文本 |
 | `ExitPlanMode` | `{}` | 请求批准非空计划。批准后退出并写 Markdown 文件。继续规划时返回 `Plan rejected; still in plan mode` |
-| `AskUserQuestion` | `questions` 含 1–4 个不同问题，每项含 `question`、最多 12 字符的 `header`、2–4 个 `options`（`label`、可选 `description`），可用 `multiSelect` 开启多选。界面自动添加 `Other` | 交互成功返回 JSON 文本 `{answers, cancelled: false}`，每项含 `header`、`question`、`selected`、`other`。取消、超时或无 UI 时返回工具错误 |
+| `AskUserQuestion` | `questions` 含 1–4 个不同问题，每项含 `question`、最多 12 字符的 `header`、2–4 个 `options`（`label`、可选 `description`），可用 `multiSelect` 开启多选。界面自动添加 `Other`。可选顶层 `mode`：`blocking`（默认）或 `default`；`default` 模式每个问题要带合法 `default`（单选为选项 `label` 字符串，多选为 `label` 数组） | `blocking`：交互成功返回 JSON 文本 `{answers, cancelled: false}`，每项含 `header`、`question`、`selected`、`other`；取消、超时或无 UI 时返回工具错误。`default`：立即返回 `{answers, cancelled: false, pending: true, usedDefaults: true, questionId}`，问题挂起在输入框上方，用户回答与默认不同时再让模型按回答修改；删数据、花钱、不可逆等危险操作必须用 `blocking`。无人值守的 `-p` / `--mode json` 运行不提供此工具（从工具表、工具定义和 active 工具列表移除） |
+| `wait` | `timeout_ms`（0–3600000，默认 60000），可选 `task_id`（等指定后台任务到终态） | 不轮询：同时等超时、取消、用户消息和后台变化。返回 `{reason: "timeout" \| "background_task" \| "user_message" \| "cancelled", elapsed_ms}`，有 `task_id` 时附任务状态与输出尾部。等待期间 0 次模型请求，超时不取消后台任务 |
+| `send_message_to_user` | `message`（trim 后非空，≤2000 字符），可选 `level: "info" \| "warning"` | 不结束 turn 的异步捎话：发 `HookNotification`（`hook_event: "agent_message"`），TUI 显示为普通通知。会话级限频 60 秒 5 条，超限返回工具错误。成功返回 `{"delivered": true}` |
+
+计划工具向模型提供完整参数结构，执行时保留原始输入并由计划工具严格校验，错误输入不写入计划。
+
+默认问题登记时，以模型发起提问的助手工具调用为分支锚点；无法在当前分支确认该原条目时返回工具错误，不按默认值继续。直接或嵌套调用以当前叶子为锚点。处理迟答前会检查会话和锚点是否仍在当前分支。保留该调用的分支可接收回答，切到不含该调用的分支或其他会话则丢弃迟答。这项检查不保证后续异步投递与切换分支原子执行。
 
 下表以默认基础工具集为起点。各行独立，未列出的设置沿用默认值。
 
@@ -404,9 +496,26 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再优先�
 | 子代理 | 按子代理工具范围继承 `AskUserQuestion` 及当前跟踪工具。计划模式开关仅供父会话模型调用 |
 | `--exclude-tools update_plan` | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`，仍可用 `/plan approve` 审批已有计划 |
 
+无人值守运行（`-p` / `--mode json`）不提供 `AskUserQuestion`，无论上表如何设置；系统提示会说明不要提问、信息不全时按最合理默认继续，并在最终回复末尾用 `我替你决定了什么` 小节逐条列出（决定/默认、影响、用户若不同意怎么改），删数据、花钱、不可逆等危险操作不得自行执行。有交互 UI、RPC 或 ACP 时照常提供。
+
 使用 Anthropic API 时，Kiana 按注册名发送工具，并保留返回的工具名称和大小写。自定义工具应使用与注册时一致的名称。
 
 `planning.readOnlyShell` 在只读权限模式下按字面 argv 前缀逐段检查内建 `bash`。每段须命中 allow，deny 优先。写重定向、动态展开和被识别为写入的子命令会被拒绝。详见[计划模式与只读命令](permissions.md#计划模式与只读命令)。
+
+### Excel 模板填写（`xlsx_form`）
+
+`xlsx_form` 是内置 `xlsx-form` 扩展注册的工具（默认不激活：用 `--tools xlsx_form`、settings 的 `defaultTools` 或 `setActiveTools()` 按需启用）。它把 Excel 模板按“标签 → 值”填成新副本：先 `preview` 看清每个值要写到哪一格，再 `fill`；写错用 `verify` 找差异、`repair` 只修疑似区域。
+
+| 动作 | 参数 | 做什么 |
+| --- | --- | --- |
+| `preview` | `template`、`items`（`label`、`value`，可选 `source`、`occurrence`、`cell`）、可选 `preserve`、`plan_path` | 只读扫描工作簿：工作表、区块、每个标签出现次数与候选格。自动定位只在标签唯一出现且只有一个候选格时成立；多候选、同名多次、同目标格不同值标 `ambiguous` / `conflict` 并列出候选项，保持待定不写。`plan_path` 给出时把计划（`version: 1`、`template_sha256`、`plan_sha256`）原子写到该文件 |
+| `fill` | `template`、`output`、`plan` 或 `plan_path` | 重算模板 sha256 与计划的 `template_sha256` 比对，不一致立即失败并要重新预览；拒绝 `output == template` 和已存在的输出，只写新副本。只写状态 `ready` 的项，待定项留空。写完立刻 `verify` 并更新计划的 `output_sha256` 与 `written` |
+| `verify` | `template`、`output`、`plan` 或 `plan_path` | 重新读磁盘：核对模板摘要（变了要重预览）和输出摘要（与计划记录不一致 → `manual_modification`），逐项核对目标格地址和值，并列 `unexpected_changes` 与疑似区域（sheet + range） |
+| `repair` | `template`、`output`、`plan`、`suspect_region`（`{sheet, range}`）、`apply`（默认 `false`） | 只在疑似区域从原模板恢复（单元格、合并、公式、样式按模板还原），再在已确认单元格内按计划重填；`apply=false` 只返回改动预览，`true` 原子写回输出并重新 `verify`。区域内有冲突/待定项或补丁会溢出区域时列 `pending`，不写文件 |
+
+`preview` 的可读输出逐项写一行，例如 `联系人姓名 ← 附件第 2 页 → 申请表!E16`。标签出现多次时用 `occurrence`（按工作表、区块、行序 1-based）或 `cell`（`Sheet!E16`）在下一轮指定。
+
+局限：`.csv` 等非 xlsx 直接拒绝；加密工作簿、ZIP64、旧版 OLE 工作簿和超过 ZIP 读取上限（4096 条目 / 单条目 32 MiB / 总量 128 MiB）的文件同样拒绝，并给出中文说明。`.xlsm` 的宏、外部链接、透视表、数据验证、条件格式、绘图、表格等写进 `limitations`；受保护工作表（`sheetProtection`）下 `preview` 仍给完整填写清单但 `deliver_plan_only=true`，`fill` 不写文件。只改目标 sheet XML 中目标单元格的 `<c>` 片段（字符串用 `inlineStr`），其他 ZIP 条目解压后的内容不变，但 ZIP 容器元数据（extra/comment/外部属性、时间戳）与压缩字节会归一化；写入不重算公式缓存、不更新 `dimension`、不复制相邻样式。`output` 不得是当前 Work 的受保护文件（宿主执行前会检查并拒绝）；`plan_path` 已存在且不是本计划的文件时不覆盖；`repair` 在输出摘要与计划记录不一致时拒绝并列 `pending`，区域内有冲突/待定项或补丁会溢出区域时也不写，仍不确定的项保持待定不写。
 
 ## BashExecutionStatus
 
@@ -529,3 +638,6 @@ Linux 自动选择优先使用 bubblewrap，不可用时选择 `Backend::Landloc
 - [MCP 服务器](mcp.md)：MCP 工具、exposure 与 MCP 服务器的沙箱/环境变量规则。
 - [配置与设置](settings.md)：`settings.json` 位置、分层与 `defaultTools`。
 - [CLI 参考](cli.md)：`--tools` 等命令行选项的完整列表。
+
+
+本地命令优先比较最近读过的文件，未改变时不附加提示。大文件以大小和修改时间保守比较，大小和修改时间均未变化的内容改写可能漏报；真正无法比较的可披露路径每会话至多提醒一次，仍遵守原有读取策略和符号链接保护。

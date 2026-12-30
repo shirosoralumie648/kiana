@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,9 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use super::file_durability;
+
+mod execution;
+pub use execution::{ExecutionJournal, ExecutionRecord, ExecutionState};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkflowCheckpointError {
@@ -26,6 +29,14 @@ pub enum WorkflowCheckpointError {
     Json { path: PathBuf, detail: String },
     #[error("invalid or missing workflow artifact {0}")]
     InvalidArtifact(String),
+    #[error("workflow execution is active for run {0}; wait for it to stop before replaying")]
+    ExecutionActive(String),
+    #[error("workflow run {0} has been replayed; reopen the run before continuing")]
+    ReplayChanged(String),
+    #[error("workflow run {0} pause has changed; inspect it before continuing")]
+    PauseChanged(String),
+    #[error("workflow run {0} is paused")]
+    Paused(String),
     #[error("unsupported workflow checkpoint format version {0}")]
     FormatVersion(u64),
     #[error(
@@ -67,6 +78,7 @@ pub struct WorkflowCheckpointStore {
 }
 
 const FORMAT_VERSION: u64 = 1;
+const PAUSE_FORMAT_VERSION: u64 = 2;
 
 #[derive(Deserialize, Serialize)]
 struct ArtifactRef {
@@ -85,6 +97,10 @@ pub struct WorkflowFailure {
 
 #[derive(Deserialize, Serialize)]
 struct RunManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pause_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resumed_pause_id: Option<String>,
     // Persist a new gate instance on replay, even when the same node is reached
     // again with identical inputs, output and graph revision.
     #[serde(default)]
@@ -101,6 +117,8 @@ impl Default for RunManifest {
     fn default() -> Self {
         Self {
             format_version: FORMAT_VERSION,
+            pause_id: None,
+            resumed_pause_id: None,
             replay_id: String::new(),
             failure: None,
             graph: None,
@@ -113,6 +131,44 @@ impl WorkflowCheckpointStore {
     /// The caller supplies a directory owned by the host, shared by its workflow runs.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
+    }
+
+    /// The identity of the currently active user pause, if any.
+    pub fn pause_id(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(read_manifest(&self.manifest_path(run_id)?)?.pause_id)
+    }
+
+    /// A fresh identity distinguishes this request from any earlier pause.
+    pub fn pause(&self, run_id: &str) -> Result<String> {
+        let path = self.manifest_path(run_id)?;
+        let _writer = lock_manifest(&path)?;
+        let mut manifest = read_manifest(&path)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        manifest.pause_id = Some(id.clone());
+        manifest.resumed_pause_id = None;
+        // Old binaries reject v2 instead of silently dispatching through a pause.
+        manifest.format_version = PAUSE_FORMAT_VERSION;
+        write_manifest(&path, &manifest)?;
+        Ok(id)
+    }
+
+    /// Clear only the exact pause observed by the user. Repeated confirmation
+    /// is safe only while no newer pause has appeared.
+    pub fn resume(&self, run_id: &str, expected: Option<&str>) -> Result<()> {
+        let path = self.manifest_path(run_id)?;
+        let _writer = lock_manifest(&path)?;
+        let mut manifest = read_manifest(&path)?;
+        if manifest.pause_id.is_none()
+            && (expected.is_none() || manifest.resumed_pause_id.as_deref() == expected)
+        {
+            return Ok(());
+        }
+        if expected.is_none() || manifest.pause_id.as_deref() != expected {
+            return Err(WorkflowCheckpointError::PauseChanged(run_id.into()));
+        }
+        manifest.pause_id = None;
+        manifest.resumed_pause_id = expected.map(str::to_owned);
+        write_manifest(&path, &manifest)
     }
 
     /// Publishes a successful node output. Each run has one writer at a time. Callers that
@@ -144,6 +200,13 @@ impl WorkflowCheckpointStore {
             artifact_sha256: artifact_sha256.clone(),
         };
         manifest.nodes.insert(node_id.into(), reference);
+        if manifest
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.node_id == node_id)
+        {
+            manifest.failure = None;
+        }
         write_manifest(&manifest_path, &manifest)?;
         Ok(WorkflowCheckpoint {
             graph_revision,
@@ -293,27 +356,12 @@ impl WorkflowCheckpointStore {
 
     /// Removes all specified references together. The CAS retains their immutable blobs.
     pub fn invalidate(&self, run_id: &str, node_ids: &[String]) -> Result<()> {
-        let path = self.manifest_path(run_id)?;
-        for node_id in node_ids {
-            validate_id(node_id, "node ID")?;
-        }
+        validate_id(run_id, "run ID")?;
         if node_ids.is_empty() {
             return Ok(());
         }
-        let _writer = lock_manifest(&path)?;
-        let mut manifest = read_manifest(&path)?;
-        manifest.replay_id = uuid::Uuid::new_v4().to_string();
-        if manifest
-            .failure
-            .as_ref()
-            .is_some_and(|failure| node_ids.contains(&failure.node_id))
-        {
-            manifest.failure = None;
-        }
-        for node_id in node_ids {
-            manifest.nodes.remove(node_id);
-        }
-        write_manifest(&path, &manifest)
+        self.lock_execution(run_id)?.invalidate(node_ids, None)?;
+        Ok(())
     }
 
     fn manifest_path(&self, run_id: &str) -> Result<PathBuf> {
@@ -391,7 +439,10 @@ fn read_manifest(path: &Path) -> Result<RunManifest> {
     };
     let manifest: RunManifest = serde_json::from_value(parse_json(path, &content)?)
         .map_err(|error| json_error(path, error))?;
-    if manifest.format_version != FORMAT_VERSION {
+    if !matches!(
+        manifest.format_version,
+        FORMAT_VERSION | PAUSE_FORMAT_VERSION
+    ) {
         return Err(WorkflowCheckpointError::FormatVersion(
             manifest.format_version,
         ));
@@ -418,21 +469,15 @@ fn write_artifact(path: &Path, content: &str, key: &str) -> Result<()> {
 }
 
 fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    let directory = parent(path);
-    let temp = directory.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let file = OpenOptions::new().write(true).create_new(true).open(&temp);
-    let mut file = io_at(&temp, file)?;
-    let result = file
-        .write_all(content.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    let result =
-        io_at(&temp, result).and_then(|()| io_at(path, file_durability::replace_file(&temp, path)));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result?;
-    io_at(directory, file_durability::sync_directory(directory))
+    crate::atomic_file::write_atomic(
+        path,
+        content.as_bytes(),
+        crate::atomic_file::AtomicWriteMode::ProjectShared,
+    )
+    .map_err(|source| WorkflowCheckpointError::Io {
+        path: path.into(),
+        source,
+    })
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>> {

@@ -5,6 +5,7 @@ use kiana_ai::types::JsonValue;
 use super::super::FileEntry;
 use super::super::js::js_map_key_eq;
 use super::super::stored_entry::apply_label_entry;
+use super::branch::is_branch_selection;
 use super::{LeafPointer, SessionManager};
 
 impl SessionManager {
@@ -15,6 +16,7 @@ impl SessionManager {
     /// `LeafPointer`。非对象的原始值没有 `id` 属性，同样按 `undefined` 处理。label 条目在
     /// 扫描过程中即时应用（后出现者覆盖先前的），因此无需第二遍。
     pub(super) fn build_index(&mut self) {
+        self.invalidate_projection();
         let SessionManager {
             file_entries,
             by_id,
@@ -43,7 +45,13 @@ impl SessionManager {
                 match stored.string_id() {
                     Some(id) => {
                         by_id.insert(id.to_string(), entry.clone());
-                        *leaf_id = LeafPointer::Id(id.to_string());
+                        *leaf_id = if is_branch_selection(entry) {
+                            entry.parent_id().map_or(LeafPointer::Null, |parent| {
+                                LeafPointer::Id(parent.to_owned())
+                            })
+                        } else {
+                            LeafPointer::Id(id.to_string())
+                        };
                     }
                     None => {
                         // TS `leafId = entry.id`：`id: null` 时 leaf 就是 `null`（追加写

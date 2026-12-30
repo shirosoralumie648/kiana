@@ -66,7 +66,7 @@ pub use config::{
     MemoryScope, RecallConfig, ScopePaths,
 };
 pub use entry::{
-    MEMORY_TTL_MS, MemoryEntry, MemoryEntryDraft, MemoryHeader, MemoryReference,
+    MEMORY_TTL_MS, MemoryAlias, MemoryEntry, MemoryEntryDraft, MemoryHeader, MemoryReference,
     MemoryReferenceLocator, MemoryStateAnchors, MemoryStatus, MemoryType, MemoryVolatility,
     MemoryWriteMetadata, ReferenceIndex, ReferenceLocation, ReferenceRequest, ReferenceTarget,
     content_digest, is_valid_id, slugify,
@@ -77,8 +77,8 @@ pub use extract::{
     EXTRACTION_STATE_FORMAT_VERSION, ExtractionDraft, ExtractionHooks, ExtractionJob,
     ExtractionOutcome, ExtractionPlan, ExtractionState, ExtractionStateStore, ExtractionStatus,
     FileExtractionStore, NoHooks, Phase1Extractor, Phase2Consolidator, RawMemory, SessionCandidate,
-    SessionSource, SessionTranscript, SkipReason, SkippedSession, StateCommit, TranscriptMessage,
-    check_daily_budget, plan_extraction,
+    SessionSource, SessionTranscript, SkipReason, SkippedSession, StateCommit, TimedTranscript,
+    TranscriptMessage, check_daily_budget, plan_extraction,
 };
 pub use index::{
     INDEX_FORMAT_HEADER, INDEX_FORMAT_VERSION, INDEX_WARNING_PREFIX, IndexEntry, IndexParseError,
@@ -105,9 +105,9 @@ pub use service::{
 };
 pub use store::{
     AppliedOperation, ForgetReport, ForgottenEntry, INDEX_FILE_NAME, Manifest, ManifestEntry,
-    MemoryStore, OverviewAudit, OverviewClaim, OverviewSource, SUMMARY_FILE_NAME, ScanError,
-    StoreRebuildOutcome, StoreSnapshot, SummaryAttachment, TombstoneRecord, VERIFIED_OVERVIEW,
-    WriteBatch, WriteOpKind, WriteOperation, WriteReport, read_tombstones,
+    MemoryStore, OverviewAudit, OverviewClaim, OverviewSource, RecallScan, SUMMARY_FILE_NAME,
+    ScanError, StoreRebuildOutcome, StoreSnapshot, SummaryAttachment, TombstoneRecord,
+    VERIFIED_OVERVIEW, WriteBatch, WriteOpKind, WriteOperation, WriteReport, read_tombstones,
 };
 pub use sync_layers::{
     ENV_CAPABILITY_CARD_TTL, ENV_CAPABILITY_CARD_VERSION, EnvCapabilityCard, EnvCapabilityInput,

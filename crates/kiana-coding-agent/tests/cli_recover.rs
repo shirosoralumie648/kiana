@@ -181,6 +181,8 @@ fn usage() -> Usage {
         reasoning: None,
         total_tokens: 2,
         cost: UsageCost::default(),
+        cache_read_evidence: None,
+        web_search_requests: 0,
     }
 }
 
@@ -803,7 +805,25 @@ async fn cli_recover_continue_runs_once_and_respects_permissions() {
     assert_eq!(
         user_entries.len(),
         3,
-        "expected seed prompt, original question, and one continuation user entry: {user_entries:?}"
+        "unexpected user entries: {user_entries:?}"
+    );
+    assert_eq!(
+        user_entries
+            .iter()
+            .filter(|entry| entry.to_string().contains("SEED_PROMPT"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        user_entries
+            .iter()
+            .filter(|entry| {
+                let text = entry.to_string();
+                text.contains("继续之前中断的任务") || text.contains("继续回答上一条中断的用户请求")
+            })
+            .count(),
+        1,
+        "continuation must be persisted once: {user_entries:?}"
     );
     assert_eq!(
         user_entries

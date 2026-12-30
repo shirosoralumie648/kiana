@@ -16,8 +16,13 @@ impl WorkEngine {
     ) -> Result<(), CommitError> {
         self.session.check_work_memory_trust(candidate)?;
         let summary = self.resolve_memory_summary(work, candidate)?;
-        self.session
-            .persist_work_memory_candidate(&work.uid, candidate, summary.as_deref())
+        let context = work.check_context();
+        self.session.persist_work_memory_candidate(
+            &work.uid,
+            candidate,
+            summary.as_deref(),
+            Some(&context),
+        )
     }
 
     fn resolve_memory_summary(

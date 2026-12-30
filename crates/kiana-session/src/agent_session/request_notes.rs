@@ -1,7 +1,7 @@
 //! Anchor live plan and PM snapshots to an authorized request prefix. They
 //! are derived state, never additional messages in the human transcript.
 //! A compaction, branch change or permission binding change starts a new log.
-use super::plan_tools::plan_prompt;
+use super::plan_tools::{plan_prompt, plan_reminder};
 use super::*;
 use crate::work_context::ScopedProjection;
 
@@ -12,6 +12,7 @@ pub(super) struct Notes {
     snapshot: Option<String>,
     plan: Option<String>,
     history: Vec<(usize, AgentMessage)>,
+    pub(super) reminder: plan_reminder::State,
 }
 
 fn user_note(text: String, timestamp: i64) -> AgentMessage {
@@ -22,27 +23,53 @@ fn user_note(text: String, timestamp: i64) -> AgentMessage {
     }))
 }
 
+struct NotesUpdate<'a> {
+    scope: &'a ScopedProjection,
+    owner: String,
+    messages: &'a mut Vec<AgentMessage>,
+    home: Option<String>,
+    plan: Option<String>,
+    extra: Option<String>,
+    before_input: bool,
+}
+
 impl Notes {
-    fn update(
+    fn reanchor(
         &mut self,
         scope: &ScopedProjection,
-        owner: String,
-        messages: &mut Vec<AgentMessage>,
-        home: Option<String>,
-        plan: Option<String>,
-        before_input: bool,
+        owner: &str,
+        message_count: usize,
+        home: Option<&str>,
     ) {
         // A truncated or forked timeline must not see notes from a later turn.
         if self.owner != owner
             || !scope.included_entry_ids.starts_with(&self.ids)
-            || self.history.iter().any(|(at, _)| *at > messages.len())
+            || self.history.iter().any(|(at, _)| *at > message_count)
             || (self.snapshot.is_some() && home.is_none())
         {
             *self = Self {
-                owner,
+                owner: owner.to_owned(),
                 ..Default::default()
             };
         }
+    }
+
+    fn update(&mut self, update: NotesUpdate<'_>) {
+        self.reanchor(
+            update.scope,
+            &update.owner,
+            update.messages.len(),
+            update.home.as_deref(),
+        );
+        let NotesUpdate {
+            scope,
+            owner: _,
+            messages,
+            home,
+            plan,
+            extra,
+            before_input,
+        } = update;
         self.ids.clone_from(&scope.included_entry_ids);
         let end = messages.len();
         if let Some(next) = home
@@ -71,6 +98,9 @@ impl Notes {
             let text = plan.clone().unwrap_or_else(|| "<plan-state active=\"false\">Plan mode is off. Earlier plan reminders are no longer active.</plan-state>".to_owned());
             self.history.push((end, user_note(text, now_ms())));
             self.plan = plan;
+        }
+        if let Some(extra) = extra {
+            self.history.push((end, user_note(extra, now_ms())));
         }
         // Reverse replay keeps multiple reminders on the same boundary in
         // insertion order. Never change a saved message or tool result.
@@ -152,37 +182,61 @@ impl Core {
     ) {
         preserve_skill_updates(&mut context.messages);
         let owner = self.request_note_owner(scope);
-        let mut plan = self.plan_state_snapshot();
-        if scope.status.is_filtered() && (plan.plan_mode || !plan.steps.is_empty()) {
-            let branch = self.branch();
-            let start = branch
-                .iter()
-                .rposition(|entry| crate::work_context::focus_work_id(entry).is_some())
-                .map_or(0, |i| i + 1);
-            let segment = plan_state::fold(&branch[start..]);
-            if segment.plan_id != plan.plan_id || segment.revision != plan.revision {
-                plan = SessionPlanState::default();
-            }
-        }
-        let reminder = plan_prompt::reminder(
-            &self.settings_manager.get_planning_settings(),
-            &plan,
-            |name| {
+        let scoped_history = || {
+            let branch = self.with_session(SessionManager::current_branch_shared);
+            crate::work_context::projection::scoped_history(&branch, scope)
+        };
+        let (plan, branch) = if scope.status.is_filtered() && scope.marker_found {
+            let branch = scoped_history();
+            (plan_state::fold(&branch), branch)
+        } else {
+            let plan = self.plan_state_snapshot();
+            // Without a plan ID, branch_relevance uses only the scoped message fallback.
+            let branch = if plan.plan_id.is_some() {
+                scoped_history()
+            } else {
+                Vec::new()
+            };
+            (plan, branch)
+        };
+        let settings = self.settings_manager.get_planning_settings();
+        let relevance = plan_reminder::branch_relevance(&branch, &plan, &scope.messages);
+        let mut notes = lock(&self.request_notes);
+        notes.reanchor(scope, &owner, context.messages.len(), home.as_deref());
+        let (reminder, extra) = {
+            let declared = |name: &str| {
                 context
                     .tools
                     .as_ref()
                     .is_some_and(|t| t.iter().any(|tool| tool.name == name))
-            },
-        );
+            };
+            let reminder = plan_prompt::reminder(
+                &settings,
+                &plan,
+                declared,
+                relevance == plan_reminder::Relevance::Active,
+                self.is_unattended(),
+            );
+            let user_messages = plan_reminder::human_user_message_count(&scope.messages);
+            let extra = notes.reminder.observe_request(
+                &settings,
+                &plan,
+                declared,
+                user_messages,
+                relevance,
+            );
+            (reminder, extra)
+        };
         let before_input = self.in_personal_workspace();
-        lock(&self.request_notes).update(
+        notes.update(NotesUpdate {
             scope,
             owner,
-            &mut context.messages,
+            messages: &mut context.messages,
             home,
-            reminder,
+            plan: reminder,
+            extra,
             before_input,
-        );
+        });
     }
 }
 
@@ -264,26 +318,28 @@ mod tests {
         let mut messages = scope.messages.clone();
         let initial = "<pm-home >\nunchanged\noriginal\n</pm-home>";
         let updated = "<pm-home >\nunchanged\nupdated\n</pm-home>";
-        notes.update(
-            &scope,
-            "owner".into(),
-            &mut messages,
-            Some(initial.into()),
-            None,
-            true,
-        );
+        notes.update(NotesUpdate {
+            scope: &scope,
+            owner: "owner".into(),
+            messages: &mut messages,
+            home: Some(initial.into()),
+            plan: None,
+            extra: None,
+            before_input: true,
+        });
         let sent = messages;
         scope.included_entry_ids.push("second".into());
         scope.messages.push(user_note("second".into(), 2));
         let mut messages = scope.messages.clone();
-        notes.update(
-            &scope,
-            "owner".into(),
-            &mut messages,
-            Some(updated.into()),
-            None,
-            true,
-        );
+        notes.update(NotesUpdate {
+            scope: &scope,
+            owner: "owner".into(),
+            messages: &mut messages,
+            home: Some(updated.into()),
+            plan: None,
+            extra: None,
+            before_input: true,
+        });
         assert!(messages.starts_with(&sent));
         let view = texts(&messages);
         assert_eq!(view.len(), 4);
@@ -291,36 +347,39 @@ mod tests {
         assert!(view[2].contains("- original\n+ updated"));
         assert!(!view[2].contains("unchanged"));
         let mut replay = scope.messages.clone();
-        notes.update(
-            &scope,
-            "owner".into(),
-            &mut replay,
-            Some(updated.into()),
-            None,
-            true,
-        );
+        notes.update(NotesUpdate {
+            scope: &scope,
+            owner: "owner".into(),
+            messages: &mut replay,
+            home: Some(updated.into()),
+            plan: None,
+            extra: None,
+            before_input: true,
+        });
         assert_eq!(messages, replay);
 
         let fork = home_scope("fork");
         let mut messages = fork.messages.clone();
-        notes.update(
-            &fork,
-            "owner".into(),
-            &mut messages,
-            Some("fork-state".into()),
-            None,
-            true,
-        );
+        notes.update(NotesUpdate {
+            scope: &fork,
+            owner: "owner".into(),
+            messages: &mut messages,
+            home: Some("fork-state".into()),
+            plan: None,
+            extra: None,
+            before_input: true,
+        });
         assert_eq!(texts(&messages), vec!["fork-state", "fork"]);
         let mut messages = fork.messages.clone();
-        notes.update(
-            &fork,
-            "new-owner".into(),
-            &mut messages,
-            Some("allowed".into()),
-            None,
-            true,
-        );
+        notes.update(NotesUpdate {
+            scope: &fork,
+            owner: "new-owner".into(),
+            messages: &mut messages,
+            home: Some("allowed".into()),
+            plan: None,
+            extra: None,
+            before_input: true,
+        });
         assert_eq!(texts(&messages), vec!["allowed", "fork"]);
     }
 }

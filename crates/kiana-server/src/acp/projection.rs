@@ -1,24 +1,32 @@
 //! Projects agent session updates into ACP notifications and terminal state.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
-use agent_client_protocol::{Client, ConnectionTo, Result, UntypedMessage};
+use agent_client_protocol::{Client, ConnectionTo, Error, Result, UntypedMessage};
 use agent_client_protocol_schema::v1::{
-    ContentBlock, ContentChunk, PermissionOption, PermissionOptionKind, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionId, SessionNotification,
-    SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ContentBlock, ContentChunk, PermissionOption, PermissionOptionKind, Plan, PlanEntry,
+    PlanEntryPriority, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SessionId, SessionNotification, SessionUpdate, ToolCall,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 use kiana_ai::types::AssistantMessageEvent;
 use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 use kiana_session::agent_session::{
-    AgentSessionEvent, ExternalPermissionError, ExternalPermissionFuture, ExternalPermissionHandler,
+    AgentSession, AgentSessionEvent, ExternalPermissionError, ExternalPermissionFuture,
+    ExternalPermissionHandler, SessionPlanState,
 };
+use kiana_session::provenance::extract_structured_tool_targets;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::projection_diffs::{
+    FileSnapshot, ToolFileDiff, actual_diffs, edit_preview, plan_entries, plan_status_str,
+    snapshot_for_path, v1_content, v1_locations, v2_content, v2_locations, write_preview,
+};
 use super::wire::{Version, parse};
 
 const MAX_HISTORY_UPDATES: usize = 4096;
@@ -62,6 +70,7 @@ pub(super) struct Publisher {
     pub id: SessionId,
     pub connection: ConnectionTo<Client>,
     pub history: Arc<Mutex<History>>,
+    pub cwd: PathBuf,
 }
 
 impl Publisher {
@@ -111,29 +120,79 @@ impl Publisher {
         }
     }
 
-    fn new_tool(&self, id: &str, name: &str, input: &Value, status: ToolCallStatus) -> Result<()> {
+    fn thought_chunk(&self, state: &mut MessageProjection, delta: &str) -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let content = ContentBlock::from(delta.to_owned());
+        match self.version {
+            Version::V1 => self.v1(SessionUpdate::AgentThoughtChunk(ContentChunk::new(content))),
+            Version::V2 => self.record(json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "messageId": state.message_id.get_or_insert_with(message_id),
+                "content": content,
+            })),
+        }
+    }
+
+    fn new_tool(
+        &self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        status: ToolCallStatus,
+        diffs: &[ToolFileDiff],
+        locations: &[PathBuf],
+    ) -> Result<()> {
         match self.version {
             Version::V1 => self.v1(SessionUpdate::ToolCall(
                 ToolCall::new(id.to_owned(), name)
                     .name(name.to_owned())
                     .raw_input(input.clone())
-                    .status(status),
+                    .status(status)
+                    .content(v1_content(diffs))
+                    .locations(v1_locations(locations)),
             )),
-            Version::V2 => self.record(json!({
-                "sessionUpdate": "tool_call_update", "toolCallId": id, "name": name,
-                "title": name, "rawInput": input, "status": status,
-            })),
+            Version::V2 => {
+                let mut update = json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": id, "name": name,
+                    "title": name, "rawInput": input, "status": status,
+                });
+                if !diffs.is_empty() {
+                    update["content"] = v2_content(diffs);
+                }
+                if !locations.is_empty() {
+                    update["locations"] = v2_locations(locations);
+                }
+                self.record(update)
+            }
         }
     }
 
-    fn tool_update(&self, id: &str, status: ToolCallStatus, output: Option<&Value>) -> Result<()> {
+    fn tool_update(
+        &self,
+        id: &str,
+        status: ToolCallStatus,
+        output: Option<&Value>,
+        diffs: &[ToolFileDiff],
+        locations: &[PathBuf],
+    ) -> Result<()> {
         match self.version {
-            Version::V1 => self.v1(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                id.to_owned(),
-                ToolCallUpdateFields::new()
+            Version::V1 => {
+                let mut fields = ToolCallUpdateFields::new()
                     .status(status)
-                    .raw_output(output.cloned()),
-            ))),
+                    .raw_output(output.cloned());
+                if !diffs.is_empty() {
+                    fields = fields.content(v1_content(diffs));
+                }
+                if !locations.is_empty() {
+                    fields = fields.locations(v1_locations(locations));
+                }
+                self.v1(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    id.to_owned(),
+                    fields,
+                )))
+            }
             Version::V2 => {
                 let mut update = json!({
                     "sessionUpdate": "tool_call_update", "toolCallId": id, "status": status,
@@ -141,17 +200,27 @@ impl Publisher {
                 if let Some(output) = output {
                     update["rawOutput"] = output.clone();
                 }
+                if !diffs.is_empty() {
+                    update["content"] = v2_content(diffs);
+                }
+                if !locations.is_empty() {
+                    update["locations"] = v2_locations(locations);
+                }
                 self.record(update)
             }
         }
     }
 
     /// Projects an agent session event to the corresponding ACP update.
-    pub fn event(&self, state: &mut MessageProjection, event: &AgentSessionEvent) -> Result<()> {
+    pub fn event(
+        &self,
+        agent: &AgentSession,
+        state: &mut MessageProjection,
+        event: &AgentSessionEvent,
+    ) -> Result<()> {
         match event {
             AgentSessionEvent::MessageStart { .. } => {
-                state.message_id = None;
-                state.streamed_text.clear();
+                state.begin_message();
                 Ok(())
             }
             AgentSessionEvent::MessageUpdate {
@@ -176,21 +245,57 @@ impl Publisher {
                 args,
                 ..
             } => {
+                if agent.is_builtin_plan_tool(tool_name) {
+                    state
+                        .plan_states
+                        .insert(tool_call_id.clone(), agent.plan_state());
+                }
+                let snapshots = self.snapshots(tool_name, args);
+                let diffs = self.preview_diffs(tool_name, args, &snapshots);
+                let locations: Vec<PathBuf> = snapshots.iter().map(|s| s.path.clone()).collect();
+                if !snapshots.is_empty() {
+                    state
+                        .snapshots
+                        .entry(tool_call_id.clone())
+                        .or_insert(snapshots);
+                }
                 if state.tools.insert(tool_call_id.clone()) {
-                    self.new_tool(tool_call_id, tool_name, args, ToolCallStatus::InProgress)
+                    self.new_tool(
+                        tool_call_id,
+                        tool_name,
+                        args,
+                        ToolCallStatus::InProgress,
+                        &diffs,
+                        &locations,
+                    )
                 } else {
-                    self.tool_update(tool_call_id, ToolCallStatus::InProgress, None)
+                    self.tool_update(
+                        tool_call_id,
+                        ToolCallStatus::InProgress,
+                        None,
+                        &diffs,
+                        &locations,
+                    )
                 }
             }
             AgentSessionEvent::ToolExecutionUpdate {
                 tool_call_id,
                 partial_result,
                 ..
-            } => self.tool_update(
-                tool_call_id,
-                ToolCallStatus::InProgress,
-                Some(partial_result),
-            ),
+            } => {
+                let locations: Vec<PathBuf> = state
+                    .snapshots
+                    .get(tool_call_id)
+                    .map(|snapshots| snapshots.iter().map(|s| s.path.clone()).collect())
+                    .unwrap_or_default();
+                self.tool_update(
+                    tool_call_id,
+                    ToolCallStatus::InProgress,
+                    Some(partial_result),
+                    &[],
+                    &locations,
+                )
+            }
             AgentSessionEvent::ToolExecutionEnd {
                 tool_call_id,
                 result,
@@ -202,7 +307,18 @@ impl Publisher {
                 } else {
                     ToolCallStatus::Completed
                 };
-                self.tool_update(tool_call_id, status, Some(result))
+                let snapshots = state.snapshots.remove(tool_call_id).unwrap_or_default();
+                let locations: Vec<PathBuf> = snapshots.iter().map(|s| s.path.clone()).collect();
+                let diffs = actual_diffs(&snapshots);
+                let plan_state_changed = state
+                    .plan_states
+                    .remove(tool_call_id)
+                    .is_some_and(|before| before != agent.plan_state());
+                self.tool_update(tool_call_id, status, Some(result), &diffs, &locations)?;
+                if plan_state_changed {
+                    self.plan_update(agent)?;
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -229,14 +345,43 @@ impl Publisher {
                 content,
                 ..
             } if !state.streamed_text.contains(content_index) => self.chunk(state, content),
+            AssistantMessageEvent::ThinkingDelta {
+                content_index,
+                delta,
+                ..
+            } => {
+                if !delta.is_empty() {
+                    state.streamed_thinking.insert(*content_index);
+                }
+                self.thought_chunk(state, delta)
+            }
+            AssistantMessageEvent::ThinkingEnd {
+                content_index,
+                content,
+                ..
+            } if !state.streamed_thinking.contains(content_index) => {
+                self.thought_chunk(state, content)
+            }
             AssistantMessageEvent::ToolCallEnd { tool_call, .. }
                 if state.tools.insert(tool_call.id.clone()) =>
             {
+                let arguments = json!(tool_call.arguments);
+                let snapshots = self.snapshots(&tool_call.name, &arguments);
+                let diffs = self.preview_diffs(&tool_call.name, &arguments, &snapshots);
+                let locations: Vec<PathBuf> = snapshots.iter().map(|s| s.path.clone()).collect();
+                if !snapshots.is_empty() {
+                    state
+                        .snapshots
+                        .entry(tool_call.id.clone())
+                        .or_insert(snapshots);
+                }
                 self.new_tool(
                     &tool_call.id,
                     &tool_call.name,
-                    &json!(tool_call.arguments),
+                    &arguments,
                     ToolCallStatus::Pending,
+                    &diffs,
+                    &locations,
                 )
             }
             _ => Ok(()),
@@ -248,16 +393,37 @@ impl Publisher {
         request: &PermissionPromptRequest,
     ) -> Result<RequestPermissionResponse> {
         let allow =
-            PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce);
-        let deny = PermissionOption::new("reject_once", "Reject", PermissionOptionKind::RejectOnce);
-        let title = request.title.as_deref().unwrap_or(&request.tool_name);
+            PermissionOption::new("allow_once", "允许一次", PermissionOptionKind::AllowOnce);
+        let deny = PermissionOption::new("reject_once", "拒绝", PermissionOptionKind::RejectOnce);
+        let snapshots = self.snapshots(&request.tool_name, &request.input);
+        let diffs = self.preview_diffs(&request.tool_name, &request.input, &snapshots);
+        let locations: Vec<PathBuf> = snapshots.iter().map(|s| s.path.clone()).collect();
+        let title = request
+            .title
+            .clone()
+            .or_else(|| request.display_name.clone())
+            .unwrap_or_else(|| match locations.first() {
+                Some(path) => format!("{} {}", request.tool_name, path.display()),
+                None => request.tool_name.clone(),
+            });
         let call_id = request.tool_use_id.clone().unwrap_or_else(message_id);
-        let tool = ToolCallUpdate::new(
-            call_id,
-            ToolCallUpdateFields::new()
-                .title(title.to_owned())
-                .raw_input(request.input.clone()),
-        );
+        let mut fields = ToolCallUpdateFields::new()
+            .title(title.clone())
+            .raw_input(request.input.clone());
+        if !diffs.is_empty() {
+            fields = fields.content(v1_content(&diffs));
+        }
+        if !locations.is_empty() {
+            fields = fields.locations(v1_locations(&locations));
+        }
+        let mut meta = serde_json::Map::new();
+        if let Some(description) = &request.description {
+            meta.insert("description".to_owned(), json!(description));
+        }
+        if let Some(reason) = &request.decision_reason {
+            meta.insert("decisionReason".to_owned(), json!(reason));
+        }
+        let tool = ToolCallUpdate::new(call_id, fields).meta((!meta.is_empty()).then_some(meta));
         match self.version {
             Version::V1 => {
                 self.connection
@@ -270,13 +436,22 @@ impl Publisher {
                     .await
             }
             Version::V2 => {
+                let mut tool_json = serde_json::to_value(&tool)
+                    .map_err(|error| Error::internal_error().data(error.to_string()))?;
+                if !diffs.is_empty() {
+                    tool_json["content"] = v2_content(&diffs);
+                }
+                if !locations.is_empty() {
+                    tool_json["locations"] = v2_locations(&locations);
+                }
                 let message = UntypedMessage::new(
                     "session/request_permission",
                     json!({
                         "sessionId": self.id,
                         "title": title,
                         "description": request.description,
-                        "subject": {"type": "tool_call", "toolCall": tool},
+                        "decisionReason": request.decision_reason,
+                        "subject": {"type": "tool_call", "toolCall": tool_json},
                         "options": [allow, deny]
                     }),
                 )?;
@@ -321,9 +496,100 @@ impl ExternalPermissionHandler for Publisher {
 pub(super) struct MessageProjection {
     message_id: Option<String>,
     streamed_text: HashSet<usize>,
+    streamed_thinking: HashSet<usize>,
     tools: HashSet<String>,
+    snapshots: HashMap<String, Vec<FileSnapshot>>,
+    plan_states: HashMap<String, SessionPlanState>,
+}
+
+impl MessageProjection {
+    fn begin_message(&mut self) {
+        self.message_id = None;
+        self.streamed_text.clear();
+        self.streamed_thinking.clear();
+        self.snapshots.clear();
+        self.plan_states.clear();
+    }
 }
 
 pub(super) fn message_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
+
+impl Publisher {
+    fn resolve(&self, path: &str) -> PathBuf {
+        self.cwd.join(path)
+    }
+
+    /// 记录工具调用开始前这些文件的原始内容，供结束时比对出真实改动。
+    fn snapshots(&self, tool_name: &str, args: &Value) -> Vec<FileSnapshot> {
+        if !matches!(
+            tool_name.to_ascii_lowercase().as_str(),
+            "edit" | "write" | "apply_patch"
+        ) {
+            return Vec::new();
+        }
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for target in extract_structured_tool_targets(tool_name, args, None) {
+            for raw in std::iter::once(Some(target.path)).chain(std::iter::once(target.old_path)) {
+                let Some(raw) = raw else { continue };
+                if raw.is_empty() {
+                    continue;
+                }
+                let path = self.resolve(&raw);
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.into_iter().filter_map(snapshot_for_path).collect()
+    }
+
+    fn preview_diffs(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        snapshots: &[FileSnapshot],
+    ) -> Vec<ToolFileDiff> {
+        let Some(snapshot) = snapshots.first() else {
+            return Vec::new();
+        };
+        match tool_name.to_ascii_lowercase().as_str() {
+            "write" => write_preview(snapshot, args).into_iter().collect(),
+            "edit" => edit_preview(snapshot, args).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn plan_update(&self, agent: &AgentSession) -> Result<()> {
+        let entries = plan_entries(agent.plan_state());
+        match self.version {
+            Version::V1 => self.v1(SessionUpdate::Plan(Plan::new(
+                entries
+                    .iter()
+                    .map(|(content, status)| {
+                        PlanEntry::new(content.clone(), PlanEntryPriority::Medium, status.clone())
+                    })
+                    .collect(),
+            ))),
+            Version::V2 => self.record(json!({
+                "sessionUpdate": "plan_update",
+                "plan": {
+                    "type": "items",
+                    "planId": "kiana-plan",
+                    "entries": entries
+                        .iter()
+                        .map(|(content, status)| json!({
+                            "content": content,
+                            "priority": "medium",
+                            "status": plan_status_str(status),
+                        }))
+                        .collect::<Vec<_>>(),
+                },
+            })),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

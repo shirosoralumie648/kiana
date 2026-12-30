@@ -73,9 +73,19 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
+use crate::RawStdout;
+use crate::json_event::{serialize_event_line, serialize_wire_line};
+use crate::last_message::LastMessageWriter;
+use crate::legacy_output::{NullishReceiver, property_access_error};
+use crate::logging::stderr_line;
+use crate::v3_control::{
+    live_adapter::LiveAdapter,
+    traits::{ForegroundSource, ReadData},
+};
 use async_trait::async_trait;
 use kiana_agent_core::AgentMessage;
 use kiana_agent_core::budget::{BudgetSnapshot, BudgetStopReason};
@@ -95,6 +105,7 @@ use kiana_ext_api::types::{
 use kiana_protocol::control::InitializeResponse;
 use kiana_protocol::result::{PermissionDenial, ProtocolStopReason, ResultSubtype};
 use kiana_session::agent_session::external_permission::ExternalPermissionHandler;
+use kiana_session::agent_session::goal::SessionGoalState;
 use kiana_session::agent_session::{
     AgentSessionError, AgentSessionEventListener, AgentSessionUnsubscribe, ExtensionBindings,
     NavigateTreeOptions as SessionNavigateTreeOptions, PromptOptions, STRUCTURED_OUTPUT_REMINDER,
@@ -117,27 +128,17 @@ use kiana_session_core::work_protocol::{
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-
-use crate::RawStdout;
-use crate::json_event::{serialize_event_line, serialize_wire_line};
-use crate::last_message::LastMessageWriter;
-use crate::legacy_output::{NullishReceiver, property_access_error};
-use crate::logging::stderr_line;
-use crate::v3_control::{
-    live_adapter::LiveAdapter,
-    traits::{ForegroundSource, ReadData},
-};
-
 mod commands;
 mod guidance;
 mod result;
-
-pub use guidance::{NO_MODELS_HELP, terminal_prompt_error};
-
 use self::result::{
-    InvocationBaseline, InvocationTerminal, ResultContext, is_loop_guard_stop_message, panel_result,
+    InvocationBaseline, InvocationBoundary, InvocationTerminal, ResultContext,
+    is_loop_guard_stop_message, is_retained_failure, panel_result, standard_assistant_exit_code,
 };
-
+pub use guidance::{
+    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error,
+    models_config_error_for_runtime, terminal_prompt_error, terminal_prompt_error_for_runtime,
+};
 /// print 模式的输出模式（TS：`mode: "text" | "json"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrintOutputMode {
@@ -149,7 +150,6 @@ pub enum PrintOutputMode {
     /// 每次调用只输出一行 JSON 结果。
     JsonResult,
 }
-
 /// print 模式的选项。
 ///
 /// TS: `print-mode.ts#PrintModeOptions`。`messages` 默认空；`initial_message` 为空字符串时跳过
@@ -167,7 +167,6 @@ pub struct PrintModeOptions {
     /// `--yes`：把无 UI 的 `Ask` 当作 `Allow once`（只影响 Ask 回退，不是 bypass）。
     pub auto_approve_ask: bool,
 }
-
 /// print/json 模式绑定的会话面。
 ///
 /// TS `runPrintMode` 直接持有 `AgentSession`；Rust 侧用这个 trait 把会话与宿主解耦，便于
@@ -181,12 +180,18 @@ pub struct PrintModeOptions {
 pub trait PrintSession: Send + Sync {
     /// 底层 `AgentSession`（生产适配器返回克隆）。
     fn agent_session(&self) -> AgentSession;
-
+    /// 当前会话的 `/goal` 状态；没有 goal 时为 `None`。
+    fn goal_state(&self) -> Option<SessionGoalState> {
+        None
+    }
+    /// 保存 `/goal` 状态；测试替身默认原样返回。
+    fn save_goal_state(&self, state: SessionGoalState) -> Result<SessionGoalState, String> {
+        Ok(state)
+    }
     /// `session.messages`。
     fn messages(&self) -> Vec<AgentMessage> {
         self.agent_session().messages()
     }
-
     /// `session.sessionManager.getHeader()`。
     ///
     /// 这是 typed 视图（供需要结构体的调用方使用）；JSON 模式实际写出的是
@@ -194,7 +199,6 @@ pub trait PrintSession: Send + Sync {
     fn header(&self) -> Option<SessionHeader> {
         self.agent_session().session_manager().get_header().cloned()
     }
-
     /// `session.sessionManager.getHeader()` 的**原始 JSON 对象**（无 header 时为 `null`）。
     ///
     /// TS 的 `getHeader()` 返回 `JSON.parse` 得到的普通对象，`JSON.stringify` 因而保留
@@ -204,12 +208,10 @@ pub trait PrintSession: Send + Sync {
         self.agent_session()
             .with_session_manager_mut(|manager| manager.get_header_json())
     }
-
     /// `session.subscribe(listener)`。
     fn subscribe(&self, listener: AgentSessionEventListener) -> AgentSessionUnsubscribe {
         self.agent_session().subscribe(listener)
     }
-
     /// `session.agent`（TS 的公开字段）。
     ///
     /// JSON 模式用它建立 stdout 背压订阅（每个 agent 事件后等写链清空）。只有生产适配器
@@ -217,12 +219,10 @@ pub trait PrintSession: Send + Sync {
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         None
     }
-
     /// Returns the session identifier used in protocol records.
     fn session_id(&self) -> String {
         String::new()
     }
-
     /// Returns session counters used to construct the invocation result.
     fn session_stats(&self) -> SessionStats {
         SessionStats {
@@ -238,12 +238,18 @@ pub trait PrintSession: Send + Sync {
             context_usage: None,
         }
     }
-
+    /// Returns a model configuration error for prompt error reporting.
+    fn model_runtime_error(&self) -> Option<String> {
+        None
+    }
+    /// Available choices when an invocation has no selected model.
+    fn model_selection_hint(&self) -> Option<String> {
+        None
+    }
     /// Returns the current budget state when the session tracks it.
     fn budget_snapshot(&self) -> Option<BudgetSnapshot> {
         None
     }
-
     /// Returns the most recent assistant text for text output or export.
     fn last_assistant_text(&self) -> Option<String> {
         let messages = self.messages();
@@ -265,7 +271,14 @@ pub trait PrintSession: Send + Sync {
         let trimmed = kiana_json::js_trim(&text);
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
-
+    /// Whether this host tracks completed assistants within each invocation.
+    fn has_invocation_assistant_tracking(&self) -> bool {
+        false
+    }
+    /// Returns the assistant completed during this invocation, if any.
+    fn invocation_assistant(&self) -> Option<kiana_ai::types::AssistantMessage> {
+        None
+    }
     /// Returns the reason the most recent assistant turn stopped.
     fn last_stop_reason(&self) -> Option<StopReason> {
         self.messages()
@@ -282,7 +295,6 @@ pub trait PrintSession: Send + Sync {
                 _ => None,
             })
     }
-
     /// Returns denied tool operations for the current invocation.
     fn permission_denials(&self) -> Vec<PermissionDenial> {
         Vec::new()
@@ -314,6 +326,9 @@ pub trait PrintSession: Send + Sync {
     /// Asks the session to interrupt its active operation.
     fn request_abort(&self) {}
 
+    /// Cancels every running bash command owned by this session.
+    fn abort_bash(&self) {}
+
     /// Installs an external decision handler for tool permissions.
     fn set_external_permission_handler(&self, _handler: Arc<dyn ExternalPermissionHandler>) {}
 
@@ -335,6 +350,11 @@ pub trait PrintSession: Send + Sync {
     ///
     /// 默认空实现：测试替身不实现 `agent_session()`，不能让它被迫解引用。
     fn set_auto_approve_ask(&self, _enabled: bool) {}
+
+    /// 标记本会话为无人值守运行（print/headless 没有交互 UI）。
+    ///
+    /// 默认空实现：测试替身不实现 `agent_session()`，不能让它被迫解引用。
+    fn set_unattended(&self, _enabled: bool) {}
 
     /// `session.prompt(text, options?)`。
     async fn prompt(&self, text: String, options: PromptOptions) -> Result<(), AgentSessionError> {
@@ -433,6 +453,8 @@ pub enum PrintSignal {
     Term,
     /// SIGHUP（非 win32）。
     Hup,
+    /// SIGINT（非 win32，终端 Ctrl+C）。
+    Int,
 }
 
 /// [`PrintSignal`] -> 进程信号接缝的信号种类（Unix）。
@@ -442,6 +464,7 @@ impl From<PrintSignal> for crate::signal::SignalKind {
         match signal {
             PrintSignal::Term => crate::signal::SignalKind::Term,
             PrintSignal::Hup => crate::signal::SignalKind::Hup,
+            PrintSignal::Int => crate::signal::SignalKind::Int,
         }
     }
 }
@@ -458,12 +481,13 @@ pub fn session_recover_noop_line(mode: PrintOutputMode, session_id: String) -> O
     Some(line)
 }
 
-/// 信号对应的退出码：SIGTERM 143、SIGHUP 129。
+/// 信号对应的退出码：SIGTERM 143、SIGHUP 129、SIGINT 130。
 #[doc(hidden)]
 pub fn print_signal_exit_code(signal: PrintSignal) -> i32 {
     match signal {
         PrintSignal::Term => 143,
         PrintSignal::Hup => 129,
+        PrintSignal::Int => 130,
     }
 }
 
@@ -551,6 +575,50 @@ struct LocalPrintRuntimeHost {
     doctor_hook: Option<DoctorReportHook>,
 }
 
+/// `-p` 退出前等待后台任务结束的总时限。
+const PRINT_BACKGROUND_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// 超时取消后等待任务落定终态的宽限期。
+const PRINT_BACKGROUND_CANCEL_GRACE: Duration = Duration::from_millis(500);
+const PRINT_BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 等待本会话的后台任务落定；到总时限后请求取消并兜底清理 detached 子进程。
+async fn drain_print_background_tasks(session: &AgentSession) {
+    let deadline = tokio::time::Instant::now() + PRINT_BACKGROUND_DRAIN_TIMEOUT;
+    loop {
+        let records = match session.list_background_tasks().await {
+            Ok(records) => records,
+            Err(_) => return,
+        };
+        let active: Vec<_> = records
+            .into_iter()
+            .filter(|record| !record.is_terminal())
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            for record in &active {
+                let _ = session.cancel_background_task(&record.task_id).await;
+            }
+            let grace_deadline = tokio::time::Instant::now() + PRINT_BACKGROUND_CANCEL_GRACE;
+            loop {
+                match session.list_background_tasks().await {
+                    Ok(records) if records.iter().all(|record| record.is_terminal()) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                if tokio::time::Instant::now() >= grace_deadline {
+                    break;
+                }
+                tokio::time::sleep(PRINT_BACKGROUND_POLL_INTERVAL).await;
+            }
+            kiana_core::shell::kill_tracked_detached_children();
+            return;
+        }
+        tokio::time::sleep(PRINT_BACKGROUND_POLL_INTERVAL).await;
+    }
+}
+
 pub(crate) fn local_print_host(
     runtime: AgentSessionRuntime,
 ) -> (LocalRuntimeGuard, Arc<dyn PrintRuntimeHost>) {
@@ -576,6 +644,15 @@ impl PrintSession for AgentSessionPrintSession {
         self.0.clone()
     }
 
+    fn goal_state(&self) -> Option<SessionGoalState> {
+        let state = self.0.goal_state();
+        state.has_goal().then_some(state)
+    }
+
+    fn save_goal_state(&self, state: SessionGoalState) -> Result<SessionGoalState, String> {
+        self.0.save_goal_state(state).map_err(|e| e.to_string())
+    }
+
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         Some(self.0.agent())
     }
@@ -588,6 +665,17 @@ impl PrintSession for AgentSessionPrintSession {
         self.0.get_session_stats()
     }
 
+    fn model_runtime_error(&self) -> Option<String> {
+        models_config_error_for_runtime(self.0.model_runtime())
+            .or_else(|| self.0.model_runtime().get_error())
+    }
+
+    fn model_selection_hint(&self) -> Option<String> {
+        kiana_config::models::resolver::model_selection_hint(
+            &self.0.model_runtime().get_available_snapshot(),
+        )
+    }
+
     fn budget_snapshot(&self) -> Option<BudgetSnapshot> {
         let budget = self.agent()?.budget()?;
         let snapshot = lock(&budget).snapshot();
@@ -598,22 +686,16 @@ impl PrintSession for AgentSessionPrintSession {
         self.0.get_last_assistant_text()
     }
 
+    fn has_invocation_assistant_tracking(&self) -> bool {
+        true
+    }
+
+    fn invocation_assistant(&self) -> Option<kiana_ai::types::AssistantMessage> {
+        self.0.last_invocation_assistant()
+    }
+
     fn last_stop_reason(&self) -> Option<StopReason> {
-        self.0.last_invocation_stop_reason().or_else(|| {
-            self.messages()
-                .iter()
-                .rev()
-                .find(|message| message.role() == "assistant")
-                .and_then(|message| match message {
-                    AgentMessage::Standard(Message::Assistant(assistant)) => {
-                        Some(assistant.stop_reason)
-                    }
-                    AgentMessage::Custom(object) => {
-                        serde_json::from_value(object.get("stopReason")?.clone()).ok()
-                    }
-                    _ => None,
-                })
-        })
+        result::last_stop_reason(self)
     }
 
     fn permission_denials(&self) -> Vec<PermissionDenial> {
@@ -644,6 +726,10 @@ impl PrintSession for AgentSessionPrintSession {
         self.0.request_abort();
     }
 
+    fn abort_bash(&self) {
+        self.0.abort_bash();
+    }
+
     fn set_external_permission_handler(&self, handler: Arc<dyn ExternalPermissionHandler>) {
         self.0.set_external_permission_handler(Some(handler));
     }
@@ -654,6 +740,10 @@ impl PrintSession for AgentSessionPrintSession {
 
     fn set_auto_approve_ask(&self, enabled: bool) {
         self.0.set_auto_approve_ask(enabled);
+    }
+
+    fn set_unattended(&self, enabled: bool) {
+        self.0.set_unattended(enabled);
     }
 }
 
@@ -711,7 +801,10 @@ impl PrintRuntimeHost for LocalPrintRuntimeHost {
     }
 
     async fn dispose(&self) {
-        local_runtime().dispose().await;
+        let runtime = local_runtime();
+        let session = runtime.session();
+        drain_print_background_tasks(&session).await;
+        runtime.dispose().await;
     }
 
     async fn doctor_report(&self, args: &str) -> Option<Result<(String, i32), String>> {
@@ -765,8 +858,9 @@ struct SharedState {
     /// `disposed`：dispose 只执行一次（信号 + finally 竞争）。
     disposed: AtomicBool,
     external_permission_handler: Option<Arc<dyn ExternalPermissionHandler>>,
-    /// 信号路径已开始（finally 不再 flush）。
+    /// 信号路径已开始，首个信号的退出码已写入（finally 不再 flush）。
     signal_triggered: AtomicBool,
+    signal_exit_code: AtomicI32,
     /// `session.subscribe` 的退订句柄。
     unsubscribe: Mutex<Option<AgentSessionUnsubscribe>>,
     /// agent 级背压订阅的退订句柄；rebind 时先退订旧订阅再建新的（字段与
@@ -1278,19 +1372,28 @@ impl PrintRun {
     }
 
     pub(crate) async fn finish(self, exit: Result<i32, String>) -> i32 {
-        let exit_code = exit.unwrap_or_else(|message| {
-            self.errors.write_line(&message);
-            1
-        });
+        let recorded_signal = self.shared.signal_exit_code.load(Ordering::SeqCst);
+        let exit_code = match recorded_signal {
+            0 => exit.unwrap_or_else(|message| {
+                self.errors.write_line(&message);
+                1
+            }),
+            signal_exit_code => signal_exit_code,
+        };
         // 移除信号处理器后释放会话。信号路径不刷新 stdout。
         for cleanup in self.signal_cleanups {
             cleanup();
         }
         dispose_runtime(&self.host, &self.shared).await;
-        if !self.shared.signal_triggered.load(Ordering::SeqCst) {
-            self.io.flush().await;
+        let signal_exit_code = self.shared.signal_exit_code.load(Ordering::SeqCst);
+        if signal_exit_code != 0 {
+            return signal_exit_code;
         }
-        exit_code
+        self.io.flush().await;
+        match self.shared.signal_exit_code.load(Ordering::SeqCst) {
+            0 => exit_code,
+            signal_exit_code => signal_exit_code,
+        }
     }
 
     pub(crate) fn session(&self) -> Arc<dyn PrintSession> {
@@ -1383,10 +1486,10 @@ impl PrintRun {
         let session = self.session();
         session.begin_invocation();
         self.last_was_local_command.store(false, Ordering::SeqCst);
-        if let Some(outcome) = self
-            .try_local_command(&*session, &mut text, last_message.as_deref_mut(), interrupt)
-            .await
-        {
+        // Keep command dispatch state separate from the model invocation.
+        let command =
+            self.try_local_command(&*session, &mut text, last_message.as_deref_mut(), interrupt);
+        if let Some(outcome) = Box::pin(command).await {
             return outcome;
         }
 
@@ -1397,6 +1500,7 @@ impl PrintRun {
             text.push_str("\n\nRespond with valid JSON matching this JSON Schema:\n");
             text.push_str(&kiana_json::js_object::stringify(schema));
         }
+        let invocation = InvocationBoundary::capture(&*session);
         let baseline = (self.mode != PrintOutputMode::Text || last_message.is_some())
             .then(|| InvocationBaseline(session.session_stats()));
         let prompt_options = PromptOptions {
@@ -1405,15 +1509,13 @@ impl PrintRun {
         };
         let mut prompt_error = self.prompt(&session, text, prompt_options).await.err();
         if baseline.is_none() && !structured && interrupt.is_none() {
-            return prompt_error.map_or(Ok(0), |error| Err(terminal_prompt_error(&error)));
+            return prompt_error.map_or(Ok(0), |error| {
+                Err(guidance::prompt_error(&*session, &error))
+            });
         }
 
         let mut reminders = 0;
-        let reminder_text = if session_structured {
-            STRUCTURED_OUTPUT_REMINDER
-        } else {
-            "Respond with valid JSON matching the requested JSON Schema."
-        };
+        let reminder_text = structured_reminder(session_structured);
         let (session, terminal) = loop {
             if self.shared.signal_triggered.load(Ordering::SeqCst) {
                 return Ok(0);
@@ -1425,6 +1527,7 @@ impl PrintRun {
                 reminders,
                 prompt_error.is_some(),
                 per_turn_schema.as_ref(),
+                &invocation,
             );
             if !structured || prompt_error.is_some() || terminal.stops_reminders() {
                 break (session, terminal);
@@ -1436,6 +1539,7 @@ impl PrintRun {
                     reminder_text.to_owned(),
                     PromptOptions {
                         expand_prompt_templates: Some(false),
+                        source: Some(kiana_ext_api::events::InputSource::Extension),
                         ..Default::default()
                     },
                 )
@@ -1450,7 +1554,7 @@ impl PrintRun {
         if self.mode == PrintOutputMode::Text
             && let Some(error) = prompt_error
         {
-            return Err(terminal_prompt_error(&error));
+            return Err(guidance::prompt_error(&*session, &error));
         }
 
         if let Some(baseline) = baseline {
@@ -1535,7 +1639,7 @@ fn text_exit_code(
             .iter()
             .rev()
             .find(|message| message.role() == "assistant")
-            .filter(|message| is_loop_guard_stop_message(message))
+            .filter(|message| is_retained_failure(message))
             .or_else(|| {
                 messages
                     .last()
@@ -1584,80 +1688,6 @@ fn budget_stop_exit_code(
         "Request stopped: the {kind} budget was exhausted."
     ));
     1
-}
-
-/// 标准 assistant 消息的文本分支（TS `assistantMsg.stopReason` 等）。
-///
-/// 返回退出码：`error`/`aborted` 与 `length` 都是 1（错误/警告写 stderr），正常结束写
-/// text 块后返回 0。text 块逐个写出（每块尾随一个 `\n`），非 text 块（如图片）跳过。
-fn standard_assistant_exit_code(
-    assistant: &kiana_ai::types::AssistantMessage,
-    io: &Arc<dyn RawStdout>,
-    errors: &Arc<dyn PrintErrorSink>,
-) -> i32 {
-    match assistant.stop_reason {
-        StopReason::Error | StopReason::Aborted => {
-            // TS: `errorMessage || `Request ${stopReason}``；空串是 falsy。
-            let fallback = if assistant.stop_reason == StopReason::Error {
-                "Request error"
-            } else {
-                "Request aborted"
-            };
-            let message = match assistant.error_message.as_deref() {
-                Some(error_message) if !error_message.is_empty() => error_message,
-                _ => fallback,
-            };
-            use kiana_core::provider_diagnostic as diagnostic;
-            if let Some(quota) = diagnostic::kiana_quota_hint(message) {
-                errors.write_line(&quota);
-            } else if let Some(network) = diagnostic::endpoint_network_hint(message) {
-                errors.write_line(&network);
-            } else if let Some(mut explained) = diagnostic::classified_request_failure(message) {
-                // 上游自己说的原因才能区分“没开通这个模型”和“密钥错了”。仍写成一行，脚本好处理。
-                if diagnostic::status_code(message).is_some() {
-                    let detail = diagnostic::safe_detail(message);
-                    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
-                    explained.push_str(&format!("上游原话：{detail}"));
-                }
-                errors.write_line(&explained);
-            } else {
-                if let Some(hint) = diagnostic::hint(message) {
-                    errors.write_line(&hint);
-                }
-                errors.write_line(message);
-            }
-            1
-        }
-        _ => {
-            for content in &assistant.content {
-                if let AssistantContentBlock::Text(text) = content {
-                    io.write_raw(&format!("{}\n", text.text));
-                }
-            }
-            if assistant.stop_reason == StopReason::Length {
-                errors.write_line(
-                    "Response was truncated: the model reached its output token limit.",
-                );
-                return 1;
-            }
-            // 本地预算 cap 是异常终止（不是模型自然结束）；文本仍照常写出，但退出码
-            // 与 `length` 一样为 1，并通过 raw_stop_reason 给出精确预算种类。
-            let budget_kind = match assistant.stop_reason {
-                StopReason::TurnCapped => Some("turn"),
-                StopReason::TokenCapped => Some("token"),
-                StopReason::CostCapped => Some("cost"),
-                StopReason::TimeCapped => Some("wall-clock"),
-                _ => None,
-            };
-            if let Some(kind) = budget_kind {
-                errors.write_line(&format!(
-                    "Request stopped: the {kind} budget was exhausted."
-                ));
-                return 1;
-            }
-            0
-        }
-    }
 }
 
 /// 自定义 `role: "assistant"` JSON 消息的文本分支。
@@ -1770,6 +1800,8 @@ async fn rebind_session(
     *lock(session_slot) = Arc::clone(&session);
     // `--yes` 是会话级开关：每次重绑后的新会话也要重新设置（扩展切换会话时同样生效）。
     session.set_auto_approve_ask(auto_approve_ask);
+    // print/headless 没有交互 UI：新会话同样按无人值守运行。
+    session.set_unattended(true);
     if let Some(handler) = &shared.external_permission_handler {
         session.set_external_permission_handler(Arc::clone(handler));
     }
@@ -2028,40 +2060,28 @@ fn make_command_context_actions(
 // 信号
 // ============================================================================
 
-/// 注册 SIGTERM（始终）与 SIGHUP（非 win32）。
+/// 注册 SIGTERM、SIGHUP 与 SIGINT。
 ///
-/// # 实现机制（Unix）
-///
-/// 对每个信号：
-/// 1. `crate::signal::register` 用 `sigaction` 装一个只做单字节 `write` 的 libc 处理器
-///    （async-signal-safe），并把注册前的 disposition 保存到 `Registration::previous`；
-/// 2. 管道读端包进 [`tokio::io::unix::AsyncFd`]，`spawn_local` 的任务 select 等待
-///    “读到信号字节”与“收到取消”两个分支；
-/// 3. 清理闭包（finally 阶段执行）还原 `previous` 并向 watch 通道发取消。
-///
-/// # 失败路径
-///
-/// `register` 返回 `None` 或 `AsyncFd` 注册失败时跳过该信号：该信号恢复默认处置语义
-/// （没有自定义处理器），另一个信号不受影响。
-///
-/// 用 `sigaction` + self-pipe 而不是 `tokio::signal::unix`：tokio 的 libc 信号处理器
-/// **永不注销**（其文档明说），无法复刻 TS `process.off` 的两个语义（review findings 1/2）：
-/// 已触发的处理器不可被清理取消；移除监听器后恢复信号默认处置。
-///
-/// 清理闭包只做两件事：还原注册前的 `sigaction`、唤醒等待任务让它退出；如果信号分支
-/// 已经胜出（处理器正在 dispose），清理不会影响它——与 `process.off` 相同。
+/// Unix 使用 `sigaction` + self-pipe。异步信号处理器只写一个字节，任务负责读取管道并
+/// 执行 shutdown。每个注册保存旧的 disposition，清理时恢复它并唤醒等待任务。
+/// 清理只取消等待信号的分支，已经读到信号的处理器继续执行 dispose -> exit，符合
+/// `process.off` 语义。注册或 `AsyncFd` 失败只跳过当前信号。
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Node process.exit 语义：信号处理器 dispose 后必须终止整个进程，不能返回退出码"
+)]
 fn register_signal_handlers(
     host: Arc<dyn PrintRuntimeHost>,
     io: Arc<dyn RawStdout>,
     shared: Arc<SharedState>,
     cleanups: &mut Vec<Box<dyn Fn()>>,
 ) {
-    // 顺序固定：SIGTERM 先注册，SIGHUP 后注册（与 TS 的 signals 数组顺序一致）。
+    // 顺序固定：SIGTERM、SIGHUP、SIGINT（与 TS 的 signals 数组顺序一致，SIGINT 用于终端 Ctrl+C）。
     // 任何一次注册失败（crate::signal::register 返回 None / AsyncFd 注册失败）都只跳过
     // 该信号，不影响另一个。TS 的 `process.on` 不会失败，无对拍基准；这里选择跳过该
     // 信号而不是中止运行。
-    for signal_kind in [PrintSignal::Term, PrintSignal::Hup] {
+    for signal_kind in [PrintSignal::Term, PrintSignal::Hup, PrintSignal::Int] {
         let Some(registration) = crate::signal::register(signal_kind.into()) else {
             continue;
         };
@@ -2125,25 +2145,39 @@ fn register_signal_handlers(
 ) {
 }
 
-/// 生产信号处理器的 body：kill 子进程 -> dispose（幂等）-> 返回退出码。
+/// 生产信号处理器的 body：有界中止会话与命令 -> kill 子进程 -> dispose（幂等）-> 返回退出码。
 ///
-/// 退出码只取决于信号种类（SIGTERM 143、SIGHUP 129），与 dispose 结果无关——TS 的
-/// handler 在 `.finally` 里无条件 `process.exit(129|143)`。
+/// 退出码只取决于信号种类（SIGTERM 143、SIGHUP 129、SIGINT 130），与 dispose 结果无关——
+/// TS 的 handler 在 `.finally` 里无条件 `process.exit(129|143)`。中断等待有界，保证信号
+/// 退出不会被卡住的模型或命令拖住；会话的中断记录由 dispose 落盘，之后可用 `-c` 打开。
 ///
-/// 两条信号路径都不 flush（TS 的 handler 直接 `process.exit`；spec §2.3.2、§4.7）。
+/// 信号路径都不 flush（TS 的 handler 直接 `process.exit`；spec §2.3.2、§4.7）。
 async fn run_signal_shutdown(
     host: Arc<dyn PrintRuntimeHost>,
     io: Arc<dyn RawStdout>,
     shared: Arc<SharedState>,
     signal: PrintSignal,
 ) -> i32 {
+    let signal_exit_code = print_signal_exit_code(signal);
+    let exit_code = shared
+        .signal_exit_code
+        .compare_exchange(0, signal_exit_code, Ordering::SeqCst, Ordering::SeqCst)
+        .map_or_else(|recorded| recorded, |_| signal_exit_code);
     shared.signal_triggered.store(true, Ordering::SeqCst);
+    let session = host.session();
+    session.request_abort();
+    session.abort_bash();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(750),
+        session.wait_for_idle(),
+    )
+    .await;
     kiana_core::shell::kill_tracked_detached_children();
     dispose_runtime(&host, &shared).await;
     if !print_signal_skips_flush(signal) {
         io.flush().await;
     }
-    print_signal_exit_code(signal)
+    exit_code
 }
 
 /// `disposeRuntime()`：幂等；先退订（避免 dispose 期间继续写协议），再 dispose。
@@ -2163,6 +2197,14 @@ async fn dispose_runtime(host: &Arc<dyn PrintRuntimeHost>, shared: &Arc<SharedSt
     }
     host.dispose().await;
     true
+}
+
+fn structured_reminder(session_structured: bool) -> &'static str {
+    if session_structured {
+        STRUCTURED_OUTPUT_REMINDER
+    } else {
+        "Respond with valid JSON matching the requested JSON Schema."
+    }
 }
 
 #[cfg(test)]

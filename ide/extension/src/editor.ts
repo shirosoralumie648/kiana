@@ -18,7 +18,7 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
   });
   constructor(
     private root: string,
-    private review: Review,
+    private review: () => Review | undefined,
     readonly scope: string,
   ) {
     this.resources = vscode.Disposable.from(
@@ -45,9 +45,10 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
     for (const editor of vscode.window.visibleTextEditors) {
       const doc = editor.document;
       const path = doc.uri.scheme === 'file' && projectPath(this.root, doc.fileName);
-      const item = path ? this.review.changes.get(path) : undefined;
-      if (item?.kind === 'text' && !item.preview && !item.combinedFrom) {
-        void this.review.preview(item).then(
+      const review = this.review();
+      const item = path && review ? review.changes.get(path) : undefined;
+      if (review && item?.kind === 'text' && !item.preview && !item.combinedFrom) {
+        void review.preview(item).then(
           () => this.repaint(),
           () => {},
         );
@@ -62,7 +63,8 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
     for (const editor of vscode.window.visibleTextEditors) {
       const doc = editor.document;
       const path = doc.uri.scheme === 'file' && projectPath(this.root, doc.fileName);
-      const item = path ? this.review.changes.get(path) : undefined;
+      const review = this.review();
+      const item = path && review ? review.changes.get(path) : undefined;
       const preview = item?.preview;
       const lines =
         !item?.disposition && preview?.after === doc.getText()
@@ -74,7 +76,8 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
     }
   }
   updateStatus(current: string | undefined, enabled: boolean) {
-    const pending = [...this.review.changes.values()].filter((item) => !item.disposition);
+    const review = this.review();
+    const pending = review ? [...review.changes.values()].filter((item) => !item.disposition) : [];
     if (!enabled || !pending.length) {
       this.status.hide();
       return;
@@ -91,7 +94,8 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
   }
   provideCodeLenses(doc: vscode.TextDocument) {
     const path = projectPath(this.root, doc.fileName);
-    const change = path ? this.review.changes.get(path) : undefined;
+    const review = this.review();
+    const change = path && review ? review.changes.get(path) : undefined;
     if (!path || !change || change.disposition || change.combinedFrom || doc.isDirty) return [];
     const range = doc.lineAt(0).range;
     const actions = (target: vscode.Range, id: string, name: string) =>
@@ -118,7 +122,9 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
     ];
   }
   async open(path: string, preview = false) {
-    const change = this.review.changes.get(path);
+    const review = this.review();
+    if (!review) return;
+    const change = review.changes.get(path);
     if (!change) return;
     if (change.kind === 'unsupported') {
       void vscode.window.showInformationMessage('此路径不是普通文件。请通过项目文件管理器查看。');
@@ -128,12 +134,12 @@ export class EditorReview implements vscode.TextDocumentContentProvider, vscode.
     if (change.status !== 'deleted' && change.kind === 'text' && !preview) {
       await vscode.commands.executeCommand('vscode.open', real);
       if (change.kind === 'text') {
-        await this.review.preview(change);
+        await review.preview(change);
         this.changed();
       }
       return;
     }
-    const data = await this.review.preview(change);
+    const data = await review.preview(change);
     const original = real.with({ scheme: this.scheme, query: randomUUID() });
     this.originals.set(original.toString(), data.before ?? data.beforeHex ?? '此历史文件超出预览范围。');
     if (change.status === 'deleted') {
@@ -162,13 +168,21 @@ export class Activity implements vscode.TreeDataProvider<vscode.TreeItem> {
   getChildren() {
     return this.items;
   }
-  render(rows: { icon: string; label: string; detail: string; tooltip?: string }[]) {
+  render(
+    rows: {
+      icon: string;
+      label: string;
+      detail: string;
+      tooltip?: string;
+      command?: { title: string; command: string; arguments?: unknown[] };
+    }[],
+  ) {
     this.items = rows.map((row) => {
       const item = new vscode.TreeItem(row.label);
       item.iconPath = new vscode.ThemeIcon(row.icon);
       item.description = row.detail;
       if (row.tooltip) item.tooltip = row.tooltip;
-      item.command = { title: '打开 Kiana', command: 'kiana.focus' };
+      item.command = row.command ?? { title: '打开 Kiana', command: 'kiana.focus' };
       return item;
     });
     this.changed.fire();

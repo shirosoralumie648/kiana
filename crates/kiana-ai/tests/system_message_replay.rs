@@ -272,6 +272,19 @@ fn compares_tool_declarations_without_executable_or_undefined_fields() {
 }
 
 #[test]
+fn declaration_equality_keeps_js_number_and_key_order_rules() {
+    let declaration = |json: &str| Tool {
+        parameters: serde_json::from_str(json).expect("tool schema"),
+        ..tool("a")
+    };
+    let original = declaration(r#"{"nested":{"2":1,"1":2,"a":0,"b":1}}"#);
+    let equivalent = declaration(r#"{"nested":{"1":2.0,"2":1.0,"a":-0.0,"b":1}}"#);
+    let changed = declaration(r#"{"nested":{"1":2,"2":1,"b":1,"a":0}}"#);
+    assert!(declarations_equal(&original, &equivalent));
+    assert!(!declarations_equal(&original, &changed));
+}
+
+#[test]
 fn tool_state_changes_treat_changed_definitions_as_removal_plus_addition() {
     let changes = get_tool_state_changes(
         &[tool("a"), tool("b")],

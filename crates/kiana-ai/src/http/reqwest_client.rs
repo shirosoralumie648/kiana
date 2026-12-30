@@ -95,7 +95,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -128,6 +128,8 @@ pub const TERMINATED_MESSAGE: &str = "terminated";
 /// undici 允许的 `content-encoding` 个数上限（CVE 缓解：`too many content-encodings`）。
 pub const MAX_CONTENT_ENCODINGS: usize = 5;
 
+mod send;
+
 pub use super::default_client::default_reqwest_client;
 pub(crate) use super::default_client::try_default_reqwest_client;
 
@@ -139,6 +141,13 @@ pub(crate) use super::default_client::try_default_reqwest_client;
 #[derive(Debug, Clone)]
 pub struct ReqwestHttpClient {
     client: reqwest::Client,
+    managed: Option<Arc<ManagedClient>>,
+}
+
+#[derive(Debug)]
+struct ManagedClient {
+    read_timeout: Option<Duration>,
+    client: OnceLock<Result<Client, HttpError>>,
 }
 
 impl Default for ReqwestHttpClient {
@@ -178,6 +187,19 @@ impl ReqwestHttpClient {
     }
 
     fn build(builder: ClientBuilder, read_timeout: Option<Duration>) -> Result<Self, HttpError> {
+        Ok(Self {
+            client: Self::build_client(builder, read_timeout)?,
+            managed: Some(Arc::new(ManagedClient {
+                read_timeout,
+                client: OnceLock::new(),
+            })),
+        })
+    }
+
+    fn build_client(
+        builder: ClientBuilder,
+        read_timeout: Option<Duration>,
+    ) -> Result<Client, HttpError> {
         let mut builder = apply_env_proxies(builder.no_gzip().no_deflate().no_brotli().no_zstd())
             .connect_timeout(super::connect_timeout());
         if let Some(read_timeout) = read_timeout {
@@ -185,7 +207,6 @@ impl ReqwestHttpClient {
         }
         builder
             .build()
-            .map(|client| ReqwestHttpClient { client })
             .map_err(|error| map_reqwest_error(error, None))
     }
 
@@ -194,7 +215,10 @@ impl ReqwestHttpClient {
     /// 调用方应确保该 client 没有开启内建解压（否则 `content-encoding` 会被删掉）；已建好的
     /// client 无法在这里改写，属于调用方的装配责任。
     pub fn from_client(client: reqwest::Client) -> Self {
-        ReqwestHttpClient { client }
+        Self {
+            client,
+            managed: None,
+        }
     }
 
     /// 共享句柄。
@@ -244,93 +268,21 @@ impl HttpClient for ReqwestHttpClient {
         request: HttpRequest,
         signal: Option<&'a CancellationToken>,
     ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            // 阶段 1：装配。非法 method / URL / header 都在这里返回，尚未发生网络 IO。
-            let (builder, url) = self.build_request(&request)?;
-            // deadline 只计算一次：等响应头与后续读 body 共用同一截止时刻，使整条请求受
-            // 同一个超时约束（模块文档有 Node 实测依据）。
-            let deadline = request
-                .timeout_ms
-                .map(|timeout_ms| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
-            let send = async {
-                // 第一段：等响应头。超时信号覆盖整条请求（见模块文档），body 由下面的流继续受
-                // 同一 deadline 约束。
-                match deadline {
-                    Some(deadline) => {
-                        match tokio::time::timeout_at(deadline, builder.send()).await {
-                            Ok(result) => {
-                                result.map_err(|error| map_reqwest_error(error, Some(&url)))
-                            }
-                            Err(_) => {
-                                Err(HttpError::at_url(TransportErrorKind::Timeout, Some(&url)))
-                            }
-                        }
-                    }
-                    None => builder
-                        .send()
-                        .await
-                        .map_err(|error| map_reqwest_error(error, Some(&url))),
-                }
-            };
-            // `biased` 让取消优先，与 `AbortSignal.any([signal, timeout])` 中调用方 signal 的
-            // 优先地位一致。
-            let response = match signal {
-                Some(signal) => tokio::select! {
-                    biased;
-                    _ = signal.cancelled() => return Err(HttpError::new(ABORTED_MESSAGE)),
-                    result = send => result?,
-                },
-                None => send.await?,
-            };
+        Box::pin(self.send(request, signal, false))
+    }
 
-            // 阶段 3：响应头已到。先固化状态码与头；非 2xx 不判错（provider 要读错误体）。
-            let status = response.status().as_u16();
-            if status == 407 {
-                return Err(HttpError::at_url(
-                    TransportErrorKind::ProxyAuthentication,
-                    Some(response.url()),
-                )
-                .with_response_status(Some(status)));
-            }
-            let headers = response_headers(response.headers());
-            // `fetch` 只在“有 body 的响应”上解压：HEAD/CONNECT 与 101/204/205/304 不装饰。
-            let decodable = request.method != "HEAD"
-                && request.method != "CONNECT"
-                && !matches!(status, 101 | 204 | 205 | 304);
-            // 编码个数超限在这里直接失败（错误发生在头阶段，不会产出 `HttpResponse`）；
-            // 未知编码则得到空列表，body 原样透传。
-            let codings = if decodable {
-                content_codings(response.headers())?
-            } else {
-                Vec::new()
-            };
-            // 阶段 4：body。超时 sleep 与取消 future 与响应流一起存进结构体，每次 poll 先
-            // 检查它们；`cancelled_owned` 取得 token 所有权，才能跨出本函数的借用生命周期。
-            let inner: ByteStream = Box::pin(ResponseByteStream {
-                endpoint: response.url().origin().ascii_serialization(),
-                inner: Box::pin(response.bytes_stream()),
-                status,
-                sleep: deadline.map(|instant| Box::pin(tokio::time::sleep_until(instant))),
-                cancelled: signal.map(|token| {
-                    let future: Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-                        Box::pin(token.clone().cancelled_owned());
-                    future
-                }),
-                armed: true,
-                failed: false,
-            });
-            let body = decoded_body(inner, codings, status);
-            Ok(HttpResponse {
-                response: ProviderResponse { status, headers },
-                body,
-            })
-        })
+    fn execute_model<'a>(
+        &'a self,
+        request: HttpRequest,
+        signal: Option<&'a CancellationToken>,
+    ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
+        Box::pin(self.send(request, signal, true))
     }
 }
 
 impl ReqwestHttpClient {
     fn build_request(
-        &self,
+        client: &Client,
         request: &HttpRequest,
     ) -> Result<(reqwest::RequestBuilder, url::Url), HttpError> {
         // `from_bytes` 按 HTTP token 语法校验（与 Node 的 method 语法一致），但会接受任意
@@ -352,7 +304,7 @@ impl ReqwestHttpClient {
         {
             return Err(invalid_request());
         }
-        let mut builder = self.client.request(method, url.clone());
+        let mut builder = client.request(method, url.clone());
         // 头顺序与大小写按 TS 的 `Headers` 语义：名字大小写不敏感、同名多值保留。
         // provider 侧已经算好最终列表（`applyAuth` 的合并顺序），这里只搬运并补 `fetch` 默认头。
         let headers = final_request_headers(request);

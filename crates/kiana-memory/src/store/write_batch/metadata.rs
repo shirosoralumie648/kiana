@@ -11,7 +11,11 @@ pub(super) fn replacement(
     // would be altered by today's redaction rules on an ordinary replacement.
     let mut next = if matches!(
         metadata,
-        Some(EntryMetadataChange::RecallHold(_) | EntryMetadataChange::PreferenceScope(_))
+        Some(
+            EntryMetadataChange::RecallHold(_)
+                | EntryMetadataChange::PreferenceScope(_)
+                | EntryMetadataChange::Aliases(_)
+        )
     ) {
         current.with_replacement(current.to_draft())
     } else {
@@ -62,6 +66,7 @@ pub(super) fn apply_entry_metadata(
         Some(EntryMetadataChange::PreferenceScope(scope)) => {
             entry.preference_scope.clone_from(scope)
         }
+        Some(EntryMetadataChange::Aliases(aliases)) => entry.aliases.clone_from(aliases),
         Some(EntryMetadataChange::RecallHold(until)) => entry.withheld_until_ms = *until,
         Some(EntryMetadataChange::Refresh { now_ms }) => {
             let paths = store.paths();
@@ -94,6 +99,7 @@ pub(super) fn apply_entry_metadata(
             entry
                 .preference_scope
                 .clone_from(&previous.preference_scope);
+            entry.aliases.clone_from(&previous.aliases);
             entry
                 .repo_fingerprint
                 .clone_from(&previous.repo_fingerprint);

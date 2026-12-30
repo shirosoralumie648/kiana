@@ -72,7 +72,7 @@ fn strict_ready_inputs(package_root: &Path) -> GeneratorInputs {
 
 #[test]
 fn fails_before_mutating_generated_data_when_an_individual_model_loses_tool_support() {
-    let root = TempDir::new("kiana-generate-models-");
+    let root = TempDir::with_prefix("kiana-generate-models-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(package_root.join("src/providers/data")).expect("create dirs");
     write_file(
@@ -122,7 +122,7 @@ fn fails_before_mutating_generated_data_when_an_individual_model_loses_tool_supp
 
 #[test]
 fn non_strict_generation_ignores_the_missing_individual_model() {
-    let root = TempDir::new("kiana-generate-models-lax-");
+    let root = TempDir::with_prefix("kiana-generate-models-lax-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(package_root.join("src/providers/data")).expect("create dirs");
     write_file(
@@ -155,7 +155,7 @@ fn non_strict_generation_ignores_the_missing_individual_model() {
 /// `reorder_model` 还原每个字面量的顺序。
 #[test]
 fn matches_the_typescript_json_catalog() {
-    let root = TempDir::new("kiana-generate-models-golden-");
+    let root = TempDir::with_prefix("kiana-generate-models-golden-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(package_root.join("src/providers/data")).expect("create dirs");
     let output_dir = root.path().join("catalog");
@@ -336,7 +336,7 @@ fn canonical(value: &serde_json::Value) -> String {
 /// 不带 `--json-output` 时的统计输出与 TS stdout 的统计块一致。
 #[test]
 fn statistics_output_matches_the_typescript_stdout_tail() {
-    let root = TempDir::new("kiana-generate-models-stats-");
+    let root = TempDir::with_prefix("kiana-generate-models-stats-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(package_root.join("src/providers/data")).expect("create dirs");
     let inputs = golden_inputs(&package_root);
@@ -361,7 +361,7 @@ fn statistics_output_matches_the_typescript_stdout_tail() {
 /// `--data-only` 时只写 `readModelDataProviderIds` 列出的 provider。
 #[test]
 fn data_only_limits_writes_to_imported_providers() {
-    let root = TempDir::new("kiana-generate-models-dataonly-");
+    let root = TempDir::with_prefix("kiana-generate-models-dataonly-");
     let package_root = root.path().join("package");
     write_file(
         &package_root.join("src/models.generated.ts"),
@@ -393,7 +393,7 @@ fn data_only_limits_writes_to_imported_providers() {
 /// 生成的数据目录能通过 `validateGeneratedModelData`，并写出 `.manifest.json`。
 #[test]
 fn writes_manifest_and_passes_its_own_validation() {
-    let root = TempDir::new("kiana-generate-models-write-");
+    let root = TempDir::with_prefix("kiana-generate-models-write-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(package_root.join("src/providers/data")).expect("create dirs");
     write_file(
@@ -606,7 +606,7 @@ mod model_field_order {
 
     #[test]
     fn every_generated_model_keeps_the_typescript_literal_field_order() {
-        let root = TempDir::new("kiana-generate-models-order-");
+        let root = TempDir::with_prefix("kiana-generate-models-order-");
         let package_root = root.path().join("package");
         std::fs::create_dir_all(package_root.join("src/providers/data")).expect("create dirs");
         let inputs = golden_inputs(&package_root);
@@ -694,7 +694,7 @@ mod fetch_strict_gates {
 
     #[test]
     fn strict_generation_rejects_an_empty_openrouter_image_catalog() {
-        let root = TempDir::new("kiana-openrouter-images-");
+        let root = TempDir::with_prefix("kiana-openrouter-images-");
         let package_root = package_root(&root);
         let mut inputs = golden_inputs(&package_root);
         inputs.open_router_image_listed = read_input("openrouter-image-empty.json")["data"]
@@ -729,7 +729,7 @@ mod fetch_strict_gates {
 
     #[test]
     fn strict_generation_rejects_an_invalid_radius_config() {
-        let root = TempDir::new("kiana-radius-strict-");
+        let root = TempDir::with_prefix("kiana-radius-strict-");
         let package_root = package_root(&root);
         let mut inputs = golden_inputs(&package_root);
         inputs.radius_config = Some(json!({ "baseUrl": 42 }));
@@ -758,7 +758,7 @@ mod fetch_strict_gates {
 
     #[test]
     fn non_strict_generation_tolerates_an_empty_radius_catalog() {
-        let root = TempDir::new("kiana-radius-empty-");
+        let root = TempDir::with_prefix("kiana-radius-empty-");
         let package_root = package_root(&root);
         let mut inputs = golden_inputs(&package_root);
         inputs.radius_config = Some(json!({
@@ -843,7 +843,7 @@ mod pretty_serialization {
 
     #[test]
     fn generate_catalog_applies_pretty_to_data_shards() {
-        let root = TempDir::new("kiana-generate-models-pretty-");
+        let root = TempDir::with_prefix("kiana-generate-models-pretty-");
         let package_root = root.path().join("package");
         std::fs::create_dir_all(package_root.join("src/providers/data")).expect("create dirs");
         let inputs = golden_inputs(&package_root);
@@ -895,7 +895,7 @@ mod pretty_serialization {
     #[test]
     fn manifest_and_data_structure_are_independent_of_pretty() {
         // 结构哈希只依赖分组结构，不依赖序列化格式。
-        let root = TempDir::new("kiana-generate-models-structure-");
+        let root = TempDir::with_prefix("kiana-generate-models-structure-");
         let package_root = root.path().join("package");
         std::fs::create_dir_all(package_root.join("src/providers/data")).expect("create dirs");
         let inputs = golden_inputs(&package_root);
@@ -940,7 +940,7 @@ mod provider_id_scanning {
 
     #[test]
     fn reads_lf_separated_imports() {
-        let root = TempDir::new("kiana-provider-ids-lf-");
+        let root = TempDir::with_prefix("kiana-provider-ids-lf-");
         let package_root = package_root(&root);
         write_file(&package_root.join("src/models.generated.ts"), AGGREGATOR);
         assert_eq!(
@@ -952,7 +952,7 @@ mod provider_id_scanning {
     #[test]
     fn reads_crlf_and_javascript_line_separator_imports() {
         for separator in ["\r\n", "\u{2028}", "\u{2029}"] {
-            let root = TempDir::new("kiana-provider-ids-crlf-");
+            let root = TempDir::with_prefix("kiana-provider-ids-crlf-");
             let package_root = package_root(&root);
             let aggregator = AGGREGATOR.replace('\n', separator);
             write_file(&package_root.join("src/models.generated.ts"), &aggregator);
@@ -967,7 +967,7 @@ mod provider_id_scanning {
 
     #[test]
     fn rejects_an_aggregator_without_imports() {
-        let root = TempDir::new("kiana-provider-ids-empty-");
+        let root = TempDir::with_prefix("kiana-provider-ids-empty-");
         let package_root = package_root(&root);
         write_file(
             &package_root.join("src/models.generated.ts"),
@@ -1026,7 +1026,7 @@ fn rejects_an_empty_json_output_directory() {
 /// `rmSync(dir, { recursive: true, force: true })`：已存在的普通文件会被替换成目录。
 #[test]
 fn replaces_an_existing_regular_file_at_the_json_output_path() {
-    let root = TempDir::new("kiana-generate-models-jsonfile-");
+    let root = TempDir::with_prefix("kiana-generate-models-jsonfile-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(&package_root).expect("create package");
     let output_dir = root.path().join("out");
@@ -1057,7 +1057,7 @@ fn replaces_an_existing_regular_file_at_the_json_output_path() {
 /// strict 模式下 models.dev 取回失败会重新抛出，且已打印的进度行仍保留。
 #[test]
 fn strict_mode_rethrows_a_models_dev_fetch_error() {
-    let root = TempDir::new("kiana-generate-models-msdev-");
+    let root = TempDir::with_prefix("kiana-generate-models-msdev-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(&package_root).expect("create package");
     let mut inputs = GeneratorInputs {
@@ -1090,7 +1090,7 @@ fn strict_mode_rethrows_a_models_dev_fetch_error() {
 /// 非 strict：失败被记录到 stderr，生成继续（没有 `Loaded …` 行）。
 #[test]
 fn non_strict_logs_a_models_dev_fetch_error_and_continues() {
-    let root = TempDir::new("kiana-generate-models-msdev-lax-");
+    let root = TempDir::with_prefix("kiana-generate-models-msdev-lax-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(&package_root).expect("create package");
     let mut inputs = GeneratorInputs {
@@ -1122,7 +1122,7 @@ fn non_strict_logs_a_models_dev_fetch_error_and_continues() {
 /// 非法/缺失的 classifier payload：strict 抛出，非 strict 记日志并降级为空。
 #[test]
 fn classifier_payload_failures_follow_strict_mode() {
-    let root = TempDir::new("kiana-generate-models-classifier-");
+    let root = TempDir::with_prefix("kiana-generate-models-classifier-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(&package_root).expect("create package");
     let mut inputs = strict_ready_inputs(&package_root);
@@ -1156,7 +1156,7 @@ fn classifier_payload_failures_follow_strict_mode() {
 /// classifier fetch 失败（`fetch_errors`）与 payload 失败走同一条 catch。
 #[test]
 fn classifier_fetch_errors_follow_strict_mode() {
-    let root = TempDir::new("kiana-generate-models-classifier-fetch-");
+    let root = TempDir::with_prefix("kiana-generate-models-classifier-fetch-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(&package_root).expect("create package");
     let mut inputs = strict_ready_inputs(&package_root);
@@ -1179,7 +1179,7 @@ fn classifier_fetch_errors_follow_strict_mode() {
 /// NVIDIA NIM 只在 models.dev 声明了（truthy 的）`nvidia.models` 时取回。
 #[test]
 fn nvidia_fetch_failures_follow_strict_mode() {
-    let root = TempDir::new("kiana-generate-models-nvidia-");
+    let root = TempDir::with_prefix("kiana-generate-models-nvidia-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(&package_root).expect("create package");
     let inputs = GeneratorInputs {
@@ -1244,7 +1244,7 @@ fn nvidia_fetch_failures_follow_strict_mode() {
 /// OpenRouter 三个列表任一取回失败：strict 抛出，非 strict 空目录。
 #[test]
 fn open_router_fetch_failures_follow_strict_mode() {
-    let root = TempDir::new("kiana-generate-models-openrouter-");
+    let root = TempDir::with_prefix("kiana-generate-models-openrouter-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(&package_root).expect("create package");
     let mut inputs = strict_ready_inputs(&package_root);
@@ -1277,7 +1277,7 @@ fn open_router_fetch_failures_follow_strict_mode() {
 /// AI Gateway / Radius 取回或配置失败：strict 抛出，非 strict 记日志。
 #[test]
 fn ai_gateway_and_radius_failures_follow_strict_mode() {
-    let root = TempDir::new("kiana-generate-models-gateway-");
+    let root = TempDir::with_prefix("kiana-generate-models-gateway-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(&package_root).expect("create package");
     let mut base = strict_ready_inputs(&package_root);
@@ -1379,7 +1379,7 @@ fn restores_the_previous_generated_catalog_after_a_late_write_error() {
     }
     use std::os::unix::fs::PermissionsExt;
 
-    let root = TempDir::new("kiana-generate-models-restore-");
+    let root = TempDir::with_prefix("kiana-generate-models-restore-");
     let package_root = root.path().join("package");
     let providers_dir = package_root.join("src/providers");
     std::fs::create_dir_all(providers_dir.join("data")).expect("create dirs");
@@ -1446,7 +1446,7 @@ fn restores_the_previous_generated_catalog_after_a_late_write_error() {
 /// 生成器的 staging 与聚合器读取也使用 Node 的错误文本。
 #[test]
 fn reports_node_errors_for_missing_generation_paths() {
-    let root = TempDir::new("kiana-generate-models-fs-errors-");
+    let root = TempDir::with_prefix("kiana-generate-models-fs-errors-");
     let package_root = root.path().join("package");
     std::fs::create_dir_all(package_root.join("src")).expect("create src");
     let inputs = GeneratorInputs {

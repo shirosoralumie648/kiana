@@ -92,6 +92,10 @@ impl RuntimeCredentials {
         }
     }
 
+    pub(crate) fn persistent_store(&self) -> Arc<dyn CredentialStore> {
+        Arc::clone(&self.store)
+    }
+
     /// `setRuntimeApiKey(providerId, apiKey)`。
     ///
     /// 只写内存，不持久化、不会失败；同名覆盖项替换值但保持它在 `IndexMap` 中的原位置，

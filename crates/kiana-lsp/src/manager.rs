@@ -30,18 +30,26 @@ const STABLE_SERVER_UPTIME: Duration = Duration::from_secs(60);
 /// Observable lifecycle state of a managed language server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerState {
+    /// 服务器未启动。
     Stopped,
+    /// 正在启动并等待初始化握手。
     Starting,
+    /// 服务器正在索引工作区。
     Indexing,
+    /// 服务器就绪，可以处理请求。
     Running,
+    /// 上次失败后正在冷却，等待下次重启。
     Backoff,
+    /// 重试次数用尽，服务器不可用。
     Failed,
 }
 
 /// Current lifecycle, retry state, progress, and last error for a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerStatus {
+    /// 服务器当前的生命周期状态。
     pub state: ServerState,
+    /// 这个服务器已经重启过的次数。
     pub restart_count: u8,
     /// The last failure while starting, stopping or querying this server.
     pub last_error: Option<LspError>,
@@ -78,6 +86,7 @@ impl ServerStatus {
 /// Timing controls for restart backoff and retirement of idle servers.
 #[derive(Debug, Clone, Copy)]
 pub struct ServerLifecyclePolicy {
+    /// 失败后到下次重试之间的冷却时长。
     pub failure_cooldown: Duration,
     /// Zero disables idle reclamation.
     pub idle_timeout: Duration,
@@ -413,7 +422,9 @@ use label::server_display_label;
 /// Identity of a configured language server instance within a project root.
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub struct ServerId {
+    /// 配置里给这个服务器起的名字。
     pub name: String,
+    /// 这个服务器实例所属的项目根目录。
     pub project_root: PathBuf,
 }
 

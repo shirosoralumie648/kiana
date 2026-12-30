@@ -9,8 +9,9 @@ use kiana_ai::types::{
     UsageCost,
 };
 use kiana_session_core::cache_stats::{
-    CacheMiss, ModelPriceInfo, ModelPriceSource, collect_cache_misses, compute_cache_waste,
-    compute_perfect_cache_attribution, detect_cache_miss,
+    CACHE_TTL_MS, CacheMiss, CacheMissReason, LONG_CACHE_TTL_MS, ModelPriceInfo, ModelPriceSource,
+    STALE_CACHE_MIN_CONTEXT_TOKENS, collect_cache_misses, compute_cache_waste,
+    compute_perfect_cache_attribution, detect_cache_miss, recent_cache_miss, stale_cache_estimate,
 };
 use kiana_session_core::session_manager::{
     FileEntry, SessionEntry, SessionMessageEntry, SessionMessageType, UsageEntry, UsageEntryType,
@@ -39,6 +40,7 @@ struct Options {
     input: u64,
     cache_read: u64,
     cache_write: u64,
+    cache_write1h: Option<u64>,
     cost: UsageCost,
     model: &'static str,
     timestamp: i64,
@@ -50,6 +52,7 @@ impl Default for Options {
             input: 0,
             cache_read: 0,
             cache_write: 0,
+            cache_write1h: None,
             cost: ZERO_COST,
             model: "test-model",
             timestamp: 0,
@@ -69,10 +72,12 @@ fn assistant(options: Options) -> AssistantMessage {
             output: 10,
             cache_read: options.cache_read,
             cache_write: options.cache_write,
-            cache_write1h: None,
+            cache_write1h: options.cache_write1h,
             reasoning: None,
             total_tokens: 0,
             cost: options.cost,
+            cache_read_evidence: None,
+            web_search_requests: 0,
         },
         stop_reason: StopReason::Stop,
         timestamp: options.timestamp,
@@ -109,6 +114,8 @@ fn usage_entry(kind: &str, timestamp: i64) -> SessionEntry {
             reasoning: None,
             total_tokens: 100_000,
             cost: ZERO_COST,
+            cache_read_evidence: None,
+            web_search_requests: 0,
         },
         note: None,
         raw_entry: None,
@@ -770,4 +777,209 @@ fn missing_usage_or_price_remains_unknown_and_provider_billing_requires_evidence
         compute_cold_start_attribution(&[], cold_rates).provider_billed_cost_usd,
         None
     );
+}
+
+mod recent_cache_miss {
+    use super::*;
+
+    fn miss_after_idle() -> AssistantMessage {
+        assistant(Options {
+            input: 90_000,
+            cache_write: 10_000,
+            cost: cost_with(0.0, 0.375),
+            timestamp: 400_000,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn reports_upstream_ttl_expired_with_idle_time_and_threshold() {
+        let miss = recent_cache_miss(
+            &[
+                assistant_entry(&turn1()),
+                assistant_entry(&miss_after_idle()),
+            ],
+            &Models,
+            CACHE_TTL_MS,
+        )
+        .expect("a recent miss");
+        assert_eq!(miss.cause, CacheMissReason::UpstreamTtlExpired);
+        assert_eq!(miss.idle_ms, 400_000.0);
+        assert_eq!(miss.ttl_ms, CACHE_TTL_MS);
+        assert_eq!(miss.timestamp_ms, 400_000.0);
+        assert_eq!(miss.missed_tokens, 100_000.0);
+        close_to(miss.missed_cost, 0.345, 6);
+    }
+
+    #[test]
+    fn reports_model_or_prefix_changed_on_model_switch() {
+        let other_model = assistant(Options {
+            cache_write: 100_000,
+            cost: cost_with(0.0, 0.375),
+            model: "other-model",
+            ..Default::default()
+        });
+        let miss = recent_cache_miss(
+            &[assistant_entry(&turn1()), assistant_entry(&other_model)],
+            &Models,
+            CACHE_TTL_MS,
+        )
+        .expect("a recent miss");
+        assert_eq!(miss.cause, CacheMissReason::ModelOrPrefixChanged);
+    }
+
+    #[test]
+    fn reports_provider_miss_when_it_should_have_hit() {
+        let missed = assistant(Options {
+            input: 105_000,
+            timestamp: 60_000,
+            ..Default::default()
+        });
+        let miss = recent_cache_miss(
+            &[assistant_entry(&turn1()), assistant_entry(&missed)],
+            &Models,
+            CACHE_TTL_MS,
+        )
+        .expect("a recent miss");
+        assert_eq!(miss.cause, CacheMissReason::ProviderMiss);
+        assert_eq!(miss.missed_tokens, 100_000.0);
+    }
+
+    #[test]
+    fn reports_compaction_repay_for_the_first_turn_after_a_compaction() {
+        let after_reset = assistant(Options {
+            cache_write: 20_000,
+            cost: cost_with(0.0, 0.075),
+            ..Default::default()
+        });
+        let entries = [
+            assistant_entry(&turn1()),
+            compaction_entry("c", None, "summary", "x"),
+            assistant_entry(&after_reset),
+        ];
+        let miss = recent_cache_miss(&entries, &Models, CACHE_TTL_MS).expect("a recent miss");
+        assert_eq!(miss.cause, CacheMissReason::CompactionRepay);
+        assert_eq!(miss.missed_tokens, 20_000.0);
+
+        let later = assistant(Options {
+            input: 20_000,
+            timestamp: 60_000,
+            ..Default::default()
+        });
+        let mut with_later = entries.to_vec();
+        with_later.push(assistant_entry(&later));
+        let miss = recent_cache_miss(&with_later, &Models, CACHE_TTL_MS).expect("a recent miss");
+        assert_eq!(miss.cause, CacheMissReason::ProviderMiss);
+        assert_eq!(miss.timestamp_ms, 60_000.0);
+    }
+
+    #[test]
+    fn keeps_the_one_hour_threshold_when_the_miss_was_written_with_long_retention() {
+        let long = assistant(Options {
+            cache_write: 100_000,
+            cache_write1h: Some(100_000),
+            cost: cost_with(0.0, 0.375),
+            ..Default::default()
+        });
+        let missed = assistant(Options {
+            input: 105_000,
+            timestamp: 400_000,
+            ..Default::default()
+        });
+        let miss = recent_cache_miss(
+            &[assistant_entry(&long), assistant_entry(&missed)],
+            &Models,
+            CACHE_TTL_MS,
+        )
+        .expect("a recent miss");
+        assert_eq!(miss.cause, CacheMissReason::ProviderMiss);
+        assert_eq!(miss.ttl_ms, LONG_CACHE_TTL_MS);
+        assert!(miss.ttl_from_snapshot);
+    }
+
+    #[test]
+    fn uses_the_previous_rounds_retention_not_the_current_miss_write() {
+        let short = assistant(Options {
+            cache_write: 100_000,
+            cache_write1h: Some(0),
+            cost: cost_with(0.0, 0.375),
+            ..Default::default()
+        });
+        let missed = assistant(Options {
+            input: 105_000,
+            cache_write: 5_000,
+            cache_write1h: Some(5_000),
+            timestamp: 400_000,
+            ..Default::default()
+        });
+        let miss = recent_cache_miss(
+            &[assistant_entry(&short), assistant_entry(&missed)],
+            &Models,
+            CACHE_TTL_MS,
+        )
+        .expect("a recent miss");
+        assert_eq!(miss.cause, CacheMissReason::UpstreamTtlExpired);
+        assert_eq!(miss.ttl_ms, CACHE_TTL_MS);
+        assert!(miss.ttl_from_snapshot);
+    }
+
+    #[test]
+    fn stops_the_threshold_snapshot_at_a_compaction_boundary() {
+        let long = assistant(Options {
+            cache_write: 100_000,
+            cache_write1h: Some(100_000),
+            cost: cost_with(0.0, 0.375),
+            ..Default::default()
+        });
+        let after_compaction = assistant(Options {
+            input: 105_000,
+            timestamp: 400_000,
+            ..Default::default()
+        });
+        let entries = [
+            assistant_entry(&long),
+            compaction_entry("c", None, "summary", "x"),
+            assistant_entry(&after_compaction),
+        ];
+        let miss = recent_cache_miss(&entries, &Models, CACHE_TTL_MS).expect("a recent miss");
+        assert_eq!(miss.cause, CacheMissReason::CompactionRepay);
+        assert_eq!(miss.ttl_ms, CACHE_TTL_MS);
+        assert!(!miss.ttl_from_snapshot);
+    }
+
+    #[test]
+    fn reports_none_for_healthy_sessions() {
+        assert_eq!(
+            recent_cache_miss(
+                &[assistant_entry(&turn1()), assistant_entry(&turn2())],
+                &Models,
+                CACHE_TTL_MS,
+            ),
+            None
+        );
+    }
+}
+
+mod stale_cache_estimate {
+    use super::*;
+
+    #[test]
+    fn only_offers_an_estimate_for_a_long_idle_context() {
+        assert!(stale_cache_estimate(299_999.0, 300_000.0, 40_000, 3.0).is_none());
+        assert!(stale_cache_estimate(400_000.0, 300_000.0, 31_999, 3.0).is_none());
+        let estimate =
+            stale_cache_estimate(300_000.0, 300_000.0, STALE_CACHE_MIN_CONTEXT_TOKENS, 3.0)
+                .expect("at the threshold");
+        close_to(estimate.estimate_usd, 0.096, 6);
+    }
+
+    #[test]
+    fn the_notice_marks_the_amount_as_an_estimate() {
+        let estimate = stale_cache_estimate(400_000.0, 300_000.0, 40_000, 3.0).unwrap();
+        close_to(estimate.estimate_usd, 0.12, 6);
+        let notice = estimate.notice();
+        assert!(notice.contains("$0.12"));
+        assert!(notice.contains("估算"));
+        assert!(notice.contains("先压缩再发送"));
+    }
 }

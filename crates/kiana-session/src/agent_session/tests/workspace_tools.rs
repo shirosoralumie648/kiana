@@ -4,6 +4,66 @@ use crate::subagent::task_tool::TASK_TOOL_NAME;
 use kiana_config::settings::schema::Settings;
 use kiana_tools::definition::create_tool_definition_from_agent_tool;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_session_merge_check_stops_its_child() {
+    use crate::subagent::isolation::handoff::{CheckOutcome, MergeCheckRequest};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let cwd = root.to_str().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let session = create_agent_session(CreateAgentSessionOptions {
+                cwd: Some(cwd.to_owned()),
+                agent_dir: Some(cwd.to_owned()),
+                session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+                settings_manager: Some(SettingsManager::in_memory(Settings::default())),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .session;
+            session.set_permission_mode(PermissionMode::BypassPermissions);
+            let cancel = CancellationToken::new();
+            let request = MergeCheckRequest {
+                source_root: root.clone(),
+                merged_root: root.clone(),
+                cwd: root.clone(),
+                command: "(touch started; sleep 2; touch survived) & wait".into(),
+            };
+            let stop = cancel.clone();
+            let started = root.join("started");
+            let watcher = tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !started.exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("merge check did not start");
+                stop.cancel();
+            });
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(15),
+                session.run_merge_check_command(request, Some(cancel)),
+            )
+            .await
+            .expect("merge check did not finish");
+            watcher.await.unwrap();
+            assert_eq!(outcome, CheckOutcome::Cancelled);
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            assert!(
+                !root.join("survived").exists(),
+                "child survived cancellation"
+            );
+            session.dispose();
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn parameter_concurrency_survives_session_registration() {
     use kiana_agent_core::ConcurrencySafety::{Exclusive, Shared};
@@ -49,6 +109,89 @@ async fn parameter_concurrency_survives_session_registration() {
             assert_eq!(
                 tool.concurrency_safety(&serde_json::json!({"path": "private.txt"})),
                 Exclusive
+            );
+            session.dispose();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn registered_bash_classifies_static_read_only_commands_as_shared() {
+    use kiana_agent_core::ConcurrencySafety::{Exclusive, Shared};
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_str().unwrap();
+    let settings = SettingsManager::in_memory(Settings::default());
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let session = create_agent_session(CreateAgentSessionOptions {
+                cwd: Some(cwd.to_owned()),
+                agent_dir: Some(cwd.to_owned()),
+                session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+                settings_manager: Some(settings.clone()),
+                tools: Some(vec!["bash".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .session;
+            let bash = session
+                .core
+                .get_callable_tools()
+                .into_iter()
+                .find(|tool| tool.name == "bash")
+                .expect("registered bash tool");
+
+            for command in [
+                "ls -la",
+                "git log --oneline -5",
+                "cat a.txt | head -20",
+                "ls -la && git diff --stat",
+            ] {
+                assert_eq!(
+                    bash.concurrency_safety(&json!({"command": command})),
+                    Shared,
+                    "{command}"
+                );
+            }
+
+            for command in [
+                "echo hi > out.txt",
+                "cat a | tee out",
+                "ls && rm x",
+                "ls; touch x",
+                "cat $HOME/x",
+                "echo $(pwd)",
+                "cat <<EOF\nhi\nEOF",
+                "ls \\\n-la",
+                "sed -i 's/a/b/' f",
+                "git branch -D x",
+                "git checkout main",
+                "touch x",
+            ] {
+                assert_eq!(
+                    bash.concurrency_safety(&json!({"command": command})),
+                    Exclusive,
+                    "{command}"
+                );
+            }
+
+            assert_eq!(
+                bash.concurrency_safety(&json!({"command": "ls -la", "background": true})),
+                Exclusive
+            );
+            assert_eq!(bash.concurrency_safety(&json!({"command": 42})), Exclusive);
+
+            settings.set_shell_command_prefix(Some("source ~/.env".into()));
+            assert_eq!(
+                bash.concurrency_safety(&json!({"command": "ls -la"})),
+                Exclusive
+            );
+            settings.set_shell_command_prefix(None);
+            assert_eq!(
+                bash.concurrency_safety(&json!({"command": "ls -la"})),
+                Shared
             );
             session.dispose();
         })

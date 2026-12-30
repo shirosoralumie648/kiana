@@ -7,8 +7,9 @@ use crate::cli::session_picker::select_session;
 use crate::cli::setup::{CliExit, CliResult, Output, Style};
 use kiana_config::settings::SettingsManager;
 use kiana_core::config::ENV_SESSION_DIR;
-use kiana_session_core::session_manager::{NewSessionOptions, SessionManager};
+use kiana_session_core::session_manager::{NewSessionOptions, SessionInfo, SessionManager};
 use kiana_tui::theme::stop_theme_watcher;
+use std::io::IsTerminal;
 use std::sync::Arc;
 
 /// `ResolvedSession`。
@@ -115,16 +116,6 @@ async fn resolve_session_path(
     })
 }
 
-/// `openSessionOrExit(path, sessionDir?)`。
-fn open_session_or_exit(
-    path: &str,
-    session_dir: Option<&str>,
-    output: &Output,
-) -> CliResult<SessionManager> {
-    SessionManager::open(path, session_dir, None)
-        .map_err(|error| report_session_error(output, &error))
-}
-
 /// `forkSessionOrExit(sourcePath, cwd, sessionDir?, sessionId?)`。
 fn fork_session_or_exit(
     source_path: &str,
@@ -143,6 +134,26 @@ fn fork_session_or_exit(
         }),
     )
     .map_err(|error| report_session_error(output, &error))
+}
+
+async fn open_path_handoff(
+    path: &str,
+    cwd: &str,
+    session_dir: Option<&str>,
+    settings_manager: &SettingsManager,
+    output: &Output,
+) -> CliResult<SessionManager> {
+    super::session_handoff::open_path_with_handoff(path, cwd, session_dir, settings_manager, output)
+        .await
+}
+
+async fn continue_handoff(
+    cwd: &str,
+    session_dir: Option<&str>,
+    settings_manager: &SettingsManager,
+    output: &Output,
+) -> CliResult<SessionManager> {
+    super::session_handoff::continue_with_handoff(cwd, session_dir, settings_manager, output).await
 }
 
 /// 根据用户的会话选择和项目目录创建或恢复会话。
@@ -218,7 +229,7 @@ pub async fn create_session_manager(
         let resolved = resolve_session_path(&session_arg, cwd, session_dir).await?;
         return match resolved {
             ResolvedSession::Path { path } | ResolvedSession::Local { path } => {
-                open_session_or_exit(&path, session_dir, output)
+                open_path_handoff(&path, cwd, session_dir, settings_manager, output).await
             }
             ResolvedSession::Global {
                 path,
@@ -253,8 +264,7 @@ pub async fn create_session_manager(
     }
 
     if parsed.r#continue {
-        return SessionManager::continue_recent(cwd, session_dir)
-            .map_err(|error| report_session_error(output, &error));
+        return continue_handoff(cwd, session_dir, settings_manager, output).await;
     }
 
     if let Some(session_id) = js_truthy(parsed.session_id.as_deref()).map(str::to_string) {
@@ -262,7 +272,7 @@ pub async fn create_session_manager(
             let ResolvedSession::Local { path } = existing else {
                 unreachable!("find_local_session_by_exact_id only returns Local");
             };
-            return open_session_or_exit(&path, session_dir, output);
+            return open_path_handoff(&path, cwd, session_dir, settings_manager, output).await;
         }
         output.write_line_stderr(&Style::detect().yellow(&format!(
             "Warning: No project session found with id '{session_id}'; creating a new session with that id."
@@ -286,6 +296,7 @@ pub(super) fn default_session(
         && parsed.remote.is_none()
     {
         use kiana_session::workspace_home::{WorkspaceHome, root};
+        use kiana_session_core::session_writer_lease::SessionWriterLeaseError;
         use std::path::Path;
         let home_root = root(&settings_manager.agent_dir(), session_dir.map(Path::new));
         return WorkspaceHome::prepare(&home_root, Path::new(cwd))
@@ -298,7 +309,15 @@ pub(super) fn default_session(
                 } else {
                     output.write_line_stderr(&format!("Cannot open this project's PM Home. {error}"));
                 }
-                CliExit::new(1)
+                let busy = matches!(
+                    error.get_ref().and_then(|cause| cause.downcast_ref::<SessionWriterLeaseError>()),
+                    Some(SessionWriterLeaseError::Busy { .. })
+                );
+                CliExit::new(match (busy, parsed.pm_handoff.as_ref()) {
+                    (true, Some(crate::cli::args::Handoff::Take { .. })) => crate::work_cli::auto::WORK_HOME_BUSY,
+                    (true, Some(crate::cli::args::Handoff::Reconcile { .. })) => crate::work_cli::auto::RECONCILE_BUSY,
+                    _ => 1,
+                })
             });
     }
     SessionManager::create(
@@ -318,6 +337,13 @@ async fn resume_session(
     settings_manager: &SettingsManager,
     output: &Output,
 ) -> CliResult<SessionManager> {
+    // stdout 不是终端（或测试捕获输出）时打不开会话选择 TUI，改输出当前项目的文字
+    // 会话清单；`--mode json/rpc` 下 stdout 已被协议接管，清单会写到 stderr。
+    if output.is_capture() || !std::io::stdout().is_terminal() {
+        return resume_session_without_tty(cwd, session_dir, output).await;
+    }
+    let snapshots = super::resume_selection::ResumeSelections::default();
+    let current_snapshots = snapshots.clone();
     let current_cwd = cwd.to_string();
     let current_session_dir = session_dir.map(str::to_string);
     let current_loader_cwd = current_cwd.clone();
@@ -326,24 +352,34 @@ async fn resume_session(
         Arc::new(move |on_progress, signal| {
             let cwd = current_loader_cwd.clone();
             let session_dir = current_loader_dir.clone();
+            let snapshots = current_snapshots.clone();
             Box::pin(async move {
-                SessionManager::list(&cwd, session_dir.as_deref(), on_progress, signal.as_ref())
-                    .await
+                let progress = super::resume_selection::progress_without_partial(on_progress);
+                let sessions = SessionManager::list_selected(
+                    &cwd,
+                    session_dir.as_deref(),
+                    progress,
+                    signal.as_ref(),
+                )
+                .await?;
+                Ok(snapshots.record(sessions))
             })
         });
     let all_loader_dir = current_session_dir.clone();
+    let all_snapshots = snapshots.clone();
     let all_sessions_loader: kiana_selectors::components::session_selector::SessionsLoader =
         Arc::new(move |on_progress, signal| {
             let session_dir = all_loader_dir.clone();
+            let snapshots = all_snapshots.clone();
             Box::pin(async move {
-                // 同 `resolveSessionPath`：空 sessionDir 是 JS 假值，`listAll` 回退到
-                // 默认的全局 sessions 目录。
-                match session_dir.filter(|dir| !dir.is_empty()) {
+                let progress = super::resume_selection::progress_without_partial(on_progress);
+                let sessions = match session_dir.filter(|dir| !dir.is_empty()) {
                     Some(dir) => {
-                        SessionManager::list_all_in(&dir, on_progress, signal.as_ref()).await
+                        SessionManager::list_all_selected_in(&dir, progress, signal.as_ref()).await
                     }
-                    None => SessionManager::list_all(on_progress, signal.as_ref()).await,
-                }
+                    None => SessionManager::list_all_selected(progress, signal.as_ref()).await,
+                }?;
+                Ok(snapshots.record(sessions))
             })
         });
     let selected = select_session(
@@ -360,7 +396,74 @@ async fn resume_session(
         output.write_line_stdout(&Style::detect().dim("No session selected"));
         return Err(CliExit::new(0));
     };
-    open_session_or_exit(&selected_path, session_dir, output)
+    let Some(selected) = snapshots.get(&selected_path) else {
+        output.write_line_stderr(
+            &Style::detect().red("所选会话在加载期间发生变化。请重新打开会话选择器后重试。"),
+        );
+        return Err(CliExit::new(1));
+    };
+    super::session_handoff::open_selected_with_handoff(
+        &selected,
+        cwd,
+        session_dir,
+        settings_manager,
+        output,
+    )
+    .await
+}
+
+/// 非终端下的 `--resume`：列出当前项目会话后以退出码 0 结束，不创建选择器。
+async fn resume_session_without_tty(
+    cwd: &str,
+    session_dir: Option<&str>,
+    output: &Output,
+) -> CliResult<SessionManager> {
+    let sessions = SessionManager::list(cwd, session_dir, None, None)
+        .await
+        .map_err(|error| report_list_error(output, &error))?;
+    write_session_list(&sessions, output);
+    output.write_line_stdout("Use \"kiana --session <id>\" to open a session.");
+    Err(CliExit::new(0))
+}
+
+/// 把会话信息渲染成纯文字表格；控制字符会转义，避免破坏终端/日志。
+fn write_session_list(sessions: &[SessionInfo], output: &Output) {
+    if sessions.is_empty() {
+        output.write_line_stdout("No sessions");
+        return;
+    }
+    output.write_line_stdout("ID\tTITLE\tUPDATED\tMESSAGES");
+    for session in sessions {
+        let title = session
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(session.first_message.as_str());
+        let updated = if session.modified.is_finite() {
+            kiana_ai::model_catalog::js_date_to_iso_string(session.modified as i64)
+        } else {
+            "-".to_string()
+        };
+        output.write_line_stdout(&format!(
+            "{}\t{}\t{}\t{}",
+            escape_cell(&session.id),
+            escape_cell(title),
+            updated,
+            session.message_count,
+        ));
+    }
+}
+
+fn escape_cell(value: &str) -> String {
+    let mut text = String::new();
+    for character in value.chars() {
+        if character.is_control() {
+            text.extend(character.escape_default());
+        } else {
+            text.push(character);
+        }
+    }
+    text
 }
 
 /// `Error: {message}` 并返回退出码 1。

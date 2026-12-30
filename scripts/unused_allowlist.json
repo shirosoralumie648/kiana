@@ -185,11 +185,6 @@
     },
     {
       "path": "crates/kiana-coding-agent/src/cli/setup.rs",
-      "name": "is_capture",
-      "reason": "Output 经 coding-agent/src/lib.rs 根导出，提供嵌入式 CLI 捕获模式判定。保留具体的宿主输出接口。"
-    },
-    {
-      "path": "crates/kiana-coding-agent/src/cli/setup.rs",
       "name": "with_enabled",
       "reason": "Style 经 coding-agent/src/lib.rs 根导出。显式控制宿主输出是否着色，是已文档化构造接口。"
     },
@@ -202,11 +197,6 @@
       "path": "crates/kiana-coding-agent/src/cron/runner.rs",
       "name": "with_script_timeout_secs",
       "reason": "cron/mod.rs 导出 SessionJobDispatcher。方法供宿主限制脚本执行时间，改变其公开构造能力需另行确认。"
-    },
-    {
-      "path": "crates/kiana-coding-agent/src/cron/scheduler/maintenance.rs",
-      "name": "cancel_execution",
-      "reason": "cron/mod.rs 导出 CronScheduler。方法将活动执行的账本标记为取消且保留终态，不等同于停止进程。"
     },
     {
       "path": "crates/kiana-coding-agent/src/doctor/command.rs",
@@ -424,9 +414,9 @@
       "reason": "根导出的 RelationsProjection 可按 RelationSource 查询关系来源。relations/mod.rs 明确静态/LSP 来源区分。"
     },
     {
-      "path": "crates/kiana-lsp/src/relations/model.rs",
+      "path": "crates/kiana-lsp/src/relations/model/impls.rs",
       "name": "with_evidence_ref",
-      "reason": "根导出的 RelationEdge 为关系附加 ArtifactStore 证据 URI（relations/model.rs:407-410），用于带证据的关系投影。"
+      "reason": "根导出的 RelationEdge 为关系附加 ArtifactStore 证据 URI（relations/model/impls.rs:64-67），用于带证据的关系投影。"
     },
     {
       "path": "crates/kiana-mcp/src/client/operations.rs",
@@ -497,11 +487,6 @@
       "path": "crates/kiana-resources/src/skills/definition.rs",
       "name": "load_skill_definitions",
       "reason": "公开接口由 resources/src/skills/mod.rs:40。该函数用于按配置位置汇总加载技能定义。"
-    },
-    {
-      "path": "crates/kiana-resources/src/skills/definition.rs",
-      "name": "load_skill_definitions_from_dir",
-      "reason": "公开接口由 resources/src/skills/mod.rs:40。该函数用于从单个目录加载技能定义。"
     },
     {
       "path": "crates/kiana-sandbox/src/execution_policy.rs",

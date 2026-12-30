@@ -17,6 +17,7 @@
 
 pub mod canonical_tool;
 pub mod claims;
+pub mod follow_up;
 pub mod isolation;
 pub mod nested_scope;
 pub mod permissions;
@@ -36,6 +37,7 @@ pub mod yield_tool;
 pub use canonical_tool::{
     CanonicalToolId, ToolNamespace, ToolPattern, ToolPermissionSet, ToolSelection,
 };
+pub use follow_up::FollowUpInbox;
 pub use isolation::{
     BaselineFile, BaselineSkip, IsolatedWorkspace, IsolationBackend, IsolationCapabilities,
     IsolationError, IsolationMode, IsolationOptions, NestedBaseline, NestedDelta, RepoBaseline,
@@ -71,12 +73,13 @@ pub use verify::{
     verify_work,
 };
 pub use work::{
-    BackgroundWorkHandle, MemoryWorkStore, RunId, SystemWorkClock, WORK_PROTOCOL_VERSION,
-    WorkAcceptance, WorkAcceptancePolicy, WorkApproval, WorkClock, WorkEvent, WorkEventKind,
-    WorkEventSink, WorkEvidence, WorkId, WorkIsolation, WorkMode, WorkOptions, WorkPlanId,
-    WorkRecovery, WorkRequest, WorkResult, WorkRunOutcome, WorkStore, WorkStoreError, WorkTerminal,
-    WorkUsage, WorkValidationError, build_work_request, encode_work_event, encode_work_request,
-    encode_work_result, new_run_id, next_work_id,
+    BackgroundWorkHandle, ExternalModelFailureKind, MemoryWorkStore, RunId, SystemWorkClock,
+    WORK_PROTOCOL_VERSION, WorkAcceptance, WorkAcceptancePolicy, WorkApproval, WorkClock,
+    WorkEvent, WorkEventKind, WorkEventSink, WorkEvidence, WorkExecutionEvidence, WorkId,
+    WorkIsolation, WorkMode, WorkOptions, WorkPlanId, WorkRecovery, WorkRequest, WorkResult,
+    WorkRunOutcome, WorkStore, WorkStoreError, WorkTerminal, WorkUsage, WorkValidationError,
+    build_work_request, encode_work_event, encode_work_request, encode_work_result, new_run_id,
+    next_work_id,
 };
 pub use work_graph::{
     GraphRefresh, WorkGraph, WorkGraphEdge, WorkGraphNode, WorkGraphSet, WorkGraphState,

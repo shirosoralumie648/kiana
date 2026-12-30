@@ -30,6 +30,10 @@ struct Verified {
 }
 
 impl Assignment {
+    pub(crate) fn model(&self) -> &str {
+        &self.model
+    }
+
     pub(crate) fn set_verdict(&mut self, passed: bool, receipt: Option<String>) {
         self.verified = receipt.map(|receipt| Verified { receipt, passed });
     }
@@ -154,7 +158,7 @@ fn rows_for_work(agent_dir: &Path, generation: &str, work: &WorkHeader, rows: &m
         rows.push(Row {
             device: "local",
             agent: run.request.profile.clone(),
-            model: tag.model.clone(),
+            model: tag.model().to_owned(),
             kind: tag.kind,
             run_id: run.run_id.0.clone(),
             receipt: proof.map(|v| v.receipt.clone()),

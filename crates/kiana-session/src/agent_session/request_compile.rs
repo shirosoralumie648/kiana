@@ -15,6 +15,8 @@ mod native;
 mod report;
 use report::Report;
 
+pub(super) const WORK_COMPILE_ENTRY: &str = "kiana.work.compile";
+
 pub(super) struct Pending {
     pub attestation: RequestAttestation,
     pub binding: Option<Binding>,
@@ -239,7 +241,7 @@ pub(super) fn verify_dispatch_attestation(
     worker_archive: Option<OutputArchive>,
 ) -> Result<(TranscriptContext, Option<Report>), AiError> {
     let core = weak.upgrade().ok_or_else(|| denied("会话已关闭。"))?;
-    let digest = crate::work_context::wire_digest(&context.as_context().messages);
+    let digest = core.wire_digest_cached(&context.as_context().messages);
     let internal = fast_mode::INTERNAL_REQUEST.try_with(|()| ()).is_ok();
     let matches_role = |p| match p {
         RequestPurpose::MainTurn => !child && !internal,
@@ -314,9 +316,7 @@ pub(super) fn verify_dispatch_attestation(
     if purpose == RequestPurpose::MainTurn
         && let Some(revision) = lock(&core.last_context_revision).as_mut()
     {
-        revision.set_final_digest(crate::work_context::wire_digest(
-            &request.as_context().messages,
-        ));
+        revision.set_final_digest(core.wire_digest_cached(&request.as_context().messages));
         revision.token_estimate = native::estimate_input_tokens(&request);
     }
     Ok((request, (!internal).then_some(report)))
@@ -357,6 +357,10 @@ impl Runtime {
 }
 
 impl Core {
+    pub(super) fn wire_digest_cached(&self, messages: &[kiana_ai::types::Message]) -> String {
+        self.telemetry.wire_digest_cached(messages)
+    }
+
     /// A separate, single-use grant per dispatch keeps concurrent workers
     /// with identical prompts from consuming one another's authorization.
     pub(super) fn attested_child_stream(
@@ -385,7 +389,7 @@ impl Core {
                 }
                 let grants = Mutex::new(vec![Pending {
                     attestation: RequestAttestation {
-                        digest: crate::work_context::wire_digest(&context.as_context().messages),
+                        digest: core.wire_digest_cached(&context.as_context().messages),
                         purpose,
                         created_at_ms: now_ms().max(0) as u64,
                     },

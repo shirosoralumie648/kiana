@@ -30,7 +30,8 @@ use kiana_ext_api::types::ExtensionFactory;
 use kiana_resources::loader::{
     DefaultResourceLoader, DefaultResourceLoaderOptions, ResourceLoader,
 };
-use kiana_session::agent_session::{AgentSession, AgentSessionEvent};
+use kiana_session::agent_session::{AgentSession, AgentSessionEvent, PromptOptions};
+use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
 use serde_json::json;
 
@@ -62,11 +63,7 @@ pub fn install_engine() -> TestEngine {
     TestEngine { _engine: engine }
 }
 
-/// 在 current_thread runtime + `LocalSet` 上运行测试体（扩展派发要求同线程）。
-pub async fn run<F: std::future::Future>(future: F) -> F::Output {
-    let local = tokio::task::LocalSet::new();
-    local.run_until(future).await
-}
+pub use crate::common::run;
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -151,7 +148,10 @@ pub async fn sdk_fixture(settings: Option<Settings>) -> SdkFixture {
         name: Some(provider_id.clone()),
         base_url: Some(models[0].base_url.clone()),
         headers: None,
-        auth: kiana_ai::auth::types::ProviderAuth::default(),
+        auth: kiana_ai::auth::types::ProviderAuth {
+            api_key: Some(kiana_ai::auth::helpers::env_api_key_auth("faux key", &[])),
+            oauth: None,
+        },
         models: models
             .iter()
             .cloned()
@@ -165,7 +165,9 @@ pub async fn sdk_fixture(settings: Option<Settings>) -> SdkFixture {
         classifiers: None,
     })
     .expect("faux provider");
-    let _ = model_runtime.register_native_provider(provider);
+    model_runtime
+        .register_native_provider(provider)
+        .expect("register faux provider");
     for _ in 0..200 {
         let _ = model_runtime
             .refresh(ModelsRefreshOptions {
@@ -178,6 +180,11 @@ pub async fn sdk_fixture(settings: Option<Settings>) -> SdkFixture {
         }
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
+
+    assert!(
+        model_runtime.has_configured_auth(&provider_id),
+        "faux credentials not configured"
+    );
 
     let settings_manager = SettingsManager::in_memory(settings.unwrap_or_default());
     SdkFixture {
@@ -231,6 +238,42 @@ pub async fn empty_loader(
 /// `getBlockImages` 等设置来自 settings JSON。
 pub fn settings(json_value: serde_json::Value) -> Settings {
     serde_json::from_value(json_value).expect("settings")
+}
+
+/// 验收 1 的轻量构造助手：用调用方给的 [`kiana_test_support::temp::TempProject`] 目录 +
+/// faux 回一句 `回复：{text}`，走 `create_agent_session` 公开入口驱动会话落盘，返回会话文件原文。
+pub async fn test_support_prompt(
+    project: &kiana_test_support::temp::TempProject,
+    text: &str,
+) -> String {
+    let fixture = sdk_fixture(None).await;
+    let cwd = project.project_dir().to_string_lossy().into_owned();
+    let agent_dir = project.agent_dir().to_string_lossy().into_owned();
+    let loader = empty_loader(&cwd, &agent_dir, &fixture.settings_manager).await;
+    let created = create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd),
+        agent_dir: Some(agent_dir),
+        model: fixture.model(Some("faux-1")),
+        model_runtime: Some(fixture.model_runtime.clone()),
+        settings_manager: Some(fixture.settings_manager.clone()),
+        resource_loader: Some(loader),
+        ..Default::default()
+    })
+    .await
+    .expect("create session");
+    let session = created.session;
+    fixture.set_responses(vec![kiana_test_support::model::reply(format!(
+        "回复：{text}"
+    ))]);
+    session
+        .prompt(text.to_string(), PromptOptions::default())
+        .await
+        .expect("prompt");
+    session.wait_for_idle().await;
+    let session_file = session.session_file().expect("session file");
+    let raw = std::fs::read_to_string(&session_file).expect("read session file");
+    session.dispose();
+    raw
 }
 
 /// 捕获到的请求选项摘要（`SimpleStreamOptions` 不是 `Clone`，只能挑字段）。
@@ -507,6 +550,8 @@ pub struct RuntimeHostOptions {
     pub cwd: Option<String>,
     pub session_manager: Option<SessionManager>,
     pub bootstrap_model: bool,
+    pub takeover_source: Option<(bool, bool)>,
+    pub load_skills: bool,
 }
 
 impl Default for RuntimeHostOptions {
@@ -516,6 +561,8 @@ impl Default for RuntimeHostOptions {
             cwd: None,
             session_manager: None,
             bootstrap_model: true,
+            takeover_source: None,
+            load_skills: false,
         }
     }
 }
@@ -590,6 +637,8 @@ pub async fn runtime_host(options: RuntimeHostOptions) -> RuntimeHost {
 
     let provider_factory = faux_provider_factory(&faux);
     let user_factory = options.extension_factory.clone();
+    let takeover_source = options.takeover_source;
+    let load_skills = options.load_skills;
     let factory_agent_dir = agent_dir.clone();
     let factory: CreateAgentSessionRuntimeFactory = Arc::new(move |input| {
         let provider_factory = Arc::clone(&provider_factory);
@@ -607,7 +656,7 @@ pub async fn runtime_host(options: RuntimeHostOptions) -> RuntimeHost {
                 agent_dir: Some(agent_dir),
                 resource_loader_options: Some(DefaultResourceLoaderOptions {
                     extension_factories: factories,
-                    no_skills: true,
+                    no_skills: !load_skills,
                     no_prompt_templates: true,
                     no_themes: true,
                     no_context_files: true,
@@ -617,26 +666,30 @@ pub async fn runtime_host(options: RuntimeHostOptions) -> RuntimeHost {
             })
             .await
             .map_err(|error| AgentSessionRuntimeError::Other(error.message))?;
-            let created =
-                create_agent_session_from_services(CreateAgentSessionFromServicesOptions {
-                    services: services.clone(),
-                    session_manager: input.session_manager,
-                    session_start_event: input.session_start_event,
-                    model: bootstrap_model.clone(),
-                    thinking_level: None,
-                    scoped_models: Vec::new(),
-                    tools: None,
-                    exclude_tools: None,
-                    no_tools: None,
-                    custom_tools: Vec::new(),
+            let session_options = CreateAgentSessionFromServicesOptions {
+                services: services.clone(),
+                session_manager: input.session_manager,
+                session_start_event: input.session_start_event,
+                model: bootstrap_model.clone(),
+                thinking_level: None,
+                scoped_models: Vec::new(),
+                tools: None,
+                exclude_tools: None,
+                no_tools: None,
+                custom_tools: Vec::new(),
 
-                    loop_guard: None,
-                    budget_config: None,
-                    budget_overrides: None,
-                    loop_guard_overrides: None,
-                })
-                .await
-                .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
+                loop_guard: None,
+                budget_config: None,
+                budget_overrides: None,
+                loop_guard_overrides: None,
+            };
+            let created = if let Some(source) = takeover_source {
+                kiana_session::agent_session_services::create_agent_session_from_services_with_startup_source(
+                    session_options, Default::default(), None, source,
+                ).await
+            } else {
+                create_agent_session_from_services(session_options).await
+            }.map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
             Ok(CreateAgentSessionRuntimeResult {
                 session: created.session,
                 extensions_result: created.extensions_result,

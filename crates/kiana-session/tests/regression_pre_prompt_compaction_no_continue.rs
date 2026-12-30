@@ -25,6 +25,8 @@ fn usage_with_total(total: u64) -> Usage {
         reasoning: None,
         total_tokens: total,
         cost: UsageCost::default(),
+        cache_read_evidence: None,
+        web_search_requests: 0,
     }
 }
 

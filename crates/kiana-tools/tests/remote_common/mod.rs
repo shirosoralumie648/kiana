@@ -91,50 +91,8 @@ pub fn node_process_arch() -> &'static str {
     }
 }
 
-/// 一个临时目录，drop 时递归删除。
-pub struct TempDir {
-    path: PathBuf,
-    _inner: Option<tempfile::TempDir>,
-}
-
-impl TempDir {
-    /// `mkdtempSync(join(tmpdir(), prefix))`。
-    pub fn new(prefix: &str) -> Self {
-        let inner = tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir()
-            .expect("create a temporary directory");
-        TempDir {
-            path: inner.path().to_path_buf(),
-            _inner: Some(inner),
-        }
-    }
-
-    /// 已存在的目录（例如 `mkdtemp` 之后又被 `canonicalize` 的根）。
-    pub fn from_path(path: PathBuf) -> Self {
-        TempDir { path, _inner: None }
-    }
-
-    /// 目录路径。
-    pub fn path(&self) -> &str {
-        self.path.to_str().expect("the temporary path is UTF-8")
-    }
-
-    /// 目录下的路径。
-    pub fn join(&self, name: &str) -> String {
-        self.path.join(name).to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if let Some(inner) = self._inner.take() {
-            drop(inner);
-        } else {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
+/// 临时目录，drop 时递归删除。
+pub use kiana_test_support::temp::TempProject as TempDir;
 
 /// 旧 daemon 的启动命令（`sh` 包装：把 `serve --token <hex>` 的 token 放进环境变量）。
 ///
@@ -266,6 +224,8 @@ pub struct FakeDaemonConfig {
     pub open_reply_gate: Option<String>,
     /// File or directory handle to return; defaults to 1.
     pub file_handle: Option<u64>,
+    /// Return EACCES when opening a file.
+    pub deny_open: bool,
     /// `readdir` 回复前的延迟。
     pub readdir_delay_ms: u64,
     /// `readdir` 回复的条目（原始 JSON）；缺省为空。
@@ -445,6 +405,10 @@ fn serve_fake_daemon(token: &str, config: FakeDaemonConfig) {
             .unwrap_or("");
         let reply = match op {
             "hello" => Some((2, hello.clone())),
+            "open" if config.deny_open => Some((
+                3,
+                serde_json::json!({"code":"EACCES", "message":"permission denied"}),
+            )),
             "open" => {
                 if let Some(gate) = &config.open_reply_gate {
                     while !std::path::Path::new(gate).exists() {
@@ -460,6 +424,14 @@ fn serve_fake_daemon(token: &str, config: FakeDaemonConfig) {
                 2,
                 serde_json::json!({"handle": config.file_handle.unwrap_or(1)}),
             )),
+            "lstat"
+                if config.deny_open
+                    && json.get("path").and_then(serde_json::Value::as_str) == Some("/work") =>
+            {
+                let mut directory = info.clone();
+                directory["kind"] = serde_json::json!("directory");
+                Some((2, directory))
+            }
             "fstat" | "lstat" => Some((2, info.clone())),
             "pread" => Some((2, serde_json::json!({}))),
             "scanLines" => Some((

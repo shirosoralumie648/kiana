@@ -192,6 +192,83 @@ class WiretapAndTriageTests(unittest.TestCase):
             md = triage_engine.render_markdown(report)
             self.assertIn("Ref_PASS ∩ Kiana_FAIL", md)
 
+    def test_triage_maps_chinese_reasons_and_keeps_tiers_in_separate_tables(self):
+        self.assertEqual(triage_engine.terminal_status(None, "做完"), "completed")
+        self.assertEqual(triage_engine.terminal_status(None, "时间"), "budget_exhausted")
+        self.assertEqual(triage_engine.terminal_status(None, "花费"), "budget_exhausted")
+        self.assertEqual(triage_engine.terminal_status(None, "循环"), "product_error")
+        self.assertEqual(triage_engine.terminal_status(None, "报错"), "product_error")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def write_trial(agent, tier, termination, reward, loop=False):
+                trial_dir = root / agent / tier / "job1" / f"task-alpha__{tier}"
+                (trial_dir / "agent").mkdir(parents=True, exist_ok=True)
+                (trial_dir / "result.json").write_text(
+                    json.dumps(
+                        {
+                            "task_name": "task-alpha",
+                            "trial_name": f"task-alpha__{tier}",
+                            "verifier_result": {"rewards": {"reward": reward}},
+                            "agent_result": {
+                                "n_input_tokens": 100,
+                                "n_cache_tokens": 50,
+                                "n_output_tokens": 20,
+                                "cost_usd": 0.01,
+                                "metadata": {
+                                    "eval_tier": tier,
+                                    "termination_reason": termination,
+                                    "loop_guard_triggered": loop,
+                                },
+                            },
+                        }
+                    )
+                )
+                (trial_dir / "agent" / "diagnostics.json").write_text(
+                    json.dumps(
+                        {
+                            "assistant_messages": 4,
+                            "termination_reason": termination,
+                            "loop_guard_triggered": loop,
+                            "eval_tier": tier,
+                            "tool_calls_by_name": {"edit": 1},
+                            "tool_errors": {},
+                        }
+                    )
+                )
+
+            write_trial("kiana", "short", "循环", 0.0, loop=True)
+            write_trial("kiana", "task", "花费", 0.0)
+            write_trial("claude", "short", "做完", 1.0)
+            write_trial("claude", "task", "做完", 1.0)
+
+            outcomes = {
+                "kiana": triage_engine.discover_trials("kiana", root / "kiana", None),
+                "claude": triage_engine.discover_trials("claude", root / "claude", None),
+            }
+            report = triage_engine.build_triage(outcomes, "kiana", k=1, counterfactuals={})
+            self.assertEqual(report["eval_tiers"], ["short", "task"])
+            self.assertEqual(set(report["tier_reports"]), {"short", "task"})
+            short_codes = [
+                row["code"] for row in report["tier_reports"]["short"]["fix_priority_leaderboard"]
+            ]
+            task_codes = [
+                row["code"] for row in report["tier_reports"]["task"]["fix_priority_leaderboard"]
+            ]
+            self.assertIn("P1_NO_PROGRESS_LOOP", short_codes)
+            self.assertNotIn("P2_INFINITE_SELFTEST", short_codes)
+            self.assertIn("P2_INFINITE_SELFTEST", task_codes)
+            self.assertNotIn("P1_NO_PROGRESS_LOOP", task_codes)
+
+            md = triage_engine.render_markdown(report)
+            self.assertEqual(md.count("| Agent | Tasks |"), 2)
+            self.assertIn("eval_tier: `short`", md)
+            self.assertIn("eval_tier: `task`", md)
+            self.assertIn("## 评测档位：`short`", md)
+            self.assertIn("## 评测档位：`task`", md)
+            self.assertEqual(md.count("Ref_PASS ∩ Kiana_FAIL"), 4)
+
     def test_counterfactual_runner_builds_single_variable_probes(self):
         with tempfile.TemporaryDirectory() as tmp:
             ds = Path(tmp) / "ds"

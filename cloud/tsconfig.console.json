@@ -17,6 +17,8 @@
     "web/console-settings.js",
     "web/overview.js",
     "web/console-data-page.js",
+    "web/cost-breakdown.js",
+    "web/model-price.js",
     "web/devices.js",
     "web/requests.js",
     "web/keys.js",

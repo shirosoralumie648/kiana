@@ -92,9 +92,10 @@ impl Core {
             return Some(reason);
         }
         let Some(engine) = lock(&self.permissions).clone() else {
-            return self.space_no_engine_refusal(&request);
+            let refusal = self.space_no_engine_refusal(&request);
+            return self.record_private_after(&request, refusal, true);
         };
-        self.refusal_for(&engine, &request, hook_allowed, None, None)
+        self.refusal_for_recorded(&engine, &request, hook_allowed, None, None)
             .await
     }
 }

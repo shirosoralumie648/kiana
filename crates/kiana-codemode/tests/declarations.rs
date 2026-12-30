@@ -15,6 +15,7 @@ use kiana_codemode::declarations::{
     render_tool_output_type, render_tool_sample, render_tool_signature, schema_to_type,
 };
 use kiana_codemode::types::{CodemodeJsonSchema, CodemodeTool, CodemodeToolExecute};
+use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
 /// TS 测试里的 `const execute = () => undefined;`：从不被调用的执行函数。

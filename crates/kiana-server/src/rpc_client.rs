@@ -98,6 +98,9 @@ use crate::json_event::JsonAgentSessionEvent;
 use crate::jsonl::{pump_jsonl, serialize_json_line};
 use crate::rpc_types::{RpcResponse, RpcResponseType, RpcSessionState};
 
+mod session_switch;
+pub use session_switch::SessionSwitchResult;
+
 /// 请求响应的固定超时（TS: `send()` 里的 `setTimeout(..., 30000)`）。
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -339,6 +342,7 @@ struct ExitInfo {
 /// supervisor 的控制消息。
 enum SupervisorCommand {
     /// 向子进程发送指定信号（Unix: `kill(2)`）。
+    #[cfg(unix)]
     Signal(i32),
     /// 强杀（TS: `kill("SIGKILL")`；非 Unix 为 `Child::kill`）。
     Kill,
@@ -388,7 +392,7 @@ struct ProcessHandle {
     /// 与 supervisor 共享的每进程状态。
     state: Arc<ProcessState>,
     /// 向 supervisor 发送信号/强杀命令的通道。
-    control_tx: mpsc::UnboundedSender<SupervisorCommand>,
+    control_tx: mpsc::Sender<SupervisorCommand>,
     /// stdout 行泵任务；`stop()` 里 abort（对应 TS 的 `stopReadingStdout()`）。
     stdout_task: JoinHandle<()>,
 }
@@ -535,7 +539,7 @@ impl RpcClient {
                     request_timeout: *lock(&self.inner.request_timeout),
                     stderr: Arc::clone(&self.inner.stderr),
                 });
-                let (control_tx, control_rx) = mpsc::unbounded_channel();
+                let (control_tx, control_rx) = mpsc::channel(8);
                 drop(control_rx);
                 let stdout_task = tokio::task::spawn_local(async {});
                 *lock(&self.inner.process) = Some(Arc::new(ProcessHandle {
@@ -602,7 +606,7 @@ impl RpcClient {
         };
 
         // supervisor：独占 Child，同时处理 wait 与控制消息。
-        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = mpsc::channel(8);
         {
             let supervisor_state = Arc::clone(&state);
             tokio::task::spawn_local(async move {
@@ -649,15 +653,15 @@ impl RpcClient {
         #[cfg(unix)]
         let _ = handle
             .control_tx
-            .send(SupervisorCommand::Signal(libc::SIGTERM));
+            .try_send(SupervisorCommand::Signal(libc::SIGTERM));
         #[cfg(not(unix))]
-        let _ = handle.control_tx.send(SupervisorCommand::Kill);
+        let _ = handle.control_tx.try_send(SupervisorCommand::Kill);
 
         // TS 在 `kill("SIGTERM")` **之后**才 `process.on("exit", ...)`。若子进程在 stop()
         // 之前已经退出，`exit` 事件不会再次触发，定时器会等满 1000ms 再 SIGKILL 并 resolve。
         if lock(&handle.state.exit_info).is_some() {
             tokio::time::sleep(STOP_KILL_TIMEOUT).await;
-            let _ = handle.control_tx.send(SupervisorCommand::Kill);
+            let _ = handle.control_tx.try_send(SupervisorCommand::Kill);
         } else {
             let waited = async {
                 loop {
@@ -671,7 +675,7 @@ impl RpcClient {
                 .await
                 .is_err()
             {
-                let _ = handle.control_tx.send(SupervisorCommand::Kill);
+                let _ = handle.control_tx.try_send(SupervisorCommand::Kill);
             }
         }
 
@@ -906,20 +910,6 @@ impl RpcClient {
         }
         let response = self.send(body).await?;
         deserialize_data(&response, "export_html")
-    }
-
-    /// 切换到另一个会话文件（TS: `switchSession(sessionPath)`）。
-    pub async fn switch_session(
-        &self,
-        session_path: impl Into<String>,
-    ) -> Result<SessionChangeResult, RpcClientError> {
-        let mut body = command_body("switch_session");
-        body.insert(
-            "sessionPath".to_string(),
-            Value::String(session_path.into()),
-        );
-        let response = self.send(body).await?;
-        deserialize_data(&response, "switch_session")
     }
 
     /// 从指定消息 fork（TS: `fork(entryId)`）。
@@ -1653,15 +1643,15 @@ fn finish_process(state: &ProcessState, info: ExitInfo) {
 /// - **`child.wait()` 完成**（唯一出口）：把 `(code, signal)` 记进
 ///   [`ProcessState::exit_info`]，缓存退出错误，用同一个 [`Arc`] 错误拒绝全部 pending
 ///   请求，然后 `notify_one` 唤醒可能正在 [`RpcClient::stop`] 里等待的调用方，循环结束。
-/// - **控制消息**：[`SupervisorCommand::Signal`] 走 [`signal_child`]（Unix 用 `kill(2)`
+/// - **控制消息**：`SupervisorCommand::Signal` 走 `signal_child`（Unix 用 `kill(2)`
 ///   发送 SIGTERM 等指定信号），[`SupervisorCommand::Kill`] 用 `Child::kill()` 强杀；
 ///   两个分支都不结束循环，只有子进程真正退出才收尾。
 /// - **通道关闭**（`stop()` 之后句柄整体被丢弃）：`control_open` 置 `false`，select
 ///   不再监听该分支，supervisor 只等 `child.wait()`。
 async fn supervise(
     mut child: tokio::process::Child,
-    pid: Option<u32>,
-    mut control_rx: mpsc::UnboundedReceiver<SupervisorCommand>,
+    _pid: Option<u32>,
+    mut control_rx: mpsc::Receiver<SupervisorCommand>,
     state: Arc<ProcessState>,
 ) {
     let mut control_open = true;
@@ -1673,8 +1663,9 @@ async fn supervise(
             }
             command = control_rx.recv(), if control_open => {
                 match command {
+                    #[cfg(unix)]
                     Some(SupervisorCommand::Signal(signal)) => {
-                        signal_child(&mut child, pid, signal).await;
+                        signal_child(&mut child, _pid, signal).await;
                     }
                     Some(SupervisorCommand::Kill) => {
                         let _ = child.kill().await;
@@ -1700,12 +1691,6 @@ async fn signal_child(child: &mut tokio::process::Child, pid: Option<u32>, signa
             libc::kill(pid as libc::pid_t, signal);
         }
     }
-}
-
-/// 非 Unix：没有可移植的“发送指定信号”，退化为强杀。
-#[cfg(not(unix))]
-async fn signal_child(child: &mut tokio::process::Child, _pid: Option<u32>, _signal: i32) {
-    let _ = child.kill().await;
 }
 
 /// 处理 stdout 的一行（TS: `handleLine`）。

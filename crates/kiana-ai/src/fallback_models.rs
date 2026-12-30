@@ -113,7 +113,7 @@ impl FallbackChain {
                 break;
             }
             let Some(model) = find(&reference) else {
-                warn(format!("Unknown fallback model: {reference}"));
+                warn(format!("未知的备用模型：{reference}"));
                 continue;
             };
             if !self.skip(&model.provider, &model.id) {
@@ -134,7 +134,7 @@ impl FallbackChain {
                 return Some(model);
             }
             warn(format!(
-                "Skipping fallback model {}: no credentials for {}",
+                "跳过备用模型 {}：{} 没有可用凭据",
                 model_key(&model.provider, &model.id),
                 model.provider
             ));
@@ -157,18 +157,47 @@ pub struct FallbackSwitch {
     pub warning: String,
 }
 
+/// 面向用户说明备用模型为何接手。
+pub fn switch_warning(reason: &str) -> &'static str {
+    match reason {
+        "insufficient_balance" => "主模型余额不足，这次由备用模型回答",
+        "quota_exhausted" => "主模型额度已用完，这次由备用模型回答",
+        "model_offline" => "主模型已下线，这次由备用模型回答",
+        "service_error" => "主模型服务持续出错，这次由备用模型回答",
+        "network_error" => "主模型连不上，这次由备用模型回答",
+        "overloaded" => "主模型当前过载，这次由备用模型回答",
+        _ => "主模型请求失败，这次由备用模型回答",
+    }
+}
+
 impl FallbackSwitch {
     pub fn new(from: &Model, to: &Model) -> Self {
+        Self::for_reason(from, to, "overloaded", MAX_OVERLOADED_ATTEMPTS)
+    }
+
+    pub fn for_reason(from: &Model, to: &Model, reason: &str, attempts: u32) -> Self {
         Self {
             kind: FALLBACK_SWITCH_EVENT,
             from: model_key(&from.provider, &from.id),
             to: model_key(&to.provider, &to.id),
-            reason: "overloaded".to_owned(),
-            attempts: MAX_OVERLOADED_ATTEMPTS,
-            warning: format!(
-                "Switched to {} due to high demand for {}",
-                to.name, from.name
-            ),
+            reason: reason.to_owned(),
+            attempts,
+            warning: switch_warning(reason).to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warnings_are_chinese_and_reason_specific() {
+        assert_eq!(
+            switch_warning("insufficient_balance"),
+            "主模型余额不足，这次由备用模型回答"
+        );
+        assert!(switch_warning("overloaded").contains("备用模型"));
+        assert!(switch_warning("unknown").contains("备用模型"));
     }
 }

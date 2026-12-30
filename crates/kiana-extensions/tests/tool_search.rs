@@ -612,6 +612,8 @@ fn codemode_description_is_stable_as_the_catalog_changes() {
         }
         assert!(definition.description.contains("searchTools"));
         assert!(!definition.description.contains("mcp__docs__find"));
+        // 系统提示里不一定有 `codemode` 段（MCP 默认 deferred 暴露时没有），不能留下悬空引用。
+        assert!(!definition.description.contains("`codemode` section"));
     }
 }
 
@@ -893,6 +895,127 @@ async fn reports_invalid_argument_types() {
             assert_eq!(text.text, "No matching tools found.")
         }
         other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn negative_queries_diversify_duplicate_contracts_without_hiding_tools() {
+    use kiana_ext_api::tool_types::ToolExposure;
+    use kiana_extensions::builtins::tool_search::tool::{
+        ToolSearchToolOptions, create_tool_search_tool_definition,
+    };
+
+    for reverse in [false, true] {
+        for query in [
+            "查询未归档记录",
+            "查询没有归档的记录",
+            "search not archived records",
+        ] {
+            let mut catalog = (0..12)
+                .map(|year| {
+                    tool_info(
+                        &format!("archive_search_{year}"),
+                        "Search archived records. 查询归档记录。",
+                        ToolExposure::Deferred,
+                    )
+                })
+                .collect::<Vec<_>>();
+            catalog.push(tool_info(
+                "active_search",
+                "Search active records. 查询当前记录。",
+                ToolExposure::Deferred,
+            ));
+            catalog.push(tool_info(
+                "combined_search",
+                "Search active and archived records. 查询当前和归档记录。",
+                ToolExposure::Deferred,
+            ));
+            for (name, kind, required) in [
+                ("contract_text", "string", json!([])),
+                ("contract_flag", "boolean", json!(["scope"])),
+            ] {
+                let mut variant = tool_info(
+                    name,
+                    "Search archived records. 查询归档记录。",
+                    ToolExposure::Deferred,
+                );
+                variant.parameters = json!({"type": "object", "properties": {"scope": {"type": kind}}, "required": required});
+                catalog.push(variant);
+            }
+            catalog.push(tool_info(
+                "hidden_search",
+                "Search active records. 查询当前记录。",
+                ToolExposure::Hidden,
+            ));
+            if reverse {
+                catalog.reverse();
+            }
+            let tools = Arc::new(FakeTools::new(catalog, Vec::new()));
+            let definition =
+                create_tool_search_tool_definition(ToolSearchToolOptions { tools: Some(tools) });
+            let result = execute_search(&definition, json!({"query": query}))
+                .await
+                .unwrap();
+            let loaded: Vec<String> =
+                serde_json::from_value(result.details["loaded"].clone()).unwrap();
+            assert_eq!(loaded.len(), 8, "{query}, reverse={reverse}");
+            assert!(
+                loaded.contains(&"active_search".to_string()),
+                "{query}, reverse={reverse}: {loaded:?}"
+            );
+            assert!(
+                loaded.contains(&"combined_search".to_string()),
+                "{query}, reverse={reverse}: {loaded:?}"
+            );
+            assert!(
+                loaded.contains(&"contract_text".to_string()),
+                "{query}: {loaded:?}"
+            );
+            assert!(
+                loaded.contains(&"contract_flag".to_string()),
+                "{query}: {loaded:?}"
+            );
+            assert!(!loaded.contains(&"hidden_search".to_string()));
+            assert!(
+                loaded
+                    .iter()
+                    .any(|name| name.starts_with("archive_search_"))
+            );
+        }
+        for query in ["查询归档记录", "search archived records"] {
+            let mut catalog = (0..12)
+                .map(|year| {
+                    tool_info(
+                        &format!("archive_search_{year}"),
+                        "Search archived records. 查询归档记录。",
+                        ToolExposure::Deferred,
+                    )
+                })
+                .collect::<Vec<_>>();
+            catalog.push(tool_info(
+                "active_search",
+                "Search active records. 查询当前记录。",
+                ToolExposure::Deferred,
+            ));
+            if reverse {
+                catalog.reverse();
+            }
+            let definition = create_tool_search_tool_definition(ToolSearchToolOptions {
+                tools: Some(Arc::new(FakeTools::new(catalog, Vec::new()))),
+            });
+            let result = execute_search(&definition, json!({"query": query}))
+                .await
+                .unwrap();
+            let loaded: Vec<String> =
+                serde_json::from_value(result.details["loaded"].clone()).unwrap();
+            assert_eq!(loaded.len(), 8);
+            assert!(
+                loaded
+                    .iter()
+                    .all(|name| name.starts_with("archive_search_")),
+                "{query}: {loaded:?}"
+            );
+        }
     }
 }
 

@@ -274,7 +274,7 @@ fn throws_when_labeling_non_existent_entry() {
 /// `labelTimestamp` 为原始 timestamp）。
 #[test]
 fn labels_read_unvalidated_values_and_falsy_clears() {
-    let temp = temp_dir("kiana-session-labels-raw-");
+    let temp = TempProject::with_prefix("kiana-session-labels-raw-");
     let dir = temp.path();
     let write = |name: &str, extra: &str, prior: Option<&str>| {
         let mut lines = vec![

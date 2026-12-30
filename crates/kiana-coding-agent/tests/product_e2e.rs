@@ -253,6 +253,13 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
             serde_json::json!({ "command": "printf denied > denied.txt" }),
         );
     }
+    if prompt.contains("E2E-APPROVAL-REASON") {
+        return tool_sse(
+            seq,
+            "bash",
+            serde_json::json!({ "command": "printf reason > reason.txt" }),
+        );
+    }
     if prompt.contains("E2E-NESTED") {
         return tool_sse(
             seq,
@@ -445,7 +452,6 @@ impl Workspace {
         self.root.path().join("project")
     }
 
-    /// 真实二进制的公共启动环境（`kiana` 与 `kiana-rpc` 共用）。
     fn command_for(&self, binary: &str, args: &[&str]) -> Command {
         let mut command = self.isolated_command(binary);
         command
@@ -470,6 +476,7 @@ impl Workspace {
             .env("KIANA_CONTINUITY", "1")
             .env("KIANA_CONTINUITY_DIR", self.root.path().join("continuity"))
             .env("KIANA_OFFLINE", "1")
+            .env("KIANA_KEEP_ALIVE", "0")
             .env("KIANA_SKIP_VERSION_CHECK", "1")
             .env("FORCE_COLOR", "0")
             .env("TERM", "dumb");
@@ -890,7 +897,6 @@ fn print_mode_context_and_init_paths() {
 #[test]
 fn sigkill_after_nested_injection_recovers() {
     use std::os::unix::process::ExitStatusExt;
-
     struct KillOnDrop(Child);
 
     impl Drop for KillOnDrop {
@@ -899,7 +905,6 @@ fn sigkill_after_nested_injection_recovers() {
             let _ = self.0.wait();
         }
     }
-
     let workspace = Workspace::new();
     let subdir = workspace.project().join("sub");
     std::fs::create_dir_all(&subdir).expect("create subdir");
@@ -938,10 +943,10 @@ fn sigkill_after_nested_injection_recovers() {
     let status = child.0.wait().expect("reap kiana");
     assert_eq!(status.code(), None);
     assert_eq!(status.signal(), Some(9));
-
     let session = std::fs::read_to_string(workspace.root.path().join("session.jsonl"))
         .expect("read session after SIGKILL");
-    assert!(!session.contains("Contents of "));
+    assert_eq!(session.matches("Contents of ").count(), 1, "{session}");
+    assert!(session.contains("crash-recovery nested instruction"));
     let complete: Vec<_> = session
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
@@ -949,7 +954,7 @@ fn sigkill_after_nested_injection_recovers() {
         .collect();
     assert!(complete.len() > 1, "missing persisted messages: {session}");
     assert_eq!(complete[0]["type"], "session");
-    assert_eq!(complete[0]["version"].as_f64(), Some(3.0));
+    assert_eq!(complete[0]["version"].as_f64(), Some(4.0));
 
     let restarted = workspace.run(&[
         "--print",
@@ -963,10 +968,12 @@ fn sigkill_after_nested_injection_recovers() {
     let requests = workspace.provider.taken();
     assert_eq!(requests.len(), 3);
     let resumed_request = requests[2].to_string();
-    assert!(
-        !resumed_request.contains("Contents of "),
+    assert_eq!(
+        resumed_request.matches("Contents of ").count(),
+        1,
         "{resumed_request}"
     );
+    assert!(resumed_request.contains("crash-recovery nested instruction"));
     assert_eq!(resumed_request.matches("after restart").count(), 1);
 }
 
@@ -1511,13 +1518,18 @@ fn e2e_c_rpc_approval_allow_executes_and_reject_has_no_side_effect() {
 
     let exit = rpc.shutdown();
     assert_eq!(exit, 0, "rpc exit code");
+    // 没写理由的拒绝会停下本轮，不再自动请求模型：allow 2 次 + deny 1 次。
     workspace
         .provider
-        .wait_for_requests(4, Duration::from_secs(10));
+        .wait_for_requests(3, Duration::from_secs(10));
     let text = workspace.session_text();
     assert!(
         text.contains("Permission denied"),
         "rejection must be visible in the persisted session: {text}"
+    );
+    assert!(
+        text.contains("本轮已停止"),
+        "rejection without reason must record the stopped turn: {text}"
     );
     println!(
         "E2E-C evidence: allow_file={} deny_file={} requests={} session_sha256={}",
@@ -1525,6 +1537,74 @@ fn e2e_c_rpc_approval_allow_executes_and_reject_has_no_side_effect() {
         workspace.project().join("denied.txt").exists(),
         workspace.provider.request_count(),
         session_digest(&workspace),
+    );
+}
+
+#[test]
+fn e2e_c_rpc_reject_with_reason_continues_same_turn() {
+    let workspace = Workspace::new();
+    workspace.install_default_permission_mode();
+    let mut rpc = workspace.spawn_rpc(&["--model", "e2e/e2e-model"]);
+
+    // 写理由拒绝：不停本轮，理由交给模型，模型同一条消息里继续到终态。
+    rpc.send(serde_json::json!({
+        "type": "prompt",
+        "id": "p-reason",
+        "message": "E2E-APPROVAL-REASON",
+    }));
+    let select = rpc.wait_ui_request("select");
+    rpc.respond(&select, serde_json::json!("Reject"));
+    let reason = rpc.wait_ui_request("input");
+    rpc.respond(&reason, serde_json::json!("改用回收站"));
+    rpc.wait_agent_settled();
+    assert!(
+        !workspace.project().join("reason.txt").exists(),
+        "rejected bash must not execute"
+    );
+
+    let exit = rpc.shutdown();
+    assert_eq!(exit, 0, "rpc exit code");
+    // 第一次请求返回工具调用，第二次请求带着拒绝结果和理由继续，不需要再发消息。
+    workspace
+        .provider
+        .wait_for_requests(2, Duration::from_secs(10));
+    let requests = workspace.provider.taken();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let continued = kiana_json::stringify(&requests[1]["messages"]);
+    assert!(
+        continued.contains("Permission denied by the user: 改用回收站"),
+        "{continued}"
+    );
+    assert!(
+        continued.contains("Do not try to accomplish the same thing"),
+        "{continued}"
+    );
+    assert!(
+        continued.contains("The user rejected this action"),
+        "{continued}"
+    );
+    let last_user = requests[1]["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+        })
+        .map(|message| kiana_json::stringify(&message["content"]))
+        .unwrap_or_default();
+    assert!(
+        last_user.contains("E2E-APPROVAL-REASON"),
+        "reason rejection must continue without another user message: {last_user}"
+    );
+    let text = workspace.session_text();
+    assert!(
+        text.contains("Permission denied by the user: 改用回收站"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("本轮已停止"),
+        "reason rejection must not stop the turn: {text}"
     );
 }
 
@@ -2862,7 +2942,7 @@ fn work_d1_e2e_verifiable_workspace(workspace: &Workspace) {
 #[test]
 fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
     use kiana_session::agent_definition::builtin_agent_definitions;
-    use kiana_session::subagent::work::{RunId, WorkEvidence, WorkUsage, build_work_request};
+    use kiana_session::subagent::work::{RunId, WorkEvidence, build_work_request};
     use kiana_session::subagent::work_store::{WorkFinish, WorkRecord};
     use kiana_session::subagent::{
         SubagentRuntimeOptions, WorkId, WorkOptions, WorkResult, WorkStore, WorkTerminal,
@@ -2974,34 +3054,23 @@ fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
                     ..Default::default()
                 },
             );
-            let mut result = WorkResult {
-                protocol: request.protocol,
-                work_id: request.work_id,
-                run_id: Some(request.run_id.clone()),
-                terminal: WorkTerminal::Success { output: None },
-                usage: WorkUsage::default(),
-                acceptance: None,
-                evidence: vec![WorkEvidence {
-                    seq: 1,
-                    tool: "read".into(),
-                    tool_call_id: Some(format!("verify-read-{id}")),
-                    args_sha256: args_sha256.clone(),
-                    output_sha256: output_sha256.clone(),
-                    arguments: Some(arguments.clone()),
-                    output,
-                    args_artifact: None,
-                    output_artifact: None,
-                    status: "succeeded".into(),
-                    host_builtin: Some(true),
-                    signed_receipt: None,
-                }],
-                receipt_scopes: Vec::new(),
-                session_file: None,
-                isolation: None,
-                review_gate: None,
-                started_at_ms: 1,
-                finished_at_ms: 2,
-            };
+            let mut result = WorkResult::failure(&request, "verification fixture", 1, 2);
+            result.terminal = WorkTerminal::Success { output: None };
+            result.evidence.push(WorkEvidence {
+                seq: 1,
+                tool: "read".into(),
+                tool_call_id: Some(format!("verify-read-{id}")),
+                args_sha256: args_sha256.clone(),
+                output_sha256: output_sha256.clone(),
+                arguments: Some(arguments.clone()),
+                output,
+                args_artifact: None,
+                output_artifact: None,
+                status: "succeeded".into(),
+                failure_stage: None,
+                host_builtin: Some(true),
+                signed_receipt: None,
+            });
             store
                 .begin(WorkRecord::new(
                     request.clone(),

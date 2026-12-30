@@ -3,7 +3,7 @@
 
 mod startup_context;
 mod telemetry_init;
-use startup_context::{read_registry, startup_continuity};
+use startup_context::{read_registry, session_execution_refusal, startup_continuity};
 
 use super::memory_runtime::resolve_session_memory_resolution;
 use super::nested_instructions::NestedInstructionState;
@@ -84,13 +84,14 @@ impl Core {
         }
     }
 
-    pub(super) async fn new(
+    // 在构造端分配共享对象，避免每个 await 调用者都为完整 Core 预留返回空间。
+    pub(super) async fn create_shared(
         config: AgentSessionConfig,
         effective_env: Option<Arc<EffectiveEnv>>,
         warn_prebuilt_runtime: bool,
         remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
         background_probe: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Arc<Self>, String> {
         let startup_started = std::time::Instant::now();
         let AgentSessionConfig {
             agent,
@@ -101,6 +102,7 @@ impl Core {
             resource_loader,
             custom_tools,
             model_runtime,
+            account_bound,
             cache_warmer,
             initial_active_tool_names,
             uses_default_tools,
@@ -137,24 +139,11 @@ impl Core {
             &settings_manager,
             &settings,
             continuity_options,
-            continuity_disabled || remote_tools.is_some(),
+            continuity_disabled || remote_tools.is_some() || session_manager.is_read_only(),
             &session_manager.get_header_json(),
         );
-        // I-02：先取会话文件 writer lease，再取 execution claim，最后才允许 canonical
-        // 恢复修复。顺序不可交换：被拒绝的进程（另一个 writer/执行者）绝不能写合成
-        // tool result；Busy 路径必须零写入。`acquire_existing_writer_lease` 只对已存在
-        // 的会话文件取锁，新会话在第一次 append 时再取。
-        let writer_lease_refusal = session_manager
-            .acquire_existing_writer_lease()
-            .err()
-            .map(|error| error.to_string());
-        let execution_refusal = writer_lease_refusal.or_else(|| {
-            continuity.as_ref().and_then(|runtime| {
-                runtime
-                    .begin_session(session_manager.get_session_id())
-                    .err()
-            })
-        });
+        let execution_refusal =
+            session_execution_refusal(&mut session_manager, continuity.as_deref());
         // plan / plan-mode 状态从会话里的 `plan-mode` 自定义条目恢复（最新的生效）。
         let plan_state = plan_state_from_entries(&session_manager.get_branch(None));
         let snapshot = Arc::new(SessionSnapshot::new(&session_manager));
@@ -178,13 +167,10 @@ impl Core {
         // `prepareRequest` reject 后 `handleRunFailure` 生成的错误 assistant 消息。
         let original_stream = agent.stream_function();
         let builtin_stream_function = Arc::ptr_eq(&original_stream, &stream_simple_stream_fn());
-        // 子代理的模型请求必须走同一个鉴权入口；保存包装前的原始流函数。
         let subagent_original_stream_function = Arc::new(Mutex::new(Arc::clone(&original_stream)));
-        let subagent_stream_is_builtin =
-            Arc::new(std::sync::atomic::AtomicBool::new(builtin_stream_function));
+        let subagent_stream_is_builtin = Arc::new(AtomicBool::new(builtin_stream_function));
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> = Arc::default();
-        let pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let pending_attestations: Arc<Mutex<Vec<request_compile::Pending>>> = Arc::default();
         let pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
             Arc::new(Mutex::new(None));
         let last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
@@ -198,8 +184,9 @@ impl Core {
         // I-04：构造时的原始流函数如果是内建 `streamSimple`，它内部已经应用 request
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
+        let session_id = session_manager.get_session_id().to_string();
         let (telemetry, export_enabled, log_sink) =
-            telemetry_init::create(&settings, telemetry_override);
+            telemetry_init::create(&settings, telemetry_override, &session_id);
         let mut startup =
             telemetry_init::StartupTimer::start_at(startup_started, Arc::clone(&telemetry));
         let fast_stream =
@@ -231,12 +218,12 @@ impl Core {
             let guard_original_stream = Arc::clone(&original_stream);
             let guard_self_ref = Arc::clone(&self_ref);
             agent.set_stream_function_guard(Some(Arc::new(move |replacement: StreamFn| {
-                if Arc::ptr_eq(&replacement, &guard_standard) {
+                if account_bound || Arc::ptr_eq(&replacement, &guard_standard) {
                     *lock(&guard_class) = None;
                     // 恢复本会话的包装：子代理也回到构造时的原始流函数。
                     *lock(&guard_subagent_stream) = Arc::clone(&guard_original_stream);
                     guard_subagent_builtin.store(builtin_stream_function, Ordering::SeqCst);
-                    return replacement;
+                    return Arc::clone(&guard_standard);
                 }
                 let builtin = Arc::ptr_eq(&replacement, &stream_simple_stream_fn());
                 *lock(&guard_class) = Some(builtin);
@@ -258,8 +245,7 @@ impl Core {
             })));
         }
         // 权限和工作区根来自设置管理器的有效配置。环境、钩子和目录来源使用同一快照的
-        // 原始层栈，以保留逐层来源。调用方仍可在创建后通过 `set_permission_*` 应用命令行
-        // 权限选项。
+        // 原始层栈，以保留逐层来源。调用方仍可在创建后通过 `set_permission_*` 应用命令行权限选项。
         let effective_env = effective_env.unwrap_or_else(|| {
             Arc::new(EffectiveEnv::from_layers(
                 &config_layers,
@@ -279,9 +265,8 @@ impl Core {
             &PermissionFlags::default(),
         )
         .map(Arc::new);
-        // S0-A（I-03 Stage 2）：没有任何配置时安装 always-on 的工作区默认策略，
-        // 不再回退到“没有权限层 = 全部放行”。`mode: "off"`（settings/env）是用户
-        // 显式关闭，保留旧行为；这是唯一的关闭授权。
+        // S0-A（I-03 Stage 2）：无配置时安装 always-on 工作区默认策略，不再回退到“无权限层 = 全部放行”。
+        // `mode: "off"`（settings/env）是用户显式关闭，保留旧行为；这是唯一的关闭授权。
         if permissions.is_none() && !permissions_disabled {
             permissions = Some(Arc::new(PermissionEngine::new(PermissionPolicy::new(
                 PermissionMode::Workspace,
@@ -381,8 +366,7 @@ impl Core {
                 effective_config.diagnostics(),
             );
         }
-        // Hooks：逐层注册以保留 local > project > user 的来源优先级。初始化失败只记
-        // 诊断，不阻断会话启动。
+        // Hooks 逐层保留 local > project > user 的来源优先级，初始化失败只记诊断。
         let event_listeners = Arc::new(Mutex::new(Vec::new()));
         let hook_audit = Arc::new(SessionHookAudit::new());
         let (hook_runner, hook_diagnostics) = build_hook_runner(
@@ -391,6 +375,7 @@ impl Core {
             &settings_manager,
             &cwd,
             Arc::clone(&hook_audit),
+            &[],
         );
         config_diagnostics.extend(hook_diagnostics);
         let config_snapshot = ConfigSnapshot {
@@ -399,11 +384,10 @@ impl Core {
             diagnostics: config_diagnostics,
         };
         startup.phase("hooks");
-        let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
-        startup.phase("session");
-        startup.finish();
-        Ok(Core {
+        startup.finish_session();
+        let root_instructions = resource_loader.get_instructions();
+        Ok(Arc::new(Core {
             provenance_sink: Mutex::default(),
             orchestration: Mutex::default(),
             agent,
@@ -418,9 +402,10 @@ impl Core {
             )),
             settings_manager,
             model_runtime,
+            account_bound,
             cache_warmer,
+            shell_cwd: Arc::new(ShellCwdState::new(cwd.as_str())),
             cwd,
-            shell_cwd,
             scoped_models: Mutex::new(scoped_models),
             initial_active_tool_names,
             uses_default_tools: uses_default_tools.unwrap_or(false),
@@ -446,9 +431,12 @@ impl Core {
             extension_runner: Mutex::new(None),
             extension_ui_context: Mutex::new(None),
             permissions: Mutex::new(permissions),
+            denied_effects: Arc::new(Mutex::new(Default::default())),
             workspace_confinement: Mutex::new(None),
             permissions_disabled,
             auto_approve_ask: AtomicBool::new(false),
+            continue_after_reject: AtomicBool::new(false),
+            unattended: AtomicBool::new(false),
             external_permission_handler: Mutex::new(None),
             additional_writable_roots: Mutex::new(Vec::new()),
             additional_readable_paths: Mutex::new(Vec::new()),
@@ -459,8 +447,7 @@ impl Core {
             memory_resolution: Mutex::new(memory_resolution),
             output_language_override,
             continuity,
-            pending_checkpoints: Mutex::new(Vec::new()),
-            side_session: Mutex::new(None),
+            side_session: Mutex::new(side::SideState::default()),
             isolation_state_dirs: Mutex::new(std::collections::BTreeSet::new()),
             recovery_lock: tokio::sync::Mutex::new(()),
             recovery_report: Mutex::new(None),
@@ -473,9 +460,8 @@ impl Core {
             run_sequence: AtomicU64::new(1),
             pending_memory_contexts: Mutex::new(Vec::new()),
             pending_instruction_overlays: Mutex::new(Vec::new()),
-            nested_instructions: Mutex::new(NestedInstructionState::new(
-                &resource_loader.get_instructions(),
-            )),
+            nested_instructions: Mutex::new(NestedInstructionState::new(&root_instructions)),
+            rules: Mutex::new(super::rules::rule_state(&root_instructions)),
             hook_runtime: Arc::new(HookRuntime::new(hook_runner, Arc::clone(&event_listeners))),
             hook_audit,
             read_state: read_registry(remote_tools.is_some()),
@@ -498,12 +484,15 @@ impl Core {
             next_listener_id: AtomicU64::new(1),
             subscription: Mutex::new(None),
             is_agent_run_active: AtomicBool::new(false),
+            prompt_queue_handoff: Default::default(),
+            follower: follower::FollowerControl::new(),
             agent_run_abort_requested: AtomicBool::new(false),
             is_before_settle: AtomicBool::new(false),
             abort_during_before_settle: AtomicBool::new(false),
             is_emitting_agent_settled: AtomicBool::new(false),
             overflow_recovery_attempted: AtomicBool::new(false),
             retry_attempt: AtomicU64::new(0),
+            content_retry_attempt: AtomicU64::new(0),
             fallback_models_override: Mutex::new(None),
             fallback_turn: Mutex::default(),
             last_fast_mode_request: Mutex::default(),
@@ -522,18 +511,21 @@ impl Core {
             bash_abort: Mutex::new(Vec::new()),
             next_bash_id: AtomicU64::new(1),
             failed_response: Mutex::new(None),
+            pending_failed_assistant: Mutex::new(None),
             entry_ids_by_message: Mutex::new(IndexMap::new()),
+            rewind_replay_strip_key: Mutex::new(None),
             boundary_dispatched_messages: Mutex::new(HashSet::new()),
             message_replacements: Mutex::new(IndexMap::new()),
             last_assistant_message: Mutex::new(None),
             last_activity_outcome: Mutex::new(AgentActivityOutcome::Completed),
             deferred_settled_actions: Mutex::new(Vec::new()),
             base_tool_definitions: Mutex::new(IndexMap::new()),
+            builtin_plan_tool_identity: Arc::new(()),
             task_delegator: Mutex::new(None),
             edit_tool_name: Mutex::new("edit".to_string()),
             tool_registry: Mutex::new(IndexMap::new()),
             custom_tool_names: Mutex::new(HashSet::new()),
-            bundled_extension_tools: Mutex::new(HashSet::new()),
+            bundled_extension_tools: Mutex::new(HashMap::new()),
             pending_tool_refresh: AtomicBool::new(false),
             pending_tool_names: Mutex::new(IndexSet::new()),
             hidden_declarations: Mutex::new(HashSet::new()),
@@ -546,7 +538,9 @@ impl Core {
             skill_comparison: Mutex::new(None),
             skill_tool: Mutex::new(None),
             skill_lookup: Mutex::default(),
+            skill_state: Mutex::default(),
             touched_paths: Mutex::new(HashSet::new()),
+            private_content: Arc::new(Mutex::new(private_content::PrivateTouchState::default())),
             plan_state: Mutex::new(plan_state),
             artifact_store: Mutex::new(None),
             request_notes: Mutex::default(),
@@ -554,6 +548,7 @@ impl Core {
             compaction_gate: Mutex::new(CompactionGate::default()),
             pending_recovery_attachment: Mutex::new(None),
             pending_hook_contexts: Mutex::new(Vec::new()),
+            pending_content_retry_reminder: Mutex::new(None),
             last_condensation: Mutex::new(None),
             last_context_revision: Mutex::new(None),
             telemetry,
@@ -568,6 +563,7 @@ impl Core {
             turn_tracker: Mutex::new(None),
             base_system_prompt_options: Mutex::new(None),
             run_system_prompt_options: Mutex::new(None),
+            prompt_snapshot: Mutex::new(Default::default()),
             nested_tool_calls: Mutex::new(None),
             nested_result_replacements: Mutex::new(HashMap::new()),
             self_ref,
@@ -593,7 +589,8 @@ impl Core {
             known_work_uids: Mutex::new(HashMap::new()),
             allow_degraded_scope: std::sync::atomic::AtomicBool::new(false),
             persistence_error: Mutex::new(None),
-        })
+            background_model: OnceLock::new(),
+        }))
     }
 
     /// 记录一次会话持久化失败（保留第一个错误，与 TS 的“异常立即中断”一致）。
@@ -626,30 +623,12 @@ impl Core {
                 .any(|pending| pending.message == *message)
     }
 
-    /// 把本轮召回消息追加到请求副本（已存在同键消息时不重复）。
+    /// 把本轮召回消息和子目录指令/变更说明追加到请求副本（已存在同键消息时不重复）。
     ///
-    /// 只修改请求副本，不写 canonical；`prepare_request` 的每条返回分支都要调用。
-    /// 召回按 run 更新，子目录指令继续附加到后续 run，直到资源重载。
+    /// 召回只修改请求副本；子目录指令与变更说明同时写入 canonical 和 agent state，
+    /// 避免后续轮次被挤到末尾破坏提示词缓存前缀。`prepare_request` 的每条返回分支都要调用。
     pub(super) fn attach_pending_memory_overlays(&self, context: &mut AgentContext) {
-        let mut overlays: Vec<AgentMessage> = lock(&self.pending_memory_contexts)
-            .iter()
-            .map(|pending| pending.message.clone())
-            .collect();
-        overlays.extend(
-            lock(&self.pending_instruction_overlays)
-                .iter()
-                .map(|pending| pending.message.clone()),
-        );
-        for overlay in overlays {
-            let key = message_key(&overlay);
-            if !context
-                .messages
-                .iter()
-                .any(|message| message_key(message) == key)
-            {
-                context.messages.push(overlay);
-            }
-        }
+        self.attach_prompt_overlays(context);
     }
 
     // -- 会话访问 -----------------------------------------------------------
@@ -673,46 +652,8 @@ impl Core {
         f(&guard)
     }
 
-    pub(super) fn projection(&self) -> SessionProjection {
-        self.with_session(SessionManager::build_session_projection)
-    }
-
-    /// 当前分支的完整投影 + 按 active Work 过滤后的请求视图。
-    ///
-    /// 所有“重建请求消息”的路径都必须经过这里，禁止直接使用
-    /// `self.projection().messages`（V1.1 审计 F-02）。
-    pub(super) fn scoped_request_projection(
-        &self,
-    ) -> (SessionProjection, crate::work_context::ScopedProjection) {
-        let projection = self.projection();
-        // 优先使用与门禁同一套 resolve_scope（含 work_uid/status/Degraded 元数据）；
-        // 只有快照尚未刷新等异常情况下才退回纯历史过滤。
-        let mut scoped = match self.resolve_scope_sync(&projection) {
-            Ok(scoped) => scoped,
-            Err(_) => {
-                let branch = self.branch();
-                let active = crate::work_context::active_work_from_entries(&branch);
-                match active {
-                    Some(active) => crate::work_context::scope_projection_with_history(
-                        &projection,
-                        &branch,
-                        active,
-                    ),
-                    None => crate::work_context::active_work_uid_from_entries(&branch).map_or_else(
-                        || crate::work_context::unscoped_projection(&projection),
-                        |uid| {
-                            crate::work_context::scope_projection_with_uid(
-                                &projection,
-                                &branch,
-                                uid,
-                            )
-                        },
-                    ),
-                }
-            }
-        };
-        self.select_desk_history(&projection, &mut scoped);
-        (projection, scoped)
+    pub(super) fn projection(&self) -> Arc<SessionProjection> {
+        self.with_session(SessionManager::build_session_projection_shared)
     }
 
     /// 刷新本次 run 的 Work 作用域快照（账本 header + 焦点/legacy 历史）。
@@ -819,8 +760,10 @@ impl Core {
         &self,
         projection: &SessionProjection,
     ) -> Result<crate::work_context::ScopedProjection, crate::work_context::ContextScopeError> {
+        #[cfg(test)]
+        Self::note_scope_resolution();
         let snapshot = lock(&self.work_scope).clone();
-        let branch = self.branch();
+        let branch = self.with_session(SessionManager::current_branch_shared);
         let (active, active_uid, legacy_enabled) =
             crate::work_context::scope_focus(branch.iter().rev());
         let focus_history = crate::work_context::has_focus_history(&branch);
@@ -946,7 +889,7 @@ impl Core {
         context: &AgentContext,
     ) {
         let llm = (self.agent.convert_to_llm())(context.messages.clone());
-        let digest = crate::work_context::wire_digest(&llm);
+        let digest = self.wire_digest_cached(&llm);
         let token_estimate = estimate_messages_tokens(&context.messages);
         let revision = crate::work_context::build_context_revision(
             &self.session_id(),
@@ -988,7 +931,7 @@ impl Core {
     /// Extensions may change the payload but cannot mint a missing prepare
     /// grant or silently move it into a different Work or permission scope.
     pub(super) fn mint_main_attestation(&self, messages: &[kiana_ai::types::Message]) {
-        let digest = crate::work_context::wire_digest(messages);
+        let digest = self.wire_digest_cached(messages);
         if let Some(pending) = lock(&self.pending_attestations)
             .iter_mut()
             .rev()
@@ -1010,7 +953,7 @@ impl Core {
         let core_id = self.registry_id.load(Ordering::SeqCst) as usize;
         Arc::new(move |model, context, options| {
             if let Some(core) = lookup_core(core_id) {
-                let digest = crate::work_context::wire_digest(&context.as_context().messages);
+                let digest = core.wire_digest_cached(&context.as_context().messages);
                 core.push_attestation_from_digest(purpose, digest);
             }
             Box::pin(fast_mode::INTERNAL_REQUEST.scope((), inner(model, context, options)))
@@ -1096,7 +1039,6 @@ impl Core {
             *will_retry = self.will_retry_fast_mode(message);
         }
         if matches!(event, AgentSessionEvent::AgentSettled { .. }) {
-            self.flush_checkpoint_mappings();
             *lock(&self.fallback_turn) = post_run::FallbackTurn::default();
             lock(&self.last_fast_mode_request).take();
             lock(&self.fast_mode_retry).take();

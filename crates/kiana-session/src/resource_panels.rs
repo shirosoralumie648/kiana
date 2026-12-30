@@ -9,6 +9,10 @@ pub use kiana_extensions::builtins::mcp::index::panel::{
 use kiana_resources::package::{
     DefaultPackageManager, InstallOptions, PackageManager, PackageManagerOptions, ResolvedResource,
 };
+use kiana_resources::skills::{
+    SkillFrontmatter, SkillMetadata, SkillSupportContext, analyze_skill_frontmatter,
+    skill_hooks_approval,
+};
 use serde::Serialize;
 use std::path::Path;
 
@@ -23,6 +27,8 @@ pub struct SkillRow {
     pub enabled: bool,
     pub loaded: bool,
     pub editable: bool,
+    /// 不会生效或无法执行的写法（供面板标明，执行前也会提示）。
+    pub unsupported: Vec<String>,
 }
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,11 +78,82 @@ fn label(text: &str) -> String {
     redact(text, &[])
 }
 
+/// `/skills` 面板支持检查所需的会话上下文。
+struct SupportInputs {
+    models: Vec<String>,
+    agents: Vec<String>,
+    approved_hashes: Vec<String>,
+}
+
+fn support_inputs(session: &AgentSession) -> SupportInputs {
+    let mut models: Vec<String> = Vec::new();
+    for model in session.model_runtime().get_models(None) {
+        for candidate in [
+            model.id.clone(),
+            format!("{}/{}", model.provider, model.id),
+            model.name.clone(),
+        ] {
+            if !candidate.is_empty() && !models.contains(&candidate) {
+                models.push(candidate);
+            }
+        }
+    }
+    let agents = crate::agent_definition::AgentDefinitionLoader::with_configured_roots(
+        Path::new(&session.session_cwd()),
+        &session.settings_manager().agent_dir(),
+        session.settings_manager().is_project_trusted(),
+    )
+    .with_cli_definitions(session.cli_agent_definitions())
+    .load()
+    .definitions
+    .into_iter()
+    .map(|definition| definition.name)
+    .collect();
+    let resolved = session.settings_manager().resolved();
+    let approved_hashes = resolved.value()["hookTrust"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect();
+    SupportInputs {
+        models,
+        agents,
+        approved_hashes,
+    }
+}
+
+/// 读取技能文件并列出不会生效或无法执行的写法；读不到或解析失败时返回空。
+fn unsupported_for(path: &str, inputs: &SupportInputs) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let raw = String::from_utf8_lossy(&bytes);
+    let Ok(parsed) = kiana_core::frontmatter::parse_frontmatter(&raw) else {
+        return Vec::new();
+    };
+    let frontmatter = SkillFrontmatter::from_map(&parsed.frontmatter);
+    let metadata = SkillMetadata::from_frontmatter(&frontmatter);
+    let approved: Vec<&str> = inputs.approved_hashes.iter().map(String::as_str).collect();
+    let context = SkillSupportContext {
+        available_models: Some(&inputs.models),
+        available_agents: Some(&inputs.agents),
+        hooks_approved: skill_hooks_approval(metadata.hooks.as_ref(), &approved),
+    };
+    let report = analyze_skill_frontmatter(&frontmatter, &context);
+    let mut lines = report.issue_lines();
+    for field in &report.ignored_fields {
+        lines.push(format!("未知字段 `{field}` 会被忽略，不会生效"));
+    }
+    lines
+}
+
 pub fn inventory(session: &AgentSession) -> ResourceSnapshot {
     let loader = session.resource_loader();
     let mut resources = loader.skill_inventory();
     let loaded = loader.get_skills();
     let writable = editable(session);
+    let support = support_inputs(session);
     let mut skills = Vec::new();
     for item in loaded.skills {
         let bound = resources
@@ -86,6 +163,7 @@ pub fn inventory(session: &AgentSession) -> ResourceSnapshot {
         let scope = bound
             .as_ref()
             .map_or(item.source_info.scope, |r| r.metadata.scope);
+        let unsupported = unsupported_for(&item.file_path, &support);
         skills.push(SkillRow {
             name: item.name,
             description: item.description,
@@ -98,6 +176,7 @@ pub fn inventory(session: &AgentSession) -> ResourceSnapshot {
             enabled: true,
             loaded: true,
             editable: writable && bound.is_some() && scope != SourceScope::Temporary,
+            unsupported,
             path: bound.map_or(item.file_path, |r| r.path),
         });
     }
@@ -107,6 +186,7 @@ pub fn inventory(session: &AgentSession) -> ResourceSnapshot {
         metadata,
     } in resources
     {
+        let unsupported = unsupported_for(&path, &support);
         skills.push(SkillRow {
             name: display_name(&path),
             path,
@@ -116,6 +196,7 @@ pub fn inventory(session: &AgentSession) -> ResourceSnapshot {
             scope: metadata.scope,
             editable: writable && metadata.scope != SourceScope::Temporary,
             description: String::new(),
+            unsupported,
         });
     }
     ResourceSnapshot {

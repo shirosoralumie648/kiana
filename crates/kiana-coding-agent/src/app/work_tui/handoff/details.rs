@@ -2,6 +2,33 @@ use super::{ChangedFile, Extra};
 use kiana_session::personal_home::progress as desk;
 use serde_json::Value;
 
+/// A hint is not authorization: the command still checks the Work owner.
+pub(in crate::app::work_tui) fn feedback_target(t: &Value) -> Option<(&str, &str)> {
+    fn token(value: &Value) -> Option<&str> {
+        let value = value.as_str()?;
+        (!value.is_empty()
+            && value.len() <= 128
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+            }))
+        .then_some(value)
+    }
+    if state(t) != "accepted"
+        || t["outdated"] != false
+        || t["receipt"]["lifecycle"] != "accepted"
+        || t["receipt"]["workId"].as_i64().is_none_or(|id| id <= 0)
+        || t["receipt"]["progress"]["revision"].as_u64().is_none()
+    {
+        return None;
+    }
+    let uid = token(&t["receipt"]["workUid"])?;
+    // The command parser treats positive decimal input as a local WorkId.
+    if uid.parse::<i64>().is_ok_and(|id| id > 0) {
+        return None;
+    }
+    Some((uid, token(&t["receipt"]["runId"])?))
+}
+
 pub(super) fn technical(t: &Value, extra: Option<&Extra>, open: bool) -> Vec<String> {
     if !open {
         return vec!["技术细节（已收起，按 T 展开）".into()];
@@ -20,6 +47,9 @@ pub(super) fn technical(t: &Value, extra: Option<&Extra>, open: bool) -> Vec<Str
     push_field(&mut lines, "Work", &receipt["workId"]);
     push_field(&mut lines, "Work UID", &receipt["workUid"]);
     push_field(&mut lines, "Run", &receipt["runId"]);
+    if feedback_target(t).is_some() {
+        lines.push("实际使用遇到问题：返回交付详情按 B 反馈；需在原 Work 所属会话中操作。".into());
+    }
     let revision = if progress["revision"].is_null() {
         &receipt["revision"]
     } else {
@@ -328,5 +358,10 @@ pub(super) fn known_files(extra: Option<&Extra>) -> Option<&[ChangedFile]> {
 
 pub(super) fn no_changes(t: &Value, extra: Option<&Extra>) -> bool {
     let o = ops(t);
-    o.writes + o.edits == 0 && extra.is_none_or(|extra| extra.files.is_empty())
+    ["writes", "edits", "commands"].iter().all(|key| {
+        t["receipt"]["progress"]["operations"][key]
+            .as_u64()
+            .is_some()
+    }) && o.writes + o.edits == 0
+        && known_files(extra).is_some_and(|files| files.is_empty())
 }

@@ -40,12 +40,18 @@
 //!
 //! 时间戳：每次调用只取**一次** `Local::now()`，同一归档内所有条目共用同一个 DOS 时间。
 
+use std::collections::HashMap;
 use std::io;
+use std::io::Read as _;
 use std::path::Path;
 
 use chrono::{Datelike, Local, Timelike};
 use flate2::Compression;
+use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
+use thiserror::Error;
+
+use crate::atomic_file::{AtomicWriteMode, write_atomic};
 
 /// 一个 ZIP 条目（TS `interface ZipEntry { name: string; data: string | Uint8Array }`）。
 ///
@@ -159,11 +165,286 @@ pub fn create_zip_archive(entries: &[ZipEntry]) -> io::Result<Vec<u8>> {
 
 /// TS: `writeZipArchive(filePath, entries)` —— 创建 bug report 使用的小型经典 ZIP 归档。
 ///
-/// 先在内存组装完整归档，再 `std::fs::write` 写出：创建或截断目标文件，**不创建父目录**。
+/// 先在内存组装完整归档，再用 [`write_atomic`] 原子替换目标文件（保留已有权限，新文件
+/// `0644`；拒绝符号链接目标/父目录并 fsync），**不创建父目录**。
 /// 空 `entries` 也会写出一个只有 EOCD 的 22 字节归档（测试断言）。
-/// 错误：deflate 编码错误与文件 I/O 错误都原样以 `io::Error` 返回，没有额外包装。
+/// 错误：deflate 编码错误与文件 I/O 错误都原样以 `io::Error` 返回，没有额外包装（错误文本
+/// 可能包含同目录临时文件路径）。
 pub fn write_zip_archive(path: &Path, entries: &[ZipEntry]) -> io::Result<()> {
-    std::fs::write(path, create_zip_archive(entries)?)
+    let archive = create_zip_archive(entries)?;
+    write_atomic(path, &archive, AtomicWriteMode::ProjectShared)
+}
+
+// ===========================================================================
+// 只读解包（Office 文档用）
+// ===========================================================================
+
+/// 读取 ZIP 的上限，防止压缩炸弹与超大目录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipReadLimits {
+    /// 最多允许多少个条目。
+    pub max_entries: usize,
+    /// 单个条目解压后的最大字节数。
+    pub max_entry_bytes: usize,
+    /// 所有条目解压后的总字节数上限。
+    pub max_total_bytes: usize,
+}
+
+impl Default for ZipReadLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 4096,
+            max_entry_bytes: 32 * 1024 * 1024,
+            max_total_bytes: 128 * 1024 * 1024,
+        }
+    }
+}
+
+/// 只读解包时的错误。所有切片都先做边界检查，不 panic。
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ZipReadError {
+    #[error("ZIP 太短：找不到中央目录结尾记录")]
+    MissingEndOfCentralDirectory,
+    #[error("ZIP 结构损坏：{0}")]
+    Corrupt(String),
+    #[error("不支持 ZIP64")]
+    UnsupportedZip64,
+    #[error("不支持多卷 ZIP")]
+    MultiDisk,
+    #[error("ZIP 条目已加密：{0}")]
+    Encrypted(String),
+    #[error("ZIP 条目数 {0} 超过上限")]
+    TooManyEntries(usize),
+    #[error("ZIP 条目 {name} 解压后 {size} 字节超过上限")]
+    EntryTooLarge { name: String, size: usize },
+    #[error("ZIP 解压总量超过上限")]
+    TotalTooLarge,
+    #[error("ZIP 条目 {name} 使用不支持的压缩方法 {method}")]
+    UnsupportedMethod { name: String, method: u16 },
+    #[error("ZIP 条目 {name} CRC 校验失败：期望 {expected:#010x}，实际 {actual:#010x}")]
+    CrcMismatch {
+        name: String,
+        expected: u32,
+        actual: u32,
+    },
+    #[error("ZIP 条目名重复：{0}")]
+    DuplicateName(String),
+    #[error("ZIP 条目名不是合法 UTF-8")]
+    InvalidName,
+    #[error("ZIP 解压失败：{0}")]
+    Inflate(String),
+}
+
+fn zip_u16(bytes: &[u8], offset: usize) -> Result<u16, ZipReadError> {
+    bytes
+        .get(offset..offset + 2)
+        .map(|raw| u16::from_le_bytes([raw[0], raw[1]]))
+        .ok_or_else(|| ZipReadError::Corrupt(format!("读取 u16 越界（偏移 {offset}）")))
+}
+
+fn zip_u32(bytes: &[u8], offset: usize) -> Result<u32, ZipReadError> {
+    bytes
+        .get(offset..offset + 4)
+        .map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+        .ok_or_else(|| ZipReadError::Corrupt(format!("读取 u32 越界（偏移 {offset}）")))
+}
+
+/// 从文件尾部往回找 EOCD（`0x06054b50`）；末尾允许有最多 65535 字节注释。
+fn find_eocd(bytes: &[u8]) -> Result<usize, ZipReadError> {
+    if bytes.len() < 22 {
+        return Err(ZipReadError::MissingEndOfCentralDirectory);
+    }
+    let lowest = bytes.len().saturating_sub(22 + 65535);
+    for offset in (lowest..=bytes.len() - 22).rev() {
+        if bytes[offset..offset + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let comment_len = zip_u16(bytes, offset + 20)? as usize;
+            if offset + 22 + comment_len == bytes.len() {
+                return Ok(offset);
+            }
+        }
+    }
+    Err(ZipReadError::MissingEndOfCentralDirectory)
+}
+
+struct ZipCentralEntry {
+    name: String,
+    flags: u16,
+    method: u16,
+    crc: u32,
+    compressed_size: usize,
+    uncompressed_size: usize,
+    local_offset: usize,
+}
+
+fn parse_central_entry(
+    bytes: &[u8],
+    cursor: usize,
+    cd_end: usize,
+) -> Result<(ZipCentralEntry, usize), ZipReadError> {
+    if cursor + 46 > cd_end {
+        return Err(ZipReadError::Corrupt(format!(
+            "中央目录条目越界（偏移 {cursor}）"
+        )));
+    }
+    if zip_u32(bytes, cursor)? != 0x0201_4b50 {
+        return Err(ZipReadError::Corrupt(format!(
+            "中央目录签名不对（偏移 {cursor}）"
+        )));
+    }
+    let flags = zip_u16(bytes, cursor + 8)?;
+    let method = zip_u16(bytes, cursor + 10)?;
+    let crc = zip_u32(bytes, cursor + 16)?;
+    let compressed_size = zip_u32(bytes, cursor + 20)? as usize;
+    let uncompressed_size = zip_u32(bytes, cursor + 24)? as usize;
+    let name_len = zip_u16(bytes, cursor + 28)? as usize;
+    let extra_len = zip_u16(bytes, cursor + 30)? as usize;
+    let comment_len = zip_u16(bytes, cursor + 32)? as usize;
+    let local_offset = zip_u32(bytes, cursor + 42)? as usize;
+    let name_start = cursor + 46;
+    let name_end = name_start + name_len;
+    if name_end > cd_end {
+        return Err(ZipReadError::Corrupt("中央目录条目名越界".to_string()));
+    }
+    let name = std::str::from_utf8(&bytes[name_start..name_end])
+        .map_err(|_| ZipReadError::InvalidName)?
+        .to_string();
+    let next = name_end + extra_len + comment_len;
+    if next > cd_end {
+        return Err(ZipReadError::Corrupt("中央目录条目尾部越界".to_string()));
+    }
+    Ok((
+        ZipCentralEntry {
+            name,
+            flags,
+            method,
+            crc,
+            compressed_size,
+            uncompressed_size,
+            local_offset,
+        },
+        next,
+    ))
+}
+
+fn decode_zip_entry(
+    bytes: &[u8],
+    entry: &ZipCentralEntry,
+    limits: &ZipReadLimits,
+) -> Result<Vec<u8>, ZipReadError> {
+    if entry.flags & 0x0001 != 0 {
+        return Err(ZipReadError::Encrypted(entry.name.clone()));
+    }
+    if entry.uncompressed_size > limits.max_entry_bytes {
+        return Err(ZipReadError::EntryTooLarge {
+            name: entry.name.clone(),
+            size: entry.uncompressed_size,
+        });
+    }
+    let local = entry.local_offset;
+    if local + 30 > bytes.len() || zip_u32(bytes, local)? != 0x0403_4b50 {
+        return Err(ZipReadError::Corrupt(format!(
+            "local header 损坏：{}",
+            entry.name
+        )));
+    }
+    let name_len = zip_u16(bytes, local + 26)? as usize;
+    let extra_len = zip_u16(bytes, local + 28)? as usize;
+    let data_start = local + 30 + name_len + extra_len;
+    let data_end = data_start + entry.compressed_size;
+    let raw = bytes
+        .get(data_start..data_end)
+        .ok_or_else(|| ZipReadError::Corrupt(format!("压缩数据越界：{}", entry.name)))?;
+    let data = match entry.method {
+        0 => raw.to_vec(),
+        8 => {
+            let mut decoder = DeflateDecoder::new(raw).take(limits.max_entry_bytes as u64 + 1);
+            let mut data = Vec::new();
+            decoder
+                .read_to_end(&mut data)
+                .map_err(|error| ZipReadError::Inflate(error.to_string()))?;
+            if data.len() > limits.max_entry_bytes {
+                return Err(ZipReadError::EntryTooLarge {
+                    name: entry.name.clone(),
+                    size: data.len(),
+                });
+            }
+            data
+        }
+        method => {
+            return Err(ZipReadError::UnsupportedMethod {
+                name: entry.name.clone(),
+                method,
+            });
+        }
+    };
+    if data.len() != entry.uncompressed_size {
+        return Err(ZipReadError::Corrupt(format!(
+            "{} 解压长度与声明不符",
+            entry.name
+        )));
+    }
+    let actual = crc32fast::hash(&data);
+    if actual != entry.crc {
+        return Err(ZipReadError::CrcMismatch {
+            name: entry.name.clone(),
+            expected: entry.crc,
+            actual,
+        });
+    }
+    Ok(data)
+}
+
+/// 只读解析经典 ZIP（stored / deflate），返回 条目名 → 原始字节。
+///
+/// 长度以 central directory 为准（data descriptor 的 flag bit 3 也能读）；校验 CRC32；
+/// ZIP64、加密、未知压缩方法都返回明确错误，不 panic。
+pub fn read_zip_entries(
+    bytes: &[u8],
+    limits: &ZipReadLimits,
+) -> Result<HashMap<String, Vec<u8>>, ZipReadError> {
+    let eocd = find_eocd(bytes)?;
+    let disk = zip_u16(bytes, eocd + 4)?;
+    let cd_disk = zip_u16(bytes, eocd + 6)?;
+    let entry_count = zip_u16(bytes, eocd + 10)? as usize;
+    let cd_size = zip_u32(bytes, eocd + 12)? as usize;
+    let cd_offset = zip_u32(bytes, eocd + 16)? as usize;
+    if disk != 0 || cd_disk != 0 {
+        return Err(ZipReadError::MultiDisk);
+    }
+    if entry_count == 0xFFFF || cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
+        return Err(ZipReadError::UnsupportedZip64);
+    }
+    if entry_count > limits.max_entries {
+        return Err(ZipReadError::TooManyEntries(entry_count));
+    }
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| ZipReadError::Corrupt("中央目录偏移溢出".to_string()))?;
+    if cd_end > bytes.len() {
+        return Err(ZipReadError::Corrupt("中央目录超出文件范围".to_string()));
+    }
+    let mut cursor = cd_offset;
+    let mut total = 0usize;
+    let mut entries = HashMap::new();
+    for _ in 0..entry_count {
+        let (entry, next) = parse_central_entry(bytes, cursor, cd_end)?;
+        cursor = next;
+        if entry.uncompressed_size == 0xFFFF_FFFF || entry.compressed_size == 0xFFFF_FFFF {
+            return Err(ZipReadError::UnsupportedZip64);
+        }
+        total = total.saturating_add(entry.uncompressed_size);
+        if total > limits.max_total_bytes {
+            return Err(ZipReadError::TotalTooLarge);
+        }
+        let data = decode_zip_entry(bytes, &entry, limits)?;
+        if entries.insert(entry.name.clone(), data).is_some() {
+            return Err(ZipReadError::DuplicateName(entry.name));
+        }
+    }
+    if cursor != cd_end {
+        return Err(ZipReadError::Corrupt("中央目录长度与声明不符".to_string()));
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

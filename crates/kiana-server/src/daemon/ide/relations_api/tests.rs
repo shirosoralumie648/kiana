@@ -570,12 +570,12 @@ fn lookahead_peek_budget_exact_fit_and_exhaustion_boundary() {
     let exact_agent = TempDir::new();
     for index in 0..discovery::MAX_DISCOVERY_FILES {
         fs::write(
-            exact_dir.path().join(format!("a{index:03}.rs")),
+            exact_dir.scratch_dir().join(format!("a{index:03}.rs")),
             "fn f() {}\n",
         )
         .unwrap();
     }
-    let exact_bulk = exact_dir.path().join("b_bulk");
+    let exact_bulk = exact_dir.scratch_dir().join("b_bulk");
     fs::create_dir(&exact_bulk).unwrap();
     // Budget left after 64 root files and the b_bulk directory itself.
     let remaining_budget = discovery::PEEK_BUDGET - discovery::MAX_DISCOVERY_FILES - 1;
@@ -583,16 +583,17 @@ fn lookahead_peek_budget_exact_fit_and_exhaustion_boundary() {
         fs::create_dir(exact_bulk.join(format!("d{index:03}"))).unwrap();
     }
     // Skipped directories sorting after b_bulk do not consume budget or count as truncation.
-    fs::create_dir_all(exact_dir.path().join("target")).unwrap();
-    fs::create_dir_all(exact_dir.path().join("node_modules")).unwrap();
+    fs::create_dir_all(exact_dir.scratch_dir().join("target")).unwrap();
+    fs::create_dir_all(exact_dir.scratch_dir().join("node_modules")).unwrap();
     let mut exact_out = std::collections::BTreeSet::new();
-    let exact_outcome = discovery::discover_workspace_files(exact_dir.path(), &mut exact_out);
+    let exact_outcome =
+        discovery::discover_workspace_files(exact_dir.scratch_dir(), &mut exact_out);
     assert_eq!(exact_out.len(), discovery::MAX_DISCOVERY_FILES);
     assert!(
         exact_outcome.reasons.is_empty(),
         "peek budget fitting exactly must be confirmed complete: {exact_outcome:?}"
     );
-    let exact_ide = Ide::with_agent_dir(exact_dir.path(), exact_agent.path()).unwrap();
+    let exact_ide = Ide::with_agent_dir(exact_dir.scratch_dir(), exact_agent.path()).unwrap();
     let exact_id = exact_ide.default_space_id();
     exact_ide
         .space(exact_id)
@@ -609,18 +610,18 @@ fn lookahead_peek_budget_exact_fit_and_exhaustion_boundary() {
     let over_agent = TempDir::new();
     for index in 0..discovery::MAX_DISCOVERY_FILES {
         fs::write(
-            over_dir.path().join(format!("a{index:03}.rs")),
+            over_dir.scratch_dir().join(format!("a{index:03}.rs")),
             "fn f() {}\n",
         )
         .unwrap();
     }
-    let over_bulk = over_dir.path().join("b_bulk");
+    let over_bulk = over_dir.scratch_dir().join("b_bulk");
     fs::create_dir(&over_bulk).unwrap();
     for index in 0..(remaining_budget + 1) {
         fs::create_dir(over_bulk.join(format!("d{index:03}"))).unwrap();
     }
     let mut over_out = std::collections::BTreeSet::new();
-    let over_outcome = discovery::discover_workspace_files(over_dir.path(), &mut over_out);
+    let over_outcome = discovery::discover_workspace_files(over_dir.scratch_dir(), &mut over_out);
     assert_eq!(over_out.len(), discovery::MAX_DISCOVERY_FILES);
     assert_eq!(
         over_outcome.reasons,
@@ -629,7 +630,7 @@ fn lookahead_peek_budget_exact_fit_and_exhaustion_boundary() {
     );
     assert!(!over_outcome.notes().join("\n").contains("b_bulk"));
 
-    let over_ide = Ide::with_agent_dir(over_dir.path(), over_agent.path()).unwrap();
+    let over_ide = Ide::with_agent_dir(over_dir.scratch_dir(), over_agent.path()).unwrap();
     let over_id = over_ide.default_space_id();
     over_ide.space(over_id).unwrap().set_trusted(true).unwrap();
     let over_view = relations_snapshot(&over_ide, over_id, Some("symbol=anything")).unwrap();

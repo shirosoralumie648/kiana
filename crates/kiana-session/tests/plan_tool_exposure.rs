@@ -14,6 +14,7 @@ use kiana_session::panel_commands::{PlanCommand, parse_plan_command};
 use serde_json::json;
 
 const CONTROL: &[&str] = &["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"];
+const ALWAYS: &[&str] = &["wait", "send_message_to_user"];
 const TASK_FAMILY: &[&str] = &[
     "task",
     "task_interrupt",
@@ -65,7 +66,7 @@ async fn plan_tool_exposure_matrix() {
             } else {
                 TASK_FAMILY
             };
-            let expected = [control, task_family, extra].concat();
+            let expected = [control, task_family, extra, ALWAYS].concat();
             for _ in 0..3 {
                 assert_names(session.get_active_tool_names(), &expected);
                 let registered: Vec<_> = session
@@ -114,7 +115,7 @@ async fn plan_tool_exposure_matrix() {
                 .collect();
             assert_names(
                 session.subagent_parent_context().tools.names(),
-                &[&CONTROL[..1], child_tracking.as_slice()].concat(),
+                &[&CONTROL[..1], child_tracking.as_slice(), ALWAYS].concat(),
             );
 
             if tracking == "off" || excluded == Some("update_plan") {

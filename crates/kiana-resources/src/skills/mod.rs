@@ -36,6 +36,7 @@ mod lint_checks;
 pub mod prompt;
 mod prompt_render;
 pub mod retrieval;
+pub mod support;
 pub mod tool;
 pub mod validate;
 
@@ -66,6 +67,11 @@ pub use prompt::{
 };
 pub use retrieval::{
     OmittedSkillIndex, SkillMatch, build_skill_index, build_skill_index_with_missing,
+};
+pub use support::{
+    DEFAULT_SKILL_FORK_AGENT, SKILL_EFFORT_VALUES, SkillSupportContext, SkillSupportIssue,
+    SkillSupportReport, analyze_skill_definition, analyze_skill_file, analyze_skill_frontmatter,
+    analyze_skill_metadata, normalize_skill_effort, skill_hooks_approval,
 };
 pub use tool::{
     DEFAULT_SKILL_ACTIVATION_TTL, SKILL_TOOL_NAME, SkillTool, SkillToolOutcome,

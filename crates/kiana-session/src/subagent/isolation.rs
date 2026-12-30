@@ -41,11 +41,13 @@ use snapshot_index::{baseline_snapshot_index, run_git_env};
 /// 直接声明的系统调用（不依赖 `libc` crate，避免改动 workspace 依赖与 `Cargo.lock`）。
 #[cfg(unix)]
 mod sys {
+    #[cfg(target_os = "linux")]
     use std::ffi::{c_char, c_int, c_ulong, c_void};
 
     unsafe extern "C" {
         pub fn geteuid() -> u32;
         /// `int ioctl(int fd, unsigned long request, ...);`
+        #[cfg(target_os = "linux")]
         pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
         #[cfg(target_os = "linux")]
         pub fn mount(
@@ -579,9 +581,9 @@ fn create_cow_clone(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (root, state_dir, id, options);
-        return Err(IsolationError::UnsupportedPlatform {
+        Err(IsolationError::UnsupportedPlatform {
             mode: IsolationMode::CowClone,
-        });
+        })
     }
     #[cfg(target_os = "linux")]
     {
@@ -810,16 +812,11 @@ fn clone_file(src: &Path, dst: &Path, metadata: &std::fs::Metadata) -> Result<()
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn copy_permissions(src: &Path, dst: &Path) -> Result<(), IsolationError> {
     use std::os::unix::fs::PermissionsExt;
     let permissions = std::fs::metadata(src)?.permissions();
     std::fs::set_permissions(dst, std::fs::Permissions::from_mode(permissions.mode()))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn copy_permissions(_src: &Path, _dst: &Path) -> Result<(), IsolationError> {
     Ok(())
 }
 
@@ -1479,6 +1476,10 @@ fn capture_repo_delta_against(
 }
 
 /// `git diff --no-index --binary -- /dev/null <relative>`；退出码 1 表示有差异。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git 子进程需保留参数与输出解析语义"
+)]
 fn diff_untracked_file(repo: &Path, relative: &str) -> Result<Vec<u8>, IsolationError> {
     let output = Command::new("git")
         .arg("-C")
@@ -1547,6 +1548,10 @@ pub fn repository_root(path: impl AsRef<Path>) -> Result<PathBuf, IsolationError
     git_toplevel(path.as_ref())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "临时 patch 文件交给 git apply 读取，需保留现有临时文件生命周期；git 子进程保留现有参数与错误语义"
+)]
 fn apply_patch(repo: &Path, patch: &[u8]) -> Result<(), IsolationError> {
     if patch.is_empty() {
         return Ok(());
@@ -2174,6 +2179,10 @@ fn worktree_registered(git_root: &Path, worktree: &Path) -> Result<bool, Isolati
     Ok(false)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git branch 探测需保留参数与输出解析语义"
+)]
 fn branch_exists(git_root: &Path, branch: &str) -> Result<bool, IsolationError> {
     let output = Command::new("git")
         .arg("-C")
@@ -2473,6 +2482,13 @@ impl IsolationCapabilities {
     }
 }
 
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "reflink 探针在临时目录写两个小文件并 clone，仅 Linux 分支使用"
+    )
+)]
 fn probe_reflink(root: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {

@@ -1,5 +1,6 @@
 //! One Durable Object per account. The public Worker replaces all caller
 //! headers with a verified principal before making this internal request.
+pub(super) mod phone;
 pub(super) mod pm;
 mod pm_history;
 mod proof;
@@ -25,7 +26,7 @@ pub async fn internal(env: &Env, user: &Principal, path: &str, body: Option<Stri
         .get_by_name(&user.account_id)?;
     let mut init = RequestInit::new();
     let mut body = body;
-    let watcher = if path == "/pm/watch" {
+    let watcher = if path == "/pm/watch" || path.starts_with("/phone/watch/") {
         body.take()
     } else {
         None
@@ -47,10 +48,29 @@ pub async fn internal(env: &Env, user: &Principal, path: &str, body: Option<Stri
     if let Some(session) = watcher {
         headers.set("X-Kiana-Watch", &session)?;
     }
-    if matches!(path, "/relay" | "/pm/watch") {
+    if matches!(path, "/relay" | "/pm/watch")
+        || path.starts_with("/phone/relay/")
+        || path.starts_with("/phone/watch/")
+    {
         headers.set("Upgrade", "websocket")?;
     }
     Ok(stub.fetch_with_request(req).await?)
+}
+
+/// Schedule pending push work from a trusted server-side account event.
+/// The service identity is never exposed to clients and can only request the alarm.
+pub(super) async fn schedule_push(env: &Env, account: &str) -> Api<()> {
+    let service = Principal {
+        account_id: account.into(),
+        device_id: None,
+        expires_at: now().saturating_add(60_000),
+        persistent: 0,
+    };
+    let response = internal(env, &service, "/pm/push-alarm", Some("{}".into())).await?;
+    if response.status_code() != 204 {
+        return Err(Fault(503, "push_schedule_unavailable"));
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -59,6 +79,12 @@ struct Identity {
     expires: u64,
     #[serde(default)]
     last_seen_at: u64,
+    /// Task capabilities belong to this socket, never to a later connection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approval_v2: Vec<String>,
+    /// Capability probes are one handshake per task on this socket.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approval_probe_v2: Vec<String>,
 }
 
 #[durable_object]
@@ -90,6 +116,14 @@ impl DurableObject for Account {
         ws: WebSocket,
         incoming: WebSocketIncomingMessage,
     ) -> worker::Result<()> {
+        if phone::socket(&ws).is_some() {
+            if let WebSocketIncomingMessage::String(text) = incoming
+                && let Err(Fault(_, code)) = self.phone_message(&ws, &text).await
+            {
+                worker::console_warn!("phone message rejected: {code}");
+            }
+            return Ok(());
+        }
         let result = match incoming {
             WebSocketIncomingMessage::String(text) => self.receive(&ws, &text).await,
             _ => Err(INVALID),
@@ -117,6 +151,11 @@ impl DurableObject for Account {
         _reason: String,
         _clean: bool,
     ) -> worker::Result<()> {
+        if let Some(me) = phone::socket(&ws)
+            && me.role == "desktop"
+        {
+            self.phone_desktop_gone(&me.pair);
+        }
         let device = ws
             .deserialize_attachment::<Identity>()
             .ok()
@@ -130,6 +169,11 @@ impl DurableObject for Account {
     }
 
     async fn websocket_error(&self, ws: WebSocket, _error: worker::Error) -> worker::Result<()> {
+        if let Some(me) = phone::socket(&ws)
+            && me.role == "desktop"
+        {
+            self.phone_desktop_gone(&me.pair);
+        }
         let _ = ws.close(Some(1011), Some("connection error"));
         Ok(())
     }
@@ -177,6 +221,8 @@ impl Account {
         let desk = self.state.id().to_string();
         let mut batch = Vec::new();
         for table in [
+            "pm_console_snapshots_v3",
+            "pm_console_snapshots_v2",
             "pm_console_snapshots",
             "pm_console_messages",
             "pm_console_tickets",
@@ -197,7 +243,7 @@ impl Account {
         Ok(Response::empty()?.with_status(204))
     }
 
-    async fn route(&self, req: Request) -> Api {
+    async fn route(&self, mut req: Request) -> Api {
         let account = req
             .headers()
             .get("X-Kiana-Account")?
@@ -230,10 +276,61 @@ impl Account {
             return Err(DENIED);
         }
         match path.as_str() {
+            path if path.starts_with("/phone/") => self.phone_route(req, &account, expires).await,
             "/pm/watch" => self.watch(req, &account, expires).await,
             "/pm/logout" => self.forget_browser(req).await,
             "/pm/devices" => {
                 self.changed();
+                Ok(Response::empty()?.with_status(204))
+            }
+            "/pm/push-filters" if req.method() == Method::Post => {
+                let filters: serde_json::Value = body(&mut req, 8192).await?;
+                let _guard = self.pm_lock.lock().await;
+                let desk = self.state.id().to_string();
+                crate::service::push::save_filters_locked(&db, &desk, &account, filters).await?;
+                crate::service::push::digest::arm(&self.state, &db, &desk).await?;
+                Ok(Response::empty()?.with_status(204))
+            }
+            "/pm/push-claim" if req.method() == Method::Post => {
+                #[derive(Deserialize)]
+                struct Claim {
+                    trusted: bool,
+                    sid: String,
+                    claim_id: String,
+                }
+                let input: Claim = body(&mut req, 1024).await?;
+                if input.sid.len() != 43 || input.claim_id.len() != 43 {
+                    return Err(INVALID);
+                }
+                // This endpoint is reachable only through the internal account
+                // binding; its caller supplies an already authenticated selection.
+                let _guard = self.pm_lock.lock().await;
+                let desk = self.state.id().to_string();
+                let snapshot = self.read_pm_snapshot().await?;
+                let claim = crate::service::push::digest::filter_claim(
+                    &db,
+                    &self.env,
+                    &desk,
+                    &snapshot,
+                    now(),
+                    (input.trusted, &input.sid, &input.claim_id),
+                )
+                .await?;
+                crate::service::push::digest::arm(&self.state, &db, &desk).await?;
+                json(json!({"claim":claim}))
+            }
+            "/pm/push-alarm" if req.method() == Method::Post => {
+                // Schedule a sweep even after cancellation: the pause backlog can
+                // now be due while other quiet-hour deadlines remain unchanged.
+                let storage = self.state.storage();
+                let at = now().saturating_add(1);
+                if storage
+                    .get_alarm()
+                    .await?
+                    .is_none_or(|alarm| alarm > at as i64)
+                {
+                    storage.set_alarm(1_i64).await?;
+                }
                 Ok(Response::empty()?.with_status(204))
             }
             "/pm/plan/stop" => self.plan_stop(req).await,
@@ -265,6 +362,8 @@ impl Account {
                         device,
                         expires,
                         last_seen_at: now(),
+                        approval_v2: Vec::new(),
+                        approval_probe_v2: Vec::new(),
                     },
                 )
                 .await
@@ -316,6 +415,7 @@ impl Account {
         )?;
         self.schedule().await?;
         self.flush_pending_cancels(Some(id), true).await?;
+        self.probe_approvals(id, &pair.server).await;
         self.changed();
         super::ops::relay_connected();
         Ok(Response::from_websocket(pair.client)?)
@@ -364,6 +464,60 @@ impl Account {
             );
         }
         Ok(())
+    }
+
+    async fn probe_approvals(&self, device: &str, socket: &WebSocket) {
+        let _guard = self.pm_lock.lock().await;
+        let mut peer = identity(socket);
+        let desk = match self.read_pm_snapshot().await {
+            Ok(desk) => desk,
+            Err(_) => {
+                worker::console_warn!("approval capability probe: account state unavailable");
+                return;
+            }
+        };
+        for ticket in desk.tickets.iter().filter(|t| {
+            t.device.as_deref() == Some(device)
+                && t.expires_at > now()
+                // A probe is an approval handshake, not a general task
+                // capability announcement.  Sending it for every active
+                // ticket races the executor's normal task stream (and older
+                // clients treat the auxiliary frame as task output).
+                && !t.pending_approvals.is_empty()
+        }) {
+            if peer.as_ref().is_some_and(|value| {
+                value
+                    .approval_probe_v2
+                    .iter()
+                    .any(|known| known == &ticket.task_id)
+            }) {
+                continue;
+            }
+            let key = format!("route/{}", digest(&ticket.task_id));
+            let route = self.state.storage().get::<Route>(&key).await;
+            let Ok(Some(route)) = route else {
+                continue;
+            };
+            if route.from != pm::PM || route.to != device || !route.work || route.expires <= now() {
+                continue;
+            }
+            match (WorkMessage::ApprovalCapabilityProbeV2 {}).frame(&ticket.task_id) {
+                Ok(frame) => {
+                    if send(socket, &frame).is_err() {
+                        worker::console_warn!("approval capability probe: send failed");
+                    } else if let Some(value) = peer.as_mut() {
+                        if value.approval_probe_v2.len() >= 64 {
+                            value.approval_probe_v2.remove(0);
+                        }
+                        value.approval_probe_v2.push(ticket.task_id.clone());
+                        if let Err(error) = socket.serialize_attachment(value) {
+                            worker::console_warn!("approval capability probe state: {error:?}");
+                        }
+                    }
+                }
+                Err(_) => worker::console_warn!("approval capability probe: invalid frame"),
+            }
+        }
     }
 
     async fn revoked(&self, id: &str) -> worker::Result<bool> {
@@ -417,14 +571,42 @@ impl Account {
             .destination(id, &frame)
             .ok_or(Fault(409, "invalid_direction"))?;
         let terminal = matches!(frame, Frame::TaskResult { .. });
-        if route.finished {
-            if terminal && route.work {
-                return Self::ack(ws, task);
-            }
-            return Err(EXPIRED);
+        if route.finished && terminal && route.work {
+            return Self::ack(ws, task);
         }
         if route.expires <= now() {
             return Err(EXPIRED);
+        }
+        let approval_message = if let Frame::StreamChunk { content, .. } = &frame {
+            WorkMessage::parse(content).ok()
+        } else {
+            None
+        };
+        let late_control = route.late_approval(approval_message.as_ref(), recipient == pm::PM);
+        if route.finished && !late_control {
+            return Err(EXPIRED);
+        }
+        let send_approval_probe = recipient == pm::PM
+            && !route.finished
+            && !peer.approval_probe_v2.iter().any(|known| known == task)
+            && matches!(
+                approval_message.as_ref(),
+                Some(WorkMessage::ApprovalRequest(_))
+            );
+        if recipient == pm::PM
+            && matches!(
+                approval_message.as_ref(),
+                Some(WorkMessage::ApprovalCapabilityV2 {})
+            )
+        {
+            if !peer.approval_v2.iter().any(|known| known == task) {
+                if peer.approval_v2.len() >= 64 {
+                    peer.approval_v2.remove(0);
+                }
+                peer.approval_v2.push(task.to_owned());
+                ws.serialize_attachment(&peer)?;
+            }
+            return Ok(());
         }
         if recipient == pm::PM {
             self.pm_reply(id, &frame).await?;
@@ -438,6 +620,22 @@ impl Account {
             storage.put(&key, &route).await?;
             if route.work {
                 Self::ack(ws, task)?;
+            }
+        }
+        if send_approval_probe {
+            let probe = WorkMessage::ApprovalCapabilityProbeV2 {}
+                .frame(task)
+                .map_err(|_| INVALID)?;
+            if send(ws, &probe).is_err() {
+                worker::console_warn!("approval capability probe: send failed");
+            } else {
+                if peer.approval_probe_v2.len() >= 64 {
+                    peer.approval_probe_v2.remove(0);
+                }
+                peer.approval_probe_v2.push(task.to_owned());
+                if let Err(error) = ws.serialize_attachment(&peer) {
+                    worker::console_warn!("approval capability probe state: {error:?}");
+                }
             }
         }
         Ok(())
@@ -460,7 +658,7 @@ impl Account {
 
     async fn sweep(&self) -> worker::Result<()> {
         for socket in self.state.get_websockets() {
-            if !watch::active(&socket) && identity(&socket).is_none() {
+            if !watch::active(&socket) && identity(&socket).is_none() && !phone::active(&socket) {
                 let _ = socket.close(Some(4003), Some("expired"));
             }
         }
@@ -470,6 +668,7 @@ impl Account {
             .await?;
         let mut alive = self.pm_alarm().await?;
         alive |= self.expire_proofs().await?;
+        alive |= self.phone_sweep().await?;
         self.flush_pending_cancels(None, false).await?;
         for key in entries
             .keys()
@@ -485,9 +684,17 @@ impl Account {
                 }
             }
         }
-        let next_digest = crate::service::push::digest::flush(&self.state, &self.env)
-            .await
-            .unwrap_or_else(|_| Some(now() + 60_000));
+        let next_digest = {
+            // Keep the snapshot current while claims are filtered against it.
+            // A later mutation still records resolved items for the wake reader.
+            let _guard = self.pm_lock.lock().await;
+            match self.read_pm_snapshot().await {
+                Ok(desk) => crate::service::push::digest::flush(&self.state, &self.env, &desk)
+                    .await
+                    .unwrap_or_else(|_| Some(now() + 60_000)),
+                Err(_) => Some(now() + 60_000),
+            }
+        };
         let next = if alive || !self.state.get_websockets().is_empty() {
             Some(next_digest.unwrap_or(u64::MAX).min(now() + 60_000))
         } else {

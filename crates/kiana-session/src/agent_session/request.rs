@@ -6,6 +6,11 @@ use kiana_ai::fallback_models::{FallbackChain, is_overload_error};
 use super::fallback_models::strip_signature_blocks;
 use super::*;
 mod attachments;
+mod fit;
+mod fixed_context;
+pub(super) use fixed_context::FIXED_CONTEXT_TOO_LARGE;
+use fixed_context::{fixed_context_error, fixed_context_too_large};
+mod projection;
 mod scoped_tools;
 use scoped_tools::declare_scoped_tools;
 
@@ -16,11 +21,24 @@ impl Core {
         &self,
         scope: &crate::work_context::ScopedProjection,
     ) -> AgentContext {
+        self.request_copy(scope, false)
+    }
+
+    fn request_copy(
+        &self,
+        scope: &crate::work_context::ScopedProjection,
+        for_dispatch: bool,
+    ) -> AgentContext {
         let mut context = AgentContext {
             messages: scope.messages.clone(),
             tools: Some(self.agent.tools()),
         };
         self.restrict_pm_request(&mut context);
+        // Virtual routing can compact and call prepare again in the same
+        // turn, without going through prepare_prompt_and_tool_loadout.
+        if for_dispatch {
+            self.restore_compacted_prompt(&mut context);
+        }
         declare_scoped_tools(&mut context, scope);
         context
     }
@@ -28,7 +46,16 @@ impl Core {
     // -- 模型辅助 -----------------------------------------------------------
 
     pub(super) fn current_model(&self) -> Option<Model> {
-        self.agent.state().model
+        self.agent.with_state(|state| state.model.clone())
+    }
+
+    /// 当前实际回答的模型：本轮切换过备用模型时返回备用模型，否则按路由/当前选择。
+    pub(super) fn display_model(&self) -> Option<Model> {
+        lock(&self.fallback_turn)
+            .model
+            .clone()
+            .or_else(|| self.routed_model().map(|routed| routed.model))
+            .or_else(|| self.current_model())
     }
 
     pub(super) fn fast_mode_model(&self) -> Option<Model> {
@@ -59,7 +86,9 @@ impl Core {
         if !is_virtual_model(&model) {
             return None;
         }
-        let latest = find_latest_response(&self.agent.messages())?;
+        let latest = self
+            .agent
+            .with_state(|state| find_latest_response(&state.messages))?;
         let physical = self
             .model_runtime
             .get_physical_model(&latest.provider, &latest.model)?;
@@ -152,6 +181,7 @@ impl Core {
             // source code. Consume them without replaying them on a later turn.
             self.take_hook_contexts();
             lock(&self.pending_recovery_attachment).take();
+            lock(&self.pending_content_retry_reminder).take();
         } else {
             self.attach_hook_contexts(context);
             self.attach_recovery_context(
@@ -160,106 +190,12 @@ impl Core {
                 scoped.work_id,
                 scoped.work_uid.as_deref(),
             );
+            self.attach_content_retry_reminder(context);
             self.attach_pending_memory_overlays(context);
+            self.attach_requirement_overlays(context);
         }
         self.apply_pm_rules(context, model);
         self.attach_work_projection(context, model, scoped).await;
-    }
-
-    /// 请求前输入预检（第 9 周）：估算放不进窗口时先压缩一次，仍放不进则返回 typed
-    /// `ContextWindowExceeded`，由流函数入口在下一次 stream 调用时失败（零 provider 请求）。
-    /// 请求前输入预检；必要时压缩并**重新应用 Work 作用域**。
-    ///
-    /// 返回 `(error, refreshed_scope)`：`refreshed_scope` 只在发生压缩后为 `Some`，
-    /// 调用方必须用它覆盖 revision 使用的 scoped 元数据。压缩后绝不能把请求副本
-    /// 重置为全量 `projection().messages`：那会把其它 Work 的内容注入并让
-    /// `ContextRevision` 虚报 `focusApplied=true`（V1.1 审计 F-02）。
-    async fn ensure_request_fits_context(
-        &self,
-        model: &Model,
-        context: &mut AgentContext,
-    ) -> (
-        Option<kiana_ai::AiError>,
-        Option<crate::work_context::ScopedProjection>,
-    ) {
-        // faux provider 的 context_window 只用于驱动会话阈值测试，provider 本身不执行
-        // 窗口限制；硬失败会改变脚本化轨迹的语义。非 faux provider（含测试用的独立
-        // mock provider）仍然零请求失败。
-        if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
-            return (None, None);
-        }
-        let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
-            model,
-            transcript_for_context(context),
-        );
-        let input_error = match precheck_input_with_defaults(&transcript, model) {
-            Ok(_) => None,
-            Err(_) if self.compiled_history_fits(model, &transcript) => return (None, None),
-            Err(error) => Some(error),
-        };
-        // 发请求前估算回答空间：适配器会再扣 4096 安全余量，若只剩极少空间，模型只能
-        // 吐出半个词，随后再压缩重试既多付输入费用又白等一轮。空间不够时先压缩一次。
-        let room = estimate_answer_room(
-            &transcript,
-            model.context_window.unwrap_or(0),
-            model.max_tokens,
-        );
-        if input_error.is_none() && room.fits() {
-            return (None, None);
-        }
-        let settings = self.compaction_settings(Some(model));
-        if !settings.enabled {
-            // 不能把已知放不下的请求发出去：压缩关闭时直接返回可读错误。
-            let error = match input_error {
-                Some(error) => error.into(),
-                None => super::helpers::answer_room_error(&room, false, false, false),
-            };
-            return (Some(error), None);
-        }
-        // Use the same adaptive, scope-aware preparation used after a turn.
-        // A second check below still rejects an unsendable request.
-        self.run_auto_compaction_for(CompactionReason::Overflow, false, Some(model))
-            .await;
-        let projection = self.projection();
-        let mut refreshed = match self.resolve_scope_sync(&projection) {
-            Ok(scoped) => scoped,
-            Err(error) => {
-                *lock(&self.last_context_error) = Some(error.clone());
-                return (Some(error.to_ai_error()), None);
-            }
-        };
-        self.select_desk_history(&projection, &mut refreshed);
-        context.messages = refreshed.messages.clone();
-        declare_scoped_tools(context, &refreshed);
-        let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
-            model,
-            transcript_for_context(context),
-        );
-        let input_overflow = match precheck_input_with_defaults(&transcript, model) {
-            Ok(_) => false,
-            Err(_) if self.compiled_history_fits(model, &transcript) => {
-                return (None, Some(refreshed));
-            }
-            Err(_) => true,
-        };
-        let room = estimate_answer_room(
-            &transcript,
-            model.context_window.unwrap_or(0),
-            model.max_tokens,
-        );
-        if input_overflow {
-            return (
-                Some(super::helpers::answer_room_error(&room, true, true, true)),
-                Some(refreshed),
-            );
-        }
-        if !room.fits() {
-            return (
-                Some(super::helpers::answer_room_error(&room, false, true, true)),
-                Some(refreshed),
-            );
-        }
-        (None, Some(refreshed))
     }
 
     // -- prepareRequest 投影 -------------------------------------------------
@@ -287,17 +223,7 @@ impl Core {
         current_model: fn(&Self) -> Option<Model>,
     ) -> Option<kiana_agent_core::types::AgentRequestUpdate> {
         lock(&self.last_fast_mode_request).take();
-        // P2：本请求必须先通过作用域门禁；失败时零 provider 请求。
-        self.refresh_work_scope().await;
-        if let Err(error) = self.check_work_scope() {
-            self.set_context_error(error);
-            return None;
-        }
-        // Agent history is append-only between compactions. The PM has a
-        // separate projection and may mask old observations within that view.
-        if self.is_pm() {
-            self.enforce_aggregate_tool_result_budget().await;
-        }
+        let checked = self.checked_request_projection().await?;
         let failed = lock(&self.failed_response).take();
         let (fallback_model, report_strip) = {
             let sequence = self.run_sequence.load(Ordering::SeqCst);
@@ -305,7 +231,6 @@ impl Core {
             if turn.sequence != Some(sequence) {
                 *turn = post_run::FallbackTurn::default();
                 turn.sequence = Some(sequence);
-                turn.cutoff = self.with_session(|manager| manager.get_leaf_id().map(str::to_owned));
                 let references = lock(&self.fallback_models_override)
                     .clone()
                     .unwrap_or_else(|| self.settings_manager.get_fallback_models());
@@ -326,14 +251,12 @@ impl Core {
             }
             (turn.model.clone(), std::mem::take(&mut turn.report_strip))
         };
-        let prepare = |_context: AgentContext,
+        let prepare = |(projection, scoped): projection::RequestProjection,
                        signal: Option<CancellationToken>,
                        failed: Option<AssistantMessage>| {
             let previous = previous_prepare.clone();
             async move {
-                // Apply Work ownership and desk turn selection before routing or extensions.
-                let (projection, scoped) = self.scoped_request_projection();
-                let canonical_context = self.scoped_request_copy(&scoped);
+                let canonical_context = self.request_copy(&scoped, true);
                 let previous = match &previous {
                     Some(previous) => {
                         previous(
@@ -372,8 +295,9 @@ impl Core {
                 )
             }
         };
+        drop(request.context);
         let (previous, mut context, projection, mut scoped, model, thinking_level, failed) =
-            prepare(request.context, signal.clone(), failed).await;
+            prepare(checked, signal.clone(), failed).await;
         let on_fallback = fallback_model.is_some();
         let fast_retry = lock(&self.fast_mode_retry).take();
         let (model, thinking_level) = match fast_retry {
@@ -401,14 +325,14 @@ impl Core {
             if let Some(error) = fit_error {
                 *lock(&self.pending_stream_error) = Some(error);
             } else {
-                self.attach_request_contexts(&mut context, &model, &scoped)
+                self.attach_checked_contexts(&mut context, &model, &scoped)
                     .await;
             }
             if on_fallback {
                 let dropped = strip_signature_blocks(&mut context.messages);
                 if report_strip {
                     self.emit(AgentSessionEvent::HookNotification {
-                        message: format!("Removed {dropped} model-specific blocks for fallback."),
+                        message: format!("已移除 {dropped} 个模型专属块以切换备用模型。"),
                         level: "info".to_owned(),
                         hook_event: "fallback_models".to_owned(),
                     });
@@ -495,11 +419,11 @@ impl Core {
                 Err(error) => self.record_persistence_error(&error),
             }
         }
-        if self.exceeds_compaction_threshold(&route.model, &projection) {
+        if self.route_needs_compaction(&route.model, &context, &projection, &scoped) {
             self.run_auto_compaction_for(CompactionReason::Threshold, false, Some(&route.model))
                 .await;
             let (_, new_context, _, new_scoped, _, _, _) =
-                prepare(context.clone(), signal.clone(), None).await;
+                prepare(self.scoped_request_projection(), signal.clone(), None).await;
             context = new_context;
             scoped = new_scoped;
         }
@@ -512,7 +436,7 @@ impl Core {
         if let Some(error) = fit_error {
             *lock(&self.pending_stream_error) = Some(error);
         } else {
-            self.attach_request_contexts(&mut context, &route.model, &scoped)
+            self.attach_checked_contexts(&mut context, &route.model, &scoped)
                 .await;
         }
         self.record_context_revision(&scoped, &context);
@@ -527,33 +451,27 @@ impl Core {
         &self,
         context: AgentContext,
     ) -> AgentContext {
-        let (projection, scoped) = self.scoped_request_projection();
-        let model = self.current_model();
-        let Some(model) = model else {
-            let mut next = AgentContext {
-                messages: scoped.messages,
-                ..context
-            };
-            self.attach_pending_memory_overlays(&mut next);
-            return next;
-        };
-        if is_virtual_model(&model) || !self.exceeds_compaction_threshold(&model, &projection) {
-            let mut next = AgentContext {
-                messages: scoped.messages,
-                ..context
-            };
-            self.attach_pending_memory_overlays(&mut next);
-            return next;
+        let (projection, mut scoped, resolved) = self.request_history();
+        // 压缩判断仍按原历史计数；只有交给下一轮的副本才剥离重放内容。
+        if resolved
+            && let Some(model) = self.current_model()
+            && !is_virtual_model(&model)
+            && self.exceeds_compaction_threshold_with_scoped(&model, &projection, &scoped)
+        {
+            drop((projection, scoped));
+            self.run_auto_compaction(CompactionReason::Threshold, false)
+                .await;
+            // 压缩后必须重新作用域（F-02）。
+            scoped = self.scoped_request_projection().1;
+        } else {
+            self.strip_replay(&mut scoped);
         }
-        self.run_auto_compaction(CompactionReason::Threshold, false)
-            .await;
-        // 压缩后重新作用域：不能回退到全量 projection（F-02）。
-        let (_, scoped) = self.scoped_request_projection();
         let mut next = AgentContext {
             messages: scoped.messages,
             ..context
         };
         self.attach_pending_memory_overlays(&mut next);
+        self.attach_requirement_overlays(&mut next);
         next
     }
 }

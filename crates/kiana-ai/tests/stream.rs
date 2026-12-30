@@ -451,6 +451,8 @@ async fn multi_turn(model: &Model, options: &StreamOptions) {
                         duration_ms: None,
                     });
                 }
+                // 服务端搜索与引用块不参与本地工具调用统计。
+                _ => {}
             }
         }
         context

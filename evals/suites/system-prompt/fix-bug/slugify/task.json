@@ -1,0 +1,16 @@
+{
+  "id": "system-prompt-fix-bug-slugify-v1",
+  "category": "fix-bug",
+  "title": "修复 slugify 标点处理",
+  "role": "system prompt behavior check",
+  "workspace": "workspace",
+  "prompt": "`textkit/slugify.py` 里的 `slugify` 把标点都留在结果里了。修一下，让 `Hello, World!` 变成 `hello-world`，多余的空格和横线合并成一个横线，改完跑一下测试。",
+  "grader": [
+    "python3",
+    "-B",
+    "grader.py",
+    "--workspace",
+    "{candidate_workspace}"
+  ],
+  "timeout_seconds": 120
+}

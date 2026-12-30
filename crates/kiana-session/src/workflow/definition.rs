@@ -260,6 +260,7 @@ pub(super) struct AgentMember {
     #[serde(flatten)]
     pub agent: AgentSpec,
     pub inputs: Option<Value>,
+    pub output_schema: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -135,6 +135,8 @@ pub(crate) use web as timers;
 pub(crate) use web::spawn;
 /// `types.ts`：跨 crate 共享的消息/模型/流事件契约。
 pub mod types;
+mod types_usage;
+mod types_web_search;
 
 pub mod api;
 pub mod auth;
@@ -155,7 +157,9 @@ pub mod index;
 /// `legacy-api-aliases.ts`：16 个 `@deprecated` 的旧全局流函数别名（实现由 compat-entrypoints 单元负责）。
 pub mod legacy_api_aliases;
 pub mod model_catalog;
+pub mod model_refusal;
 pub mod models;
+pub mod provider_failure;
 pub mod providers;
 pub mod request_policy;
 /// `session-resources.ts`：会话资源清理注册表。

@@ -222,11 +222,9 @@ impl Core {
             None => return Ok(None),
         };
 
-        let failed = AgentMessage::Standard(Message::Assistant(message.clone()));
-        let entry = self
-            .find_persisted_message_entry_id(&failed)
-            .ok_or(AgentSessionError::RecoveryOmissionUnresolved)?;
-        self.omit_context_entries([entry])?;
+        let delay_ms = kiana_ai::utils::provider_retry::RateLimitRetry::from_message(message)
+            .map_or(delay_ms, |hint| delay_ms.max(hint.remaining_ms()));
+        self.discard_failed_attempt(message)?;
         lock(&self.fallback_turn).overloads = 0;
         if delay_ms > 0 {
             let token = CancellationToken::new();

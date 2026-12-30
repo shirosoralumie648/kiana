@@ -111,19 +111,19 @@ pub const ASK_USER_REQUIRES_UI: &str = "AskUserQuestion requires an interactive 
 /// Choices offered when a session asks to leave plan mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlanApprovalRequest {
+    /// 当前处于严格计划模式：此时不接受 `AcceptAuto`，`default_choice` 固定为 `KeepPlanning`。
     pub strict: bool,
+    /// 未作答或超时时的默认选项；严格模式下强制为 `KeepPlanning`。
     pub default_choice: PlanApprovalChoice,
 }
 
+/// 没有交互式 UI 时 `plan_approval`/`review_plan` 返回的错误文案。
 pub const PLAN_APPROVAL_REQUIRES_UI: &str = "Plan approval requires an interactive UI";
 
 /// 取消或超时的失败文案。
 pub const ASK_USER_DECLINED: &str = "User declined to answer questions";
 
-/// per-tool 审批卡的作用域（第 12 周）。
-///
-/// 与 `kiana-policy::ApprovalScope` 一一对应，但本 crate 不依赖权限层：会话层
-/// 负责把选择映射回 `ApprovalDecision` 并写回规则。
+/// per-tool 审批卡的作用域。与 `kiana-policy::ApprovalScope` 一一对应，但本 crate 不依赖权限层：会话层负责把选择映射回 `ApprovalDecision` 并写回规则。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionScopeKind {
     /// 仅本会话。
@@ -684,7 +684,7 @@ pub trait ExtensionUiContext: Send + Sync {
         opts: Option<ExtensionUIDialogOptions>,
     ) -> LocalBoxFuture<'_, Option<String>>;
 
-    /// per-tool 审批卡（第 12 周接线）。
+    /// per-tool 审批卡。
     ///
     /// 默认实现退化成 [`Self::select`]（+ 拒绝原因输入），因此 RPC/print/扩展侧不需要
     /// 实现；TUI 实现可以覆盖为 `ApprovalCard` + `ModalArbiter`。

@@ -209,92 +209,133 @@ async fn sync_active_models(
         let Some(model_id) = data["model_id"].as_str() else {
             continue;
         };
+        let unconfigured_only = data["unconfigured_only"] == true;
         let thinking: Option<ModelThinkingLevel> = data
             .get("thinking_level")
             .and_then(|value| serde_json::from_value(value.clone()).ok());
-        let active_sessions: Vec<AgentSession> = sessions.borrow().clone();
-        let mut effective: Option<ModelThinkingLevel> = None;
-        let mut error_message: Option<String> = None;
-        // Validate every space first. If a session write fails after mutation, restore its
-        // previous model as well as any earlier successful switches before reporting the error.
-        let mut prepared = Vec::new();
-        for session in active_sessions {
-            session.settings_manager().reload().await;
-            let mut refresh = default_options_for(ModelRuntime::refresh);
-            refresh.allow_network = Some(false);
-            refresh.providers = Some(vec![provider.to_owned()]);
-            let _ = session.model_runtime().refresh(refresh).await;
-            let Some(model) = session.model_runtime().get_model(provider, model_id) else {
-                error_message = Some(format!("Unknown chat model '{provider}/{model_id}'"));
-                break;
-            };
-            if !matches!(
-                session
-                    .model_runtime()
-                    .check_auth(provider, Default::default())
-                    .await,
-                Ok(Some(_))
-            ) {
-                error_message =
-                    Some("Provider authentication is unavailable in a live session".into());
-                break;
-            }
-            prepared.push((session, model));
-        }
-        if error_message.is_none() {
-            let mut previous = Vec::new();
-            for (session, model) in prepared {
-                previous.push((session.clone(), session.model(), session.thinking_level()));
-                let mutation = ModelMutationOptions {
-                    persist: Some(false),
-                };
-                let applied = match thinking {
-                    Some(level) => {
-                        session
-                            .set_model_with_thinking(model, level, mutation)
-                            .await
-                    }
-                    None => session.set_model(model, mutation).await,
-                };
-                if let Err(error) = applied {
-                    let mut restored = true;
-                    for (session, model, level) in previous.into_iter().rev() {
-                        let Some(model) = model else {
-                            restored = false;
-                            continue;
-                        };
-                        restored &= session
-                            .set_model_with_thinking(
-                                model,
-                                level,
-                                ModelMutationOptions {
-                                    persist: Some(false),
-                                },
-                            )
-                            .await
-                            .is_ok();
-                    }
-                    error_message = Some(if restored {
-                        error.to_string()
-                    } else {
-                        format!("{error}. Some sessions could not be restored")
-                    });
-                    break;
-                }
-                effective = Some(session.thinking_level());
-            }
-        }
+        let active_sessions = sessions.borrow().clone();
+        let (effective, error_message) = apply_active_model(
+            active_sessions,
+            provider,
+            model_id,
+            thinking,
+            unconfigured_only,
+        )
+        .await;
         let _ = feed.publish(
             EventChannel::Volatile,
             "model.active_applied",
             &json!({
                 "request_id": request_id,
                 "ok": error_message.is_none(),
+                "applied": effective.is_some(),
                 "error": error_message,
                 "effective_thinking": effective,
             }),
         );
     }
+}
+
+async fn apply_active_model(
+    active_sessions: Vec<AgentSession>,
+    provider: &str,
+    model_id: &str,
+    thinking: Option<ModelThinkingLevel>,
+    unconfigured_only: bool,
+) -> (Option<ModelThinkingLevel>, Option<String>) {
+    let mut effective: Option<ModelThinkingLevel> = None;
+    let mut error_message: Option<String> = None;
+    // Resolve every eligible space before changing a session model.
+    let mut prepared = Vec::new();
+    for session in active_sessions {
+        session.settings_manager().reload().await;
+        let mut refresh = default_options_for(ModelRuntime::refresh);
+        refresh.allow_network = Some(false);
+        refresh.providers = Some(vec![provider.to_owned()]);
+        let _ = session.model_runtime().refresh(refresh).await;
+        if unconfigured_only && session.selected_model().is_some() {
+            continue;
+        }
+        let Some(model) = session.model_runtime().get_model(provider, model_id) else {
+            error_message = Some(format!("Unknown chat model '{provider}/{model_id}'"));
+            break;
+        };
+        if !matches!(
+            session
+                .model_runtime()
+                .check_auth(provider, Default::default())
+                .await,
+            Ok(Some(_))
+        ) {
+            error_message = Some("Provider authentication is unavailable in a live session".into());
+            break;
+        }
+        prepared.push((session, model));
+    }
+    if error_message.is_some() {
+        return (None, error_message);
+    }
+    if unconfigured_only {
+        for (session, model) in prepared {
+            match session.initialize_model(model, thinking).await {
+                Ok(true) => effective = Some(session.thinking_level()),
+                Ok(false) => {}
+                Err(error) => {
+                    // Restoring a placeholder could clobber a concurrent explicit choice.
+                    return (
+                        effective,
+                        Some(format!(
+                            "{error}. Some sessions may already use the selected model. The saved default did not change"
+                        )),
+                    );
+                }
+            }
+        }
+        return (effective, None);
+    }
+
+    let mut previous = Vec::new();
+    for (session, model) in prepared {
+        previous.push((session.clone(), session.model(), session.thinking_level()));
+        let mutation = ModelMutationOptions {
+            persist: Some(false),
+        };
+        let applied = match thinking {
+            Some(level) => {
+                session
+                    .set_model_with_thinking(model, level, mutation)
+                    .await
+            }
+            None => session.set_model(model, mutation).await,
+        };
+        if let Err(error) = applied {
+            let mut restored = true;
+            for (session, model, level) in previous.into_iter().rev() {
+                let Some(model) = model else {
+                    restored = false;
+                    continue;
+                };
+                restored &= session
+                    .set_model_with_thinking(
+                        model,
+                        level,
+                        ModelMutationOptions {
+                            persist: Some(false),
+                        },
+                    )
+                    .await
+                    .is_ok();
+            }
+            error_message = Some(if restored {
+                error.to_string()
+            } else {
+                format!("{error}. Some sessions could not be restored")
+            });
+            break;
+        }
+        effective = Some(session.thinking_level());
+    }
+    (effective, error_message)
 }
 
 fn default_options_for<S, Options: Default, Output>(_: fn(S, Options) -> Output) -> Options {

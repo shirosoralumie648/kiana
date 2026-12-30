@@ -47,11 +47,11 @@ fn should_add_id_and_parent_id_to_v1_entries() {
 
     migrate_session_entries(&mut entries);
 
-    // header 的 version 被设为 3（hookMessage→custom 迁移后的当前版本）。
+    // header 的 version 被设为 4（hookMessage→custom 迁移后的当前版本）。
     let header = json(&entries[0]);
     assert_eq!(
         header.get("version").and_then(serde_json::Value::as_f64),
-        Some(3.0)
+        Some(4.0)
     );
 
     // 条目获得 id/parentId。
@@ -133,7 +133,7 @@ fn should_be_idempotent_skip_already_migrated() {
 /// 未建模的条目类型、以及键位置都原样保留（TS 源：`_rewriteFile`）。
 #[test]
 fn rewrite_preserves_unknown_fields_and_key_order_like_typescript() {
-    let temp = common::temp_dir("kiana-session-raw-");
+    let temp = common::TempProject::with_prefix("kiana-session-raw-");
     let path = temp.path().join("v2.jsonl");
     std::fs::write(
         &path,
@@ -173,7 +173,7 @@ fn rewrite_preserves_unknown_fields_and_key_order_like_typescript() {
 /// 也追加在末尾；`firstKeptEntryIndex` 被删除并换成追加的 `firstKeptEntryId`。
 #[test]
 fn v1_migration_rewrites_raw_objects_in_place() {
-    let temp = common::temp_dir("kiana-session-v1-");
+    let temp = common::TempProject::with_prefix("kiana-session-v1-");
     let path = temp.path().join("v1.jsonl");
     std::fs::write(
         &path,
@@ -188,7 +188,7 @@ fn v1_migration_rewrites_raw_objects_in_place() {
     let lines: Vec<&str> = content.split('\n').collect();
     assert_eq!(
         lines[0],
-        r#"{"type":"session","id":"v1-session","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp/fixture","version":3}"#
+        r#"{"type":"session","id":"v1-session","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp/fixture","version":4}"#
     );
 
     // 原有键位置不变；id/parentId 追加在末尾。
@@ -222,7 +222,7 @@ fn v1_migration_rewrites_raw_objects_in_place() {
 /// （如字符串 `"1"`）原样保留。
 #[test]
 fn v1_migration_keeps_a_non_numeric_first_kept_entry_index() {
-    let temp = common::temp_dir("kiana-session-v1-nonnumeric-");
+    let temp = common::TempProject::with_prefix("kiana-session-v1-nonnumeric-");
     let path = temp.path().join("v1.jsonl");
     std::fs::write(
         &path,
@@ -253,7 +253,7 @@ fn v1_migration_keeps_a_non_numeric_first_kept_entry_index() {
 /// 期望值由 TS 参考实现生成（vitest probe，`SessionManager.open`）。
 #[test]
 fn non_numeric_version_runs_no_field_migration_like_typescript() {
-    let temp = common::temp_dir("kiana-session-version-abc-");
+    let temp = common::TempProject::with_prefix("kiana-session-version-abc-");
     let path = temp.path().join("abc.jsonl");
     let original = concat!(
         r#"{"type":"session","id":"v","timestamp":"2025-01-01T00:00:00.000Z","cwd":"/tmp","version":"abc"}"#,
@@ -276,7 +276,7 @@ fn non_numeric_version_runs_no_field_migration_like_typescript() {
 /// 这里锁定 TS 的行为。
 #[test]
 fn boolean_version_runs_both_migrations_like_typescript() {
-    let temp = common::temp_dir("kiana-session-version-true-");
+    let temp = common::TempProject::with_prefix("kiana-session-version-true-");
     let path = temp.path().join("true.jsonl");
     std::fs::write(
         &path,
@@ -293,9 +293,42 @@ fn boolean_version_runs_both_migrations_like_typescript() {
     let content = std::fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = content.trim_end().split('\n').collect();
     let header: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(header["version"], 3);
+    assert_eq!(header["version"], 4);
     let message: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
     assert!(message.get("id").and_then(|value| value.as_str()).is_some());
     assert!(message.get("parentId").is_some());
     assert_eq!(message["message"]["role"], "custom");
+}
+
+#[test]
+fn v3_cache_usage_migration_preserves_unknown_and_backs_up_original() {
+    let temp = common::TempProject::with_prefix("kiana-cache-v3-");
+    let path = temp.path().join("session.jsonl");
+    let original = concat!(
+        "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}\n",
+        "{\"type\":\"future\",\"id\":\"x\",\"usage\":{\"cacheRead\":0},\"unknown\":true}\n",
+    );
+    std::fs::write(&path, original).unwrap();
+    let path_string = path.to_str().unwrap();
+    let reader = SessionManager::open_read_only(path_string, None, None).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    drop(reader);
+    let writer = SessionManager::open(path_string, None, None).unwrap();
+    drop(writer);
+    let migrated = std::fs::read_to_string(&path).unwrap();
+    assert!(migrated.contains("\"version\":4"));
+    assert!(migrated.contains("\"usage\":{\"cacheRead\":0},\"unknown\":true"));
+    assert!(!migrated.contains("cacheReadEvidence"));
+    let backups: Vec<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("session.jsonl.bak-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), original);
 }

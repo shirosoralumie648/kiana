@@ -26,9 +26,9 @@ class Permissions(mouse.Mouse):
         self.assertIn(expected, self.rows()[self.height])
 
     def test_cycle_is_session_only_and_preserves_the_composer(self):
-        self.mode("工作区权限")
+        self.mode("工作区内自动")
         self.key("未发送的草稿", "未发送的草稿")
-        for name in ("自动编辑", "只读", "默认权限", "工作区权限") * 2:
+        for name in ("改文件不问", "只读", "改文件先问", "工作区内自动") * 2:
             self.key(BACK_TAB, "已切到" + name)
             self.mode(name)
             self.assertIn("未发送的草稿", "".join(self.rows().values()))
@@ -39,7 +39,7 @@ class Permissions(mouse.Mouse):
 
     def test_switch_while_streaming_blocks_the_next_real_write(self):
         self.send("DELAY_WRITE", "正在核对写入")
-        self.key(BACK_TAB, "已切到自动编辑")
+        self.key(BACK_TAB, "已切到改文件不问")
         self.key(BACK_TAB, "已切到只读")
         self.mode("只读")
         self.server.release.set()
@@ -55,27 +55,27 @@ class Permissions(mouse.Mouse):
         self.key(BACK_TAB, warning)
         self.mode("只读")
         self.send("/permissions", "跳过权限检查")
-        self.key(DOWN, "默认权限")
+        self.key(DOWN, "改文件先问")
         self.key("\t", "● 设为默认")
         self.key("\r", warning)
         self.mode("只读")
         self.key("\x1b", "描述任务")
         self.send("/plan off", "退出计划")
-        self.mode("工作区权限")
+        self.mode("工作区内自动")
         self.assertEqual(json.loads(self.settings.read_text()), self.original)
         self.quit()
 
     def test_save_user_permission_preserves_rules_and_survives_relaunch(self):
-        self.point("工作区权限", "跳过权限检查", index=-1)
+        self.point("工作区内自动", "跳过权限检查", index=-1)
         self.assertIn("✓ 当前", "".join(self.rows().values()))
         self.point("设为默认", "● 设为默认")
-        self.point("自动编辑", "已设为默认")
-        self.mode("自动编辑")
+        self.point("改文件不问", "已设为默认")
+        self.mode("改文件不问")
         self.quit()
         expected = dict(self.original["permissions"], mode="accept-edits")
         self.assertEqual(json.loads(self.settings.read_text())["permissions"], expected)
         self.launch_agent()
-        self.mode("自动编辑")
+        self.mode("改文件不问")
         report = self.send("/permissions report", "requestedMode")
         self.assertIn("exact:no-such-tool", report)
         self.key("\x1b[5~", "mode: accept-edits")
@@ -90,12 +90,12 @@ class Permissions(mouse.Mouse):
         self.point("跳过权限检查", "将放行所有工具调用")
         self.assertNotIn("已切到跳过权限检查", "".join(self.rows().values()))
         self.key("\r\x1b", "已取消")
-        self.mode("工作区权限")
+        self.mode("工作区内自动")
         self.key("\r", "Y 确认跳过")
         self.point("Y 确认跳过", "已切到跳过权限检查")
         self.mode("跳过权限检查")
-        self.key(BACK_TAB, "已切到工作区权限")
-        self.mode("工作区权限")
+        self.key(BACK_TAB, "已切到工作区内自动")
+        self.mode("工作区内自动")
         self.assertEqual(json.loads(self.settings.read_text()), self.original)
         self.assertFalse(self.requests)
         self.quit()
@@ -112,7 +112,7 @@ class Permissions(mouse.Mouse):
         self.assertEqual(json.loads(self.settings.read_text()), self.original)
         self.size(self.height, self.width)
         self.expect("跳过权限检查")
-        self.mode("工作区权限")
+        self.mode("工作区内自动")
         self.key("\x1b", "描述任务")
         self.quit()
 
@@ -137,7 +137,7 @@ class Permissions(mouse.Mouse):
         self.launch_agent()
         self.send("/permissions", "已禁用 · disableBypassPermissionsMode")
         self.point("跳过权限检查", "已禁用")
-        self.mode("工作区权限")
+        self.mode("工作区内自动")
         self.key("\x1b", "描述任务")
         self.quit()
 
@@ -149,7 +149,7 @@ class Permissions(mouse.Mouse):
         self.send("/permissions", "已禁用 · disableBypassPermissionsMode")
         self.key("\t", "● 设为默认")
         self.point("跳过权限检查", "已禁用")
-        self.mode("工作区权限")
+        self.mode("工作区内自动")
         self.assertNotIn("确认跳过", "".join(self.rows().values()))
         self.key("\x1b", "描述任务")
         self.assertEqual(json.loads(self.settings.read_text()), self.original)
@@ -157,12 +157,12 @@ class Permissions(mouse.Mouse):
 
     def test_save_conflict_does_not_change_the_session_or_overwrite_rules(self):
         self.send("/permissions", "跳过权限检查")
-        self.key(DOWN, "自动编辑")
+        self.key(DOWN, "改文件不问")
         self.key("\t", "● 设为默认")
         changed = dict(self.original, permissions={"mode": "workspace", "deny": ["Bash(other)"]})
         self.settings.write_text(json.dumps(changed))
         self.key("\r", "未能保存默认权限")
-        self.mode("工作区权限")
+        self.mode("工作区内自动")
         self.assertEqual(json.loads(self.settings.read_text()), changed)
         self.key("\x1b", "描述任务")
         self.quit()
@@ -173,8 +173,8 @@ class Sandbox(mouse.Mouse):
     args = ["--app", "agent", "--sandbox", "read-only"]
 
     def test_session_retains_explicit_sandbox_and_report_shortcut(self):
-        self.key(BACK_TAB, "已切到自动编辑")
-        self.point("自动编辑", "Ctrl+O 权限与沙箱报告", index=-1)
+        self.key(BACK_TAB, "已切到改文件不问")
+        self.point("改文件不问", "Ctrl+O 权限与沙箱报告", index=-1)
         view = self.key("\x0f", "requestedMode: read-only")
         self.assertIn("mode: accept-edits", view)
         self.assertIn("requestedBackend", view)
@@ -192,11 +192,15 @@ class Sandbox(mouse.Mouse):
 
 
 class Models(catalog.Online):
+    def move_to_model(self, model_id):
+        self.key(DOWN, f"› {model_id}")
+
     def test_available_models_and_unconfigured_catalog_entry(self):
         self.size(24, 80)
         self.send("/model", "显示全部")
         view = "\n".join(self.rows().values())
-        self.assertIn("1 / 2", view)
+        self.assertIn("fresh-a", view)
+        self.assertIn("fresh-b", view)
         self.assertNotIn("未配置", view)
         self.assertNotIn("amazon-bedrock", view)
         self.key("\x1b[F", "› high")
@@ -228,7 +232,7 @@ class Models(catalog.Online):
         settings = self.root / "agent" / "settings.json"
         before = settings.read_bytes() if settings.exists() else None
         self.send("/model", "fresh-b")
-        self.key(DOWN, "2 / 2")
+        self.move_to_model("fresh-b")
         self.key("\t", "● 设为默认")
         self.key("\r", "Enter 确认切换")
         self.assertFalse(self.requests)
@@ -242,7 +246,7 @@ class Models(catalog.Online):
 
     def test_non_reasoning_default_sends_no_effort_after_restart(self):
         self.send("/model", "fresh-b")
-        self.key(DOWN, "2 / 2")
+        self.move_to_model("fresh-b")
         self.key("\t", "● 设为默认")
         self.key("\r", "Enter 确认切换")
         self.key("\r", "已设为默认")
@@ -265,7 +269,7 @@ class Models(catalog.Online):
         self.assertNotIn("low", row)
         self.key(RIGHT, "› 思考强度")
         self.key("\t", "● 设为默认")
-        self.key(DOWN, "2 / 2")
+        self.move_to_model("fresh-b")
         self.assertIn("这个模型不支持调整思考强度", "".join(self.rows().values()))
         self.assertFalse(any("←→ 强度" in s for s in self.rows().values()))
         self.key("\x1b", "描述任务")
@@ -285,7 +289,7 @@ class Models(catalog.Online):
         path = self.root / "agent" / "settings.json"
         before = path.read_bytes()
         self.send("/model", "fresh-b")
-        self.key(DOWN, "2 / 2")
+        self.move_to_model("fresh-b")
         self.key("\t", "● 设为默认")
         self.server.models.pop()
         self.key("\x12", "所选模型或强度已不可用")

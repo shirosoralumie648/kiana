@@ -10,7 +10,9 @@ use kiana_telemetry::index::{
     AttributeValue, SpanAttributes, SpanOptions, StoredSpan, TelemetryContextExt, TraceQuery,
 };
 use kiana_telemetry::memory::RecordedTelemetryMeasurement;
-use kiana_telemetry::otel::{ExportTraceServiceRequest, OtlpConfig, OtlpExporter, OtlpProtocol};
+use kiana_telemetry::otel::{
+    ExportTraceServiceRequest, OtlpConfig, OtlpExporter, OtlpProtocol, SpanKind,
+};
 use kiana_telemetry::{ContentCapture, InMemoryTelemetryContext};
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -69,6 +71,10 @@ async fn build_session_trace(telemetry: &InMemoryTelemetryContext) -> Vec<Stored
                                 ),
                                 ("gen_ai.usage.input_tokens", AttributeValue::Number(120.0)),
                                 ("gen_ai.usage.output_tokens", AttributeValue::Number(30.0)),
+                                (
+                                    "gen_ai.response.finish_reasons",
+                                    AttributeValue::StringArray(vec!["stop".into()]),
+                                ),
                             ]),
                         ),
                         |_| Box::pin(async {}),
@@ -199,6 +205,10 @@ async fn a_complete_session_exports_one_root_and_chat_tool_children() {
     assert_eq!(tool.parent_span_id.as_deref(), Some(root.span_id.as_str()));
     assert_eq!(chat.trace_id, root.trace_id);
     assert_eq!(tool.trace_id, root.trace_id);
+    // 模型调用 span 是 CLIENT，本地编排的 root / tool span 仍是 INTERNAL。
+    assert_eq!(root.kind, SpanKind::Internal);
+    assert_eq!(chat.kind, SpanKind::Client);
+    assert_eq!(tool.kind, SpanKind::Internal);
 
     fn attrs(span: &kiana_telemetry::otel::Span) -> Vec<(&str, &kiana_telemetry::otel::AnyValue)> {
         span.attributes
@@ -216,6 +226,18 @@ async fn a_complete_session_exports_one_root_and_chat_tool_children() {
         chat_attributes
             .iter()
             .any(|(key, _)| *key == "gen_ai.usage.input_tokens")
+    );
+    assert!(
+        chat_attributes.iter().any(|(key, value)| {
+            *key == "gen_ai.response.finish_reasons"
+                && matches!(
+                    value,
+                    kiana_telemetry::otel::AnyValue::ArrayValue(array)
+                        if array.values
+                            == vec![kiana_telemetry::otel::AnyValue::StringValue("stop".into())]
+                )
+        }),
+        "finish_reasons must export as an array: {chat_attributes:?}"
     );
     let tool_attributes = attrs(tool);
     assert!(

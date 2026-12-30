@@ -219,14 +219,25 @@ impl NodeFileWatcher {
                 }
             }
         };
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            mode: AtomicU8::new(mode_to_u8(mode)),
+            closed: AtomicBool::new(false),
+            overflow: AtomicBool::new(false),
+            shutdown: CancellationToken::new(),
+        });
+        // 有界队列：notify 回调在后台线程同步执行，不能阻塞等待 driver；队列满时丢弃新
+        // 事件并置位 `overflow`，driver 看到后会补一次去抖重扫，不会漏掉变化。
+        let (sender, receiver) = mpsc::channel(64);
         // driver 自己持有 sender 的一个克隆：`#switchToPolling` 会 drop 原生 watcher（以及
         // notify 线程里的 handler），没有这个克隆 `recv()` 会返回 None，driver 随之退出，
         // 轮询再也不会发生。
         let keepalive = sender.clone();
         let watcher = if mode == WatchMode::Native {
+            let overflow = Arc::clone(&shared);
             let handler = move |result: notify::Result<Event>| {
-                let _ = sender.send(DriverMessage::Fs(result));
+                if sender.try_send(DriverMessage::Fs(result)).is_err() {
+                    overflow.overflow.store(true, Ordering::SeqCst);
+                }
             };
             // `inotify_init1` 失败（EMFILE/ENOSPC 等）：首轮 sync 退回轮询。
             RecommendedWatcher::new(handler, Config::default()).ok()
@@ -246,11 +257,6 @@ impl NodeFileWatcher {
         } else {
             Duration::from_millis(1)
         };
-        let shared = Arc::new(Shared {
-            mode: AtomicU8::new(mode_to_u8(mode)),
-            closed: AtomicBool::new(false),
-            shutdown: CancellationToken::new(),
-        });
         let mut state = State {
             shared: Arc::clone(&shared),
             targets: resolved,

@@ -2,6 +2,22 @@
 
 use super::*;
 
+#[path = "goal.rs"]
+mod goal;
+
+fn normalize_init_command_text(text: &mut String) {
+    let is_init_command = text
+        .trim()
+        .strip_prefix('/')
+        .and_then(|slash| slash.split_whitespace().next())
+        .is_some_and(|name| name == "init");
+    if is_init_command {
+        // Command recognition trims surrounding whitespace, and template expansion
+        // requires the slash to be the first character.
+        *text = text.trim_start().to_owned();
+    }
+}
+
 impl PrintRun {
     /// Suppress the previous assistant projection, including on local errors.
     fn mark_local(&self) {
@@ -30,6 +46,9 @@ impl PrintRun {
         if metadata.headless_policy == HeadlessPolicy::Host {
             return Some(self.try_doctor(session, args).await);
         }
+        if metadata.name == "goal" {
+            return Some(Box::pin(self.goal_command(session, args, interrupt)).await);
+        }
         if self.mode == PrintOutputMode::Json {
             return None;
         }
@@ -56,7 +75,11 @@ impl PrintRun {
             Some(Ok(2))
         };
         let output = match metadata.headless_policy {
-            HeadlessPolicy::Prompt => return None,
+            // `/init` 在文本模式仍需展开提示模板，供脚本生成 AGENTS.md；其他 Prompt
+            // 命令仍在这里拦截，只有集成命令交给后续处理。
+            HeadlessPolicy::Prompt if name == "init" => return None,
+            HeadlessPolicy::Prompt if is_integration_command(name) => return None,
+            HeadlessPolicy::Prompt => return unavailable(),
             HeadlessPolicy::Unsupported => return unavailable(),
             HeadlessPolicy::Host => unreachable!("host commands are handled before text commands"),
             HeadlessPolicy::Text if name == "work" => {
@@ -92,6 +115,9 @@ impl PrintRun {
         last_message: Option<&mut LastMessageWriter>,
         interrupt: Option<&CancellationToken>,
     ) -> Option<Result<i32, String>> {
+        if self.mode == PrintOutputMode::Text {
+            normalize_init_command_text(text);
+        }
         if let Some(slash) = text.trim().strip_prefix('/') {
             let (name, args) = slash
                 .split_once(char::is_whitespace)
@@ -115,8 +141,7 @@ impl PrintRun {
             return None;
         }
         if panel_commands::is_panel_command_text(text)
-            && let Some(output) =
-                panel_commands::execute_headless(&session.agent_session(), text).await
+            && let Some(output) = run_panel_command(session, text, interrupt).await
         {
             self.mark_local();
             if self.shared.signal_triggered.load(Ordering::SeqCst) {
@@ -202,4 +227,35 @@ impl PrintRun {
         }
         None
     }
+}
+
+/// Runs a panel command while also watching the print-mode interrupt token:
+/// cancelling stops a `/flow run` between workflow nodes.
+async fn run_panel_command(
+    session: &dyn PrintSession,
+    text: &str,
+    interrupt: Option<&CancellationToken>,
+) -> Option<Result<String, String>> {
+    let cancel = interrupt.cloned().unwrap_or_default();
+    // 绑定到局部变量：直接写 &session.agent_session() 时，select! 展开的 future
+    // 会借用语句结束就释放的临时值（E0716）。
+    let agent_session = session.agent_session();
+    let command = Box::pin(panel_commands::execute_headless_with_cancel(
+        &agent_session,
+        text,
+        &cancel,
+    ));
+    if is_flow_command_text(text) {
+        // /flow 自己处理取消（等节点收尾、persist_failure）；外层 select 先赢会直接丢掉它。
+        return command.await;
+    }
+    tokio::select! {
+        output = command => output,
+        () = cancel.cancelled() => Some(Err("已中断".to_string())),
+    }
+}
+
+fn is_flow_command_text(text: &str) -> bool {
+    let name = text.split_whitespace().next().unwrap_or("");
+    matches!(name.strip_prefix('/'), Some("flow" | "workflow"))
 }

@@ -4,11 +4,14 @@ use indexmap::IndexMap;
 use kiana_ai::types::JsonValue;
 
 use super::super::discovery::default_agent_dir;
-use super::super::projection::walk_parent_chain;
+use super::super::projection::{
+    append_projected_message, build_indexed_context_entries, build_indexed_session_projection,
+    walk_parent_chain,
+};
 use super::super::stored_entry::StoredFileEntry;
 use super::super::{
     FileEntry, LeafId, SessionContext, SessionEntry, SessionHeader, SessionProjection,
-    build_context_entries, build_session_projection, get_default_session_dir_path, js_trim,
+    get_default_session_dir_path, js_trim,
 };
 use super::{LeafPointer, SessionManager};
 
@@ -147,6 +150,36 @@ impl SessionManager {
         path
     }
 
+    /// Share the current branch across readers until the history or leaf changes.
+    pub fn current_branch_shared(&self) -> std::sync::Arc<[SessionEntry]> {
+        let mut cache = self
+            .active_branch_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let branch = &mut cache.get_or_insert_default().entries;
+        std::sync::Arc::clone(branch.get_or_insert_with(|| self.get_branch(None).into()))
+    }
+
+    /// Borrow the custom entries in `get_branch(None)` order, without copying the transcript.
+    /// The first reader after a branch change indexes their IDs. Subsequent readers visit
+    /// only custom entries, even when a long sequence of tool messages follows them.
+    pub fn current_branch_custom_entries(&self) -> impl DoubleEndedIterator<Item = &SessionEntry> {
+        let ids = {
+            let mut cache = self
+                .active_branch_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let custom_ids = &mut cache.get_or_insert_default().custom_ids;
+            std::sync::Arc::clone(custom_ids.get_or_insert_with(|| {
+                self.walk_branch(None)
+                    .filter(|entry| matches!(entry, SessionEntry::Custom(_)))
+                    .map(|entry| entry.id().to_owned())
+                    .collect()
+            }))
+        };
+        (0..ids.len()).rev().map(move |i| &self.by_id[&ids[i]])
+    }
+
     fn walk_branch<'a>(
         &'a self,
         from_id: Option<&str>,
@@ -212,10 +245,10 @@ impl SessionManager {
     /// `undefined`/非字符串/空串 → 回退到最后一个条目。
     /// TS: session-manager.ts#SessionManager.buildContextEntries
     pub fn build_context_entries(&self) -> Vec<SessionEntry> {
-        build_context_entries(
-            &self.get_entries_ref(),
+        build_indexed_context_entries(
+            || self.entries_ref().next_back(),
             self.leaf_selection(),
-            Some(&self.by_id),
+            &self.by_id,
         )
     }
 
@@ -226,11 +259,54 @@ impl SessionManager {
     /// 输入的入口。
     /// TS: session-manager.ts#SessionManager.buildSessionProjection
     pub fn build_session_projection(&self) -> SessionProjection {
-        build_session_projection(
-            &self.get_entries_ref(),
+        (*self.build_session_projection_shared()).clone()
+    }
+
+    /// 返回共享缓存中的会话投影；未命中时构建并缓存。
+    pub fn build_session_projection_shared(&self) -> std::sync::Arc<SessionProjection> {
+        if let Some(cached) = self.cached_projection() {
+            return cached;
+        }
+        let projection = std::sync::Arc::new(build_indexed_session_projection(
+            || self.entries_ref().next_back(),
             self.leaf_selection(),
-            Some(&self.by_id),
-        )
+            &self.by_id,
+        ));
+        let mut cache = self
+            .projection_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some(std::sync::Arc::clone(&projection));
+        projection
+    }
+
+    pub(super) fn cached_projection(&self) -> Option<std::sync::Arc<SessionProjection>> {
+        self.projection_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(super) fn update_projection_after_append(&mut self, appended_message_id: Option<&str>) {
+        *self
+            .active_branch_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let cache = self
+            .projection_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = appended_message_id.and_then(|id| self.by_id.get(id))
+            && let Some(projection) = cache.as_mut().and_then(std::sync::Arc::get_mut)
+        {
+            append_projected_message(projection, entry);
+        } else {
+            *cache = None;
+        }
+    }
+
+    pub(super) fn invalidate_projection(&mut self) {
+        self.update_projection_after_append(None);
     }
 
     /// `buildSessionContext()`。
@@ -287,18 +363,14 @@ impl SessionManager {
         }
     }
 
-    /// `getEntries()` 的内部实现：跳过 header 与非对象原始值，克隆其余对象条目。
-    ///
-    /// 名字里的“借用版本”指它避免把 header/原始值也克隆进 `Vec<SessionEntry>`；对象条目
-    /// 本身仍是克隆（调用方拿到的不是只读引用）。
-    fn get_entries_ref(&self) -> Vec<SessionEntry> {
+    /// 借用对象条目，跳过 header 与非对象原始值。
+    fn entries_ref(&self) -> impl DoubleEndedIterator<Item = &SessionEntry> {
         self.file_entries
             .iter()
             .filter_map(|stored| match &stored.entry {
-                FileEntry::Entry(entry) if entry.kind() != "session" => Some(entry.clone()),
+                FileEntry::Entry(entry) if entry.kind() != "session" => Some(entry),
                 _ => None,
             })
-            .collect()
     }
 
     /// `getHeader()`。
@@ -332,7 +404,7 @@ impl SessionManager {
     /// 边界）。需要逐字保真时用 [`SessionManager::get_entries_json`]。
     /// TS: session-manager.ts#SessionManager.getEntries
     pub fn get_entries(&self) -> Vec<SessionEntry> {
-        self.get_entries_ref()
+        self.entries_ref().cloned().collect()
     }
 
     /// `getEntries()` 的**原始 JSON 视图**（HTML 导出用）。
@@ -365,3 +437,7 @@ impl SessionManager {
             .map_or(JsonValue::Null, StoredFileEntry::to_json_value)
     }
 }
+
+#[cfg(test)]
+#[path = "query_tests.rs"]
+mod tests;

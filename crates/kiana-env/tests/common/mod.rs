@@ -1,6 +1,6 @@
 //! 黑盒测试的公共工具：启动构建出的 `kiana-env` 二进制、读握手行、按帧收发。
 //!
-//! 只用标准库 + `serde_json`（daemon 自己的依赖），不引入额外 dev-dependency。
+//! 只用标准库 + `serde_json`（daemon 自己的依赖）+ `kiana-test-support` 的临时目录。
 //! 帧格式见 `crates/kiana-env/docs/wiki/reference/control-protocol-v3.md`。
 
 // 每个测试二进制只用到其中一部分帮助函数。
@@ -9,9 +9,7 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -428,50 +426,4 @@ pub fn hello(daemon: &mut Daemon) -> Value {
     daemon.call(0, "hello", json!({}))
 }
 
-/// 一个自动删除的临时目录（标准库实现，不引 `tempfile`）。
-pub struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    pub fn new(tag: &str) -> TempDir {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "kiana-env-rs-{tag}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        TempDir { path }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn str(&self) -> String {
-        self.path.to_string_lossy().into_owned()
-    }
-
-    pub fn join(&self, name: &str) -> String {
-        self.path.join(name).to_string_lossy().into_owned()
-    }
-
-    pub fn write(&self, name: &str, content: &[u8]) {
-        let path = self.path.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(path, content).expect("write file");
-    }
-
-    pub fn mkdir(&self, name: &str) {
-        std::fs::create_dir_all(self.path.join(name)).expect("create dir");
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+pub use kiana_test_support::temp::TempProject as TempDir;

@@ -1,3 +1,5 @@
+#![deny(missing_docs)]
+
 //! 对应 core/extensions/types.ts 的公开契约。
 //! TS 源：packages/coding-agent/src/core/extensions/types.ts
 //!

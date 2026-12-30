@@ -1,5 +1,7 @@
 //! Work acceptance uses only the current terminal Run and authenticated receipts.
 
+mod manual;
+
 use std::path::Path;
 
 use crate::subagent::{
@@ -25,14 +27,12 @@ impl WorkEngine {
     ) -> Result<WorkAcceptanceProof, CommitError> {
         self.ensure_execution()
             .map_err(|error| CommitError::InvalidTransition(error.to_string()))?;
-        let store = self
-            .ledger()
-            .map_err(|error| CommitError::Storage(error.to_string()))?;
+        let store = self.ledger().map_err(verification_storage_error)?;
         let session_id = self.session.session_id();
         let record = self
             .status_uid(&observed.uid)
             .await
-            .map_err(|error| CommitError::Storage(error.to_string()))?;
+            .map_err(verification_storage_error)?;
         let expected = revision(observed);
         let actual = revision(&record);
         if expected != actual || observed.current.is_some() != record.current.is_some() {
@@ -79,7 +79,8 @@ impl WorkEngine {
                 "an evidence reference could not be authenticated for this Run".into(),
             ));
         }
-        require_stable_candidate(&report).await?;
+        let manual_review = manual::manual_review_proof(&record, &report);
+        require_stable_candidate(&report, manual_review.is_some()).await?;
         let workspace_revision = report.workspace_revision;
         let mut reasons: Vec<_> = report
             .failures
@@ -113,6 +114,7 @@ impl WorkEngine {
                 .map_or(0, |proof| proof.unverifiable),
             prohibitions: report.prohibitions,
             decided_at_ms: at_ms,
+            manual_review: manual_review.map(Box::new),
         };
         if let Some(current) = &record.current {
             DurableWorkLedgerV3::new(store.root(), &session_id)
@@ -173,9 +175,12 @@ fn revision(record: &WorkEngineRecord) -> WorkRevision {
     )
 }
 
-async fn require_stable_candidate(report: &CheckWorkReport) -> Result<(), CommitError> {
+async fn require_stable_candidate(
+    report: &CheckWorkReport,
+    manual_review: bool,
+) -> Result<(), CommitError> {
     // Protected files and the worker's checks must describe the same checkout.
-    if !report.prohibitions.is_empty()
+    if (manual_review || !report.prohibitions.is_empty())
         && let Some(dir) = report.workdir.as_deref()
         && crate::receipt::git_workspace_revision(dir).await != report.workspace_revision
     {
@@ -184,4 +189,8 @@ async fn require_stable_candidate(report: &CheckWorkReport) -> Result<(), Commit
         ));
     }
     Ok(())
+}
+
+fn verification_storage_error(error: super::WorkEngineError) -> CommitError {
+    CommitError::Storage(error.to_string())
 }

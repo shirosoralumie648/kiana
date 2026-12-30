@@ -46,8 +46,18 @@ test('account PM splits one sentence, waits for card review, then routes to two 
     if(ran.approvals.length){
       assert.equal(ran.approvals.length,1);
       assert.equal(ran.approvals[0].tool,'bash');
-      const done=await call(a,'approve',ran.taskId,ran.approvals[0].requestId,'--confirm','--wait');
+      const {requestId}=ran.approvals[0];
+      const instanceId=ran.approvals[0].instanceId??await waitFor(async()=>{
+        const ticket=(await call(a,'status')).tickets.find(t=>t.taskId===execute.taskId);
+        return ticket.approvals.find(c=>c.requestId===requestId)?.instanceId;
+      });
+      assert.ok(typeof instanceId==='string'&&instanceId.length>0);
+      const done=await call(a,'approve',ran.taskId,requestId,instanceId,'--confirm','--wait');
       ran=done.tickets.find(t=>t.taskId===execute.taskId);
+      assert.equal(ran.state,'accepted',JSON.stringify(ran));
+      assert.equal(ran.approvals.length,0);
+      const applied=ticket=>ticket.approvalReceipts?.some(r=>r.requestId===requestId&&r.outcome==='applied');
+      if(!applied(ran))await waitFor(async()=>applied((await call(a,'status')).tickets.find(t=>t.taskId===execute.taskId)));
     }
     assert.equal(ran.device,b.device.id);
     assert.equal(ran.state,'accepted',JSON.stringify(ran));
@@ -111,6 +121,35 @@ test('account PM settings and proposal confirmation from a phone',
     await p.locator('#auto-read').selectOption('on');
     await waitFor(async()=> (await snapshot()).preferences.autoRead);
     assert.deepEqual(errors,[]);
+    await a.call(['daemon','stop']);
+    assert.equal(await running.done,0);
+  });
+
+test('a deployment default planner is shown and can be turned off from the settings dialog',
+  {skip:!process.env.KIANA_TEST_BIN||!process.env.KIANA_PLAYWRIGHT,timeout:120000},async t=>{
+    const cloud=await setup(t,8,{PM_DEFAULT_MODEL:'sky-chat'});
+    const owner=await cloud.browser();
+    const a=await executor(t,cloud,owner);
+    await a.call(['config','set','pm.location','cloud']);
+    const running=await a.start('--project-description','gallery=相册');
+    const {chromium}=await import(process.env.KIANA_PLAYWRIGHT);
+    const browser=await chromium.launch(process.env.KIANA_CHROME
+      ? {executablePath:process.env.KIANA_CHROME} : {channel:'chromium'});
+    t.after(()=>browser.close());
+    const ctx=await browser.newContext({viewport:{width:390,height:844},locale:'zh-CN',isMobile:true,hasTouch:true});
+    const p=await ctx.newPage();
+    p.setDefaultTimeout(14000);
+    await p.goto(cloud.origin+'/pm');
+    await p.locator('#login').tap();
+    await p.locator('#composer').waitFor();
+    await p.locator('#mode').filter({hasText:'sky-chat'}).waitFor({state:'attached'});
+    await p.locator('#settings').tap();
+    await p.locator('#planner-off').tap();
+    const snapshot=async()=>JSON.parse(await a.call(['work','pm','status','--json']));
+    await waitFor(async()=> (await snapshot()).preferences.modelDisabled===true,30000);
+    assert.equal((await snapshot()).preferences.model,null);
+    await p.locator('#mode').filter({hasText:'任务由你授权的设备执行'}).waitFor({state:'attached'});
+    await p.locator('#close').tap();
     await a.call(['daemon','stop']);
     assert.equal(await running.done,0);
   });

@@ -13,6 +13,10 @@ use super::{IsolationError, RepoBaseline, path_string};
 ///   用 HEAD 作基准会把父改动混进子代理的 delta，且无法应用到 baseline 快照；
 /// - baseline-untracked 文件被修改/删除/`git add` 成 tracked 时，diff 会正确
 ///   表现为「修改/删除」，而不是「新建」或干脆漏掉。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "临时 patch/index 文件交给 git read-tree/apply 读取，需保留现有临时文件生命周期"
+)]
 pub(super) fn baseline_snapshot_index(
     repo: &Path,
     baseline: &RepoBaseline,
@@ -73,6 +77,10 @@ pub(super) fn baseline_snapshot_index(
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git 子进程需保留 GIT_INDEX_FILE 环境与输出解析语义"
+)]
 pub(super) fn run_git_env(
     root: &Path,
     envs: &[(&str, &std::ffi::OsStr)],
@@ -97,6 +105,10 @@ pub(super) fn run_git_env(
     Ok(output.stdout)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git hash-object 需经 stdin 传数据并保留输出解析语义"
+)]
 fn hash_object_stdin(repo: &Path, bytes: &[u8]) -> Result<String, IsolationError> {
     use std::io::Write as _;
 

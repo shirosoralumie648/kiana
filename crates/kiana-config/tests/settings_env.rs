@@ -68,8 +68,8 @@ fn assert_warning(diagnostics: &[StrictDiagnostic], key_path: &str, code: &str) 
 #[test]
 fn env_and_profiles_keep_their_typed_key_order() {
     for (keys, expected_len) in [
-        (SettingsInput::known_keys(), 100),
-        (Settings::known_keys(), 98),
+        (SettingsInput::known_keys(), 102),
+        (Settings::known_keys(), 100),
     ] {
         assert_eq!(keys.len(), expected_len);
         assert_eq!(keys.first(), Some(&"$schema"));
@@ -77,7 +77,7 @@ fn env_and_profiles_keep_their_typed_key_order() {
         assert_eq!(keys[http - 1], "httpIdleTimeoutMs");
         assert_eq!(keys[http + 1], "credentials");
         assert_eq!(
-            &keys[expected_len - 34..],
+            &keys[expected_len - 35..],
             [
                 "workEngagement",
                 "work",
@@ -92,6 +92,7 @@ fn env_and_profiles_keep_their_typed_key_order() {
                 "security",
                 "sandbox",
                 "memory",
+                "fallbackDisabled",
                 "fallbackModels",
                 "fastModel",
                 "fastMode",
@@ -722,4 +723,27 @@ fn profile_inheritance_preserves_env_trust_boundaries() {
         "inherited_profile_env",
         &["env.DENIED_COMMAND", "env.INDIRECT", "env.OPENAI_API_KEY"],
     );
+}
+
+#[test]
+fn isolated_in_memory_settings_use_only_explicit_absolute_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("workspace");
+    let agent = root.path().join("agent");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"defaultProvider":"host-fixture"}"#,
+    )
+    .unwrap();
+    let manager = SettingsManager::in_memory_isolated(cwd.clone(), agent.clone()).unwrap();
+    assert_eq!(manager.agent_dir(), agent);
+    let (_, resolved, _) = manager.resolved_with_layers();
+    assert!(resolved.env_default_value("defaultProvider").is_none());
+    assert_ne!(
+        resolved.value().get("defaultProvider"),
+        Some(&json!("host-fixture"))
+    );
+    assert!(SettingsManager::in_memory_isolated("relative".into(), cwd).is_none());
 }

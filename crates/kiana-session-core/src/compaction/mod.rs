@@ -59,7 +59,7 @@ mod tests;
 mod types;
 pub mod utils;
 
-pub use answer_room::{AnswerRoomEstimate, estimate_answer_room};
+pub use answer_room::{AnswerRoomEstimate, answer_room_fits, estimate_answer_room};
 pub use branch_summarization::*;
 pub use cliff::{CliffOptions, CliffResult, CliffToolSignature, CompactionMode, cliff_compact};
 pub use context_usage::{

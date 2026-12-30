@@ -557,7 +557,7 @@
    "name": "empty",
    "path": "/tmp/kiana-goldens-ajFL5d/ls-empty",
    "limit": null,
-   "text": "(empty directory)",
+   "text": "(empty directory: ls-empty)",
    "details": null,
    "error": null
   },
@@ -575,7 +575,7 @@
    "name": "limit-0",
    "path": "/tmp/kiana-goldens-ajFL5d/ls-basic",
    "limit": 0,
-   "text": "(empty directory)",
+   "text": "(empty directory: ls-basic)",
    "details": null,
    "error": null
   },

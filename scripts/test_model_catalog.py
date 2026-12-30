@@ -223,17 +223,30 @@ class CatalogCli(unittest.TestCase):
                               {"id": "not-chat", "type": "embedding"}]
         listing = self.invoke("--list-models").stdout
         model_line, = [row for row in listing.splitlines() if "qwen3-sparse-account-only" in row]
-        self.assertEqual(model_line.split()[2:], ["~8.2K", "~4.1K", "?", "?"])
+        self.assertEqual(model_line.split()[2:], ["?", "~4.1K", "?", "?"])
         self.assertNotIn("not-chat", listing)
         self.assertNotIn("fresh-a", listing)
-        info = self.invoke("--app", "agent", "-p", "/status --runtime --json")
-        model = json.loads(info.stdout)["model"]
+        missing = self.invoke("--app", "agent", "-p", "/status --runtime --json", ok=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('找不到模型 "fresh-a"（provider "fixture"）', missing.stderr)
+        self.assertIn("可用的有：qwen3-sparse-account-only", missing.stderr)
+        command = ["--app", "agent", "--model", "fixture/qwen3-sparse-account-only",
+                   "-p", "/status --runtime --json"]
+        model = json.loads(self.invoke(*command).stdout)["model"]
         self.assertEqual(model["id"], "qwen3-sparse-account-only")
         self.assertIsNone(model["reasoning"])
         self.assertIsNone(model["profile"]["tools"])
         self.assertEqual(model["profile"]["origins"]["imageInput"], "unknown")
-        self.assertEqual(model["profile"]["origins"]["contextWindow"], "local")
+        self.assertIsNone(model["contextWindow"])
+        self.assertEqual(model["profile"]["origins"]["contextWindow"], "unknown")
+        self.assertEqual(model["maxTokens"], 4096)
+        self.assertEqual(model["profile"]["origins"]["maxTokens"], "local")
         self.assertEqual(model["profile"]["gateway"]["declared"], {})
+        cached = json.loads(self.invoke("--offline", *command).stdout)["model"]
+        self.assertTrue(cached["profile"]["gateway"]["cached"])
+        self.assertEqual(cached["id"], model["id"])
+        self.assertIsNone(cached["contextWindow"])
+        self.assertEqual(cached["profile"]["origins"]["contextWindow"], "unknown")
         self.assertFalse(self.server.requests)
 
     def test_declared_and_manually_overridden_protocols_reach_the_right_endpoints(self):
@@ -567,7 +580,7 @@ class WorkCatalog(Online):
         self.update()
         self.point("Ctrl+R 刷新", "正在刷新模型目录")
         self.assertTrue(self.server.entered.wait(timeout=5))
-        self.key("\x1b[B", "2 / 2")
+        self.key("\x1b[B", "› fresh-b")
         self.server.release.set()
         self.expect("fresh-c")
         self.key("\r", "切换模型报价")

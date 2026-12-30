@@ -85,6 +85,45 @@ impl FleetContext {
         self.entry.state.borrow().prepared.config.clone()
     }
 
+    pub(super) fn workflow_read_only(&self) -> bool {
+        self.entry.state.borrow().request.workflow_output.is_some()
+    }
+
+    pub(super) fn retry_workflow_output(&self, output: Option<&serde_json::Value>) -> bool {
+        let mut state = self.entry.state.borrow_mut();
+        if self.cancel.is_cancelled()
+            || state.generation != self.generation
+            || state.stop.is_some()
+            || state
+                .prepared
+                .config
+                .max_tokens
+                .is_some_and(|limit| state.tokens >= limit)
+            || state
+                .prepared
+                .config
+                .max_budget_usd
+                .is_some_and(|limit| state.cost >= limit)
+            || (state.request.work_uid.is_some()
+                && output.is_some_and(|value| value.get("change_request").is_some()))
+        {
+            return false;
+        }
+        let Some(retry) = state.request.workflow_output.as_mut() else {
+            return false;
+        };
+        let valid = retry.schema.is_null()
+            || kiana_ai::utils::validation::check_json_schema(
+                &retry.schema,
+                output.unwrap_or(&serde_json::Value::Null),
+            );
+        if valid || retry.remaining == 0 {
+            return false;
+        }
+        retry.remaining -= 1;
+        true
+    }
+
     /// Returns the current configuration revision for this agent.
     pub fn revision(&self) -> u64 {
         self.entry.state.borrow().revision
@@ -93,6 +132,23 @@ impl FleetContext {
     /// Returns the task assigned at launch or handoff.
     pub fn task(&self) -> String {
         self.entry.state.borrow().request.task.clone()
+    }
+
+    pub(crate) fn batch_read_evidence(
+        &self,
+    ) -> Result<Option<std::sync::Arc<crate::fleet::batch_read::ReadEvidence>>, FleetError> {
+        let state = self.entry.state.borrow();
+        if !state.request.batch_read_required {
+            return Ok(None);
+        }
+        state
+            .request
+            .batch_evidence
+            .clone()
+            .map(Some)
+            .ok_or_else(|| {
+                FleetError::Executor("batch read evidence unavailable after restore".into())
+            })
     }
 
     /// Returns the working directory for tool execution.

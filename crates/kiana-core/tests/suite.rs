@@ -7,6 +7,7 @@ macro_rules! test_name {
 
 mod abort;
 mod ansi_utils;
+mod atomic_file;
 mod changelog;
 mod child_process;
 mod clipboard;
@@ -16,6 +17,7 @@ mod clipboard_image_bmp_conversion;
 mod codemode_worker_config;
 mod command_metadata;
 mod config;
+mod content_retry;
 mod deprecation;
 mod diagnostics;
 mod exec;
@@ -37,6 +39,7 @@ mod output_files;
 mod paths;
 mod paths_reference;
 mod powershell_config;
+mod redact_scan;
 mod regressions_5303_bash_output_truncation;
 mod regressions_6596_taskkill_enoent;
 mod regressions_7193_event_bus_lifecycle;

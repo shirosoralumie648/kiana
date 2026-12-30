@@ -150,7 +150,7 @@ use kiana_coding_agent::{
 fn sdk_reexports_the_release_version_and_public_types() {
     assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     assert_eq!(CONFIG_DIR_NAME, ".kiana");
-    assert_eq!(CURRENT_SESSION_VERSION, 3.0);
+    assert_eq!(CURRENT_SESSION_VERSION, 4.0);
 
     // 类型可用性（编译期即可，运行期不做真实 I/O）。
     let _: Option<Args> = None;

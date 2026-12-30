@@ -1,5 +1,8 @@
 //! 会话内串行执行 hook 事件，并把运行状态和通知投递到会话订阅者。
 
+mod configured;
+mod prompt_executor;
+
 use super::*;
 use kiana_ai::types::{SimpleStreamOptions, StreamOptions};
 use kiana_config::models::resolver::find_exact_model_reference_match;
@@ -8,6 +11,7 @@ use kiana_policy::hooks::{
     PromptHookFuture, PromptHookRequest, PromptHookResponse, PromptHookStatus,
     escape_additional_context,
 };
+use prompt_executor::SessionPromptHookExecutor;
 use tokio::sync::{Notify, mpsc, watch};
 
 pub(super) type SessionEventListeners = Arc<Mutex<Vec<(u64, AgentSessionEventListener)>>>;
@@ -27,12 +31,13 @@ type AsyncCompletion = (
 );
 
 #[derive(Default)]
-struct AsyncHookState {
+pub(super) struct AsyncHookState {
     cancel: Arc<CancellationToken>,
     cancelled: bool,
     completions: Option<mpsc::UnboundedSender<AsyncCompletion>>,
     pending: VecDeque<(RewakeKey, CustomMessage)>,
     recent: VecDeque<RewakeKey>,
+    pub(super) pending_state: Arc<pending_questions::PendingState>,
 }
 
 impl AsyncHookState {
@@ -50,7 +55,7 @@ pub(crate) struct HookRuntime {
     hook_turn_lock: tokio::sync::Mutex<()>,
     listeners: SessionEventListeners,
     prompt_executor: OnceLock<Arc<dyn PromptHookExecutor>>,
-    async_hooks: Mutex<AsyncHookState>,
+    pub(super) async_hooks: Mutex<AsyncHookState>,
     lifetime: watch::Sender<Option<CancellationToken>>,
     pub(super) rewake_ready: Notify,
     pub(super) rewake_bound: OnceLock<()>,
@@ -80,84 +85,6 @@ impl Core {
         self.hook_runtime.bind_lifetime(lifetime);
     }
 }
-
-struct SessionPromptHookExecutor(Weak<Core>);
-
-impl PromptHookExecutor for SessionPromptHookExecutor {
-    fn execute(
-        &self,
-        request: PromptHookRequest,
-    ) -> Result<(String, PromptHookFuture<'_>), PromptHookError> {
-        let core = self
-            .0
-            .upgrade()
-            .ok_or_else(|| PromptHookError::Model("session is no longer available".to_owned()))?;
-        let runtime = core.model_runtime.clone();
-        let model = match request.model {
-            Some(reference) => {
-                find_exact_model_reference_match(&reference, &runtime.get_models(None)).ok_or_else(
-                    || PromptHookError::Model(format!("could not resolve model {reference:?}")),
-                )?
-            }
-            None => core.current_model().ok_or_else(|| {
-                PromptHookError::Model("the session has no current model".to_owned())
-            })?,
-        };
-        let selected_model = model.id.clone();
-        let signal = core.agent.signal().unwrap_or_default().child_token();
-        let future: PromptHookFuture<'_> = Box::pin(async move {
-            // The model runtime can start provider work in another task. Dropping the
-            // request future on timeout or cancellation must also cancel that work.
-            let _cancel_on_drop = signal.clone().drop_guard();
-            let context = Context {
-                system_prompt: Some(PROMPT_HOOK_SYSTEM.to_owned()),
-                messages: vec![Message::User(UserMessage {
-                    role: UserRole::User,
-                    content: UserContent::Text(request.prompt),
-                    timestamp: now_ms(),
-                })],
-                tools: None,
-            };
-            let options = SimpleStreamOptions {
-                base: StreamOptions {
-                    signal: Some(signal),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let response = runtime
-                .complete_simple(&model, &context, options.into())
-                .await;
-            if response.stop_reason != StopReason::Stop {
-                return Err(PromptHookError::Provider {
-                    model: response.model,
-                    message: response.error_message.unwrap_or_else(|| {
-                        format!("model request ended with {:?}", response.stop_reason)
-                    }),
-                });
-            }
-            Ok(PromptHookResponse {
-                model: response.model,
-                text: content_text_assistant(&response.content, ""),
-            })
-        });
-        Ok((selected_model, future))
-    }
-
-    fn status(&self, event: HookEvent, status: PromptHookStatus<'_>) {
-        let Some(core) = self.0.upgrade() else { return };
-        let hook_event = event.as_str().to_owned();
-        let event = match status {
-            PromptHookStatus::Started(status_message) => AgentSessionEvent::HookStarted {
-                hook_event,
-                status_message: status_message.map(str::to_owned),
-            },
-            PromptHookStatus::Finished => AgentSessionEvent::HookFinished { hook_event },
-        };
-        core.hook_runtime.emit(event);
-    }
-}
-
 pub(super) struct ConfiguredHookRunner {
     runner: Arc<HookRunner>,
     configs: Vec<HooksConfig>,
@@ -170,9 +97,10 @@ pub(super) fn build_hook_runner(
     settings: &SettingsManager,
     cwd: &str,
     audit: Arc<SessionHookAudit>,
+    skill_hooks: &[(String, JsonValue)],
 ) -> (Option<Arc<ConfiguredHookRunner>>, Vec<String>) {
     let (runner, mut diagnostics) =
-        setup::build_hook_runner(layers, effective, settings, cwd, audit);
+        setup::build_hook_runner(layers, effective, settings, cwd, audit, skill_hooks);
     let runner = runner.map(|runner| {
         // runner 目前只在结束时提供审计记录。状态文案取自同一份生效配置快照。
         let trusted = settings.is_project_trusted();
@@ -193,6 +121,7 @@ pub(super) fn build_hook_runner(
                 (!config.is_empty()).then_some((priority, config))
             })
             .collect();
+        super::hooks::append_skill_hook_configs(effective, skill_hooks, &mut configs);
         configs.sort_by_key(|(priority, _)| *priority);
         let configs: Vec<HooksConfig> = configs.into_iter().map(|(_, config)| config).collect();
         let startup_warnings = super::hook_health::startup_script_warnings(&configs, cwd);
@@ -224,20 +153,6 @@ impl HookRuntime {
             rewake_pauses: Default::default(),
             startup_warned: std::sync::atomic::AtomicBool::new(false),
         }
-    }
-
-    pub(super) fn has_tool_hooks(&self) -> bool {
-        lock(&self.hook_runner).as_ref().is_some_and(|configured| {
-            configured.configs.iter().any(|config| {
-                [
-                    HookEvent::PreToolUse,
-                    HookEvent::PostToolUse,
-                    HookEvent::PostToolUseFailure,
-                ]
-                .iter()
-                .any(|event| !config.event_groups(*event).is_empty())
-            })
-        })
     }
 
     pub(super) async fn run_event(
@@ -355,14 +270,13 @@ impl HookRuntime {
             .is_some_and(CancellationToken::is_cancelled)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "同步回调每 hook 至多一次")]
     fn completion_sender(self: &Arc<Self>) -> Option<mpsc::UnboundedSender<AsyncCompletion>> {
         let mut state = lock(&self.async_hooks);
         if self.is_closed() {
             return None;
         }
-        if let Some(sender) = &state.completions
-            && !sender.is_closed()
-        {
+        if let Some(sender) = state.completions.as_ref().filter(|s| !s.is_closed()) {
             return Some(sender.clone());
         }
         let local = session_local_set()?;

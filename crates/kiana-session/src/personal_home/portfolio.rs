@@ -10,9 +10,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod approvals;
 mod cards;
+mod opinions;
+mod receipt;
+use receipt::{Progress, Receipt};
+mod receipt_history;
+use receipt_history::HistoricalReceipt;
+mod origin;
+pub(crate) use origin::{Quote, capture, message_time, task_text};
 pub(crate) mod plan;
-pub(crate) use cards::check_proposal;
-pub use cards::{ConfirmedDispatch, DispatchCard};
+pub use cards::{CardEditError, ConfirmedDispatch, DispatchCard};
+pub(crate) use cards::{ProposalItems, check_proposal};
 mod activity;
 mod locations;
 mod relay;
@@ -30,6 +37,11 @@ mod checks;
 mod coverage;
 mod dependencies;
 mod execution;
+mod follow_up;
+pub use follow_up::{
+    FOLLOW_UP_ACK_WAIT, wait_for_follow_up_ack, wait_for_follow_up_ack_async,
+    wait_for_follow_up_ack_in,
+};
 mod tool_progress;
 pub use dependencies::{BatchStep, ProjectLink, project_link, review_batch};
 mod site;
@@ -39,11 +51,26 @@ pub use sources::{UPSTREAM_REVIEW, source_projects};
 mod planning;
 pub(crate) use planning::planning_context;
 mod projection;
+mod run_receipt;
+pub use run_receipt::{
+    AcceptanceRecord, AttemptRecord, Conclusion, DeliveryRecord, EventRecord, EvidenceRef,
+    FinalReport, InterruptionRecord, RunReceipt, RunReceiptRecorder, SelectionRecord, TicketChange,
+    TicketRecord, Totals, UsageRecord, UsageStatus,
+};
+mod auto;
+pub use auto::{apply_boundary, rework};
+mod pr_watch;
 mod ticket_watch;
 pub(crate) use execution::decision;
 pub use execution::{
-    ProjectQuestion, ProjectReply, answer_decision, answer_decision_with_sources, project_reply,
-    reconcile, review, review_decision, take, take_reviewed, take_reviewed_with_sources,
+    HandoffReplyUnavailable, ProjectQuestion, ProjectReply, answer_decision,
+    answer_decision_with_sources, project_handoff_reply, project_reply, reconcile, review,
+    review_decision, take, take_reviewed, take_reviewed_with_sources,
+};
+pub use pr_watch::{PrWatchError, PrWatchNotice, PrWatchRefresh};
+pub(crate) use pr_watch::{
+    command as pr_watch_command, dismiss as dismiss_pr_watch, refresh as refresh_pr_watches,
+    review as review_pr_watch,
 };
 pub(crate) use projection::{
     DeskTopic, DeskView, OfferBook, desk_attachment, desk_root, desk_scope,
@@ -59,7 +86,9 @@ pub use ticket_watch::{
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROJECTS: usize = 64;
 const MAX_TICKETS: usize = 256;
-const VERSION: u32 = 5;
+const EXECUTION_EVIDENCE_VERSION: u32 = 11;
+const APPROVAL_EXPIRY_VERSION: u32 = 12;
+const VERSION: u32 = APPROVAL_EXPIRY_VERSION;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -91,6 +120,15 @@ struct Ticket {
     objective: String,
     acceptance_criteria: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    objective_item: Option<opinions::Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    check_items: Vec<opinions::Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    opinions: Vec<opinions::Opinion>,
+    // Verbatim user quotes, redacted and never paraphrased.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    origin: Vec<Quote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery: Option<plan::Delivery>,
     // References are local, append-only, and always point to older tickets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -105,6 +143,8 @@ struct Ticket {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserved_run_id: Option<String>,
     receipt: Option<Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    receipt_history: Vec<HistoricalReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     site_check: Option<SiteCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,103 +154,6 @@ struct Ticket {
 }
 
 use kiana_pm_core::State;
-
-/// The automatic receipt contains only ledger fields. Any display of a
-/// Worker answer requires a separate, explicit read from the project.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Receipt {
-    work_id: i64,
-    work_uid: String,
-    run_id: Option<String>,
-    lifecycle: String,
-    evidence: usize,
-    phase: Option<u64>,
-    // Version 1 receipts have no detail. Never invent worker activity or
-    // infer a pass from an evidence count during migration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    progress: Option<Progress>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Progress {
-    revision: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    workspace_revision: Option<String>,
-    milestones: Option<u64>,
-    escalated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    blocker: Option<crate::work_context::ProjectBlocker>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    lead_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    planning_revision: Option<String>,
-    worker_status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    stop_reason: Option<crate::subagent::SubagentStopReason>,
-    checks: Option<crate::acceptance::AcceptanceStatus>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    check_results: Vec<checks::CheckResult>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    prohibitions: Vec<crate::work_d0::control::protection::Finding>,
-    worker_tokens: Option<u64>,
-    tool_calls: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    operations: Option<activity::Operations>,
-    // 失败原因只记录固定类别，不记录上游原始报错。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reason_code: Option<String>,
-}
-
-impl Receipt {
-    fn valid(&self, criteria_count: usize) -> bool {
-        use crate::subagent::work_store::WorkLifecycle;
-        self.work_id > 0
-            && valid_text(&self.work_uid, 128)
-            && self.run_id.as_ref().is_none_or(|id| valid_text(id, 128))
-            && WorkLifecycle::parse(&self.lifecycle).is_some_and(|s| s.as_str() == self.lifecycle)
-            && self.progress.as_ref().is_none_or(|p| {
-                p.operations.as_ref().is_none_or(|o| o.valid(self.evidence))
-                    && p.reason_code
-                        .as_deref()
-                        .is_none_or(kiana_pm_core::reasons::is_known)
-                    && p.workspace_revision
-                        .as_deref()
-                        .is_none_or(crate::receipt::valid_revision)
-                    && p.planning_revision
-                        .as_deref()
-                        .is_none_or(crate::receipt::valid_revision)
-                    && (p.escalated || p.blocker.is_none())
-                    && (p.stop_reason.is_none()
-                        || self.run_id.is_some() && p.worker_status.as_deref() == Some("failed"))
-                    && (p.check_results.is_empty()
-                        || (self.run_id.is_some()
-                            && checks::consistent(&p.check_results, criteria_count, p.checks)))
-                    && p.prohibitions.iter().all(|f| {
-                        self.run_id.is_some()
-                            && f.intent > 0
-                            && f.clause_id
-                                .as_str()
-                                .strip_prefix("must-not-")
-                                .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0))
-                    })
-                    && p.milestones.is_none_or(|n| n <= 6)
-                    && p.worker_status.as_deref().is_none_or(|s| {
-                        matches!(
-                            s,
-                            "running"
-                                | "success"
-                                | "failed"
-                                | "suspended"
-                                | "cancelled"
-                                | "timed_out"
-                                | "skipped"
-                        )
-                    })
-            })
-    }
-}
 
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -255,7 +198,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Ok(Portfolio {
-                version: VERSION,
+                version: origin::VERSION,
                 profile: owner.into(),
                 projects: BTreeMap::new(),
                 charters: BTreeMap::new(),
@@ -269,7 +212,7 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
     };
     let mut state: Portfolio = serde_json::from_slice(&data).map_err(error)?;
     // Upgrade only in memory during reads. The next successful locked
-    // mutation atomically writes v5, v6 (teams), or v7 (desk activity), leaving legacy receipts without progress.
+    // mutation atomically writes the current version (v8 adds origin quotes), leaving legacy receipts without progress.
     if state.version == 1
         && state
             .tickets
@@ -298,13 +241,23 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
                     .is_none_or(|p| p.check_results.is_empty() && p.stop_reason.is_none())
         })
     {
-        state.version = VERSION;
+        state.version = origin::VERSION;
     }
+    validate(&state, owner)?;
+    charter::classify(&mut state)?;
+    site::invalidate(&mut state);
+    activity::sync(&mut state, None);
+    Ok(state)
+}
+
+fn validate(state: &Portfolio, owner: &str) -> Result<()> {
     let mut ids = std::collections::HashSet::new();
+    let mut history_ids = std::collections::HashSet::new();
     if state.profile != owner
-        || !matches!(state.version, VERSION | teams::VERSION | activity::VERSION)
-        || !activity::valid(&state)
-        || !ticket_watch::valid(&state)
+        || state.version < 5
+        || state.version > VERSION
+        || !activity::valid(state)
+        || !ticket_watch::valid(state)
         || state
             .consumed_offers
             .as_ref()
@@ -321,8 +274,9 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
                     .is_some_and(|a| state.version < teams::VERSION || !a.valid())
                 || !dependencies::valid_after(&t.after, |id| ids.contains(id))
                 || !ids.insert(t.id.as_str())
+                || !receipt_history::valid(t, state.version, &mut history_ids)
                 || t.receipt.as_ref().is_some_and(|r| {
-                    !r.valid(t.acceptance_criteria.len())
+                    !r.valid(t.acceptance_criteria.len(), state.version)
                         || state.version < activity::VERSION
                             && r.progress.as_ref().is_some_and(|p| p.operations.is_some())
                 })
@@ -343,15 +297,25 @@ fn read(root: &Path, owner: &str) -> Result<Portfolio> {
                         .is_some_and(|r| r.run_id.is_some() && r.lifecycle == "accepted"))
                 || uuid::Uuid::parse_str(&t.id).is_err()
                 || validate_brief(&t.objective, &t.acceptance_criteria).is_err()
+                || (!t.origin.is_empty() && state.version < origin::VERSION)
+                || (t.objective_item.is_some()
+                    && (state.version < opinions::VERSION
+                        || !opinions::valid(
+                            t.objective_item.as_ref(),
+                            &t.objective,
+                            &t.check_items,
+                            &t.opinions,
+                            &t.acceptance_criteria,
+                        )))
+                || (t.objective_item.is_none()
+                    && (!t.check_items.is_empty() || !t.opinions.is_empty()))
+                || !t.origin.iter().all(Quote::valid)
                 || t.delivery.as_ref().is_some_and(|d| !d.valid())
         })
     {
         return Err("Personal PM portfolio is invalid or belongs to another profile.".into());
     }
-    charter::classify(&mut state)?;
-    site::invalidate(&mut state);
-    activity::sync(&mut state, None);
-    Ok(state)
+    Ok(())
 }
 
 /// Serialize the entire read-modify-write. The lock is always released before
@@ -370,10 +334,33 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
         .map(|t| (t.id.clone(), t.state))
         .collect();
     let result = f(&mut state)?;
+    if state.tickets.iter().any(|t| !t.receipt_history.is_empty()) {
+        state.version = state.version.max(10);
+    }
+    if state.tickets.iter().any(|t| {
+        t.receipt
+            .as_ref()
+            .is_some_and(Receipt::has_execution_evidence)
+            || t.receipt_history
+                .iter()
+                .any(|old| old.receipt.has_execution_evidence())
+    }) {
+        state.version = state.version.max(EXECUTION_EVIDENCE_VERSION);
+    }
+    if state.tickets.iter().any(|ticket| {
+        ticket
+            .receipt
+            .iter()
+            .chain(ticket.receipt_history.iter().map(|old| &old.receipt))
+            .any(Receipt::approval_expired)
+    }) {
+        state.version = state.version.max(APPROVAL_EXPIRY_VERSION);
+    }
     activity::sync(&mut state, Some(&previous));
     charter::classify(&mut state)?;
     site::invalidate(&mut state);
     ticket_watch::observe(&mut state);
+    validate(&state, &owner.profile_id)?;
     let data = private_json(&state).map_err(error)?;
     if data.len() as u64 > MAX_BYTES {
         return Err("Personal PM portfolio limit reached.".into());
@@ -511,6 +498,7 @@ pub(crate) fn queue(
             team: None,
             delivery: None,
             device: None,
+            origin: Vec::new(),
         },
     )
 }
@@ -535,4 +523,4 @@ pub fn cancel(root: &Path, id: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod replay;
+pub(crate) mod replay;

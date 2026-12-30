@@ -56,7 +56,15 @@ kiana-policy = { workspace = true }
 kiana-resources = { workspace = true, default-features = false }
 kiana-memory = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+cap-std = { workspace = true }
+cap-fs-ext = { workspace = true }
+
 [dev-dependencies]
+kiana-test-support = { workspace = true, features = ["model"] }
 base64 = { workspace = true }
 futures = { workspace = true }
 insta = { workspace = true }

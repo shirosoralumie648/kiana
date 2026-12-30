@@ -21,7 +21,7 @@ use crate::definition::wrap_tool_definition;
 use crate::file_mutation_queue::try_with_file_mutation_queue;
 use crate::path_utils::resolve_to_cwd;
 use crate::read::{
-    PriorReadStatus, ReadRecord, ReadScope, ReadStateRegistry, ToolOperationError, effective_cwd,
+    PriorReadStatus, ReadRecord, ReadScope, ReadStateRegistry, ToolOperationError,
     file_changed_since_read_error, fingerprint_bytes, prior_read_verification_error,
     read_before_write_error, read_not_text_error, sandbox_denied_error,
 };
@@ -435,7 +435,7 @@ impl ToolDefinitionExecute for NotebookEditExecute {
                 ));
             }
             let read_state = self.read_state.for_context(ctx.as_ref());
-            let cwd = effective_cwd(&ctx, &self.cwd);
+            let cwd = self.cwd.clone();
             let path = resolve_to_cwd(&input.notebook_path, &cwd);
             let policy = self
                 .execution_policy
@@ -484,7 +484,7 @@ pub fn create_notebook_edit_tool_definition(
         parameters: json!({
             "type": "object",
             "properties": {
-                "notebook_path": {"type": "string", "description": "Path to the Jupyter notebook."},
+                "notebook_path": {"type": "string", "description": "Path to the Jupyter notebook (relative to the project root or absolute)."},
                 "cell_id": {"type": "string", "description": "Cell ID or cell-N index. Insert after this cell, or at the beginning when omitted."},
                 "new_source": {"type": "string", "description": "New cell source. Use an empty string for delete."},
                 "cell_type": {"type": "string", "enum": ["code", "markdown"], "description": "Required for insert. Defaults to the current type for replace."},

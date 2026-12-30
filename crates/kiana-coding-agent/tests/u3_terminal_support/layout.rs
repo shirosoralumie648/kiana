@@ -273,8 +273,8 @@ impl Frame {
     }
 }
 
-fn narrow_model(provider: &str) {
-    let fixture = fixture(provider, Language::Zh);
+fn narrow_model(provider: &str, language: Language) {
+    let fixture = fixture(provider, language);
     let model_file = fixture.agent_file("models.json");
     let mut models = read_json(&model_file);
     let model = &mut models["providers"]["fixture"]["models"][0];
@@ -285,17 +285,27 @@ fn narrow_model(provider: &str) {
     process.args(["--thinking", "medium"]);
     let mut terminal = Terminal::spawn(process, 25, 19);
     let capture = |terminal: &mut Terminal, marker| {
-        Frame::sized(terminal, Surface::Model, 25, 19, Language::Zh, &[marker])
+        Frame::sized(terminal, Surface::Model, 25, 19, language, &[marker])
     };
-    capture(&mut terminal, "描述任务");
+    capture(
+        &mut terminal,
+        language.choose("描述任务", "Describe a task"),
+    );
     command(&mut terminal, "/effort");
-    let unselected = capture(&mut terminal, "仅本会话");
+    let unselected = capture(
+        &mut terminal,
+        language.choose("仅本会话", "Tab · This session"),
+    );
     let (right, y) = unselected.find("‹medium›");
     click(&mut terminal, right + visible_width("‹medium"), y);
     let effort = capture(&mut terminal, "‹high›");
-    effort.click(&mut terminal, "设为默认");
-    let selected = capture(&mut terminal, "● 设为默认");
-    let (_, y) = selected.find("● 设为默认");
+    effort.click(
+        &mut terminal,
+        language.choose("设为默认", "Tab · This session"),
+    );
+    let selected_label = language.choose("● 设为默认", "Tab · Set as default");
+    let selected = capture(&mut terminal, selected_label);
+    let (_, y) = selected.find(selected_label);
     selected.check(
         !selected.rows[y].contains('…'),
         y,
@@ -310,6 +320,50 @@ fn narrow_model(provider: &str) {
             [format!("fixture/{MODEL}")],
         "high"
     );
+}
+
+fn narrow_approval(provider: &str, language: Language) {
+    let fixture = fixture(provider, language);
+    let mut terminal = Terminal::spawn(agent_command(&fixture), 25, 19);
+    Frame::sized(
+        &mut terminal,
+        Surface::Agent,
+        25,
+        19,
+        language,
+        &[Surface::Agent.label(language)],
+    );
+    command(&mut terminal, "Render the geometry fixture");
+    let approval = Frame::sized(
+        &mut terminal,
+        Surface::Approval,
+        25,
+        19,
+        language,
+        &["must-not-run.txt"],
+    );
+    approval.last_hint(language.choose("Enter 确认", "Enter Confirm"));
+    approval.last_hint("Esc");
+    approval.click(&mut terminal, "Esc");
+    Frame::sized(
+        &mut terminal,
+        Surface::Agent,
+        25,
+        19,
+        language,
+        &["本轮已停止"],
+    );
+    command(&mut terminal, "Render the geometry response");
+    Frame::sized(
+        &mut terminal,
+        Surface::Agent,
+        25,
+        19,
+        language,
+        &["Geometry complete."],
+    );
+    terminal.quit();
+    assert!(!fixture.project().join("must-not-run.txt").exists());
 }
 
 fn click(terminal: &mut Terminal, x: usize, y: usize) {
@@ -352,7 +406,12 @@ fn agent_command(fixture: &Sandbox) -> std::process::Command {
 fn mock(request: &Request) -> ResponseTemplate {
     let data: Value = request.body_json().expect("terminal fixture request");
     let messages = data["messages"].as_array().unwrap();
-    if messages.iter().any(|msg| msg["role"] == "tool") {
+    if messages.iter().any(|msg| {
+        msg["role"] == "user"
+            && msg["content"]
+                .to_string()
+                .contains("Render the geometry response")
+    }) {
         return crate::u3_terminal::completion_chunk(
             json!({"content": format!("{TABLE}\n\nGeometry complete.")}),
             "stop",
@@ -366,7 +425,27 @@ fn run_case(provider: &str, width: u16, language: Language) {
     let mut terminal = Terminal::spawn(agent_command(&fixture), width, ROWS);
     let agent = Frame::capture(&mut terminal, Surface::Agent, width, language);
     agent.last_hint(language.choose("Enter 发送", "Enter Send"));
-    agent.find(MODEL);
+    for label in [MODEL, language.choose("? 改文件先问", "? Ask before edits")] {
+        let (_, row) = agent.find(label);
+        agent.check(
+            row == agent.rows.len() - 1,
+            row,
+            &format!("{label:?} is not in the footer"),
+        );
+    }
+    // At 60 columns the English pointer and command hints yield to the model.
+    if matches!(language, Language::En) {
+        if width == 60 {
+            let row = agent.rows.len() - 1;
+            agent.check(
+                !agent.rows[row].contains("Shift+Drag") && !agent.rows[row].contains("Ctrl+P"),
+                row,
+                "optional hints should not displace the model",
+            );
+        } else {
+            agent.last_hint("Shift+Drag Select text");
+        }
+    }
 
     command(&mut terminal, "Render the geometry fixture");
     let approval = Frame::capture(&mut terminal, Surface::Approval, width, language);
@@ -374,6 +453,8 @@ fn run_case(provider: &str, width: u16, language: Language) {
     approval.find("must-not-run.txt");
     terminal.output.clear();
     terminal.send("\x1b");
+    Frame::wait(&mut terminal, Surface::Agent, width, language, "本轮已停止");
+    command(&mut terminal, "Render the geometry response");
     Frame::sized(
         &mut terminal,
         Surface::Agent,
@@ -443,7 +524,7 @@ async fn native_terminal_layout_matrix() {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(mock)
-        .expect(16)
+        .expect(20)
         .mount(&server)
         .await;
     let provider = format!("{}/v1", server.uri());
@@ -457,7 +538,10 @@ async fn native_terminal_layout_matrix() {
             });
         }
     });
-    narrow_model(&provider);
+    for language in [Language::Zh, Language::En] {
+        narrow_model(&provider, language);
+        narrow_approval(&provider, language);
+    }
     server.verify().await;
     println!(
         "9 native surfaces × 4 widths × 2 languages: {:.2}s",

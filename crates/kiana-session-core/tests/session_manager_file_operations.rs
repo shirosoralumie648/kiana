@@ -30,10 +30,9 @@ fn write_session_header(file: &str, cwd: &str, id: &str, prefix: &str) {
     .unwrap();
 }
 
-fn temp_path(prefix: &str) -> (tempfile::TempDir, String) {
-    let temp = temp_dir(prefix);
-    let dir = temp.path().to_string_lossy().into_owned();
-    std::fs::create_dir_all(&dir).unwrap();
+fn temp_path(prefix: &str) -> (TempProject, String) {
+    let temp = TempProject::with_prefix(prefix);
+    let dir = temp.scratch_dir().to_string_lossy().into_owned();
     (temp, dir)
 }
 
@@ -399,7 +398,7 @@ mod session_manager_custom_flat_session_directory {
     use super::*;
 
     struct FlatFixture {
-        _temp: tempfile::TempDir,
+        _temp: TempProject,
         dir: String,
         project_a: String,
         project_b: String,
@@ -456,6 +455,221 @@ mod session_manager_custom_flat_session_directory {
         let continued_a =
             SessionManager::continue_recent(&fixture.project_a, Some(&fixture.dir)).unwrap();
         assert_eq!(continued_a.get_session_file(), Some(session_a.as_str()));
+    }
+
+    #[tokio::test]
+    async fn continue_matches_list_despite_mtime_and_bad_candidates() {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let fixture = setup();
+        let make = |cwd: &str, timestamp: i64| {
+            let mut session = SessionManager::create(cwd, Some(&fixture.dir), None).unwrap();
+            session
+                .append_message(user_message("message", timestamp))
+                .unwrap();
+            session.get_session_file().unwrap().to_owned()
+        };
+        let a = make(&fixture.project_a, 1_800_000_000_000);
+        let b = make(&fixture.project_a, 1_700_000_000_000);
+        let _other = make(&fixture.project_b, 1_900_000_000_000);
+        std::fs::write(format!("{}/empty.jsonl", fixture.dir), "").unwrap();
+        std::fs::write(format!("{}/broken.jsonl", fixture.dir), "not json").unwrap();
+        for (a_time, b_time) in [(21, 11), (21, 30), (35, 30)] {
+            for (path, seconds) in [(&a, a_time), (&b, b_time)] {
+                File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_times(
+                        FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)),
+                    )
+                    .unwrap();
+            }
+            let list = SessionManager::list(&fixture.project_a, Some(&fixture.dir), None, None)
+                .await
+                .unwrap();
+            assert_eq!(paths(&list), [a.as_str(), b.as_str()]);
+            let continued =
+                SessionManager::continue_recent(&fixture.project_a, Some(&fixture.dir)).unwrap();
+            assert_eq!(continued.get_session_file(), Some(a.as_str()));
+        }
+        std::fs::remove_file(&a).unwrap();
+        let list = SessionManager::list(&fixture.project_a, Some(&fixture.dir), None, None)
+            .await
+            .unwrap();
+        assert_eq!(list[0].path, b);
+        assert!(SessionManager::open_existing(&a, Some(&fixture.dir), None).is_err());
+        assert!(!std::path::Path::new(&a).exists());
+        assert_eq!(
+            SessionManager::continue_recent(&fixture.project_a, Some(&fixture.dir))
+                .unwrap()
+                .get_session_file(),
+            Some(b.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn continue_matches_list_for_equal_and_missing_activity() {
+        let fixture = setup();
+        let a = std::path::Path::new(&fixture.dir)
+            .join("a.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let b = std::path::Path::new(&fixture.dir)
+            .join("b.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        write_session_header(&a, &fixture.project_a, "a", "");
+        std::fs::copy(&a, &b).unwrap();
+        for _ in 0..2 {
+            let list = SessionManager::list(&fixture.project_a, Some(&fixture.dir), None, None)
+                .await
+                .unwrap();
+            assert_eq!(paths(&list), [b.as_str(), a.as_str()]);
+            assert_eq!(
+                SessionManager::continue_recent(&fixture.project_a, Some(&fixture.dir))
+                    .unwrap()
+                    .get_session_file(),
+                Some(b.as_str())
+            );
+        }
+        std::fs::write(&b, "").unwrap();
+        assert!(SessionManager::open_existing(&b, Some(&fixture.dir), None).is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"");
+        std::fs::write(
+            &b,
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"x\"}}\n",
+        )
+        .unwrap();
+        let invalid = std::fs::read(&b).unwrap();
+        assert!(SessionManager::open_existing(&b, Some(&fixture.dir), None).is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), invalid);
+    }
+
+    #[tokio::test]
+    async fn invalid_header_time_uses_file_time_with_stable_tie() {
+        use std::fs::{File, FileTimes};
+        use std::time::UNIX_EPOCH;
+        let fixture = setup();
+        let a = std::path::Path::new(&fixture.dir)
+            .join("a.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let b = std::path::Path::new(&fixture.dir)
+            .join("b.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        for path in [&a, &b] {
+            let header = format!(
+                "{}\n",
+                kiana_json::stringify_native(&serde_json::json!({
+                    "type": "session", "version": 4, "id": "same",
+                    "timestamp": "invalid", "cwd": fixture.project_a
+                }))
+            );
+            std::fs::write(path, header).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(42)))
+                .unwrap();
+        }
+        let list = SessionManager::list(&fixture.project_a, Some(&fixture.dir), None, None)
+            .await
+            .unwrap();
+        assert_eq!(paths(&list), [b.as_str(), a.as_str()]);
+        assert_eq!(
+            SessionManager::continue_recent(&fixture.project_a, Some(&fixture.dir))
+                .unwrap()
+                .get_session_file(),
+            Some(b.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn large_selection_does_not_claim_to_detect_unsampled_in_place_rewrite() {
+        use std::fs::{File, FileTimes};
+        let fixture = setup();
+        let path = format!("{}/large.jsonl", fixture.dir);
+        let header = format!(
+            "{}\n",
+            kiana_json::stringify_native(&serde_json::json!({
+                "type": "session", "version": 4, "id": "large",
+                "timestamp": "2025-01-01T00:00:00Z", "cwd": fixture.project_a
+            }))
+        );
+        let body = format!(
+            "{{\"type\":\"message\",\"id\":\"m\",\"message\":{{\"role\":\"user\",\"content\":\"{}\",\"timestamp\":1}}}}\n",
+            "x".repeat(1_200_000)
+        );
+        std::fs::write(&path, format!("{header}{body}")).unwrap();
+        let original_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let selected =
+            SessionManager::list_selected(&fixture.project_a, Some(&fixture.dir), None, None)
+                .await
+                .unwrap();
+        let mut file = File::options().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(600_000)).unwrap();
+        file.write_all(b"y").unwrap();
+        file.set_times(FileTimes::new().set_modified(original_mtime))
+            .unwrap();
+        drop(file);
+        assert!(SessionManager::open_selected(&selected[0], Some(&fixture.dir), true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn selected_session_rejects_replacement_before_open_and_takeover() {
+        let fixture = setup();
+        let path = format!("{}/selected.jsonl", fixture.dir);
+        write_session_header(&path, &fixture.project_a, "selected", "");
+        let list =
+            SessionManager::list_selected(&fixture.project_a, Some(&fixture.dir), None, None)
+                .await
+                .unwrap();
+        let selected = &list[0];
+        let mut reader = SessionManager::open_selected(selected, Some(&fixture.dir), true).unwrap();
+        std::fs::rename(&path, format!("{path}.bak")).unwrap();
+        // Even a replacement claiming the same logical session must be rejected.
+        write_session_header(&path, &fixture.project_a, "selected", "");
+        let replacement = std::fs::read(&path).unwrap();
+        assert!(SessionManager::open_selected(selected, Some(&fixture.dir), false).is_err());
+        assert!(SessionManager::open_selected(selected, Some(&fixture.dir), true).is_err());
+        assert!(reader.adopt_external_entries().is_err());
+        assert!(reader.upgrade_to_writer(Duration::ZERO).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), replacement);
+    }
+
+    #[tokio::test]
+    async fn selected_read_only_accepts_append_before_takeover_and_migrates_v3() {
+        let fixture = setup();
+        let path = format!("{}/selected.jsonl", fixture.dir);
+        write_session_header(&path, &fixture.project_a, "selected", "");
+        let before = std::fs::read(&path).unwrap();
+        let list =
+            SessionManager::list_selected(&fixture.project_a, Some(&fixture.dir), None, None)
+                .await
+                .unwrap();
+        let mut reader = SessionManager::open_selected(&list[0], Some(&fixture.dir), true).unwrap();
+        assert!(reader.needs_migration());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // A cooperating old-version writer appends without changing the prefix.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "{{\"type\":\"custom\",\"id\":\"extra\",\"timestamp\":\"2025-01-01T00:00:01Z\",\"customType\":\"test\"}}").unwrap();
+        drop(file);
+        reader.upgrade_to_writer(Duration::ZERO).unwrap();
+        assert!(!reader.is_read_only());
+        assert_eq!(reader.get_header_json()["version"].as_f64(), Some(4.0));
+        assert!(
+            std::fs::read_dir(&fixture.dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".bak-"))
+        );
     }
 
     /// TS: "rejects a cancelled session listing"
@@ -699,55 +913,16 @@ mod session_manager_session_file_creation {
 
 mod session_manager_list_directory_errors {
     use super::*;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    /// `KIANA_CODING_AGENT_DIR` 是进程级全局状态；本二进制的用例并行执行，切换时串行化。
-    fn env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    struct AgentDirGuard(String);
-
-    impl AgentDirGuard {
-        fn set(path: &str) -> Self {
-            let previous = std::env::var(kiana_core::config::ENV_AGENT_DIR).unwrap_or_default();
-            // SAFETY: 由 `env_lock` 串行化，且运行期没有其它线程读取该变量。
-            unsafe {
-                std::env::set_var(kiana_core::config::ENV_AGENT_DIR, path);
-            }
-            AgentDirGuard(previous)
-        }
-    }
-
-    impl Drop for AgentDirGuard {
-        fn drop(&mut self) {
-            // SAFETY: 与 `set` 相同。
-            unsafe {
-                if self.0.is_empty() {
-                    std::env::remove_var(kiana_core::config::ENV_AGENT_DIR);
-                } else {
-                    std::env::set_var(kiana_core::config::ENV_AGENT_DIR, &self.0);
-                }
-            }
-        }
-    }
+    use kiana_test_support::env::EnvGuard;
 
     /// 回归（评审 #8）：TS 在 try/catch 之外解析/创建 `sessionDir`；默认会话目录的
     /// `mkdirSync` 失败会让 `list()` 的 promise 拒绝，而不是返回空列表。
-    // 理由：`KIANA_CODING_AGENT_DIR` 必须在整个 `list().await` 期间保持设置，而串行化用的
-    // `std::sync::Mutex` 守卫因此跨 await；`#[tokio::test]` 的 current-thread 运行时下没有
-    // 其它任务会尝试拿这把锁（不会死锁）。
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn list_propagates_default_session_directory_creation_errors() {
-        let _guard = env_lock();
-        let temp = temp_dir("kiana-session-list-error-");
+        let temp = TempProject::with_prefix("kiana-session-list-error-");
         let blocker = format!("{}/blocker", temp.path().to_string_lossy());
         std::fs::write(&blocker, "not a directory").unwrap();
-        let _agent_dir = AgentDirGuard::set(&blocker);
+        let _agent_dir = EnvGuard::set_async(kiana_core::config::ENV_AGENT_DIR, &blocker).await;
 
         let result = SessionManager::list("/tmp", None, None, None).await;
         let error = result.expect_err("list must reject when the session dir cannot be created");
@@ -759,5 +934,33 @@ mod session_manager_list_directory_errors {
             "unexpected error: {}",
             error.message
         );
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 32, rng_seed: proptest::test_runner::RngSeed::Fixed(518), ..proptest::test_runner::Config::default() })]
+    #[test]
+    fn persisted_messages_round_trip_and_bad_line_is_isolated(
+        messages in proptest::collection::vec("[a-zA-Z0-9 ]{1,30}", 2..5),
+        insertion in 1usize..5,
+    ) {
+        let (_temp, dir) = temp_path("session-property-");
+        let mut session = SessionManager::create(&dir, Some(&dir), None).unwrap();
+        for (i, message) in messages.iter().enumerate() {
+            session.append_message(user_message(message, i as i64)).unwrap();
+        }
+        let expected = session.get_entries_json();
+        let file = session.get_session_file().unwrap().to_owned();
+        drop(session);
+        let reopened = SessionManager::open(&file, Some(&dir), None).unwrap();
+        proptest::prop_assert_eq!(reopened.get_entries_json(), expected.clone());
+        drop(reopened);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        let index = insertion.min(lines.len());
+        lines.insert(index, "{broken");
+        std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+        let recovered = SessionManager::open(&file, Some(&dir), None).unwrap();
+        proptest::prop_assert_eq!(recovered.get_entries_json(), expected);
     }
 }

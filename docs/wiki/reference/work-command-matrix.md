@@ -9,7 +9,7 @@
 
 ## 现行 Work 命令入口
 
-> **最后核对** 2026-12-23，依据本机命令路由和控制协议清单。下方 WP15 矩阵保留历史验收要求。
+> **最后核对** 2026-12-27，依据本机命令路由和控制协议清单。下方 WP15 矩阵保留历史验收要求。
 
 | 终端入口 | 可用操作 |
 |---|---|
@@ -26,19 +26,31 @@
 | 个人档案与团队 | `home` 查看本机档案，`pm --help` 查看账号管家的消息、设备和审批命令，`team` 查看、编辑、导入导出团队或将流程加入队列。 |
 | 项目登记与进展 | `link <别名>`、`unlink <别名>`、`charter <别名>`、`portfolio [别名或委托编号]`、`report <别名>`。 |
 | 项目交接 | `dispatch` 排队，`cancel` 取消，`take` 接单，`run` 按依赖批量接单，`reconcile` 核对回执，`result` 读取执行者回复，`decision` 查看或答复现场规划问题。 |
+| 无人值守跑一组 Work | `auto --goal <目标> --project <目录> --max-cost <美元> --max-time <时长> --unattended` 一条命令从拆单跑到交付；不加 `--unattended` 只拆单并打印确认步骤。 |
 | 持久账本 | `list` 查看工作列表，`show <编号或 UID>` 查看详情，`check <编号或 UID>` 检查记录，`audit <编号或 UID>` 导出审计材料。 |
 
 命令参数和用例见 [CLI 参考](../user/cli.md)、[Agent 与 Work](../user/agent-and-work.md)及[团队工作台](../user/work-teams.md)。当前会话、原生首页和命令行分别由 [`panel_commands.rs`](../../../crates/kiana-session/src/panel_commands.rs)、[`work_tui/keys.rs`](../../../crates/kiana-coding-agent/src/app/work_tui/keys.rs)和 [`work_cli.rs`](../../../crates/kiana-coding-agent/src/work_cli.rs)分发。
 
 ### 回信等待（:work agenda wait）
 
+**已交付**（#1120，最后核对 2026-12-29）：存盘按记录计算需要的最高版本并保持已有高版本；仅兼容已知 v3 错标 v4 的结构完整记录，修改前备份为 `personal-reply-waits.v3.regressed.backup.json`。其他损坏或未知版本不覆盖，普通待办仍可显示和修改，并提示回信文件位置。
+
+**已交付**（#791，最后核对 2026-12-29）：可对等待中的同一线程用 `wait goal add <等待编号> <事项>` 添加最多 16 项，用 `wait goal done <等待编号> <事项编号>` 记录用户确认，用 `wait goal reopen <等待编号> <事项编号>` 恢复待确认。每项保留最多 64 次确认或恢复记录，达到上限时拒绝新变更并保留历史。收到回信只保留回复线索，不自动完成事项；到期合并提醒未确认项及原线程，来源不可用时说明原因。全部事项经用户确认后停止提醒；恢复某项会使旧检查失效。事项使用记录格式 v4，升级前备份 v1/v2/v3，旧版程序不能读 v4；不自动发送或执行后续任务。
+
+**已交付**（#725，最后核对 2026-12-29）：原 `add` 保留任意回复模式；`add-human` 等待人工回复。来源消息可显式声明 `reply_kind` 为 `human`、`automatic` 或 `unknown`；缺失视为未知，不从主题和缺失字段推断。登记时说明当前来源的分类样本情况；同一消息的人工与其他分类矛盾时明确提示矛盾；该消息不能作为人工回复结案。自动回复保留线索并继续等待；未知来信提示并可用 `wait confirm <编号>` 手动结案；确认时需重新读到同一条未分类来信，若来源不可读、不完整、报错、同步未覆盖该来信或截止时间、来信消失或出现冲突分类则不结案。完整来源重新分类后保留旧线索，继续按新分类处理。人工回信或手动确认只表示有人回信，不表示事项完成。人工模式使用记录格式 v3，升级时先备份 v1/v2，旧版程序不能读 v3；历史归档保留 v3 依据。
+
 **已交付**（#559，最后核对 2026-12-26）
 
-`:work agenda` 提供回信等待（数据存于私有文件 `personal-reply-waits.json`，`schema_version: 1`）。第一版只读本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限：
+**已交付**（#790，最后核对 2026-12-29）：活动文件最多 64 条，满额提示未结束数量和归档入口。`:work agenda wait archive` 预览已结束记录，`archive <编号>` 逐条归档，`history <编号>` 查看记录和答复依据；未结束的等待不能归档。归档保留当时的依据但不能再重查来源，需要重查时应先完成重查。历史编号不复用；归档最多 4096 条，满额或失败时保留原记录，可重试；若历史已写入而活动文件未更新，先重试归档，再继续处理。归档是私有文件，保留已有 v1/v2 数据及备份，旧版程序不提供归档入口。
+
+已回复的等待可用 `wait check <编号>` 手动重查；选取见过的最早匹配来源时间，保留被替换的原依据并标明更正。来源未完整覆盖截止时间时，较晚回复的截止判断标为待核，不重复提醒。需要新版记录格式时会先将原版备份为 `personal-reply-waits.v1.backup.json`；旧版程序不能读取新版记录。
+
+`:work agenda` 提供回信等待（数据存于私有文件 `personal-reply-waits.json`，`schema_version: 1`、`2`、`3` 或 `4`）。第一版只读本地 JSON/JSONL 线程样本，不接真实邮箱、不发送邮件、不扩大权限：
 
 - `:work agenda wait add <账号> <线程> <回复人> <YYYY-MM-DD> <HH:MM> <时区> <来源路径> [说明]`：登记等待，输出确认账号、线程、回复人、截止时间与时区。
 - `:work agenda wait change <编号> <YYYY-MM-DD> <HH:MM> <时区>`：改期；`wait cancel <编号>`：取消。改期或取消后旧触发失效。
 - `:work agenda wait check [编号]`：到期核对原线程；`wait prefer notify|recheck`：来源无法确认时立即通知或稍后复查。
+- 工作台开着时每 5 秒看一次有没有到截止时间的等待，到了就自动核对原线程，需要你看的在输入框上方提示 30 秒，每个等待只提示一次。没开工作台时不会核对，下次打开时补上。
 - `:work agenda` 列出等待及状态。到期核对只有三种结果：有符合条件回复则安静结束并保留回查入口；来源完整覆盖到截止时间且没找到回复则只提醒一次并附原线程；授权失效、断网、分页未读完或来源未同步到截止时间则显示“暂时无法确认，最后成功检查于……”，不由收件箱未更新推断对方没回。
 - 来源格式：JSON 快照 `{schema_version:1, account, thread_id, subject, synced_until, complete, error, messages:[...]}` 或 JSONL（`kind:"sync"` 与 `kind:"message"` 行）；消息按账号、线程、发件人地址和来源时间严格匹配，同名联系人、同标题其他线程、自己发的跟进都不关闭等待。
 
@@ -391,7 +403,7 @@ WP15 核对时，`crates/kiana-rpc-print/src/print_mode.rs:716-735` 的 `try_pan
 
 - **场景** Given CompileReport、Sub-PM 树、HandoffPacket、记忆候选、portfolio 快照；When 打开对应面板；Then 只显示元数据与结论，不显示 worker transcript；缺失对象显示“未接入”。
 - **验证方式** `crates/kiana-interactive/tests/compile.rs`、`subpm.rs`、`handoff.rs`、`memory.rs`、`portfolio.rs`；`cargo nextest run -p kiana-interactive -E 'test(/compile|subpm|handoff|memory|portfolio/)'`。
-- **通过判据** CompileReport 列出编译来源 / 被省略项 / attestation / 未知事实 / 编译版本，不展示被丢弃原文；Sub-PM 深度不超过 1，超限分页；HandoffPacket 的 **11 个数据字段**（severity/state、summary、done、not_done、risks、next_actions、unknowns、evidence、assumptions、do_nothing、source_version）是 wire 数据，`handoff.get` 按 **五段渲染**（状态/严重度、摘要、已完成未完成、风险与未知、下一步）；二者是“数据结构 vs 渲染分组”，五段不是新增的 11 个字段，也不得反推 wire 形状，缺摘要返回 `E_HANDOFF_INCOMPLETE`；记忆候选接受 / 拒绝都需确认（accept → `memory.candidate.promote`，suppress → `memory.candidate.discard`；`delete` 与 search 未接入，只显示占位）；UI 不直接落库；pin 最多 3 个且不是 focus（v3 未接入，仅占位）；portfolio 带 `watermarks`、`computed_at_ms`、`incomplete: Vec<ReadGap>`，分组不构成授权；blocked 项显示“未接入 · 阶段 · 文档链接”。
+- **通过判据** CompileReport 列出编译来源 / 被省略项 / attestation / 未知事实 / 编译版本，不展示被丢弃原文；Sub-PM 深度不超过 1，超限分页；HandoffPacket 的 **11 个数据字段**（severity/state、summary、done、not_done、risks、next_actions、unknowns、evidence、assumptions、do_nothing、source_version）是 wire 数据，`handoff.get` 按 **五段渲染**（状态/严重度、摘要、已完成未完成、风险与未知、下一步）；二者是“数据结构 vs 渲染分组”，五段不是新增的 11 个字段，也不得反推 wire 形状，缺摘要返回 `E_HANDOFF_INCOMPLETE`；记忆候选接受 / 拒绝都需确认（accept → `memory.candidate.promote`，suppress → `memory.candidate.discard`；`delete` 与 search 未接入，只显示占位）；批准的项目检查候选在正文保存规范化逻辑工作目录与验收版本，具体 Work 只注入与当前验收命令、逻辑工作目录和验收版本匹配的已审核检查（按验收条件顺序、最多六条），PM Home 保留旧规则，旧格式条目不注入具体 Work；UI 不直接落库；pin 最多 3 个且不是 focus（v3 未接入，仅占位）；portfolio 带 `watermarks`、`computed_at_ms`、`incomplete: Vec<ReadGap>`，分组不构成授权；blocked 项显示“未接入 · 阶段 · 文档链接”。
 - **负向** blocked 对象不得用 mock 数据通过验收；Compile 缺数据 → `Unknown`；记忆候选不得自动写 system / facts / evidence；portfolio 某分区不可读 → `incomplete`，不显示为空。
 - **兼容** 不影响 `/work list` 的旧文本；新增字段只增不删。
 
@@ -639,7 +651,7 @@ WP15 核对时，`crates/kiana-rpc-print/src/print_mode.rs:716-735` 的 `try_pan
 
 ### WP15-AC36 记忆候选与 ReturnView 四段（S2/S5）
 
-- **场景** Given `MemoryCandidate`（只是候选，不是记忆；状态含 `Quarantined`）与 `ReturnView`；When `/work memory approve|suppress|delete|--search`、打开 ReturnView；Then 记忆只接 `memory.candidate.promote`（approve）/`memory.candidate.discard`（suppress），delete 与 search 未接入 S5；promote 二次确认、只写候选状态、不自动注入 prompt；`Quarantined` 不得作为可用记忆展示；ReturnView 的 wire 字段恰为 `work, objective, acceptance, last_decision, unseen_receipts, stale_facts, generated_at_ms`，四段固定为①回执 `unseen_receipts`（条目携带 `receipt_id`）、②未完成义务 `acceptance`、③环境差异（`work.evidence_staleness` + 各证据 `observed_version`，经 `detail.read kind=evidence`）、④未决事实 `stale_facts`；`objective`/`last_decision` 只作上下文，不构成第五段；“等你决定”属于 `inbox`/`attention`。
+- **场景** Given `MemoryCandidate`（只是候选，不是记忆；状态含 `Quarantined`）与 `ReturnView`；When `/work memory approve|suppress|delete|--search`、打开 ReturnView；Then 记忆只接 `memory.candidate.promote`（approve）/`memory.candidate.discard`（suppress），delete 与 search 未接入 S5；promote 二次确认、只写候选状态、不自动注入 prompt（批准的项目检查候选正文保存规范化逻辑工作目录与验收版本，具体 Work 按当前验收命令、逻辑工作目录和验收版本匹配，PM Home 保留旧规则）；`Quarantined` 不得作为可用记忆展示；ReturnView 的 wire 字段恰为 `work, objective, acceptance, last_decision, unseen_receipts, stale_facts, generated_at_ms`，四段固定为①回执 `unseen_receipts`（条目携带 `receipt_id`）、②未完成义务 `acceptance`、③环境差异（`work.evidence_staleness` + 各证据 `observed_version`，经 `detail.read kind=evidence`）、④未决事实 `stale_facts`；`objective`/`last_decision` 只作上下文，不构成第五段；“等你决定”属于 `inbox`/`attention`。
 - **验证方式** `crates/kiana-interactive/tests/memory_candidates.rs::{promote_discard_only,confirm_required,delete_search_unconnected,no_auto_inject,quarantined_not_usable}`、`return_view_segments.rs::{exact_fields,four_segments,zero_counts,zero_model_calls,waiting_on_user_not_in_return_view}`；`cargo nextest run -p kiana-interactive -E 'test(/memory_candidates|return_view_segments/)'`。
 - **通过判据** 记忆 5 个用例通过；promote/discard 只经 `work.command`，带 `idempotency_key`；候选提升后仍需检索准入，不直接进 system 段；ReturnView fixture 键集合精确等于 7 个，四段逐字段与 fixture 相等（字段级一致，含数组顺序）、四段各自非聚合；**零 count/零摘要/零模型 token**：fixture 与渲染中不出现 `unread_count/receipt_count/stale_count/budget_delta/since_you_left/model_tokens`；数量只由客户端对收到的列表 `len()`；fake provider `request_count == 0`。
 - **负向** 服务端多加计数字段 → 契约测试失败；`waiting_on_user` 被塞进 ReturnView → 失败；候选自动注入或自动 promote → 失败；未接入的 delete/search 发请求 → 失败。

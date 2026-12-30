@@ -1,0 +1,209 @@
+name: live-models
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "渠道 id（例如 anthropic）或 all"
+        type: string
+        required: true
+        default: anthropic
+      model:
+        description: "覆盖单渠道的默认最便宜型号；all 时必须留空"
+        type: string
+        required: false
+        default: ""
+      include_context_overflow:
+        description: "是否额外跑上下文溢出真模型测试（约 35 条，较贵）"
+        type: boolean
+        required: false
+        default: false
+      max_usd:
+        description: "预计花费上限（美元），超过则不运行"
+        type: string
+        required: false
+        default: "5"
+      record:
+        description: "是否录制真实返回并脱敏上传 artifact"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-models-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  live-models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: live-models
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      GOOGLE_CLOUD_API_KEY: ${{ secrets.GOOGLE_CLOUD_API_KEY }}
+      AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+      AZURE_OPENAI_BASE_URL: ${{ secrets.AZURE_OPENAI_BASE_URL }}
+      AZURE_OPENAI_RESOURCE_NAME: ${{ secrets.AZURE_OPENAI_RESOURCE_NAME }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+      TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+      XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
+      FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
+      MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+      MINIMAX_CN_API_KEY: ${{ secrets.MINIMAX_CN_API_KEY }}
+      XIAOMI_API_KEY: ${{ secrets.XIAOMI_API_KEY }}
+      XIAOMI_TOKEN_PLAN_AMS_API_KEY: ${{ secrets.XIAOMI_TOKEN_PLAN_AMS_API_KEY }}
+      XIAOMI_TOKEN_PLAN_CN_API_KEY: ${{ secrets.XIAOMI_TOKEN_PLAN_CN_API_KEY }}
+      XIAOMI_TOKEN_PLAN_SGP_API_KEY: ${{ secrets.XIAOMI_TOKEN_PLAN_SGP_API_KEY }}
+      QWEN_TOKEN_PLAN_API_KEY: ${{ secrets.QWEN_TOKEN_PLAN_API_KEY }}
+      QWEN_TOKEN_PLAN_CN_API_KEY: ${{ secrets.QWEN_TOKEN_PLAN_CN_API_KEY }}
+      KIMI_API_KEY: ${{ secrets.KIMI_API_KEY }}
+      MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
+      ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+      ZAI_CODING_CN_API_KEY: ${{ secrets.ZAI_CODING_CN_API_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      META_API_KEY: ${{ secrets.META_API_KEY }}
+      TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+      RADIUS_API_KEY: ${{ secrets.RADIUS_API_KEY }}
+      ANT_LING_API_KEY: ${{ secrets.ANT_LING_API_KEY }}
+      AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
+      CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_GATEWAY_ID: ${{ secrets.CLOUDFLARE_GATEWAY_ID }}
+      COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      AWS_PROFILE: ${{ secrets.AWS_PROFILE }}
+      AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+      GOOGLE_CLOUD_PROJECT: ${{ secrets.GOOGLE_CLOUD_PROJECT }}
+      GOOGLE_CLOUD_LOCATION: ${{ secrets.GOOGLE_CLOUD_LOCATION }}
+      GCLOUD_PROJECT: ${{ secrets.GCLOUD_PROJECT }}
+      GOOGLE_APPLICATION_CREDENTIALS: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: kiana-live-models
+
+      - name: 检查仓库回放样例
+        run: python3 -B scripts/live_models.py check-fixtures --min-cases 20
+
+      - name: 预算与型号计划
+        id: plan
+        shell: bash
+        env:
+          LIVE_PROVIDER: ${{ inputs.provider }}
+          LIVE_MODEL: ${{ inputs.model }}
+          LIVE_MAX_USD: ${{ inputs.max_usd }}
+          LIVE_INCLUDE_OVERFLOW: ${{ inputs.include_context_overflow }}
+          LIVE_RECORD: ${{ inputs.record }}
+        run: |
+          set -o pipefail
+          mkdir -p target/live
+          args=(plan --provider "$LIVE_PROVIDER" --max-usd "$LIVE_MAX_USD" --out target/live/plan.json)
+          if [ -n "$LIVE_MODEL" ]; then
+            args+=(--model "$LIVE_MODEL")
+          fi
+          if [ "$LIVE_INCLUDE_OVERFLOW" = "true" ]; then
+            args+=(--include-context-overflow)
+          fi
+          python3 -B scripts/live_models.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -B scripts/live_models.py runnable --plan target/live/plan.json > target/live/runnable.tsv
+
+      - name: 运行真模型冒烟
+        shell: bash
+        env:
+          LIVE_RECORD: ${{ inputs.record }}
+        run: |
+          set -uo pipefail
+          mkdir -p target/live/results target/live/raw
+          : > target/live/exit_codes.tsv
+          if [ ! -s target/live/runnable.tsv ]; then
+            echo "没有可用密钥的渠道，本次没测。"
+            exit 0
+          fi
+          while IFS=$'\t' read -r provider model; do
+            if [ -z "$provider" ]; then
+              continue
+            fi
+            test_args=(
+              KIANA_TEST_LIVE_PROVIDER="$provider"
+              KIANA_TEST_LIVE_MODEL="$model"
+              KIANA_TEST_LIVE_RESULT_PATH="target/live/results/$provider.json"
+            )
+            if [ "$LIVE_RECORD" = "true" ]; then
+              test_args+=("KIANA_TEST_LIVE_RECORD_DIR=target/live/raw/$provider")
+            fi
+            env "${test_args[@]}" cargo test --locked -p kiana-ai --test suite_stream live_provider_smoke -- --nocapture
+            rc=$?
+            printf '%s\t%s\n' "$provider" "$rc" >> target/live/exit_codes.tsv
+          done < target/live/runnable.tsv
+          exit 0
+
+      - name: 上下文溢出真模型测试
+        if: inputs.include_context_overflow && steps.plan.outcome == 'success'
+        shell: bash
+        env:
+          LIVE_PROVIDER: ${{ inputs.provider }}
+        run: |
+          set -uo pipefail
+          mkdir -p target/live
+          env KIANA_TEST_LIVE_PROVIDER="$LIVE_PROVIDER" \
+            cargo test --locked -p kiana-ai --test suite_stream context_overflow -- --ignored --nocapture --test-threads=1
+          rc=$?
+          printf '%s\n' "$rc" > target/live/overflow_exit_code.txt
+          exit 0
+
+      - name: 脱敏并检查录制
+        if: inputs.record && steps.plan.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/live_models.py sanitize --input target/live/raw --output target/live/sanitized --results target/live/results
+          python3 -B scripts/live_models.py check-fixtures --dir target/live/sanitized
+          rm -rf target/live/raw
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.record && steps.plan.outcome == 'success'
+        with:
+          name: live-model-recordings
+          path: target/live/sanitized
+          if-no-files-found: warn
+
+      - name: 汇总通过数与花费
+        if: always() && steps.plan.outcome == 'success'
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -B scripts/live_models.py summarize --plan target/live/plan.json --results target/live/results --exit-codes target/live/exit_codes.tsv --fixtures crates/kiana-ai/tests/fixtures/live-recordings --out target/live/summary.md --fail-if-failed --fail-if-none-passed | tee -a "$GITHUB_STEP_SUMMARY"
+          summary_rc=$?
+          overflow_rc=0
+          if [ -f target/live/overflow_exit_code.txt ]; then
+            overflow_rc="$(cat target/live/overflow_exit_code.txt)"
+          fi
+          if [ "$overflow_rc" != "0" ]; then
+            printf '\n上下文溢出测试失败（退出码 %s）。\n' "$overflow_rc" | tee -a target/live/summary.md "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          exit "$summary_rc"

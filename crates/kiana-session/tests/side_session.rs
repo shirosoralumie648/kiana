@@ -1,220 +1,298 @@
+//! 旁路提问（#293）：一个独立的 in-memory `AgentSession`，不碰主会话。
+
 use crate::common;
 
 use common::*;
-use kiana_ai::providers::faux::faux_tool_call;
-use kiana_ai::types::StopReason;
-use kiana_ext_api::types::ExtensionMode;
-use kiana_session::agent_session::ExtensionBindings;
+use kiana_agent_core::types::AgentMessage;
+use kiana_policy::PermissionMode;
 use kiana_session::agent_session::side::{
-    SIDE_BOUNDARY_TYPE, SIDE_INTERACTIVE_ONLY, SIDE_TOOLS_DENIED, SideSessionError,
+    SIDE_CONCLUSION_TYPE, SIDE_READONLY_TOOL_NAMES, SideSession, SideSessionError,
 };
-use kiana_session::continuity::ContinuityOptions;
-use kiana_session::panel_commands::{execute_headless, is_panel_command_text};
 use kiana_session_core::session_manager::SessionManager;
-use serde_json::json;
-use std::path::Path;
 
-async fn fixture(data: &Path, mode: ExtensionMode) -> (Harness, String) {
-    let workspace = tempfile::tempdir().unwrap();
-    let cwd = workspace.path().to_str().unwrap();
-    let mut manager = SessionManager::create(cwd, data.to_str(), None).unwrap();
-    manager.append_message(user_msg("Parent question")).unwrap();
-    let leaf = manager
-        .append_message(assistant_msg("Parent answer"))
-        .unwrap();
-    let (tool, _) = WaitTool::make("unexpected execution");
-    let harness = create_harness(HarnessOptions {
-        temp_dir: Some(workspace),
-        session_manager: Some(manager),
-        tools: Some(vec![tool]),
-        continuity: Some(ContinuityOptions::checkpoints_only(data.join("continuity"))),
-        ..Default::default()
+fn list_files(dir: &std::path::Path) -> Vec<String> {
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    files
+}
+
+fn has_conclusion(messages: &[AgentMessage]) -> bool {
+    messages.iter().any(|message| {
+        matches!(message, AgentMessage::Custom(object)
+            if object.get("customType").and_then(|value| value.as_str()) == Some(SIDE_CONCLUSION_TYPE))
     })
-    .await;
-    harness
-        .session
-        .bind_extensions(ExtensionBindings {
-            mode: Some(mode),
+}
+
+#[tokio::test]
+async fn side_session_is_in_memory_and_keeps_main_session_untouched() {
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_str().unwrap();
+        let manager = SessionManager::create(cwd, data.path().to_str(), None).unwrap();
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(workspace),
+            session_manager: Some(manager),
             ..Default::default()
         })
         .await;
-    (harness, leaf)
+        // The harness's agent context must be refreshed as messages are persisted;
+        // SideSession snapshots the live main context, not the raw session file.
+        harness.append_session_message(user_msg("Parent question"));
+        harness.append_session_message(assistant_msg("Parent answer"));
+
+        let parent_file = harness.session.session_file().unwrap();
+        let original = std::fs::read(&parent_file).unwrap();
+        let before_files = list_files(data.path());
+        let main_before = harness.session.messages();
+
+        let side = SideSession::open(&harness.session).await.unwrap();
+        assert_ne!(side.session_id(), harness.session.session_id());
+        assert!(side.agent_session().session_file().is_none());
+        assert_eq!(side.messages(), main_before);
+        assert!(
+            main_before
+                .iter()
+                .any(|message| get_message_text(message) == "Parent question")
+        );
+        assert!(
+            main_before
+                .iter()
+                .any(|message| get_message_text(message) == "Parent answer")
+        );
+
+        harness.set_responses(vec![faux_text_response("Side answer")]);
+        side.prompt("Side question".to_string()).await.unwrap();
+        assert_eq!(side.visible_answer().as_deref(), Some("Side answer"));
+
+        assert_eq!(harness.session.messages(), main_before);
+        assert!(
+            !harness
+                .session
+                .messages()
+                .iter()
+                .any(|message| get_message_text(message) == "Side answer")
+        );
+        assert_eq!(std::fs::read(&parent_file).unwrap(), original);
+        assert_eq!(list_files(data.path()), before_files);
+
+        side.close().await;
+        assert_eq!(list_files(data.path()), before_files);
+        assert_eq!(std::fs::read(&parent_file).unwrap(), original);
+        harness.cleanup();
+    })
+    .await;
 }
 
 #[tokio::test]
-async fn side_session_discards_transcript_and_restores_parent_tools() {
+async fn side_loader_retains_main_resources_after_sessions_close() {
     run(async {
-        let data = tempfile::tempdir().unwrap();
-        let (harness, leaf) = fixture(data.path(), ExtensionMode::Tui).await;
-        let session = &harness.session;
-        let parent = session.session_id();
-        let parent_file = session.session_file().unwrap();
-        let original = std::fs::read(&parent_file).unwrap();
-        let parent_mtime = std::fs::metadata(&parent_file).unwrap().modified().unwrap();
-        let tools = session.get_active_tool_names();
-        // 可信项目默认打开记忆（#289），所以还有 memory。
-        assert_eq!(tools, ["wait", "memory"]);
+        let harness = create_harness(HarnessOptions::default()).await;
+        let main_loader = harness.session.resource_loader();
+        let main_weak = std::sync::Arc::downgrade(&main_loader);
+        let expected_prompt = main_loader.get_system_prompt();
+        let side = SideSession::open(&harness.session).await.unwrap();
+        let side_loader = side.agent_session().resource_loader();
+        drop(main_loader);
+        harness.cleanup();
+        drop(harness);
+        assert!(main_weak.upgrade().is_some());
+        assert_eq!(side_loader.get_system_prompt(), expected_prompt);
+        assert!(side_loader.get_extensions().extensions.is_empty());
+        side.close().await;
+        drop(side);
+        assert!(main_weak.upgrade().is_some());
+        assert_eq!(side_loader.get_system_prompt(), expected_prompt);
+        assert!(side_loader.get_extensions().extensions.is_empty());
+        drop(side_loader);
+        assert!(main_weak.upgrade().is_none());
+    })
+    .await;
+}
 
-        let started = session.start_side().unwrap();
-        let side_file = session.session_file().unwrap();
-        assert!(started.active && started.messages.is_empty());
-        assert_eq!(started.parent_session_id, parent);
-        assert_eq!(started.parent_leaf_id.as_deref(), Some(leaf.as_str()));
-        assert_ne!(started.side_session_id, parent);
+#[tokio::test]
+async fn side_session_transcript_starts_empty_and_records_the_side_turns() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        harness.append_session_message(user_msg("Parent question"));
+        harness.append_session_message(assistant_msg("Parent answer"));
+        let side = SideSession::open(&harness.session).await.unwrap();
+        assert!(side.transcript().is_empty());
+
+        harness.set_responses(vec![faux_text_response("Side answer")]);
+        side.prompt("Side question".to_string()).await.unwrap();
         assert_eq!(
-            session.session_manager().get_session_id(),
-            started.side_session_id
+            side.transcript(),
+            vec![
+                ("user".to_string(), "Side question".to_string()),
+                ("assistant".to_string(), "Side answer".to_string()),
+            ]
         );
-        assert!(matches!(
-            session.start_side(),
-            Err(SideSessionError::AlreadyActive)
-        ));
-        assert!(
-            session
-                .messages()
+        side.close().await;
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn side_session_readonly_tools_are_off_by_default_and_limited() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let side = SideSession::open(&harness.session).await.unwrap();
+        assert!(!side.readonly_tools_enabled());
+        assert!(side.agent_session().get_active_tool_names().is_empty());
+        assert_eq!(
+            side.agent_session().permission_mode(),
+            Some(PermissionMode::ReadOnly)
+        );
+
+        side.set_readonly_tools(true);
+        assert!(side.readonly_tools_enabled());
+        let mut names = side.agent_session().get_active_tool_names();
+        names.sort();
+        let mut expected: Vec<String> = SIDE_READONLY_TOOL_NAMES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        assert!(!names.iter().any(|name| matches!(
+            name.as_str(),
+            "write" | "edit" | "bash" | "powershell" | "notebook_edit"
+        )));
+        assert_eq!(
+            side.agent_session().permission_mode(),
+            Some(PermissionMode::ReadOnly)
+        );
+
+        side.set_readonly_tools(false);
+        assert!(side.agent_session().get_active_tool_names().is_empty());
+        side.close().await;
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn side_session_bring_back_appends_one_conclusion_message_to_main() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let side = SideSession::open(&harness.session).await.unwrap();
+        harness.set_responses(vec![faux_text_response("Side answer")]);
+        side.prompt("Side question".to_string()).await.unwrap();
+
+        let before = harness.session.messages().len();
+        let stats_before = harness.session.get_session_stats();
+        side.bring_back("Side answer").await.unwrap();
+
+        let messages = harness.session.messages();
+        assert_eq!(messages.len(), before + 1);
+        let AgentMessage::Custom(object) = messages.last().unwrap() else {
+            panic!("expected a custom message");
+        };
+        assert_eq!(
+            object.get("customType").and_then(|value| value.as_str()),
+            Some(SIDE_CONCLUSION_TYPE)
+        );
+        assert_eq!(
+            object.get("content").and_then(|value| value.as_str()),
+            Some("Side answer")
+        );
+        assert_eq!(
+            object.get("display").and_then(|value| value.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            messages
                 .iter()
-                .any(|message| get_message_text(message).contains("Side conversation boundary."))
+                .filter(|message| matches!(message, AgentMessage::Custom(object)
+                    if object.get("customType").and_then(|value| value.as_str())
+                        == Some(SIDE_CONCLUSION_TYPE)))
+                .count(),
+            1
         );
-        let side_bytes = std::fs::read_to_string(&side_file).unwrap();
-        let boundary: serde_json::Value =
-            serde_json::from_str(side_bytes.lines().nth(1).unwrap()).unwrap();
-        assert_eq!(boundary["type"], "custom");
-        assert_eq!(boundary["customType"], SIDE_BOUNDARY_TYPE);
+
+        // 不触发新 turn：assistant 消息数不变。
         assert_eq!(
-            boundary["data"],
-            json!({"parentSessionId": parent, "title": "Side conversation boundary."})
+            harness.session.get_session_stats().assistant_messages,
+            stats_before.assistant_messages
         );
+        side.close().await;
+        harness.cleanup();
+    })
+    .await;
+}
 
-        session.set_active_tools_by_name(tools.clone());
-        assert!(session.get_active_tool_names().is_empty());
-        assert!(session.get_callable_tool_names().is_empty());
-        assert!(session.agent().tools().is_empty());
-        assert!(session.checkpoint_manager().is_none());
-        let permission = session
-            .execute_tool_for_host("wait", json!({}), None)
-            .await
-            .unwrap_err();
-        assert_eq!(permission.to_string(), SIDE_TOOLS_DENIED);
-
+#[tokio::test]
+async fn side_session_bring_back_waits_for_the_active_main_run() {
+    run(async {
+        let (wait_tool, notify) = WaitTool::make("released");
+        let harness = create_harness(HarnessOptions {
+            tools: Some(vec![wait_tool]),
+            ..Default::default()
+        })
+        .await;
         harness.set_responses(vec![
             faux_tool_response(
-                faux_tool_call("wait", Default::default()),
-                StopReason::ToolUse,
+                kiana_ai::providers::faux::faux_tool_call("wait", Default::default()),
+                kiana_ai::types::StopReason::ToolUse,
             ),
-            faux_text_response("Side answer"),
+            faux_text_response("done"),
         ]);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+
+        let session = harness.session.clone();
+        let run_handle = tokio::task::spawn_local(async move {
             session
-                .prompt("Side question".into(), Default::default())
+                .prompt("Main question".to_string(), Default::default())
                 .await
-        })
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(get_tool_result(&harness, "wait").is_error);
-        let turns = session.side_session_state().unwrap().messages;
-        assert!(
-            turns
-                .iter()
-                .any(|message| get_message_text(message) == "Side answer")
-        );
+        });
+        wait_for_event(&harness.events, "tool_execution_start").await;
 
-        let exit = session.exit_side(false).unwrap();
-        assert!(exit.summary.is_none() && exit.saved_session_file.is_none());
-        assert!(!Path::new(&side_file).exists());
-        assert_eq!(session.session_id(), parent);
-        assert_eq!(session.session_manager().get_leaf_id(), Some(leaf.as_str()));
-        assert_eq!(session.get_active_tool_names(), tools);
-        assert_eq!(std::fs::read(&parent_file).unwrap(), original);
-        assert_eq!(
-            std::fs::metadata(&parent_file).unwrap().modified().unwrap(),
-            parent_mtime
-        );
-        assert!(
-            !session
-                .messages()
-                .iter()
-                .any(|message| get_message_text(message) == "Side answer")
-        );
-        assert!(session.side_session_state().is_none());
+        let side = SideSession::open(&harness.session).await.unwrap();
+        side.bring_back("Side conclusion").await.unwrap();
+
+        // 主任务还在跑：bring_back 没有打断它，也没有立刻多出结论消息。
+        assert!(harness.session.is_streaming());
+        assert!(!has_conclusion(&harness.session.messages()));
+
+        notify.notify_one();
+        run_handle.await.unwrap().unwrap();
+
+        assert!(has_conclusion(&harness.session.messages()));
+        side.close().await;
         harness.cleanup();
     })
     .await;
 }
 
 #[tokio::test]
-async fn side_session_save_keeps_side_notes_out_of_parent_and_can_reopen() {
+async fn side_session_model_switch_and_stats_stay_separate() {
     run(async {
-        let data = tempfile::tempdir().unwrap();
-        let (harness, _) = fixture(data.path(), ExtensionMode::Tui).await;
-        let session = &harness.session;
-        let parent_file = session.session_file().unwrap();
-        let original = std::fs::read(&parent_file).unwrap();
-        let first = session.start_side().unwrap();
-        harness.set_responses(vec![faux_text_response("A short answer")]);
-        session
-            .prompt("Question".into(), Default::default())
-            .await
-            .unwrap();
-        let result = session.exit_side(true).unwrap();
-        assert_eq!(
-            result.summary.as_deref(),
-            Some("Side conversation: A short answer")
-        );
-        let saved = result.saved_session_file.unwrap();
-        let saved_bytes = std::fs::read_to_string(saved).unwrap();
-        assert!(saved_bytes.contains("kiana.side.summary"));
-        assert!(saved_bytes.contains("Side conversation: A short answer"));
-        assert_eq!(std::fs::read(parent_file).unwrap(), original);
-        let second = session.start_side().unwrap();
-        assert_ne!(first.side_session_id, second.side_session_id);
-        session.exit_side(false).unwrap();
-        harness.cleanup();
-    })
-    .await;
-}
+        let harness = create_harness(HarnessOptions::default()).await;
+        let main_stats = harness.session.get_session_stats();
+        let side = SideSession::open(&harness.session).await.unwrap();
 
-#[tokio::test]
-async fn side_session_rejects_headless_entry_points() {
-    run(async {
-        let data = tempfile::tempdir().unwrap();
-        let (harness, _) = fixture(data.path(), ExtensionMode::Print).await;
-        let session = &harness.session;
+        let model = harness.get_model(None).unwrap();
+        let chosen = side.set_model(&model.provider, &model.id).await.unwrap();
+        assert_eq!(chosen.provider, model.provider);
+        assert_eq!(chosen.id, model.id);
+        assert_eq!(side.model().unwrap().id, model.id);
         assert!(matches!(
-            session.start_side(),
-            Err(SideSessionError::InteractiveOnly)
+            side.set_model("no-such-provider", "no-such-model").await,
+            Err(SideSessionError::UnknownModel(_))
         ));
-        assert!(matches!(
-            session.exit_side(false),
-            Err(SideSessionError::NotActive)
-        ));
-        assert!(is_panel_command_text("/side exit"));
-        assert_eq!(
-            execute_headless(session, "/side").await,
-            Some(Err(SIDE_INTERACTIVE_ONLY.to_owned()))
-        );
-        assert!(session.side_session_state().is_none());
-        harness.cleanup();
-    })
-    .await;
-}
 
-#[tokio::test]
-async fn side_session_reports_missing_parent_file() {
-    run(async {
-        let data = tempfile::tempdir().unwrap();
-        let (harness, _) = fixture(data.path(), ExtensionMode::Tui).await;
-        let session = &harness.session;
-        let parent = session.session_file().unwrap();
-        session.start_side().unwrap();
-        let side = session.session_file().unwrap();
-        std::fs::remove_file(&parent).unwrap();
-        assert!(matches!(
-            session.exit_side(false),
-            Err(SideSessionError::ParentMissing(path)) if path == parent
-        ));
-        assert!(Path::new(&side).is_file());
-        assert!(session.side_session_state().is_some());
+        let stats = side.stats();
+        assert_eq!(stats.session_id, side.session_id());
+        assert_ne!(stats.session_id, harness.session.session_id());
+        let main_after = harness.session.get_session_stats();
+        assert_eq!(main_after.session_id, main_stats.session_id);
+        assert_eq!(main_after.total_messages, main_stats.total_messages);
+        side.close().await;
         harness.cleanup();
     })
     .await;

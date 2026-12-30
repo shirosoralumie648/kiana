@@ -83,8 +83,7 @@ fn migrate_entries(header: &mut JsonValue, entries: &mut [JsonValue]) {
     if version < 2.0 {
         add_legacy_tree(entries);
     }
-    if version < CURRENT_SESSION_VERSION {
-        header["version"] = JsonValue::from(CURRENT_SESSION_VERSION);
+    if version < 3.0 {
         for entry in entries {
             if entry.get("type").and_then(JsonValue::as_str) == Some("message")
                 && let Some(message) = entry.get_mut("message")
@@ -93,6 +92,9 @@ fn migrate_entries(header: &mut JsonValue, entries: &mut [JsonValue]) {
                 message["role"] = JsonValue::from("custom");
             }
         }
+    }
+    if version < CURRENT_SESSION_VERSION {
+        header["version"] = JsonValue::from(CURRENT_SESSION_VERSION);
     }
 }
 

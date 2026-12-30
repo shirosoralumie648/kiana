@@ -4,7 +4,7 @@ use kiana_ai::types::JsonValue;
 
 use crate::receipt::{ReceiptContext, ReceiptSigner};
 use crate::subagent::result::{
-    ReceiptStatus, ToolReceipt, matches_json_digest, sha256_hex, sha256_json,
+    FailureStage, ReceiptStatus, ToolReceipt, matches_json_digest, sha256_hex, sha256_json,
 };
 
 /// 运行时执行记录。
@@ -39,6 +39,7 @@ impl ExecutionRecord {
         output: impl Into<String>,
         status: ReceiptStatus,
         seq: u64,
+        failure_stage: Option<FailureStage>,
     ) -> Self {
         let tool = tool.into();
         let output = output.into();
@@ -52,6 +53,7 @@ impl ExecutionRecord {
             args_artifact: None,
             output_artifact: None,
             status,
+            failure_stage,
             host_builtin: Some(true),
             signed_receipt: None,
             seq,
@@ -196,6 +198,7 @@ mod tests {
             "test result: ok. 1 passed; 0 failed",
             ReceiptStatus::Succeeded,
             1,
+            None,
         );
         assert!(!record.verify());
         let context = ReceiptContext::for_session("parent-1", "session-1", keys.path());

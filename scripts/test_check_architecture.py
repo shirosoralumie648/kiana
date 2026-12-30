@@ -11,6 +11,7 @@ import unittest
 
 SCRIPT = Path(__file__).with_name("check_architecture.py")
 BASELINE_PATH = ".config/arch-ratchet.json"
+RESULT_STRING_BASELINE_PATH = ".config/result-string-ratchet.json"
 METADATA_DOCS = (
     "AGENTS.md",
     "CLAUDE.md",
@@ -46,7 +47,7 @@ class CheckArchitectureTests(unittest.TestCase):
 
     def check(self, name, *, violations=False):
         result = self.run_guard(
-            f"--check-{name}", "--json", expected_status=int(violations)
+            f"--check-{name.replace('_', '-')}", "--json", expected_status=int(violations)
         )
         report = json.loads(result.stdout)
         self.assertEqual(report["ok"], not violations)
@@ -58,6 +59,11 @@ class CheckArchitectureTests(unittest.TestCase):
 
     def baseline(self):
         return json.loads((self.root / BASELINE_PATH).read_text(encoding="utf-8"))
+
+    def result_string_baseline(self):
+        return json.loads(
+            (self.root / RESULT_STRING_BASELINE_PATH).read_text(encoding="utf-8")
+        )
 
     def write_workspace(self, *members, extra=""):
         paths = ",\n".join(f'    "crates/{member}"' for member in members)
@@ -215,6 +221,236 @@ class CheckArchitectureTests(unittest.TestCase):
         self.run_guard("--update-ratchet")
         self.assertEqual(self.baseline(), {})
 
+    def test_ratchet_flags_limit_far_above_actual(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "const _: u32 = 0;\n" * 500)
+        self.write(
+            BASELINE_PATH,
+            json.dumps({path: {"max_prod_lines": 700, "max_fn_lines": 0, "max_inline_test_lines": 0}}),
+        )
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn(f"{path}: prod_lines limit 700", errors)
+        self.assertIn("--update-ratchet", errors)
+
+    def test_ratchet_allows_limit_within_slack_or_ratio(self):
+        path = "crates/example/src/lib.rs"
+        for actual, limit in ((500, 600), (2000, 2200), (100, 110), (1000, 1099)):
+            with self.subTest(actual=actual, limit=limit):
+                self.write(path, "const _: u32 = 0;\n" * actual)
+                self.write(
+                    BASELINE_PATH,
+                    json.dumps(
+                        {path: {"max_prod_lines": limit, "max_fn_lines": 0, "max_inline_test_lines": 0}}
+                    ),
+                )
+                self.check("ratchet")
+
+    def test_ratchet_flags_missing_baseline_file_and_update_removes_it(self):
+        path = "crates/example/src/gone.rs"
+        self.write(
+            BASELINE_PATH,
+            json.dumps({path: {"max_prod_lines": 10, "max_fn_lines": 0, "max_inline_test_lines": 0}}),
+        )
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn(f"{path}: listed in {BASELINE_PATH} but file does not exist", errors)
+        self.assertIn("--update-ratchet", errors)
+
+        self.run_guard("--update-ratchet")
+        self.assertEqual(self.baseline(), {})
+        self.check("ratchet")
+
+    def test_ratchet_update_tightens_stale_limit(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "const _: u32 = 0;\n" * 700)
+        self.write(
+            BASELINE_PATH,
+            json.dumps({path: {"max_prod_lines": 900, "max_fn_lines": 0, "max_inline_test_lines": 0}}),
+        )
+        self.check("ratchet", violations=True)
+
+        self.run_guard("--update-ratchet")
+
+        self.assertEqual(self.baseline()[path]["max_prod_lines"], 700)
+        self.check("ratchet")
+
+    def test_ratchet_update_refuses_when_actual_exceeds_old_limit(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "const _: u32 = 0;\n" * 800)
+        self.write(
+            BASELINE_PATH,
+            json.dumps({path: {"max_prod_lines": 700, "max_fn_lines": 120, "max_inline_test_lines": 0}}),
+        )
+        before = (self.root / BASELINE_PATH).read_text(encoding="utf-8")
+
+        self.run_guard("--update-ratchet", expected_status=1)
+
+        self.assertEqual((self.root / BASELINE_PATH).read_text(encoding="utf-8"), before)
+
+    def test_ratchet_stale_check_skips_data_table_prod_lines(self):
+        path = "crates/example/src/table.rs"
+        self.write(path, "// @arch-exempt: data-table\n" + "const _: u32 = 0;\n" * 500)
+        self.write(
+            BASELINE_PATH,
+            json.dumps({path: {"max_prod_lines": 700, "max_fn_lines": 0, "max_inline_test_lines": 0}}),
+        )
+
+        self.check("ratchet")
+
+    def test_result_string_ratchet_flags_new_public_result_string_function(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "pub fn new_api() -> Result<(), String> { Ok(()) }\n")
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("Result<_, String>", errors)
+
+    def test_result_string_ratchet_counts_only_public_production_functions(self):
+        self.write(
+            "crates/example/src/lib.rs",
+            "fn private() -> Result<(), String> { Ok(()) }\n"
+            "pub(crate) fn limited() -> Result<(), String> { Ok(()) }\n"
+            "pub fn other() -> Result<(), Other> { todo!() }\n"
+            "pub fn counted() -> Result<(), String> { Ok(()) }\n"
+            "pub async fn counted_async() -> Result<u32, String> { Ok(1) }\n"
+            "#[cfg(test)]\nmod tests {\n"
+            "    pub fn helper() -> Result<(), String> { Ok(()) }\n"
+            "}\n",
+        )
+
+        self.run_guard("--init-ratchet")
+
+        self.assertEqual(self.result_string_baseline(), {"example": 2})
+        self.check("ratchet")
+
+    def test_result_string_ratchet_init_sorts_crates(self):
+        self.write(
+            "crates/z-example/src/lib.rs", "pub fn z() -> Result<(), String> { Ok(()) }\n"
+        )
+        self.write(
+            "crates/a-example/src/lib.rs", "pub fn a() -> Result<(), String> { Ok(()) }\n"
+        )
+
+        self.run_guard("--init-ratchet")
+
+        baseline = self.result_string_baseline()
+        self.assertEqual(list(baseline), ["a-example", "z-example"])
+        self.assertEqual(baseline, {"a-example": 1, "z-example": 1})
+
+    def test_result_string_ratchet_update_tightens_and_rejects_growth(self):
+        path = "crates/example/src/lib.rs"
+        baseline_path = self.root / RESULT_STRING_BASELINE_PATH
+        self.write(
+            path,
+            "pub fn a() -> Result<(), String> { Ok(()) }\n"
+            "pub fn b() -> Result<(), String> { Ok(()) }\n",
+        )
+        self.run_guard("--init-ratchet")
+        self.assertEqual(self.result_string_baseline(), {"example": 2})
+
+        self.write(path, "pub fn a() -> Result<(), String> { Ok(()) }\n")
+        self.check("ratchet")
+        self.run_guard("--update-ratchet")
+        self.assertEqual(self.result_string_baseline(), {"example": 1})
+
+        self.write(
+            path,
+            "pub fn a() -> Result<(), String> { Ok(()) }\n"
+            "pub fn b() -> Result<(), String> { Ok(()) }\n",
+        )
+        self.assertIn("example", self.check("ratchet", violations=True))
+        contents = baseline_path.read_text(encoding="utf-8")
+        self.run_guard("--update-ratchet", expected_status=1)
+        self.assertEqual(baseline_path.read_text(encoding="utf-8"), contents)
+
+    def test_result_string_ratchet_error_names_location_count_and_limit(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "pub fn allowed() -> Result<(), String> { Ok(()) }\n")
+        self.run_guard("--init-ratchet")
+        self.write(
+            path,
+            "pub fn allowed() -> Result<(), String> { Ok(()) }\n"
+            "pub fn added() -> Result<(), String> { Ok(()) }\n",
+        )
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn(f"{path}:2 added", errors)
+        self.assertIn("2 public Result<_, String> functions exceeds limit 1", errors)
+
+    def test_result_string_ratchet_json_reports_counts_and_limits(self):
+        self.write(
+            "crates/example/src/lib.rs", "pub fn a() -> Result<(), String> { Ok(()) }\n"
+        )
+        self.run_guard("--init-ratchet")
+
+        report = json.loads(self.run_guard("--check-ratchet", "--json").stdout)
+
+        self.assertEqual(report["checks"]["ratchet"]["result_string_counts"], {"example": 1})
+        self.assertEqual(report["checks"]["ratchet"]["result_string_limits"], {"example": 1})
+
+    def test_result_string_ratchet_parses_multiline_and_modified_signatures(self):
+        self.write(
+            "crates/example/src/lib.rs",
+            "// pub fn commented() -> Result<(), String> { Ok(()) }\n"
+            "pub fn multi_line(\n"
+            "    value: u32,\n"
+            ") -> Result<u32, String> {\n"
+            "    Ok(value)\n"
+            "}\n"
+            'pub extern "C" fn foreign() -> Result<(), String> { Ok(()) }\n'
+            "pub fn mapped() -> Result<String, CloudError> { todo!() }\n"
+            "pub fn callback() -> Result<Box<dyn Fn() -> ()>, String> { todo!() }\n",
+        )
+
+        self.run_guard("--init-ratchet")
+
+        self.assertEqual(self.result_string_baseline(), {"example": 3})
+
+    def test_result_string_ratchet_ignores_nested_test_modules_and_macro_bodies(self):
+        self.write(
+            "crates/example/src/lib.rs",
+            "pub fn counted() -> Result<(), String> { Ok(()) }\n"
+            "mod inner {\n"
+            "    #[cfg(test)]\n"
+            "    mod tests {\n"
+            "        pub fn helper() -> Result<(), String> { Ok(()) }\n"
+            "    }\n"
+            "}\n"
+            "macro_rules! generate {\n"
+            "    () => { pub fn generated() -> Result<(), String> { Ok(()) } };\n"
+            "}\n"
+            "pub type R = Result<(), String>;\n"
+            "pub fn via_alias() -> R { Ok(()) }\n",
+        )
+
+        self.run_guard("--init-ratchet")
+
+        self.assertEqual(self.result_string_baseline(), {"example": 1})
+
+    def test_update_ratchet_writes_nothing_when_either_check_fails(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "pub fn a() -> Result<(), String> { Ok(()) }\n" + "const _: u32 = 0;\n" * 600)
+        self.run_guard("--init-ratchet")
+        arch_before = (self.root / BASELINE_PATH).read_text(encoding="utf-8")
+        result_before = (self.root / RESULT_STRING_BASELINE_PATH).read_text(encoding="utf-8")
+
+        self.write(
+            path,
+            "pub fn a() -> Result<(), String> { Ok(()) }\n"
+            "pub fn b() -> Result<(), String> { Ok(()) }\n",
+        )
+        self.run_guard("--update-ratchet", expected_status=1)
+
+        self.assertEqual((self.root / BASELINE_PATH).read_text(encoding="utf-8"), arch_before)
+        self.assertEqual(
+            (self.root / RESULT_STRING_BASELINE_PATH).read_text(encoding="utf-8"), result_before
+        )
+
     def test_dag_detects_cycle_through_workspace_dependency_alias(self):
         self.write_workspace(
             "first",
@@ -265,6 +501,86 @@ class CheckArchitectureTests(unittest.TestCase):
 
         for name in ("kiana-sdk", "kiana-protocol", "kiana-tools"):
             self.assertIn(name, errors)
+
+    def test_dag_rejects_test_support_as_regular_dependency(self):
+        self.write_workspace("example", "kiana-test-support")
+        self.write_member(
+            "example",
+            '[dependencies]\nkiana-test-support = { path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("只能被 dev-dependencies 引用", errors)
+
+    def test_dag_rejects_transitive_test_support_dependency(self):
+        self.write_workspace("example", "bridge", "kiana-test-support")
+        self.write_member("example", '[dependencies]\nbridge = { path = "../bridge" }\n')
+        self.write_member(
+            "bridge",
+            '[dependencies]\nkiana-test-support = { path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example -> bridge -> kiana-test-support", errors)
+        self.assertIn("只能被 dev-dependencies 引用", errors)
+
+    def test_dag_allows_test_support_in_dev_dependencies(self):
+        self.write_workspace("example", "kiana-test-support")
+        self.write_member(
+            "example",
+            '[dev-dependencies]\nkiana-test-support = { path = "../kiana-test-support" }\n'
+            "[target.'cfg(windows)'.dev-dependencies]\n"
+            'kiana-test-support = { path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        self.check("dag")
+
+    def test_dag_rejects_test_support_in_build_dependencies(self):
+        self.write_workspace("example", "kiana-test-support")
+        self.write_member(
+            "example",
+            '[build-dependencies]\nkiana-test-support = { path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("只能被 dev-dependencies 引用", errors)
+
+    def test_dag_rejects_target_specific_test_support_dependency(self):
+        self.write_workspace("example", "kiana-test-support")
+        self.write_member(
+            "example",
+            "[target.'cfg(windows)'.dependencies]\n"
+            'kiana-test-support = { path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("只能被 dev-dependencies 引用", errors)
+
+    def test_dag_rejects_aliased_test_support_dependency(self):
+        self.write_workspace("example", "kiana-test-support")
+        self.write_member(
+            "example",
+            '[dependencies]\nts = { package = "kiana-test-support", '
+            'path = "../kiana-test-support" }\n',
+        )
+        self.write_member("kiana-test-support")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("只能被 dev-dependencies 引用", errors)
 
     def test_dag_keeps_core_and_config_free_of_optional_tui_dependencies(self):
         self.write_workspace("kiana-core", "kiana-config", "kiana-tui")
@@ -604,7 +920,64 @@ class CheckArchitectureTests(unittest.TestCase):
         report = json.loads(self.run_guard("--json").stdout)
 
         self.assertTrue(report["ok"])
-        self.assertEqual(set(report["checks"]), {"ratchet", "dag", "serde", "docs", "hygiene"})
+        self.assertEqual(set(report["checks"]), {"ratchet", "dag", "serde", "docs", "hygiene", "test_length"})
+        self.assertEqual(report["checks"]["test_length"]["scanned_files"], 0)
+        self.assertEqual(report["checks"]["test_length"]["baseline_entries"], 0)
+
+    def test_test_length_new_file_over_limit(self):
+        path = "crates/example/tests/too_long.rs"
+        self.write(path, "// line\n" * 2001)
+
+        errors = self.check("test_length", violations=True)
+
+        self.assertEqual(
+            errors,
+            f"{path}: 测试文件 2001 行，超过上限 2000 行（新测试文件上限 2000 行，已有文件只许变短）",
+        )
+
+    def test_test_length_allows_file_at_limit(self):
+        self.write("crates/example/tests/at_limit.rs", "// line\n" * 2000)
+
+        self.check("test_length")
+
+    def test_test_length_baseline_only_allows_shrinking(self):
+        path = "crates/example/tests/legacy.rs"
+        self.write(path, "// line\n" * 2100)
+        self.write(".config/test-length-ratchet.json", json.dumps({path: 2100}))
+
+        self.check("test_length")
+
+        self.write(path, "// line\n" * 2101)
+        errors = self.check("test_length", violations=True)
+        self.assertIn("2101", errors)
+        self.assertIn("2100", errors)
+        self.assertIn("已有文件只许变短", errors)
+
+        self.write(path, "// line\n" * 2099)
+        self.check("test_length")
+
+    def test_init_test_ratchet_records_only_oversized_test_files(self):
+        self.write("crates/example/tests/zz_long.rs", "// line\n" * 2001)
+        self.write("crates/example/tests/aa_long.rs", "// line\n" * 2100)
+        self.write("crates/example/tests/short.rs", "// line\n" * 2000)
+        self.write("crates/example/src/big.rs", "// line\n" * 2001)
+
+        self.run_guard("--init-test-ratchet")
+
+        entries = json.loads((self.root / ".config/test-length-ratchet.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            entries,
+            {"crates/example/tests/aa_long.rs": 2100, "crates/example/tests/zz_long.rs": 2001},
+        )
+        self.assertEqual(list(entries), sorted(entries))
+
+    def test_ratchet_check_does_not_run_test_length(self):
+        self.write("crates/example/tests/long.rs", "// line\n" * 2001)
+
+        report = json.loads(self.run_guard("--check-ratchet", "--json").stdout)
+
+        self.assertEqual(set(report["checks"]), {"ratchet"})
+        self.assertTrue(report["ok"])
 
     def test_standalone_test_submodule_has_zero_production_lines(self):
         path = "crates/example/src/parser/tests.rs"
@@ -618,7 +991,7 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write(
             BASELINE_PATH,
             json.dumps(
-                {path: {"max_prod_lines": 0, "max_fn_lines": 120, "max_inline_test_lines": 150}}
+                {path: {"max_prod_lines": 0, "max_fn_lines": 0, "max_inline_test_lines": 0}}
             ),
         )
         self.check("ratchet")

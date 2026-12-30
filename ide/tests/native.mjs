@@ -90,16 +90,21 @@ if (process.argv[2] !== '--isolated' && process.argv[2] !== '--isolated-vision')
   let view,
     loss = 0;
   const events = [];
+  let healthy = false;
   const watch = host.watch(
     undefined,
     async (v) => {
+      healthy = false;
       view = v;
     },
     (e) => events.push(e.type),
     () => loss++,
+    (checking) => {
+      healthy = !checking;
+    },
   );
   try {
-    const view0 = await waitFor(() => view, 'Host did not connect');
+    const view0 = await waitFor(() => healthy && host.ready && view, 'Host stream did not become ready');
     const review = new Review(host, () => false);
     const config = await host.settings();
     assert.equal(config.values.editor[2].value, 'default');
@@ -221,9 +226,11 @@ if (process.argv[2] !== '--isolated' && process.argv[2] !== '--isolated-vision')
   let view;
   const events = [];
   const failures = [];
+  let healthy = false;
   const watch = host.watch(
     undefined,
     async (v) => {
+      healthy = false;
       view = v;
     },
     (e) => {
@@ -231,6 +238,9 @@ if (process.argv[2] !== '--isolated' && process.argv[2] !== '--isolated-vision')
       if (e.type === 'run.failed') failures.push(e);
     },
     () => {},
+    (checking) => {
+      healthy = !checking;
+    },
   );
   const settingsPath = join(process.env.KIANA_CODING_AGENT_DIR, 'settings.json');
   const settingsBefore = readFileSync(settingsPath, 'utf8');
@@ -260,7 +270,7 @@ if (process.argv[2] !== '--isolated' && process.argv[2] !== '--isolated-vision')
     }, 'session stayed busy after: ' + text);
   };
   try {
-    await waitFor(() => view, 'Host did not connect');
+    await waitFor(() => healthy && host.ready && view, 'Host stream did not become ready');
     const m0 = await host.sessionModel(sid());
     assert.equal(m0.model.id, 'local-chat');
     assert(!m0.model.input.includes('image'));

@@ -402,6 +402,11 @@ impl Fleet {
         mut request: SpawnRequest,
     ) -> Result<AgentId, FleetError> {
         let source = self.entry(agent)?;
+        if source.state.borrow().request.batch_read_required {
+            return Err(FleetError::Permission(
+                "batch source reader cannot hand off".into(),
+            ));
+        }
         if source.state.borrow().request.work_uid != request.work_uid {
             return Err(FleetError::Permission(
                 "Handoff cannot change the worker's Work.".into(),

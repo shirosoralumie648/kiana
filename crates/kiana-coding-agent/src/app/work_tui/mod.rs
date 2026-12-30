@@ -5,23 +5,31 @@ mod browser;
 mod compare;
 mod composer;
 mod controls;
+mod exit_prompt;
+mod pr_watches;
 mod reminders;
 mod reply;
 mod transcript;
 mod unlocks;
+mod wake;
 use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
 mod forms;
 mod keys;
+mod nav;
 mod pages;
 mod palette;
 mod pointer;
+mod usage_feedback;
 use crate::terminal_ui::mouse::{self, Hits, Input};
 use pointer::Target;
+mod chat_refresh;
 mod dispatch;
 mod handoff;
 mod progress;
 mod projects;
 mod render;
+mod source;
+use crate::terminal_ui::wait::Wakes;
 use crate::terminal_ui::{Editor, Screen, style::Theme};
 use crate::terminal_ui::{matches_key, model_catalog};
 use forms::Form;
@@ -140,6 +148,7 @@ struct Ui {
     ultra: crate::terminal_ui::ultra::Panel,
     hits: Hits<Target>,
     session: AgentSession,
+    extension_keys: crate::agent_tui::ExtensionKeys,
     office: Office,
     client: kiana_server::daemon::DeskClient,
     chat_revision: u64,
@@ -167,6 +176,7 @@ struct Ui {
     reminders: reminders::Reminders,
     brief_prompt: brief_prompt::BriefPrompt,
     unlocks: unlocks::Unlocks,
+    pr_watches: pr_watches::PrWatches,
     refresh_error: Option<String>,
     history: Vec<(String, String)>,
     waiting: String,
@@ -181,8 +191,10 @@ struct Ui {
     shortcut: Option<&'static str>,
     find: Option<(Editor, String)>,
     handoff: handoff::Desk,
+    exit_prompt: Option<exit_prompt::Prompt>,
     quit: bool,
     quit_confirmation: Option<Instant>,
+    busy_since: Option<Instant>,
 }
 
 impl Ui {
@@ -197,6 +209,8 @@ impl Ui {
             .unwrap_or_default();
         let portfolio = session.desk_overview()?;
         let (history, _) = client.snapshot();
+        let extension_keys = crate::agent_tui::ExtensionKeys::load(&session);
+        let extension_notice = extension_keys.notice().to_owned();
         Ok(Self {
             nav: Default::default(),
             locale: Default::default(),
@@ -208,7 +222,9 @@ impl Ui {
             reminders: reminders::Reminders::new(&session),
             brief_prompt: Default::default(),
             unlocks: Default::default(),
+            pr_watches: Default::default(),
             session,
+            extension_keys,
             office,
             progress: kiana_session::personal_home::progress::overview(&board, &portfolio),
             card: None,
@@ -232,7 +248,7 @@ impl Ui {
             form: None,
             cmd: None,
             drafts: BTreeMap::new(),
-            message: String::new(),
+            message: extension_notice,
             refresh_error: None,
             waiting: String::new(),
             pending: None,
@@ -247,8 +263,10 @@ impl Ui {
             shortcut: None,
             find: None,
             handoff: Default::default(),
+            exit_prompt: None,
             quit: false,
             quit_confirmation: None,
+            busy_since: None,
         })
     }
 
@@ -318,97 +336,19 @@ impl Ui {
         list.sort_by_key(|(_, _, d)| std::cmp::Reverse(d.at));
         list
     }
-    fn choose_team(&mut self, id: String) {
-        self.team = id;
-        self.back.clear();
-        self.root(Page::Flows);
-    }
-    fn root(&mut self, p: Page) {
-        self.back.clear();
-        self.set(p, String::new());
-    }
-    fn go(&mut self, p: Page) {
-        if self.page == Page::Dispatch {
-            self.set(p, String::new());
-            return;
-        }
-        if self.back.len() >= 12 {
-            self.back.remove(0);
-        }
-        self.back.push((self.page.clone(), self.selected.clone()));
-        self.set(p, String::new());
-    }
-    fn set(&mut self, page: Page, key: String) {
-        self.brief_prompt = Default::default();
-        self.suspended_controls = None;
-        self.search = None;
-        if self.page == Page::Home && page != Page::Home {
-            self.queue.pause();
-        }
-        self.card_painted = false;
-        if self.page == Page::Dispatch && page != Page::Dispatch {
-            self.card = None;
-        }
-        self.reader.leave();
-        self.page = page;
-        self.chat_size = None;
-        self.selected = key;
-        self.offset = 0;
-        self.max_offset = usize::MAX;
-        self.form = None;
-        self.cmd = None;
-        self.pick = 0;
-        self.shortcut = None;
-        self.find = None;
-        self.handoff.details = false;
-        self.sync_selection();
-    }
-
-    // Several keys can arrive between frames. Clamp each step to the
-    // last measured viewport so a key past the end never swallows the
-    // next key in the opposite direction.
-    fn measure_scroll(&mut self, total: usize, height: usize) {
-        self.max_offset = total.saturating_sub(height);
-        self.offset = self.offset.min(self.max_offset);
-    }
-    fn previous(&mut self) {
-        let controls = self.suspended_controls.take();
-        if let Some((p, key)) = self.back.pop() {
-            self.set(p, key);
-        } else {
-            self.root(Page::Home);
-        }
-        self.controls = controls;
-    }
-    fn sync_selection(&mut self) {
-        let list = self.visible_items();
-        if !list.iter().any(|item| item.key == self.selected) {
-            self.selected = list.first().map(|i| i.key.clone()).unwrap_or_default();
-        }
-    }
-    fn begin_pointer_action(&mut self) {
-        self.quit_confirmation = None;
-        self.message.clear();
-    }
-
-    fn sync_chat(&mut self) {
-        if self.chat_revision != self.client.revision() {
-            self.chat_revision = self.client.revision();
-            (self.history, self.waiting) = self.client.snapshot();
-            self.shortcut = None;
-        }
-    }
     fn refresh(&mut self) -> Result<bool> {
-        self.sync_chat();
         // The team file is optional. Keep its last readable view while the
         // project ledger advances. Office::apply still checks the file on disk.
         let board = self.office.board();
         self.refresh_error = board.as_ref().err().cloned();
         let board = board.unwrap_or_else(|_| Rc::clone(&self.board));
         let portfolio = self.session.desk_overview()?;
-        self.progress = kiana_session::personal_home::progress::overview(&board, &portfolio);
+        let chat_changed = self.sync_chat();
+        let progress = kiana_session::personal_home::progress::overview(&board, &portfolio);
+        let progress_changed = self.progress != progress;
+        self.progress = progress;
         if board.revision == self.board.revision && portfolio == self.portfolio {
-            return Ok(false);
+            return Ok(chat_changed || progress_changed);
         }
         self.board = board;
         self.portfolio = portfolio;
@@ -431,7 +371,7 @@ impl Ui {
     async fn poll_updates(&mut self, (cols, rows): (usize, usize)) -> bool {
         let visible = cols >= 24 && rows > 8;
         let mut draw = visible && self.poll_reminders().await;
-        draw |= visible && rows >= 12 && self.poll_unlocks().await;
+        draw |= self.poll_home_notices(visible && rows >= 12).await;
         if self
             .quit_confirmation
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
@@ -465,6 +405,21 @@ impl Ui {
         draw
     }
 
+    fn busy(&self) -> bool {
+        self.client.busy()
+            || self.pending.is_some()
+            || self.local.busy()
+            || self.controls.is_some()
+            || self.ultra.visible()
+            || self.approvals.active()
+            || self.help.is_some()
+            || self.form.is_some()
+            || self.cmd.is_some()
+            || self.search.is_some()
+            || self.browser.is_some()
+            || self.progress.working > 0
+    }
+
     fn apply(&mut self, action: Action) -> Result<String> {
         let id = self.office.apply(Change {
             revision: self.board.revision,
@@ -473,6 +428,101 @@ impl Ui {
         self.refresh()?;
         Ok(id)
     }
+}
+
+async fn handle_work_inputs(
+    ui: &mut Ui,
+    screen: &mut Screen,
+    batch: Vec<Input>,
+    mut stale: bool,
+    mut draw: bool,
+) -> bool {
+    for input in batch {
+        if ui.exit_prompt.is_some() {
+            if let Input::Key(k) = &input {
+                ui.exit_prompt_key(k).await;
+            }
+            draw = true;
+            if ui.quit {
+                break;
+            }
+            continue;
+        }
+        if let Input::Key(k) = &input
+            && matches_key(k, "ctrl+d")
+        {
+            ui.request_exit();
+            draw = true;
+            if ui.quit {
+                break;
+            }
+            continue;
+        }
+        if ui.approvals.active() {
+            ui.approvals
+                .input(input, stale || draw, &mut ui.message)
+                .await;
+            draw = true;
+            if !ui.approvals.active() {
+                ui.sync_selection();
+                break;
+            }
+            continue;
+        }
+        if let (Some(help), Input::Pointer(p)) = (&mut ui.help, &input) {
+            help.wheel(p.gesture);
+            draw = true;
+            continue;
+        }
+        if ui.controls.is_some() {
+            if !(matches!(input, Input::Pointer(_)) && (stale || draw)) {
+                ui.control_input(input).await;
+                draw = true;
+            }
+            if ui.controls.is_none() {
+                break;
+            }
+            continue;
+        }
+        ui.usage_review_check_size(screen.size());
+        let result = match input {
+            Input::Pointer(p) => {
+                if stale || draw && p.gesture == mouse::Gesture::Click {
+                    continue;
+                }
+                let Some((target, x)) = ui.hits.target(p) else {
+                    continue;
+                };
+                let target = target.clone();
+                ui.begin_pointer_action();
+                stale = p.gesture == mouse::Gesture::Click;
+                if let Target::Key("\x1c") = target {
+                    ui.message = screen.select_text();
+                    Ok(())
+                } else {
+                    Box::pin(ui.pointer(target, x, p.gesture)).await
+                }
+            }
+            Input::Key(key) => {
+                stale = true;
+                ui.message.clear();
+                Box::pin(ui.key(&key)).await
+            }
+            Input::Capture(on) => {
+                stale = true;
+                ui.message = mouse::notice(on).into();
+                Ok(())
+            }
+        };
+        draw = true;
+        if let Err(e) = result {
+            ui.message = e;
+        }
+        if ui.quit || !screen.active() {
+            break;
+        }
+    }
+    draw
 }
 
 pub(super) async fn open(
@@ -488,95 +538,45 @@ pub(super) async fn open(
         office.serve(stop).await;
     });
     (ui.nav.link, ui.locale) = (screen.configure_input(&ui.session), screen.locale());
+    // 开发构建下监测主线程卡顿：UI 初始化完成后才启动。
+    let stall_monitor = crate::app::MainThreadStallMonitor::start("work_idle");
     let mut next = Instant::now();
     let mut draw = true;
+    let mut idle = None;
     while !ui.quit {
-        draw |= ui.shared_updates().await;
+        let mut wakes = Wakes::new(screen.subscribe_wake(), None, screen.link_wake());
+        stall_monitor.beat("work_updates");
+        draw |= ui.shared_updates(&screen).await;
+        stall_monitor.beat("work_input");
         let (resized, batch) = screen.poll();
         draw |= resized;
-        let mut stale = draw;
-        for input in batch {
-            if ui.approvals.active() {
-                ui.approvals
-                    .input(input, stale || draw, &mut ui.message)
-                    .await;
-                draw = true;
-                if !ui.approvals.active() {
-                    ui.sync_selection();
-                    break;
-                }
-                continue;
-            }
-            if let (Some(help), Input::Pointer(p)) = (&mut ui.help, &input) {
-                help.wheel(p.gesture);
-                draw = true;
-                continue;
-            }
-            if ui.controls.is_some() {
-                if !(matches!(input, Input::Pointer(_)) && (stale || draw)) {
-                    ui.control_input(input).await;
-                    draw = true;
-                }
-                if ui.controls.is_none() {
-                    break;
-                }
-                continue;
-            }
-            let result = match input {
-                Input::Pointer(p) => {
-                    if stale || draw && p.gesture == mouse::Gesture::Click {
-                        continue;
-                    }
-                    let Some((target, x)) = ui.hits.target(p) else {
-                        continue;
-                    };
-                    let target = target.clone();
-                    ui.begin_pointer_action();
-                    stale = p.gesture == mouse::Gesture::Click;
-                    if let Target::Key("\x1c") = target {
-                        ui.message = screen.select_text();
-                        Ok(())
-                    } else {
-                        Box::pin(ui.pointer(target, x, p.gesture)).await
-                    }
-                }
-                Input::Key(key) => {
-                    stale = true;
-                    ui.message.clear();
-                    Box::pin(ui.key(&key)).await
-                }
-                Input::Capture(on) => {
-                    stale = true;
-                    ui.message = mouse::notice(on).into();
-                    Ok(())
-                }
-            };
-            draw = true;
-            if let Err(e) = result {
-                ui.message = e;
-            }
-            if ui.quit || !screen.active() {
-                break;
-            }
+        if idle.is_some() && (draw || !batch.is_empty() || ui.busy()) {
+            wake::record_idle_window(&mut idle, &ui.session);
         }
+        let stale = draw;
+        let submission = screen.protect_submission(&batch);
+        draw = handle_work_inputs(&mut ui, &mut screen, batch, stale, draw).await;
+        draw |= submission;
         if screen.eof() {
             break;
         }
+        stall_monitor.beat("work_poll");
         draw |= ui.poll_updates(screen.size()).await;
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(850);
-            if let Err(e) = ui.refresh() {
-                ui.refresh_error = Some(e);
-            }
-            draw = true;
+            draw |= ui.refresh_due();
         }
+        stall_monitor.beat("work_draw");
         if (draw || screen.repaint_requested()) && !ui.quit {
             ui.draw_screen(&mut screen);
             draw = false;
         }
-        tokio::time::sleep(Duration::from_millis(17)).await;
+        stall_monitor.beat("work_idle");
+        wake::idle_wait(&ui, &screen, &mut wakes, next, &mut idle).await;
     }
+    wake::record_idle_window(&mut idle, &ui.session);
     _guard.disarm().cancel();
+    ui.stop_pr_watches().await;
     ui.local.stop().await;
     ui.close_web().await;
     if let Some(reply) = ui.pending.take() {

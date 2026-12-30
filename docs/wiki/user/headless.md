@@ -52,6 +52,10 @@ kiana --no-session --offline -p "运行 cargo check 并总结错误"
 
 ACP 启动命令中省略位置提示词和 `@文件`，并省略 `--input-format`、`--output-format`、`--output-last-message`、`--json-schema`、`--permission-prompt-tool` 和 `--serve`。宿主二进制也可通过 `kiana host --protocol acp` 启动。参见 [CLI 参考](cli.md)和[会话适配器](../../../crates/kiana-server/src/acp/mod.rs)。
 
+### ACP 计划更新
+
+ACP `session/update` 的 `plan` 通知表示会话中已经校验并保存的完整计划列表。计划工具执行中只报告工具为处理中；真正的内置计划工具结束后，只有会话中持久化的计划状态实际变化时才发送替换后的计划。同名 SDK 或扩展工具不会触发计划投影；校验失败时保留客户端看到的上一份计划。`afterToolCall` 把最终工具状态改成失败时，只要计划 mutation 已经持久化，仍会先发送工具终态再发送计划更新。成功执行 `update_plan {"plan":[]}` 时发送空列表以清除旧步骤；v1 不支持的 `blocked` 状态按协议现有映射显示为待处理。
+
 ## Continuity 与交互命令
 
 除 `--serve` 的本地主机默认值外，无头模式和三语言 SDK 默认关闭 continuity。可在配置中显式启用所需分项。
@@ -85,15 +89,30 @@ Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，�
 | `Text` | 本地命令成功时写 stdout 并退出 `0`，参数或执行错误写 stderr 并退出 `1`。只读快照不会调用模型 | `/help`、`/status`、`/cost`、`/usage`、`/context`、`/autocompact`、`/agents` |
 | `Host` | 调用宿主 hook，透传报告和退出码。宿主未提供 hook 时写 stderr，退出 `2` | `/doctor` |
 | `Unsupported` | stderr 指出该命令在非交互模式不可用，退出 `2`。不调用模型 | `/rewind`（别名 `/checkpoint`）、`/undo`、`/skills`、`/hooks`、`/theme`、`/queue`，以及下述受限的 Work 子命令 |
-| `Prompt` | 继续检查既有集成命令，或进入常规提示处理。提示可执行已注册扩展、展开模板或调用模型，成功退出 `0`，失败退出 `1` | `/init [instructions]`、`/review`（集成审查） |
+| `Prompt` | 集成命令（`/ide`、`/review`、`/commit`、`/pr`、`/worktree`、`/security-review`）继续走集成处理；`/init [instructions]` 在文本模式展开提示模板并调用模型，工具仍受当前权限限制；其余 Prompt 命令写 stderr `/<命令> is not available in non-interactive mode`，退出 `2`，不展开模板也不调用模型 | `/init [instructions]`、`/compact`、`/model`、`/plan` |
 | 未注册命令 | 本地提示最多三个相近的命令，退出 `2`。不会提交到模型 | `/comapct`、未安装扩展的命令 |
 
 `/mcp` 由已注册的 MCP 扩展优先处理。扩展缺席时按未注册命令处理。
 要讨论拼错的命令，请写成“解释 /comapct 的意思”。以 `/tmp/project/main.rs` 等多段路径开头的消息仍会作为提示处理。
 配置回退面板属于 [交互模式](interactive-mode.md#资源面板扩展与模板)。
 
+`/goal` 三种输出模式都在本地处理，不发给模型：`/goal` 与 `/goal status` 本地读取状态并退出
+`0`（没有目标时写 `还没有长期目标。用 /goal <目标> 设定。`）；`/goal <目标>`、`/goal resume`、
+`/goal edit <新目标>` 在本次调用里一轮轮跑到完成（退出 `0`）或停下（退出 `1`）。`/goal <目标>`
+先让模型把目标拆成逐条要求并提议自动检查命令；`-p` 下没有交互确认，`/goal <目标>` 视为确认，
+自动检查命令直接执行。每轮结束按自动检查重跑验收，没有自动检查的要求交给辅助模型对照真实
+记录判断。`/goal pause` 暂停，`/goal cancel` 取消并输出逐条清单。轮数、墙钟时间、花费到上限、
+连续几轮没有进展或环境做不下去（缺 API 密钥、密钥无效或没有权限、模型不可用）时停下，原因
+和逐条要求-证据清单写进 stdout。参数或状态错误写 stderr 并
+退出 `2`；已有进行中的目标时 `/goal <新目标>` 也报错退出 `2`，要先用 `/goal edit <新目标>`
+修改或 `/goal cancel` 取消。重启后普通 `-p` 不会自动续跑旧目标，要用
+`kiana -p "/goal resume"` 显式确认；`/goal resume` 也接受仍为 Active 的旧目标。
+`--mode json` / `--output-format json` 同样本地执行 `/goal`，输出写进一行 `result` 的
+`result` 字段。
+
+文本模式下，`/init` 会展开提示模板并调用模型；其他 `Prompt` 命令（集成命令按上表继续走集成处理）在无头模式不可用时写 stderr 并退出 `2`，不展开模板也不调用模型。其余能本地执行的命令直接执行。
 `--mode json`（`stream-json`）与 `--output-format json`（内部 `json-result`）对
-`/help`、`/status`、`/doctor --json` 等跳过上述文本策略分发，继续走提示处理。
+`/help`、`/status`、`/doctor --json` 等跳过上述文本策略分发，继续走提示处理（`/goal` 例外，见上一段）。
 `json-result` 保留旧会话面板的本地分发（例如 `/permissions` 与 `/context`），输出封装在
 `result` 中，并保留下面的 Work 写入拒绝。结构化斜杠命令输出应将 `--json` 写在提示字符串内，
 例如 `kiana -p "/status --json"`。
@@ -101,7 +120,7 @@ Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，�
 ### 帮助与会话快照
 
 `kiana -p "/help [query]"` 中的 `[query]` 为可选搜索词。无参时列出按名称排序的
-47 个内建命令和 11 个会话面板命令。搜索按名称、别名或描述匹配，忽略大小写。
+49 个内建命令和 13 个会话面板命令。搜索按名称、别名或描述匹配，忽略大小写。
 `/agent`、`/queue` 和扩展命令不在这份列表中。无匹配时打印 `No commands match "foo"`（以
 `foo` 为例），退出 `0`，整个过程不调用模型。
 
@@ -119,6 +138,14 @@ Agent 终端使用 `/rewind` 和 `/undo`。自动化场景可用 `/restore`，�
 `model` 和 `provider` 为 `null`。空会话成本为 `0`，明细为空，缓存命中率为 `n/a`。
 上下文用量未知时，文本显示 `unknown`，对应的 JSON 字段可为 `null`。上下文窗口为 `0` 时
 `percent` 为 `null`。有 token 和窗口值时，`remaining` 至少为 `0`。
+
+文本模式 `/status` 还会显示 `Kiana time: first ... ms, latest ... ms, max ... ms` 和
+`Idle CPU: ...` 两行；没有自身耗时样本或平台不支持空闲 CPU 采样时显示 `n/a`。`/status --json`
+的键和顺序保持不变，仍为上表 7 个键，不包含这两项运行时指标。
+
+文本模式的 `/status`、`/cost` 和 `/usage` 还会显示最近一次缓存未命中的原因：空闲过期（附
+空闲时长和阈值；阈值优先取当时写入的快照，没有快照时按当前设置估算并标注）、模型或前缀改变、压缩后重新计费，或服务商没命中，并给出未命中 token、
+预计多花的费用和时间。没有未命中时不显示；`--json` 的键和顺序不变，不包含这一行。
 
 `/autocompact [on|off]` 无参时报告当前 `auto-compact: on` 或 `auto-compact: off`。
 `on`、`off` 将 `compaction.enabled` 持久化到用户设置文件，并报告保存后的有效值。
@@ -159,6 +186,18 @@ JSON 作为文本写入 stdout，退出 `0`。无参默认等同 `status`。读�
 已移除的裸 `/work accept`、`/work reject` 一律退出 `2`，不受工作台开关影响。
 见 [G7 迁移说明](interactive-mode.md#g7-破坏性变更与迁移)。
 
+### 无人值守跑一组 Work（kiana work auto）
+
+`kiana work auto --goal <目标> --project <目录> --max-cost <美元> --max-time <时长> --unattended` 用一条命令把一句目标跑成一组已验收的 Work：管家拆单（带依赖）→ 按依赖派工 → 独立验收 → 不合格退回（附原因，每单最多 `--max-rework` 次，默认 2）→ 全部通过或到上限停下 → 写最终汇报。
+
+- 只在明确加 `--unattended` 时才派工。不加时只拆单并打印确认步骤，退出 `1`，不派任何单。
+- 参数：`--goal`、`--project`（默认当前目录）、`--max-cost`、`--max-time`（如 `30s`、`20m`、`2h`）必填；`--max-rework` 默认 2，`--max-parallel` 默认 4（当前同一项目按 1 张串行跑，只作上限记录）；`--state-dir` 默认 `<project>/.kiana/work-auto`（相对路径按 `--project` 解析，不能含 `..`）；`--json` 打印 JSON 汇报；`--offline`、`--no-config` 原样传给子会话。
+- 权限在派工前声明：`--allow-cmd <规则>`、`--write-scope <目录>`、`--network <主机>` 可重复，或用 `--permissions <file>` 读同一份 JSON 声明。执行者要运行没声明的命令时不执行，记进汇报的「没做」，其他单继续。
+- 用状态目录下的一份空白个人档案运行，不读用户自己的记忆和已登记项目；用户个人档案不变。
+- 状态写在状态目录（`state.json`）。杀掉进程后重跑同一条命令，跳过已通过的单，从没做完的单继续。
+- 状态目录里放一份 `auth.json` 副本（权限 `0600`），供子会话使用；目录里的 `.gitignore` 会忽略它，不要把状态目录提交进版本库。
+- 退出码：`0` 全部通过，`1` 部分完成（或只拆单等确认），`2` 用法错误，`3` 到上限。
+
 ## 文本输入
 
 ### stdin
@@ -194,6 +233,8 @@ kiana @prompt.md @image.png "这张图和文档有什么关系？"
 | 文件不存在 | stderr 输出 `Error: File not found: <绝对路径>`，退出 `1` |
 | RPC 模式 | 直接拒绝，stderr 输出 `Error: @file arguments are not supported in RPC mode`，退出 `1` |
 | `--` 之后 | `--` 后的 `@...` 仍按文件参数处理，其余 token 按消息处理 |
+
+句子中间的 `@路径` 也展开（只展开第一条位置消息）：行首或空白后的 `@path` / `@"带空格 path"`（有没有扩展名都认）若指向存在的普通文件，就附上内容：文本小文件附全文，大文件只附前 2,000 行（最多 256 KiB）并写明总行数、总字节数和「文件共 N 行，这里只附前 M 行，用 read 工具按行继续读。」（第一行就超过 256 KiB 时改为「文件共 N 行，这里只附了第 1 行的前 M 字节，用 read 工具按行继续读。」）；图片作为图片附件，和 `@file` 一样不做自动缩放。内容块用 `@file` 的 `<file name="…">` 格式并入初始消息。找不到的 token 不报错退出，原文保留，并向 stderr 打印 `Note: 没找到 @types/node，已按原文发送。`；找到但没附上的打印 `Note: 没附上 @x（原因），已按原文发送。`（如不是文本文件、图片超过 32 MiB）；空文件静默跳过。和 `@file` 位置参数一样，句内引用按当前目录解析路径（也认绝对路径和 `..`），不查项目信任、忽略规则或符号链接，也不限制在项目目录内；`--remote` 时同样在本地展开。独立 `@file` 位置参数的行为不变。只有规范化后落在项目目录内的附件才算作已读（如 `@dir/../file` 规范化后落在项目内）；项目外或 `--remote` 的附件不算。
 
 ## 流式输入
 
@@ -287,7 +328,7 @@ WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json
 | 流式输入未收到用户消息并正常结束 | `0` | 无 |
 | 启动、参数或输入行校验失败 | `1` | 本次错误无结果行，保留此前输出 |
 | 末条消息文件写入失败 | `1` | 已写出的结果保留 |
-| Unix `SIGTERM` / `SIGHUP` | `143` / `129` | 信号路径直接退出，无新增结果，也不等待输出队列冲刷 |
+| Unix `SIGINT` / `SIGTERM` / `SIGHUP` | `130` / `143` / `129` | 先有界中止当前任务、停止命令并落盘，再清理子进程树退出，无新增结果，也不等待输出队列冲刷 |
 
 ### 运维命令的 JSON 输出
 
@@ -371,6 +412,8 @@ WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json
 
 ### MCP
 
+`-p`（文本与 JSON 输出）在第一次模型请求前等待已启用的 MCP 服务器连上，默认最多等 10 秒。等待时间内连上的服务器，其工具名、用途和服务器 instructions 会出现在第一次请求里；超时仍未连上的服务器会在提示中告诉模型尚未连上，任务继续执行，不会一直卡住。
+
 `--permission-prompt-tool mcp__<server>__<tool>` 选择一个已配置的 MCP 工具（例如
 `mcp__approvals__decide`）。Kiana 把它设为仅宿主可调用的工具，从模型可见工具中隐藏，并通过
 `execute_tool_for_host` 调用。MCP 工具接收 `{tool_name, input, tool_use_id?}`，返回恰好一个文本块，
@@ -386,8 +429,19 @@ WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json
 
 ## 自动批准（`--yes`）
 
-print/json 模式不绑定交互式 UI。默认情况下，权限层返回 `Ask` 的工具调用会被 fail-closed 拒绝，
-工具结果里的提示是 `No interactive UI is available to approve this action.`。
+print/json 模式不绑定交互式 UI。默认情况下，权限层返回 `Ask` 的工具调用会被 fail-closed 拒绝。
+被拒时给模型的说明以 `Permission required for this action:` 开头，列出操作摘要和 `Reason:`，
+说明本次是非交互运行、没人能批准，要求不要重试同一条命令或工具调用，改用不需要批准的办法，
+或跳过并把未做事项和原因写进最终回复；同时给出可照抄的 `--allow` 参数。
+若该规则本身放行不了这次调用（例如 `curl` 这类网络命令、显式 Ask 规则，或不是单条简单命令），
+说明会写 `Suggested --allow rule:` 并指出单独使用该规则不够，需要 `--yes` 或交互审批。
+`permission_denied` 事件的 `reason` 仍以 `No interactive UI is available to approve this action.` 结尾。
+
+print/json 无人值守运行也不会向模型提供 `AskUserQuestion`：它从工具表、工具定义和 active 工具列表中移除，
+系统提示会加入 `<unattended_mode>` 段，说明本次非交互、信息不全时按最合理默认继续并在最终回复末尾用
+`我替你决定了什么` 小节逐条列出（决定/默认、影响、用户若不同意怎么改）、删数据/花钱/不可逆等危险操作
+不得自行执行、权限被拒时不要重试同一条调用、换不需要批准的办法或跳过并列出未做事项和可照抄的 `--allow` 参数。
+RPC、ACP 和带交互 UI 的会话不受影响。
 
 `--yes`（别名 `-y`）在文本和 JSON 无头模式中把没有外部回调或 UI 处理的 `Ask` 当作本次允许
 （Allow once）。交互模式和 RPC 使用各自的审批通道。
@@ -514,7 +568,7 @@ kiana --mode json --no-session -p "列出顶层目录" > events.jsonl
 | 消息 | `message_start`、`message_update`、`message_end` |
 | 工具与 bash | `tool_execution_start`、`tool_execution_update`、`tool_execution_end`、`bash_execution_update` |
 | 队列与会话 | `queue_update`、`entry_appended`、`session_info_changed`、`thinking_level_changed` |
-| 压缩与重试 | `compaction_start`、`compaction_end`、`condensation`、`auto_retry_start`、`auto_retry_end`、`summarization_retry_scheduled`、`summarization_retry_attempt_start`、`summarization_retry_finished` |
+| 压缩与重试 | `compaction_start`、`compaction_end`、`condensation`、`auto_retry_start`、`auto_retry_end`、`fallback_model_switched`、`summarization_retry_scheduled`、`summarization_retry_attempt_start`、`summarization_retry_finished` |
 | 权限与钩子 | `permission_requested`、`permission_decided`、`permission_denied`、`hook_notification` |
 
 用 `jq` 读取结果：
@@ -779,14 +833,13 @@ print("exit", proc.wait())
 
 ## 限制与排查
 
-- 工具需要审批时，使用外部回调或 `--yes` 处理 `Ask`。无回调、UI 或自动批准时，工具结果会提示
-  `No interactive UI is available to approve this action.`。[外部权限回调](#外部权限回调)
-- **非交互模式需要可用模型**。解析不到模型时会在执行 prompt 前以 `1` 退出。
+- 工具需要审批时，使用外部回调或 `--yes` 处理 `Ask`。无回调、UI 或自动批准时，print/json 模式会把操作摘要、原因、不要重试的说明和可照抄的 `--allow` 参数（规则本身不够时指向 `--yes`）交给模型；`permission_denied` 事件的 `reason` 仍以 `No interactive UI is available to approve this action.` 结尾。无人值守时 `AskUserQuestion` 不提供给模型，系统提示会说明按最合理默认继续并在最终回复末尾列 `我替你决定了什么`。[外部权限回调](#外部权限回调)
+- **非交互模式需要可用模型**。解析不到模型时会在执行 prompt 前以 `1` 退出。若 `models.json` 写坏，stderr 先给出坏文件路径与行列（`Failed to parse models.json:` 或 `Invalid models.json schema:`），再提示 `No models available. Fix models.json and retry.`，不会引导登录。
 - **`--mode text` 不等于 `--print`**。脚本里请显式使用 `-p`，或保证 stdin/stdout 不是 TTY。
 - **`--help` / `--list-models` 与 `--print` 或 `--mode` 同用时**，stdout 已被协议占用，帮助文本会写到 stderr，stdout 为空。需要干净帮助请单独运行 `kiana --help`。
 - **文本模式只输出最后一条 assistant 消息**。中间的工具调用、思考块、前几轮消息都不会出现在 stdout。
 - **RPC 模式不接受 `@file`**，且 stdin 是命令通道，管道内容不会作为提示词。
-- **信号退出码只覆盖 Unix 的 `SIGTERM` / `SIGHUP`**；当前验证平台是 Linux x86_64。
+- 信号退出码覆盖 Unix 的 `SIGINT` / `SIGTERM` / `SIGHUP`。信号到来或交互界面关闭窗口时，前台命令及其子进程会先被停止；Linux 上 Kiana 被 `kill -9` 时命令也随父进程退出一起结束，macOS 通过 shell 轮询父进程后结束整个命令进程组（约 0.1 秒）。MCP 服务器和语言服务器在 Linux 上同样随 Kiana 退出一起结束；macOS/Windows 依赖正常关闭时清理，Windows 没有父进程退出信号。后台任务和常驻终端里的命令不受影响：Linux 和 macOS 上普通 `kiana` 默认在常驻终端里运行，关掉窗口或 SSH 断线后任务继续，重开同一目录的 `kiana` 按 Enter 接上；设 `KIANA_KEEP_ALIVE=0` 时按上面的信号行为停止命令并记中断。Windows 没有常驻终端，关掉窗口会停止任务。当前验证平台是 Linux x86_64。
 - `--mode` 非法时输出 `Error: Invalid mode "<value>". Valid values: text, json, rpc, acp`。缺值时输出 `Error: --mode requires text, json, rpc, or acp`。两者都退出 `1`。
 
 ### 项目信任

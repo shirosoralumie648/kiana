@@ -136,10 +136,12 @@ mod ast_truncate;
 mod atomic_write;
 pub mod bash;
 pub mod bash_executor;
+mod bash_timeout;
 pub mod definition;
 pub mod diff_presenter;
 pub mod edit;
 pub mod edit_diff;
+mod encoding;
 pub mod file_mutation_queue;
 pub mod find;
 pub mod grep;
@@ -148,6 +150,7 @@ pub mod ls;
 pub mod lsp;
 pub mod notebook;
 pub mod notebook_edit;
+pub mod office;
 pub mod output_accumulator;
 mod output_clean;
 pub mod path_utils;
@@ -166,3 +169,6 @@ pub mod write;
 
 // --- 与 TS `core/tools/index.ts` 一致的 crate 根导出面 ---
 pub use index::*;
+
+/// Private execution evidence sealed by local edit and write tools.
+pub mod write_evidence;

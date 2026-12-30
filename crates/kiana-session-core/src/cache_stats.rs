@@ -54,20 +54,20 @@ use serde::{Deserialize, Serialize};
 use crate::session_manager::{SessionEntry, js_to_string};
 
 mod perfect;
+mod recent;
 mod switch_quote;
 pub use perfect::{
     ColdStartAttribution, ColdStartTurn, PerfectCacheAttribution, compute_cold_start_attribution,
     compute_perfect_cache_attribution,
 };
+pub use recent::*;
 pub use switch_quote::{
     QuoteCache, QuoteModel, QuoteRange, QuoteRow, SwitchQuote, SwitchUsage, recent_switch_usage,
     switch_quote,
 };
 
 /// Prompt cache TTL：超过该空闲间隔的 miss 值得提示（Anthropic 默认 5 分钟）。
-///
-/// 本模块的计算不使用该常量；调用方把 `CacheMiss::idle_ms` 与它比较来决定提示文案
-/// （例如交互式界面的 “Cache miss after Nm idle”）。
+/// 本模块的计算不使用该常量；调用方把 `CacheMiss::idle_ms` 与它比较来决定提示文案（例如交互式界面的 “Cache miss after Nm idle”）。
 ///
 /// TS: `cache-stats.ts#CACHE_TTL_MS`
 pub const CACHE_TTL_MS: f64 = 5.0 * 60.0 * 1000.0;

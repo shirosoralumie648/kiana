@@ -14,15 +14,9 @@ struct StagedReceipts {
 }
 
 impl AgentSession {
-    /// 顺序执行声明式 stage 流水线。
-    ///
-    /// 每个 stage 都是一次独立子代理运行（owner 定义、独立会话），共享父 cwd；
-    /// artifact 通过提示词传递，`yield` 契约由 `stages` 派生。最后一个 stage 的
-    /// transcript 与全部 usage/receipt/执行记录汇总成 Work 的 outcome。
-    ///
-    /// 所有失败路径都**合成**终态返回而不是抛错：已完成 stage 的 usage、receipt、
-    /// 执行记录与 transcript 必须保留，Work 级 acceptance 也必须在每条路径上用
-    /// 宿主声明的 criteria 判定（stage 自己的 exit-criteria 报告不能进 WorkResult）。
+    /// 每个阶段独立运行，共享父 cwd。通过提示词传递产物，按 stage 派生 yield 契约。
+    /// 收尾保留最后的 transcript 及所有阶段的用量和工具证据，失败也返回显式终态。
+    /// Work 级验收沿用宿主 criteria，包括任何阶段提前退出的路径。
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_staged_work(
         &self,
@@ -470,6 +464,7 @@ impl AgentSession {
     ) -> crate::subagent::SubagentRunOutcome {
         let mut outcome = outcome.unwrap_or_else(|| crate::subagent::SubagentRunOutcome {
             terminal: crate::subagent::SubagentTerminalState::failed("staged workflow failed"),
+            execution: None,
             messages: Vec::new(),
             usage,
             receipts: Vec::new(),
@@ -487,6 +482,9 @@ impl AgentSession {
             ),
             review_gate: None,
         });
+        // The last stage alone cannot prove what the entire Run did or
+        // how much of the Run-wide budget it used.
+        outcome.execution = None;
         match terminal {
             Some(terminal) => outcome.terminal = terminal.with_usage(usage),
             None => outcome.terminal.usage = usage,
@@ -585,6 +583,7 @@ impl AgentSession {
             timed_out.load(std::sync::atomic::Ordering::SeqCst),
             parent_cancelled,
         );
+        result.retain_consistent_execution();
         if work_options.store.is_some()
             && let Some(path) = result.session_file.as_deref()
             && std::path::Path::new(path).is_file()

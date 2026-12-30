@@ -37,7 +37,16 @@ export async function waitFor(check, ms = 12000) {
   throw Error('Timed out waiting for ' + String(check).slice(0,100));
 }
 
-async function github() {
+// For sequential exchanges, assert the next frame without scanning past errors.
+export async function expectWork(socket,taskId,expected) {
+  await waitFor(()=>socket.messages.length,6000);
+  const frame=socket.messages.shift();
+  assert.equal(frame.type,'stream_chunk');
+  assert.equal(frame.taskId,taskId);
+  assert.deepEqual(JSON.parse(frame.content),expected);
+}
+
+async function github(workerOrigin) {
   const flows = new Map();
   const access = new Map();
   const server = createServer(async (req,res)=>{
@@ -49,8 +58,11 @@ async function github() {
       const code = randomUUID();
       const user = Number(req.headers['x-test-identity'] ?? 42);
       const redirect = new URL(url.searchParams.get('redirect_uri'));
+      const origin=workerOrigin();
+      const localhostCallback=origin && redirect.origin===`http://localhost:${new URL(origin).port}`;
       if (url.searchParams.get('code_challenge_method')!=='S256' ||
-          redirect.hostname !== host || url.searchParams.get('client_id')!=='local-fixture') {
+          (redirect.hostname !== host && !localhostCallback) ||
+          url.searchParams.get('client_id')!=='local-fixture') {
         res.writeHead(403).end(); return;
       }
       flows.set(code,{user, challenge:url.searchParams.get('code_challenge')});
@@ -83,10 +95,10 @@ async function github() {
   return server;
 }
 
-export async function startCloud(t, extraVars={},fixedPort, testScheduled=false, mapRuntimeConfig) {
-  const issuer=await github();
-  const state=mkdtempSync(join(tmpdir(),'kiana-worker-'));
+export async function startCloud(t, extraVars={},fixedPort, testScheduled=false, mapRuntimeConfig, configurePublicOrigin=false) {
   let origin;
+  const issuer=await github(()=>origin);
+  const state=mkdtempSync(join(tmpdir(),'kiana-worker-'));
   const config=join(cwd,'.wrangler-test-'+randomUUID()+'.toml');
   // The suite consumes the compiled build rather than recompiling on every
   // Rust edit, and cannot access a developer's bindings or account secrets.
@@ -122,7 +134,8 @@ export async function startCloud(t, extraVars={},fixedPort, testScheduled=false,
     const args=[wrangler,'dev',...common,'--ip',host,'--port',String(port),
       '--inspector-port','0','--show-interactive-dev-session=false',
       ...(testScheduled?['--test-scheduled']:[]),
-      ...Object.entries(vars).flatMap(([k,v])=>['--var',k+':'+v])];
+      ...Object.entries(configurePublicOrigin ? {PUBLIC_ORIGIN:origin,...vars} : vars)
+        .flatMap(([k,v])=>['--var',k+':'+v])];
     const child=proc=spawn(process.execPath,args,{cwd,env,stdio:['ignore','pipe','pipe']});
     for(const pipe of [child.stdout,child.stderr])pipe.on('data',chunk=>{
       if (child===proc) log=(log+chunk.toString()).slice(-32768);
@@ -197,5 +210,7 @@ export async function startCloud(t, extraVars={},fixedPort, testScheduled=false,
     assert.equal(hello.deviceId,device.id);
     return {read,messages,ws,closed,send:msg=>ws.send(JSON.stringify(msg))};
   };
-  return {origin,send,browser,approve,enroll,connect,log:()=>log,state,config};
+  const d1=sql=>execFileSync(process.execPath,[wrangler,'d1','execute','DB',...common,'--command',sql],
+    {cwd,env,stdio:['ignore','pipe','pipe'],timeout:30000});
+  return {origin,send,browser,approve,enroll,connect,d1,log:()=>log,state,config};
 }

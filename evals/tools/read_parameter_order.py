@@ -13,7 +13,7 @@ from pathlib import Path
 
 GOLDEN = Path(__file__).resolve().parents[2] / "crates/kiana-tools/tests/fixtures/tool-definitions.golden.json"
 LINE_COUNT = 56
-PROPERTY_ORDER = ["path", "offset", "limit", "previewVersion", "pages"]
+PROPERTY_ORDER = ["path", "offset", "limit", "previewVersion", "byteStart", "byteEnd", "pages"]
 RANGES = (
     ("lines-1-1", 1, 1),
     ("lines-1-20", 1, 20),

@@ -6,9 +6,10 @@ mod resume_api;
 use super::*;
 
 use super::work_lifecycle::{WorkLaunch, work_store_subagent_error};
+use crate::subagent::runtime;
 
 impl Core {
-    fn subagent_sandbox_snapshot(&self) -> Option<crate::subagent::runtime::SandboxSnapshot> {
+    pub(super) fn subagent_sandbox_snapshot(&self) -> Option<runtime::SandboxSnapshot> {
         if self.remote_tools.is_some() {
             return None;
         }
@@ -19,7 +20,7 @@ impl Core {
         let parent_source_cwd = execution.cwd().to_path_buf();
         let apply_patch = kiana_tools::apply_patch::ApplyPatchToolOptions::default()
             .with_settings(&self.apply_patch_settings());
-        Some(crate::subagent::runtime::SandboxSnapshot {
+        Some(runtime::SandboxSnapshot {
             execution,
             launch: resolution.launch,
             shell_blocked,
@@ -85,7 +86,9 @@ impl AgentSession {
         let mut context =
             crate::subagent::SubagentParentContext::new(session_id, self.core.cwd.clone(), tools)
                 .with_project_context(project_context)
-                .with_skills(lock(&self.core.skill_definitions).clone());
+                .with_skills(lock(&self.core.skill_definitions).clone())
+                .with_private_content(Arc::clone(&self.core.private_content))
+                .with_denied_effects(Arc::clone(&self.core.denied_effects));
         self.bind_worker_archives(&mut context);
         let hook_runtime = Arc::clone(&self.core.hook_runtime);
         let listeners = Arc::clone(&self.core.event_listeners);
@@ -127,12 +130,12 @@ impl AgentSession {
         context.thinking_level = Some(self.thinking_level());
         context.get_api_key = self.core.agent.get_api_key();
         context.shared_budget = self.core.agent.budget();
+        context.loop_guard = resume_api::parent_loop_guard_config(&self.core.agent);
         context.output_language = Some(self.output_language());
-        self.core.flush_pending_tool_refresh();
-        (context.custom_tools, context.bundled_extension_tools) = self.core.subagent_tool_names();
+        (context.custom_tools, context.bundled_extension_tools) =
+            self.core.subagent_tool_names(&context.tools);
         context.shell_command_prefix = self.settings_manager().get_shell_command_prefix();
-        // MCP annotations 是权限决策的一部分：子代理走自己的权限上下文，必须拿到
-        // 同一份 hints，否则 destructive/openWorld 工具会绕过强制确认。
+        // MCP annotations 是权限决策的一部分：子代理必须拿到同一份 hints，避免绕过强制确认。
         context.mcp_annotations = lock(&self.core.tool_definitions)
             .iter()
             .filter_map(|(name, entry)| {
@@ -145,7 +148,6 @@ impl AgentSession {
             .collect();
         context
     }
-
     /// 准备一个子代理（独立 tool pool / system prompt / permission context /
     /// token budget / transcript）。
     pub fn prepare_subagent(
@@ -247,9 +249,8 @@ impl AgentSession {
     }
 
     /// 运行一个已准备的子代理。
-    ///
     /// 隔离收尾与 acceptance 判定在 `run_subagent` 内部完成（工作区必须先于
-    /// `Drop` 清理被读取），这里只负责注入生产环境的 stream 函数。
+    /// `Drop` 清理被读取），这里只负责注入遥测与生产环境的 stream 函数。
     pub(super) async fn run_prepared_subagent(
         &self,
         runtime: std::sync::Arc<crate::subagent::SubagentRuntime>,
@@ -257,6 +258,7 @@ impl AgentSession {
         prompt: String,
         cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<crate::subagent::SubagentRunOutcome, crate::subagent::SubagentError> {
+        crate::subagent::runner::telemetry::attach(&self.core.telemetry, &runtime);
         let archive = runtime.parent().archive.clone();
         let stream = self.core.attested_subagent_stream_fn(archive);
         crate::subagent::run_subagent(
@@ -400,7 +402,7 @@ impl AgentSession {
         let verify = runtime_options.pm_assignment
             && runtime_options.pm_verify_on_completion
             && self.prompt_mode() == kiana_resources::system_prompt::PromptMode::WorkMasterPm;
-        let notification_scope = self.core.active_notification_scope();
+        let (notification_scope, parent_turn_id) = self.background_origin();
         let prepared = self
             .prepare_work(definition, runtime_options, prompt, work_options)
             .await?;
@@ -441,7 +443,7 @@ impl AgentSession {
         let (scope_work_id, scope_work_uid) = notification_scope;
         let spec = crate::background::BackgroundTaskSpec::new(
             parent_session_id.clone(),
-            format!("work:{}", work_id.0),
+            parent_turn_id,
             "agent",
         )
         .with_description(description)
@@ -454,7 +456,7 @@ impl AgentSession {
 
         let session = self.clone();
         let handle = manager
-            .start_local(spec, move |context| async move {
+            .start_local_with_cancel(spec, cancel, move |context| async move {
                 // `begin` 前把 task id 写进 Work 记录：崩溃后启动恢复才能把两条账对齐。
                 let mut prepared = prepared;
                 prepared.record = prepared
@@ -467,18 +469,6 @@ impl AgentSession {
                 let work_id = prepared.request.work_id;
                 let run_id = prepared.request.run_id.clone();
                 let parent_session_id = prepared.record.parent_session_id.clone();
-                // 宿主 token 可能在启动前就已取消：先同步置位，避免 Work 已经开始跑
-                // 第一条消息后才观察到取消。
-                if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-                    context.cancel.cancel();
-                }
-                let forwarder = cancel.map(|host| {
-                    let target = context.cancel.clone();
-                    tokio::task::spawn_local(async move {
-                        host.cancelled().await;
-                        target.cancel();
-                    })
-                });
                 let run = session
                     .run_work_lifecycle(
                         prepared.request,
@@ -489,9 +479,6 @@ impl AgentSession {
                         prepared.launch,
                     )
                     .await;
-                if let Some(forwarder) = forwarder {
-                    forwarder.abort();
-                }
                 let stored = run
                     .as_ref()
                     .is_ok_and(|result| result.store_error.is_none());
@@ -528,7 +515,10 @@ impl AgentSession {
                 // never transfers an attempt or grants authority to its owner.
                 if verify {
                     // Host verification is independent of execution and deterministic checks.
-                    let verdict = if stored && session.session_id() == parent_session_id {
+                    let verdict = if stored
+                        && !context.is_cancelled()
+                        && session.session_id() == parent_session_id
+                    {
                         Box::pin(session.verify_work_run(work_id, &run_id))
                             .await
                             .map(|decision| decision.verdict)
@@ -599,7 +589,6 @@ impl AgentSession {
     ) -> Result<crate::subagent::WorkRunOutcome, crate::subagent::SubagentError> {
         use crate::subagent::work::{SystemWorkClock, WorkClock, WorkResult, new_run_id};
         use crate::subagent::work_store::{WorkFinish, WorkRecord, WorkState};
-
         if let Some(refusal) = self.execution_refusal() {
             return Err(crate::subagent::SubagentError::Agent {
                 message: format!("Cannot start a run: {refusal}"),

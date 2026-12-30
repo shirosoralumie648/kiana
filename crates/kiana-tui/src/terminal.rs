@@ -618,6 +618,8 @@ pub struct ProcessTerminal {
     stdin_eof: Arc<AtomicBool>,
     /// 与读取线程共享的暂停标志（`process.stdin.pause()`/`resume()`）。
     stdin_pause: Arc<StdinPause>,
+    /// stdin 读取线程、外部注入或挂起定时器有进展时递增，供宿主阻塞等待。
+    wake: Arc<tokio::sync::watch::Sender<u64>>,
     /// 跨块解码器；`start()` 时重置，对应 Node 每次 `setEncoding("utf8")` 安装新解码器。
     utf8_decoder: Utf8Decoder,
     /// `poll_resize` 用：最近一次观察到的终端尺寸（列为 `None` 表示该维度不可用）。
@@ -676,6 +678,7 @@ impl ProcessTerminal {
             stdin_paused: false,
             stdin_eof: Arc::new(AtomicBool::new(false)),
             stdin_pause: Arc::new(StdinPause::new()),
+            wake: Arc::new(tokio::sync::watch::channel(0u64).0),
             utf8_decoder: Utf8Decoder::default(),
             last_size: None,
         }
@@ -709,7 +712,11 @@ impl ProcessTerminal {
         };
         let now = Instant::now();
         let events = buffer.process_at(now, data);
-        self.dispatch_input_batch(now, events)
+        let had = self.dispatch_input_batch(now, events);
+        if had {
+            self.notify_wake();
+        }
+        had
     }
 
     /// 注入已解码的 stdin 字符串（等价于 `setEncoding("utf8")` 后的 `data` 事件）。
@@ -717,7 +724,11 @@ impl ProcessTerminal {
     /// 与 [`ProcessTerminal::feed_input`] 相同：绕过 UTF-8 解码器，直接交给 `StdinBuffer`；
     /// 返回本次是否分发了事件。
     pub fn feed_input_str(&mut self, data: &str) -> bool {
-        self.feed_input_str_at(Instant::now(), data, false)
+        let had = self.feed_input_str_at(Instant::now(), data, false);
+        if had {
+            self.notify_wake();
+        }
+        had
     }
 
     fn feed_input_str_at(&mut self, now: Instant, data: &str, ctrl_tab: bool) -> bool {
@@ -1113,6 +1124,7 @@ impl ProcessTerminal {
         let (sender, receiver) = std::sync::mpsc::channel::<StdinChunk>();
         let pause = Arc::clone(&self.stdin_pause);
         let eof = Arc::clone(&self.stdin_eof);
+        let wake = Arc::clone(&self.wake);
         std::thread::Builder::new()
             .name("kiana-tui-stdin".to_string())
             .spawn(move || {
@@ -1125,7 +1137,8 @@ impl ProcessTerminal {
                         continue;
                     }
                     // 先等可读再检查一次暂停标志，缩小“检查后、读取前恰好 pause”的窗口。
-                    if !wait_stdin_readable(fd, Duration::from_millis(STDIN_POLL_MS)) {
+                    // Unix 上无限等待，由内核在输入到达时唤醒，不再每 50ms 空转。
+                    if !wait_stdin_readable_forever(fd) {
                         continue;
                     }
                     if pause.is_paused() {
@@ -1135,6 +1148,7 @@ impl ProcessTerminal {
                         Ok(0) => {
                             // Node 的 `end` 事件：stdin 关闭。
                             eof.store(true, Ordering::SeqCst);
+                            wake.send_modify(|v| *v = v.wrapping_add(1));
                             break;
                         }
                         Ok(read) => {
@@ -1146,6 +1160,7 @@ impl ProcessTerminal {
                             if sender.send(chunk).is_err() {
                                 break;
                             }
+                            wake.send_modify(|v| *v = v.wrapping_add(1));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -1153,6 +1168,7 @@ impl ProcessTerminal {
                             // Node 在 stdin 出错时先发 `error` 再发 `close`；宿主同样无法再
                             // 收到输入，按流结束处理。
                             eof.store(true, Ordering::SeqCst);
+                            wake.send_modify(|v| *v = v.wrapping_add(1));
                             break;
                         }
                     }
@@ -1160,6 +1176,36 @@ impl ProcessTerminal {
             })
             .ok();
         self.stdin_rx = Some(std::rc::Rc::new(receiver));
+    }
+
+    /// 订阅输入与定时器进展通知；宿主应在 `poll_input` / `poll` 之前创建订阅。
+    pub fn subscribe_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.wake.subscribe()
+    }
+
+    fn notify_wake(&self) {
+        self.wake
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// 当前挂起定时器里最早的到期时间；没有定时器时返回 `None`。
+    ///
+    /// 宿主据此决定阻塞等待事件还是睡到最近一次结算（粘贴空闲、序列超时、协商缓冲、
+    /// 进度保活）。
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let buffer = self
+            .stdin_buffer
+            .as_ref()
+            .and_then(StdinBuffer::pending_timeout_deadline);
+        [
+            buffer,
+            self.paste_burst.deadline(),
+            self.keyboard_protocol_buffer_flush_deadline,
+            self.progress_keepalive_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// stdin 是否已到达 EOF（读取线程观察到 `read() == 0` 或不可恢复错误）。
@@ -1569,13 +1615,11 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
 
 /// 进程 stdin 的文件描述符（`process.stdin.fd`；Unix 上恒为 0）。
 const STDIN_FD: i32 = 0;
-/// 读取线程检查暂停标志的轮询粒度（`poll(2)`/`WaitForSingleObject` 的超时）。
-const STDIN_POLL_MS: u64 = 50;
 
 /// 等待 `fd` 可读（最多 `timeout`）。返回 `false` 表示超时或 `poll` 被中断。
 ///
 /// 只用 `poll(2)` 等待而**不**读取，让读取线程能在暂停时把输入留在内核缓冲区。
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn wait_stdin_readable(fd: i32, timeout: Duration) -> bool {
     let mut descriptor = libc::pollfd {
         fd,
@@ -1585,6 +1629,24 @@ fn wait_stdin_readable(fd: i32, timeout: Duration) -> bool {
     let milliseconds = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
     // SAFETY: 传入一个有效的 pollfd。
     unsafe { libc::poll(&mut descriptor, 1, milliseconds) > 0 }
+}
+
+/// 等待 `fd` 可读，不设超时（Unix 用 `poll(2)` 无限等待）。
+#[cfg(unix)]
+fn wait_stdin_readable_forever(fd: i32) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: 传入一个有效的 pollfd；-1 表示无限等待。
+    unsafe { libc::poll(&mut descriptor, 1, -1) > 0 }
+}
+
+/// Windows 每 50 毫秒检查一次暂停标志。
+#[cfg(not(unix))]
+fn wait_stdin_readable_forever(fd: i32) -> bool {
+    wait_stdin_readable(fd, Duration::from_millis(50))
 }
 
 /// 从 `fd` 读取一块字节（`process.stdin` 的 `read`）。`std::io::stdin()` 带内部缓冲

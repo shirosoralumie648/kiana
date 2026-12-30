@@ -30,6 +30,7 @@ members = [
     "crates/kiana-sdk",
     "crates/kiana-host",
     "crates/kiana-desktop-core",
+    "crates/kiana-test-support",
 ]
 exclude = ["desktop"]
 
@@ -74,6 +75,7 @@ kiana-lsp = { path = "crates/kiana-lsp" }
 kiana-pm-core = { path = "crates/kiana-pm-core" }
 kiana-protocol = { path = "crates/kiana-protocol" }
 kiana-sdk = { path = "crates/kiana-sdk" }
+kiana-test-support = { path = "crates/kiana-test-support" }
 
 # serialization / JS semantics ----------------------------------------------
 serde = { version = "=1.0.230", features = ["derive", "rc"] }
@@ -95,6 +97,7 @@ hex = "=0.4.3"
 
 # crypto / ids / random -----------------------------------------------------
 same-file = "=1.0.6"
+winapi-util = "=0.1.11"
 sha2 = "=0.11.1"
 hmac = "=0.13.0"
 ed25519-dalek = { version = "=3.0.0", features = ["zeroize"] }
@@ -139,6 +142,8 @@ thiserror = "=2.0.21"
 tracing = "=0.1.44"
 
 # filesystem / platform -----------------------------------------------------
+cap-std = "=3.4.6"
+cap-fs-ext = "=3.4.6"
 notify = "=8.2.1"
 tempfile = "=3.27.0"
 # proper-lockfile 的目录 mtime 心跳（`fs.utimes`；Windows 上 std 无法直接改目录时间戳）。
@@ -203,6 +208,7 @@ libm = { version = "=0.2.16", default-features = false, features = ["arch"] }
 
 # testing -------------------------------------------------------------------
 insta = "=1.43.2"
+pretty_assertions = "=1.4.1"
 wiremock = "=0.6.5"
 proptest = "=1.12.0"
 rustls = { version = "=0.23.46", default-features = false }

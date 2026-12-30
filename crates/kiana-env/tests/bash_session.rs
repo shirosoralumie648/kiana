@@ -34,7 +34,7 @@ impl Terminal {
         daemon.request(
             PTY,
             "pty",
-            json!({"cwd": dir.str(), "argv": config.argv(), "env": env, "cols": 80, "rows": 24}),
+            json!({"cwd": dir.path_str(), "argv": config.argv(), "env": env, "cols": 80, "rows": 24}),
         );
         let transport = Self {
             daemon,
@@ -98,8 +98,8 @@ impl BashTransport for Terminal {
 
 #[test]
 fn retains_shell_state_across_multiline_commands_and_reports_real_status() {
-    let dir = TempDir::new("bash-state");
-    std::fs::create_dir(dir.join("child")).unwrap();
+    let dir = TempDir::with_prefix("kiana-env-rs-bash-state-");
+    std::fs::create_dir(dir.join_str("child")).unwrap();
     let mut shell = Terminal::start(&dir);
     let setup = "cd child\nexport SAVED='引号 and spaces'\nf() { printf '%s' \"$SAVED\"; }\nfalse";
     assert_eq!(shell.run(setup, TIMEOUT).unwrap().exit_code, 1);
@@ -133,7 +133,7 @@ fn retains_shell_state_across_multiline_commands_and_reports_real_status() {
 
 #[test]
 fn syntax_errors_are_structured_and_have_no_side_effects() {
-    let dir = TempDir::new("bash-syntax");
+    let dir = TempDir::with_prefix("kiana-env-rs-bash-syntax-");
     let mut shell = Terminal::start(&dir);
     let error = shell
         .run("touch should-not-exist\nif then", TIMEOUT)
@@ -147,13 +147,13 @@ fn syntax_errors_are_structured_and_have_no_side_effects() {
     };
     assert_eq!(exit_code, Some(2));
     assert!(!diagnostic.is_empty());
-    assert!(!std::path::Path::new(&dir.join("should-not-exist")).exists());
+    assert!(!std::path::Path::new(&dir.join_str("should-not-exist")).exists());
     assert_eq!(shell.run("printf ready", TIMEOUT).unwrap().output, b"ready");
 }
 
 #[test]
 fn accepts_interactive_input_then_interrupts_a_foreground_job() {
-    let dir = TempDir::new("bash-interactive");
+    let dir = TempDir::with_prefix("kiana-env-rs-bash-interactive-");
     let mut shell = Terminal::start(&dir);
     shell
         .start("printf 'name? '; read -r name; printf '<%s>' \"$name\"")
@@ -178,7 +178,7 @@ fn accepts_interactive_input_then_interrupts_a_foreground_job() {
 
 #[test]
 fn stops_and_kills_an_interrupt_resistant_job_without_killing_an_earlier_job() {
-    let dir = TempDir::new("bash-interrupt");
+    let dir = TempDir::with_prefix("kiana-env-rs-bash-interrupt-");
     let mut shell = Terminal::start(&dir);
     assert_eq!(
         shell
@@ -217,9 +217,9 @@ fn stops_and_kills_an_interrupt_resistant_job_without_killing_an_earlier_job() {
 
 #[test]
 fn remote_session_restores_the_prompt_after_startup_and_keeps_state() {
-    let dir = TempDir::new("bash-remote-state");
-    std::fs::create_dir(dir.join("child")).unwrap();
-    let startup = dir.join("startup's env");
+    let dir = TempDir::with_prefix("kiana-env-rs-bash-remote-state-");
+    std::fs::create_dir(dir.join_str("child")).unwrap();
+    let startup = dir.join_str("startup's env");
     std::fs::write(&startup, "export INITIAL=hello\nPS1='custom prompt'\n").unwrap();
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
@@ -233,7 +233,7 @@ fn remote_session_restores_the_prompt_after_startup_and_keeps_state() {
     let opened = daemon.call(
         2,
         "sessionOpen",
-        json!({ "cwd": dir.str(), "startupSource": startup }),
+        json!({ "cwd": dir.path_str(), "startupSource": startup }),
     );
     let session_id = opened["sessionId"].as_u64().unwrap();
     assert!(opened["pid"].as_u64().unwrap() > 0);
@@ -290,10 +290,10 @@ fn remote_session_restores_the_prompt_after_startup_and_keeps_state() {
 
 #[test]
 fn remote_session_streams_prompts_and_accepts_input_and_interrupts() {
-    let dir = TempDir::new("bash-remote-io");
+    let dir = TempDir::with_prefix("kiana-env-rs-bash-remote-io-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    let session_id = daemon.call(1, "sessionOpen", json!({ "cwd": dir.str() }))["sessionId"]
+    let session_id = daemon.call(1, "sessionOpen", json!({ "cwd": dir.path_str() }))["sessionId"]
         .as_u64()
         .unwrap();
     daemon.request(

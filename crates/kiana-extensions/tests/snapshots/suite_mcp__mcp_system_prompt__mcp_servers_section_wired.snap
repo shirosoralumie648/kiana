@@ -4,4 +4,6 @@ expression: text
 ---
 MCP servers whose tools are not declared to you. Call the tools of `codemode` servers from codemode scripts.
 - mcp__docs (codemode): Browse docs.
-- mcp__search (codemode)
+  - mcp__docs__lookup
+- mcp__search (codemode): Use search first.
+  - mcp__search__lookup

@@ -149,6 +149,7 @@ async fn fixture(
         None,
         effects::Effects::default(),
         recovery_visible.then_some(host),
+        None,
     );
     (def, journal, wire)
 }

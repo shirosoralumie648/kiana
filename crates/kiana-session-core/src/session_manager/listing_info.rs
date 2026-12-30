@@ -19,6 +19,70 @@ const HEAD_SCAN_BYTES: usize = 64 * 1024;
 const TAIL_SCAN_BYTES: usize = 32 * 1024;
 const LINE_READ_BUFFER_BYTES: usize = 8 * 1024;
 
+/// 列表扫描时的文件身份，用于防止选择后打开了替换文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFileSnapshot {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume: u64,
+    #[cfg(windows)]
+    file_index: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl SessionFileSnapshot {
+    pub(super) fn same_file_as(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(windows)]
+        {
+            self.volume == other.volume && self.file_index == other.file_index
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            self == other
+        }
+    }
+
+    pub(super) fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub(super) fn from_file(file: &File) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        #[cfg(windows)]
+        let (volume, file_index) = {
+            let info = winapi_util::file::information(file)?;
+            let volume = info.volume_serial_number();
+            let file_index = info.file_index();
+            if volume == 0 || file_index == 0 {
+                return Err(io::Error::other("file identity unavailable"));
+            }
+            (volume, file_index)
+        };
+        Ok(Self {
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(windows)]
+            volume,
+            #[cfg(windows)]
+            file_index,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
 /// 会话列表项。
 ///
 /// `created` / `modified` 是 JS `Date` 的 `getTime()` 语义（Unix 毫秒 `f64`；无效日期为
@@ -56,6 +120,64 @@ pub struct SessionInfo {
     pub first_message: String,
     /// 扫描到的 user+assistant 文本以单个空格连接。
     pub all_messages_text: String,
+}
+
+/// 一次列表扫描产生的可安全恢复选择。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSelection {
+    pub(super) info: SessionInfo,
+    pub(super) snapshot: SessionFileSnapshot,
+    sample_digest: [u8; 32],
+}
+
+impl SessionSelection {
+    /// 判断两次列表扫描是否观察到相同文件与摘要窗口。
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        self.info.path == other.info.path
+            && self.snapshot == other.snapshot
+            && self.sample_digest == other.sample_digest
+    }
+
+    pub(super) fn verify_sample(&self) -> Result<(), SessionManagerError> {
+        let mut file = File::open(&self.info.path)?;
+        let before = SessionFileSnapshot::from_file(&file)?;
+        if before != self.snapshot
+            || sample_digest(&mut file, before.len())? != self.sample_digest
+            || SessionFileSnapshot::from_file(&file)? != before
+            || SessionFileSnapshot::from_file(&File::open(&self.info.path)?)? != before
+        {
+            return Err(SessionManagerError::SessionFileConflict {
+                path: self.info.path.clone(),
+                reason: "selected file changed since listing".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn sample_digest(file: &mut File, len: u64) -> io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (offset, size) in [
+        (0, len.min(HEAD_SCAN_BYTES as u64)),
+        (
+            len.saturating_sub(TAIL_SCAN_BYTES as u64),
+            len.min(TAIL_SCAN_BYTES as u64),
+        ),
+    ] {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut window = vec![0; size as usize];
+        file.read_exact(&mut window)?;
+        hash.update(&window);
+    }
+    Ok(hash.finalize().into())
+}
+
+impl std::ops::Deref for SessionSelection {
+    type Target = SessionInfo;
+    fn deref(&self) -> &SessionInfo {
+        &self.info
+    }
 }
 
 /// `getMessageActivityTime(entry)`（原始 JSON 版本）。
@@ -134,13 +256,26 @@ pub(super) async fn build_session_info(
     file_path: &str,
     signal: Option<&AbortScope>,
     mtime: Option<f64>,
-) -> Result<Option<SessionInfo>, SessionListError> {
-    match build_session_info_inner(file_path, signal, mtime) {
-        Ok(info) => Ok(info),
-        Err(_) => {
-            throw_if_aborted(signal)?;
+) -> Result<Option<SessionSelection>, SessionListError> {
+    // 读取和解析整份会话文件可能很大（超过 1MiB 时还会多次 seek 扫描），放到阻塞线程池，
+    // 避免卡住主运行时线程。闭包拥有路径和 signal，取消检查仍在 `read_lines` 的每个检查点。
+    let owned_path = file_path.to_owned();
+    let owned_signal = signal.cloned();
+    let worker_signal = owned_signal.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        build_session_info_inner(&owned_path, worker_signal.as_ref(), mtime)
+    })
+    .await;
+    match joined {
+        Ok(Ok(info)) => Ok(info),
+        Ok(Err(_)) => {
+            throw_if_aborted(owned_signal.as_ref())?;
             Ok(None)
         }
+        Err(join_error) => Err(SessionListError {
+            name: "Error".to_string(),
+            message: format!("session info task failed: {join_error}"),
+        }),
     }
 }
 
@@ -154,17 +289,19 @@ pub(super) async fn build_session_info(
 /// - `last_activity_time` 取各条消息活动时间的最大值（只有 > 0 才用于 `modified`）；
 /// - 非法 `name` 类型、`message` 为 null/缺失、`content` 为 null/对象等会让 TS 抛
 ///   TypeError 的输入返回 `Err`，最终由 `build_session_info` 变成 `Ok(None)`。
-fn build_session_info_inner(
+pub(super) fn build_session_info_inner(
     file_path: &str,
     signal: Option<&AbortScope>,
     mtime: Option<f64>,
-) -> Result<Option<SessionInfo>, SessionManagerError> {
+) -> Result<Option<SessionSelection>, SessionManagerError> {
     let mut file = File::open(file_path)?;
     let metadata = file.metadata()?;
+    let snapshot = SessionFileSnapshot::from_file(&file)?;
     let stats_mtime = mtime.unwrap_or_else(|| mtime_ms(&metadata));
     let mut scan = SessionInfoScan::default();
     if metadata.len() <= FULL_SCAN_MAX_BYTES {
-        let reader = BufReader::with_capacity(LINE_READ_BUFFER_BYTES, file.take(metadata.len()));
+        let reader =
+            BufReader::with_capacity(LINE_READ_BUFFER_BYTES, (&mut file).take(metadata.len()));
         scan.read_lines(reader, signal)?;
     } else {
         scan_file_windows(&mut file, metadata.len(), &mut scan, signal)?;
@@ -172,7 +309,18 @@ fn build_session_info_inner(
     let Some(header) = scan.header.take() else {
         return Ok(None);
     };
-    Ok(Some(scan.into_info(file_path, &header, stats_mtime)))
+    let sample_digest = sample_digest(&mut file, metadata.len())?;
+    if SessionFileSnapshot::from_file(&file)? != snapshot
+        || SessionFileSnapshot::from_file(&File::open(file_path)?)? != snapshot
+    {
+        return Ok(None);
+    }
+    let info = scan.into_info(file_path, &header, stats_mtime);
+    Ok(Some(SessionSelection {
+        info,
+        snapshot,
+        sample_digest,
+    }))
 }
 
 fn scan_file_windows(
@@ -446,5 +594,36 @@ mod tests {
         assert_eq!(reader.next_line().unwrap(), Some(b"next".to_vec()));
         assert_eq!(reader.next_line().unwrap(), Some(b"last".to_vec()));
         assert_eq!(reader.next_line().unwrap(), None);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_identifies_same_file_after_append() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, b"original").unwrap();
+        let before = SessionFileSnapshot::from_file(&File::open(&path).unwrap()).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b" appended").unwrap();
+        let after = SessionFileSnapshot::from_file(&file).unwrap();
+        assert!(before.same_file_as(&after));
+        assert_ne!(before.len(), after.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_rejects_replacement_while_original_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, b"original").unwrap();
+        let original = File::open(&path).unwrap();
+        let before = SessionFileSnapshot::from_file(&original).unwrap();
+        std::fs::rename(&path, dir.path().join("old.jsonl")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let after = SessionFileSnapshot::from_file(&File::open(&path).unwrap()).unwrap();
+        assert!(!before.same_file_as(&after));
     }
 }

@@ -1,4 +1,5 @@
 #![deny(clippy::print_stdout)]
+#![deny(missing_docs)]
 
 //! 为桌面、IDE 与命令行客户端提供本地会话主机。
 //!
@@ -38,6 +39,7 @@ mod schema;
 mod sessions;
 mod sys;
 mod wp21;
+pub mod xlsx_form_guard;
 
 use std::fmt;
 use std::io::{self, Write as _};
@@ -74,10 +76,10 @@ pub fn run_with_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Exit
             ExitCode::SUCCESS
         }
         cli::Command::PrintSchema => report_io(schema::print()),
-        cli::Command::DualClientFixture(path) => {
+        cli::Command::DualClientFixture(_path) => {
             #[cfg(unix)]
             {
-                report_io(dual_client_fixture::run(&path))
+                report_io(dual_client_fixture::run(&_path))
             }
             #[cfg(not(unix))]
             {

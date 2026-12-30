@@ -1082,6 +1082,10 @@ struct RunnerUiPromptHost {
 }
 
 impl RunnerUiPromptHost {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "UI prompt 的 start/end 必须成对按序到达宿主，有界 try_send 丢事件会破坏配对；宿主串行展示对话框并等待用户回答，每个扩展同时只有一个活动 prompt，事件量由扩展数与交互次数约束，不会随数据流无界堆积"
+    )]
     fn new(table: ExtensionTable, core: Weak<RunnerCore>) -> Self {
         let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         // Runner construction installs the extension thread's executor when the host
@@ -2456,7 +2460,7 @@ enum ExtensionLoginEvent {
 /// （JS 登录 future 结束或被丢弃）时循环退出。
 async fn forward_login_interaction(
     interaction: &dyn kiana_ai::auth::types::AuthInteraction,
-    mut events: tokio::sync::mpsc::UnboundedReceiver<ExtensionLoginEvent>,
+    mut events: tokio::sync::mpsc::Receiver<ExtensionLoginEvent>,
 ) {
     while let Some(event) = events.recv().await {
         match event {
@@ -2468,37 +2472,37 @@ async fn forward_login_interaction(
     }
 }
 
-/// 构造扩展登录用的 `OAuthLoginCallbacks`：每个回调只捕获无界通道的克隆，不借用宿主
-/// 交互，因此可以被 `Send` 的登录/刷新任务持有。
+/// 构造扩展登录用的 `OAuthLoginCallbacks`：每个回调只捕获有界通道（容量 8）的克隆，
+/// 不借用宿主交互，因此可以被 `Send` 的登录/刷新任务持有。
 ///
 /// 通道已关闭时：通知类静默丢弃（`let _ = send`），prompt 类返回
 /// "Extension login was cancelled"；`signal` 原样透传，供宿主取消登录。
 fn extension_login_callbacks(
-    sender: tokio::sync::mpsc::UnboundedSender<ExtensionLoginEvent>,
+    sender: tokio::sync::mpsc::Sender<ExtensionLoginEvent>,
     signal: kiana_ai::utils::abort::AbortScope,
 ) -> kiana_ai::compat::extension_oauth_types::OAuthLoginCallbacks {
     use kiana_ai::auth::types::{AuthError, AuthEvent, AuthPrompt, AuthPromptRequest};
     use kiana_ai::compat::extension_oauth_types::OAuthLoginCallbacks;
 
-    fn notify(sender: &tokio::sync::mpsc::UnboundedSender<ExtensionLoginEvent>, event: AuthEvent) {
-        let _ = sender.send(ExtensionLoginEvent::Notify(event));
+    fn notify(sender: &tokio::sync::mpsc::Sender<ExtensionLoginEvent>, event: AuthEvent) {
+        // 通知是进度提示；队列满时丢弃，不阻塞登录回调。
+        let _ = sender.try_send(ExtensionLoginEvent::Notify(event));
     }
 
     fn prompt(
-        sender: &tokio::sync::mpsc::UnboundedSender<ExtensionLoginEvent>,
+        sender: &tokio::sync::mpsc::Sender<ExtensionLoginEvent>,
         prompt: AuthPrompt,
     ) -> kiana_ai::compat::extension_oauth_types::OAuthCallbackFuture<String> {
-        let (result, receiver) = tokio::sync::oneshot::channel();
-        if sender
-            .send(ExtensionLoginEvent::Prompt {
-                request: AuthPromptRequest::new(prompt),
-                result,
-            })
-            .is_err()
-        {
-            return Box::pin(async { Err(AuthError::new("Extension login was cancelled")) });
-        }
+        let sender = sender.clone();
         Box::pin(async move {
+            let (result, receiver) = tokio::sync::oneshot::channel();
+            sender
+                .send(ExtensionLoginEvent::Prompt {
+                    request: AuthPromptRequest::new(prompt),
+                    result,
+                })
+                .await
+                .map_err(|_| AuthError::new("Extension login was cancelled"))?;
             receiver
                 .await
                 .map_err(|_| AuthError::new("Extension login was cancelled"))?
@@ -2602,7 +2606,7 @@ pub fn extension_oauth_config(
         login: Arc::new(move |callbacks: &ExtensionOAuthCallbacks<'_>| {
             let login = Arc::clone(&login);
             let signal = callbacks.signal();
-            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (sender, receiver) = tokio::sync::mpsc::channel(8);
             let forwarding = forward_login_interaction(callbacks.interaction(), receiver);
             Box::pin(async move {
                 let ui = extension_login_callbacks(sender, signal);

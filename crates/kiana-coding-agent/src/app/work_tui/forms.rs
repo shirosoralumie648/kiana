@@ -2,6 +2,8 @@
 //! choose option values, text fields support ordinary Chinese input.
 use super::*;
 mod build;
+mod dispatch_edit;
+mod usage_feedback;
 
 #[derive(Clone)]
 pub(super) struct Field {
@@ -78,8 +80,20 @@ enum Edit {
     },
     Retry(String, String),
     SiteAnswer,
+    Dispatch,
     Reissue(String),
     Confirm(Box<Action>),
+    SourceText(String, String, String),
+    UsageFeedback {
+        ticket: String,
+        uid: String,
+        run: String,
+        digest: String,
+        base_digest: String,
+        review_delivery: String,
+        newer: Option<String>,
+        review: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -143,6 +157,19 @@ impl Form {
         result.revision = Some(ui.board.revision);
         result
     }
+    pub(super) fn source_text(run: &str, step: &str, point: Option<&str>, text: &str) -> Self {
+        Self::new(
+            if point.is_some() {
+                "改写要点"
+            } else {
+                "新增无出处观点"
+            },
+            "改写只改这条要点的文字，不改它的来源和引文；确认后会要求重新确认。",
+            vec![Field::text("要点文字", text)],
+            Edit::SourceText(run.into(), step.into(), point.unwrap_or_default().into()),
+            None,
+        )
+    }
     fn get(&self, i: usize) -> String {
         self.fields[i].input.text.trim().to_owned()
     }
@@ -161,6 +188,7 @@ impl Form {
             return Err("该团队已经修改，请按 Esc 退出后重新打开。".into());
         }
         match &self.edit {
+            Edit::UsageFeedback { .. } => Err("请先核对反馈。".into()),
             Edit::Flat => self.flat_command(),
             Edit::Confirm(cmd) => Ok(*cmd.clone()),
             Edit::Team(id) => {
@@ -239,6 +267,20 @@ impl Form {
                 run: run.clone(),
                 step: step.clone(),
                 feedback: get(0),
+            }),
+            Edit::SourceText(run, step, point) => Ok(if point.is_empty() {
+                Action::SourceAdd {
+                    run: run.clone(),
+                    step: step.clone(),
+                    text: get(0),
+                }
+            } else {
+                Action::SourceRewrite {
+                    run: run.clone(),
+                    step: step.clone(),
+                    point: point.clone(),
+                    text: get(0),
+                }
             }),
             _ => {
                 let mut t = team.take().ok_or("请先选择团队。")?;
@@ -435,6 +477,9 @@ impl Form {
     }
 
     fn submit(&self, ui: &mut Ui) -> Result<()> {
+        if matches!(self.edit, Edit::Dispatch) {
+            return self.submit_dispatch_edit(ui);
+        }
         if let Edit::Reissue(id) = &self.edit {
             return ui.open_card(Some(id), Some(&self.get(0)));
         }
@@ -511,7 +556,7 @@ impl Form {
 }
 
 impl Ui {
-    pub(super) fn form_key(&mut self, k: &str) -> Result<()> {
+    pub(super) fn form_key_plain(&mut self, k: &str) -> Result<()> {
         let Some(form) = self.form.as_mut() else {
             return Ok(());
         };

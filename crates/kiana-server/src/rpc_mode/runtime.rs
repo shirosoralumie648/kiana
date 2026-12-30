@@ -52,6 +52,32 @@ impl RuntimeHostAdapter {
     fn runtime(&self) -> Option<Rc<AgentSessionRuntime>> {
         RUNTIME_SLOTS.with(|slots| slots.borrow().get(&self.slot).cloned())
     }
+
+    async fn switch_runtime_session(
+        runtime: &AgentSessionRuntime,
+        session_path: &str,
+        options: Option<SwitchSessionOptions>,
+    ) -> Result<(SessionReplacementResult, bool), String> {
+        let make_options = || {
+            options.as_ref().map(|options| RuntimeSwitchOptions {
+                cwd_override: None,
+                with_session: options.with_session.clone().map(|callback| {
+                    let callback: ReplacedSessionCallback = callback;
+                    callback
+                }),
+                project_trust_context_factory: None,
+            })
+        };
+        match runtime.switch_session(session_path, make_options()).await {
+            Ok(result) => Ok((result, false)),
+            Err(error) if error.is_session_busy() => runtime
+                .switch_session_read_only(session_path, make_options())
+                .await
+                .map(|result| (result, !result.cancelled))
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
 }
 
 impl Drop for RuntimeHostAdapter {
@@ -67,6 +93,7 @@ struct RuntimeSessionFacade {
     session: AgentSession,
 }
 
+#[async_trait(?Send)]
 impl AgentSessionFacade for RuntimeSessionFacade {
     fn agent_session(&self) -> AgentSession {
         self.session.clone()
@@ -74,6 +101,23 @@ impl AgentSessionFacade for RuntimeSessionFacade {
 
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         Some(self.session.agent())
+    }
+
+    async fn user_bash_permission_refusal(&self, command: &str) -> Option<String> {
+        self.session.user_bash_permission_refusal(command).await
+    }
+
+    async fn execute_user_bash(
+        &self,
+        command: String,
+        options: kiana_session::agent_session::ExecuteBashOptions,
+    ) -> Result<
+        kiana_ext_api::tool_result::BashResult,
+        kiana_session::agent_session::AgentSessionError,
+    > {
+        self.session
+            .execute_user_bash(command, None, Some(options))
+            .await
     }
 }
 
@@ -126,18 +170,19 @@ impl RpcSessionHost for RuntimeHostAdapter {
         let runtime = self
             .runtime()
             .ok_or_else(|| "RPC host runtime is not available".to_string())?;
-        let options = options.map(|options| RuntimeSwitchOptions {
-            cwd_override: None,
-            with_session: options.with_session.map(|callback| {
-                let callback: ReplacedSessionCallback = callback;
-                callback
-            }),
-            project_trust_context_factory: None,
-        });
-        runtime
-            .switch_session(&session_path, options)
+        Self::switch_runtime_session(&runtime, &session_path, options)
             .await
-            .map_err(|error| error.to_string())
+            .map(|(result, _read_only)| result)
+    }
+
+    async fn switch_session_with_access(
+        &self,
+        session_path: String,
+    ) -> Result<(SessionReplacementResult, bool), String> {
+        let runtime = self
+            .runtime()
+            .ok_or_else(|| "RPC host runtime is not available".to_string())?;
+        Self::switch_runtime_session(&runtime, &session_path, None).await
     }
 
     async fn fork(

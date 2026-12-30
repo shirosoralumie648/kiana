@@ -49,12 +49,27 @@ pub fn classify_command(command: &str) -> ChargeSource {
         .collect::<Vec<_>>();
     sources.dedup();
     match sources.as_slice() {
+        // A preview command may execute project code or contact an API. Its
+        // name is useful for stop behavior, but does not prove zero charges.
+        [ChargeSource::LocalOnly] => ChargeSource::Unknown,
         [only] => *only,
         _ if sources.contains(&ChargeSource::ExternalCredentials) => {
             ChargeSource::ExternalCredentials
         }
         _ => ChargeSource::Unknown,
     }
+}
+
+pub(crate) fn looks_like_preview(command: &str) -> bool {
+    let command = command.replace("&>", ">").replace(">&", ">");
+    let parts: Vec<_> = command
+        .split([';', '|', '&', '(', ')', '`', '\n'])
+        .filter(|part| !part.trim().is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts
+            .iter()
+            .all(|part| classify_segment(part) == ChargeSource::LocalOnly)
 }
 
 fn tokens(command: &str) -> Vec<String> {

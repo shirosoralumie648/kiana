@@ -127,7 +127,7 @@ fn offline_export_migrates_legacy_sessions_in_memory_without_source_writes() {
 
     let html = fs::read_to_string(target).expect("HTML");
     let data = html_payload(&html);
-    assert_eq!(data["header"]["version"], 3);
+    assert_eq!(data["header"]["version"], 4);
     assert_eq!(data["header"]["future"], true);
     assert_eq!(data["entries"][0]["message"]["role"], "custom");
     assert_eq!(data["entries"][0]["parentId"], serde_json::Value::Null);
@@ -179,4 +179,21 @@ fn offline_export_refuses_to_overwrite_the_input_or_a_hard_link() {
             .expect("mtime"),
         before
     );
+}
+
+#[test]
+fn html_omits_prompt_note_body_but_preserves_tree_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.jsonl");
+    fs::write(&source, format!("{HEADER}\n{}\n{}\n{}",
+        r#"{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"hello"}}"#,
+        r#"{"type":"custom_message","id":"n","parentId":"u","customType":"kiana.prompt.note.v1","display":false,"content":"SECRET_NOTE_PATH","details":{"message":"SECRET_NOTE_PATH"}}"#,
+        r#"{"type":"message","id":"a","parentId":"n","message":{"role":"assistant","content":[]}}"#,
+    )).unwrap();
+    let target = dir.path().join("export.html");
+    export_from_file(source.to_str().unwrap(), options(&target)).unwrap();
+    let payload = html_payload(&fs::read_to_string(target).unwrap());
+    assert!(!payload.to_string().contains("SECRET_NOTE_PATH"));
+    assert_eq!(payload["entries"][1]["id"], "n");
+    assert_eq!(payload["entries"][2]["parentId"], "n");
 }

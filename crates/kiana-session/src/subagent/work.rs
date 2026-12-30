@@ -34,9 +34,11 @@ use crate::subagent::stages::ReviewGateSummary;
 use crate::subagent::work_store::{WorkBegin, WorkFinish, WorkRecord, WorkState};
 
 mod evidence;
+mod execution;
 mod isolation;
 
 pub use evidence::WorkEvidence;
+pub use execution::{ExternalModelFailureKind, WorkExecutionEvidence};
 pub use isolation::WorkIsolation;
 
 /// Work 协议版本。
@@ -133,7 +135,7 @@ pub enum WorkAcceptancePolicy {
     /// ADR-009：UNVERIFIED 不能当成成功。需要兼容旧宿主时显式选择
     /// [`Self::AllowUnverified`]。
     RequirePassed,
-    /// `Failed` 使 Work 失败，但 `Unverified` 放行（旧 `RequirePassed` 语义）。
+    /// `Failed` 使 Work 失败，但 `Unverified`（包括未提供验收条件）放行（旧 `RequirePassed` 语义）。
     AllowUnverified,
 }
 
@@ -226,13 +228,11 @@ impl WorkRequest {
             Some("profile cannot be empty".to_string())
         } else if self.prompt.trim().is_empty() {
             Some("prompt cannot be empty".to_string())
-        } else if matches!(
-            self.acceptance_policy,
-            WorkAcceptancePolicy::RequirePassed | WorkAcceptancePolicy::AllowUnverified
-        ) && self
-            .acceptance_criteria
-            .iter()
-            .all(|criterion| criterion.trim().is_empty())
+        } else if self.acceptance_policy == WorkAcceptancePolicy::RequirePassed
+            && self
+                .acceptance_criteria
+                .iter()
+                .all(|criterion| criterion.trim().is_empty())
         {
             Some("require_passed needs at least one acceptance criterion".to_string())
         } else if self.timeout_seconds == Some(0) {
@@ -403,6 +403,9 @@ pub struct WorkResult {
     pub run_id: Option<RunId>,
     /// 终态。
     pub terminal: WorkTerminal,
+    /// Host-observed execution facts. Older or incomplete records leave this unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<WorkExecutionEvidence>,
     /// usage。
     pub usage: WorkUsage,
     /// 验收结果。
@@ -420,121 +423,13 @@ pub struct WorkResult {
     /// 隔离工作区。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<WorkIsolation>,
-    /// staged review 门禁汇总（ADR-009）；非 staged Work 或没有 review findings
-    /// 时为 `None`。旧账本没有该字段，反序列化为 `None`。
+    /// staged review 门禁汇总（ADR-009）；非 staged Work 或没有 review findings 时为 `None`。旧账本没有该字段，反序列化为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_gate: Option<ReviewGateSummary>,
     /// 开始时间（毫秒）。
     pub started_at_ms: u64,
     /// 结束时间（毫秒）。
     pub finished_at_ms: u64,
-}
-
-impl WorkResult {
-    /// 从子代理运行结果构造。
-    pub fn from_outcome(
-        request: &WorkRequest,
-        outcome: &SubagentRunOutcome,
-        started_at_ms: u64,
-        finished_at_ms: u64,
-    ) -> Self {
-        let acceptance = outcome.acceptance.clone();
-        let mut terminal = terminal_from_outcome(outcome);
-        // `RequirePassed` 是宿主声明的硬约束，但只覆盖“本来成功”的 Work：取消/超时/
-        // 失败是更高优先级的事实，不能被验收失败改写成 Failed（否则
-        // `spawn_subagent_with_work` 就再也无法把超时映射成 TimedOut）。
-        // ADR-009：`RequirePassed` 把 `Unverified` 也视为失败；
-        // `AllowUnverified` 保留旧行为供兼容宿主显式选择。
-        if matches!(terminal, WorkTerminal::Success { .. })
-            && acceptance
-                .as_ref()
-                .is_some_and(|report| request.acceptance_policy.rejects(report.status))
-        {
-            terminal = WorkTerminal::Failed {
-                error: "acceptance criteria failed".to_string(),
-                stop_reason: outcome
-                    .terminal
-                    .stop_reason
-                    .map(|reason| reason.as_str().to_string()),
-            };
-        }
-        Self {
-            protocol: request.protocol,
-            work_id: request.work_id,
-            run_id: Some(request.run_id.clone()),
-            terminal,
-            usage: WorkUsage::from_subagent(&outcome.usage, outcome.receipts.len() as u64),
-            acceptance: acceptance.map(|report| WorkAcceptance {
-                policy: request.acceptance_policy,
-                report,
-            }),
-            evidence: outcome.receipts.iter().map(WorkEvidence::from).collect(),
-            receipt_scopes: outcome.receipt_scopes.clone(),
-            session_file: outcome.session_file.clone(),
-            isolation: outcome.isolation.as_ref().map(WorkIsolation::from),
-            review_gate: outcome.review_gate.clone(),
-            started_at_ms,
-            finished_at_ms,
-        }
-    }
-
-    /// 构造一个失败的 WorkResult（运行在准备阶段就失败时使用）。
-    pub fn failure(
-        request: &WorkRequest,
-        error: impl Into<String>,
-        started_at_ms: u64,
-        finished_at_ms: u64,
-    ) -> Self {
-        Self {
-            protocol: request.protocol,
-            work_id: request.work_id,
-            run_id: Some(request.run_id.clone()),
-            terminal: WorkTerminal::Failed {
-                error: error.into(),
-                stop_reason: None,
-            },
-            usage: WorkUsage::default(),
-            acceptance: None,
-            evidence: Vec::new(),
-            receipt_scopes: Vec::new(),
-            session_file: None,
-            isolation: None,
-            review_gate: None,
-            started_at_ms,
-            finished_at_ms,
-        }
-    }
-
-    /// 构造一个“进程丢失”中断的 WorkResult（启动 sweep 落定遗留 Running 记录）。
-    ///
-    /// 保留子代理持久会话文件，供宿主审计或后续显式恢复；不假装有 acceptance 或
-    /// tool evidence。
-    pub fn interrupted(
-        request: &WorkRequest,
-        error: impl Into<String>,
-        session_file: Option<String>,
-        started_at_ms: u64,
-        finished_at_ms: u64,
-    ) -> Self {
-        Self {
-            protocol: request.protocol,
-            work_id: request.work_id,
-            run_id: Some(request.run_id.clone()),
-            terminal: WorkTerminal::Failed {
-                error: error.into(),
-                stop_reason: Some("interrupted".to_string()),
-            },
-            usage: WorkUsage::default(),
-            acceptance: None,
-            evidence: Vec::new(),
-            receipt_scopes: Vec::new(),
-            session_file,
-            isolation: None,
-            review_gate: None,
-            started_at_ms,
-            finished_at_ms,
-        }
-    }
 }
 
 fn terminal_from_outcome(outcome: &SubagentRunOutcome) -> WorkTerminal {
@@ -717,8 +612,7 @@ struct MemoryWorkStoreState {
 /// 进程内 WorkStore（测试与宿主可选实现）。
 pub struct MemoryWorkStore {
     state: tokio::sync::Mutex<MemoryWorkStoreState>,
-    /// 与 `DurableWorkStore` 一致：`updatedAtMs` 使用注入时钟，测试里不会出现
-    /// 系统时钟跳变。
+    /// 与 `DurableWorkStore` 一致：`updatedAtMs` 使用注入时钟，测试里不会出现系统时钟跳变。
     clock: Arc<dyn WorkClock>,
 }
 
@@ -892,6 +786,12 @@ impl WorkStore for MemoryWorkStore {
         if !matches_run || record.is_terminal() {
             return Ok(WorkFinish::NotApplied(record.clone()));
         }
+        if !result.has_consistent_execution() {
+            return Err(WorkStoreError::new("invalid Work run execution evidence"));
+        }
+        if result.execution.is_some() {
+            record.version = super::work_store::WORK_RECORD_VERSION;
+        }
         record.state = WorkState::Terminal {
             result: Box::new(result.clone()),
             terminal_seq: record.terminal_seq().saturating_add(1),
@@ -1029,6 +929,7 @@ pub struct WorkOptions {
     pub store: Option<Arc<dyn WorkStore>>,
     /// 时间源。
     pub clock: Option<Arc<dyn WorkClock>>,
+    pub follow_up: Option<Arc<crate::subagent::follow_up::FollowUpInbox>>,
 }
 
 impl Default for WorkOptions {
@@ -1045,6 +946,7 @@ impl Default for WorkOptions {
             event_sink: None,
             store: None,
             clock: None,
+            follow_up: None,
         }
     }
 }
@@ -1265,10 +1167,11 @@ fn encode_value<T: Serialize>(value: &T) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod execution;
     use crate::subagent::result::{
         ReceiptStatus, SubagentStopReason, SubagentTerminalState, ToolReceipt,
     };
-    use crate::subagent::runner::SubagentRunOutcome;
     use serde_json::json;
 
     fn request() -> WorkRequest {
@@ -1300,6 +1203,7 @@ mod tests {
     fn outcome(terminal: SubagentTerminalState) -> SubagentRunOutcome {
         SubagentRunOutcome {
             terminal,
+            execution: None,
             messages: Vec::new(),
             usage: SubagentUsage {
                 input_tokens: 10,
@@ -1319,6 +1223,7 @@ mod tests {
                 args_artifact: None,
                 output_artifact: None,
                 status: ReceiptStatus::Succeeded,
+                failure_stage: None,
                 host_builtin: Some(true),
                 signed_receipt: None,
                 seq: 1,
@@ -1369,12 +1274,14 @@ mod tests {
         value.approval = WorkApproval::Interactive;
         assert!(value.validate().is_ok());
 
-        let mut value = request();
         value.acceptance_policy = WorkAcceptancePolicy::RequirePassed;
         value.acceptance_criteria = vec!["   ".to_string()];
         assert!(value.validate().is_err());
 
-        let mut value = request();
+        value.acceptance_policy = WorkAcceptancePolicy::AllowUnverified;
+        value.acceptance_criteria = Vec::new();
+        assert!(value.validate().is_ok());
+
         value.timeout_seconds = Some(0);
         assert!(value.validate().is_err());
     }
@@ -1444,50 +1351,6 @@ mod tests {
     }
 
     #[test]
-    fn require_passed_failure_turns_the_work_terminal_into_failure() {
-        let mut request = request();
-        request.acceptance_policy = WorkAcceptancePolicy::RequirePassed;
-        request.acceptance_criteria = vec!["file:a.txt exists".to_string()];
-        let mut outcome = outcome(SubagentTerminalState::completed("ok"));
-        outcome.acceptance = Some(AcceptanceReport {
-            leaves: Vec::new(),
-            status: AcceptanceStatus::Failed,
-            unchecked: Vec::new(),
-            workdir: String::new(),
-        });
-
-        let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
-        assert!(
-            matches!(result.terminal, WorkTerminal::Failed { .. }),
-            "RequirePassed must fail the Work: {:?}",
-            result.terminal
-        );
-
-        // ReportOnly 保持子代理自己的终态。
-        request.acceptance_policy = WorkAcceptancePolicy::ReportOnly;
-        let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
-        assert_eq!(result.terminal.status(), "success");
-
-        // ADR-009：RequirePassed 把 Unverified 视为失败；AllowUnverified 显式放行。
-        outcome.acceptance.as_mut().expect("acceptance").status = AcceptanceStatus::Unverified;
-        request.acceptance_policy = WorkAcceptancePolicy::RequirePassed;
-        let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
-        assert!(
-            matches!(result.terminal, WorkTerminal::Failed { .. }),
-            "RequirePassed must fail Unverified: {:?}",
-            result.terminal
-        );
-        request.acceptance_policy = WorkAcceptancePolicy::AllowUnverified;
-        let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
-        assert_eq!(result.terminal.status(), "success");
-
-        // AllowUnverified 仍然拒绝 Failed。
-        outcome.acceptance.as_mut().expect("acceptance").status = AcceptanceStatus::Failed;
-        let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
-        assert!(matches!(result.terminal, WorkTerminal::Failed { .. }));
-    }
-
-    #[test]
     fn interrupted_result_is_failed_with_stop_reason() {
         let request = request();
         let result = WorkResult::interrupted(
@@ -1507,6 +1370,7 @@ mod tests {
         assert_eq!(result.session_file.as_deref(), Some("/tmp/child.jsonl"));
         assert!(result.acceptance.is_none());
         assert!(result.evidence.is_empty());
+        assert!(result.execution.is_none());
     }
 
     #[test]
@@ -1549,6 +1413,7 @@ mod tests {
         value.run_id = RunId::new("run-1");
         let result = WorkResult {
             protocol: WORK_PROTOCOL_VERSION,
+            execution: None,
             work_id: value.work_id,
             run_id: None,
             terminal: WorkTerminal::Skipped {

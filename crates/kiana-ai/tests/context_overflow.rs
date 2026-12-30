@@ -30,7 +30,8 @@ fn env(name: &str) -> Option<String> {
 }
 
 fn model(provider: &str, id: &str) -> Model {
-    get_model(provider, id).unwrap_or_else(|| panic!("model {provider}/{id} not found"))
+    let id = crate::live::selected_model(provider, id);
+    get_model(provider, &id).unwrap_or_else(|| panic!("model {provider}/{id} not found"))
 }
 
 fn local_model(provider: &str, base_url: &str, context_window: u64, max_tokens: u64) -> Model {

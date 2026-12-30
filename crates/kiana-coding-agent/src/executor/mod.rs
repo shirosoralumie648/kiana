@@ -77,7 +77,9 @@ async fn run(args: &[&str], blocked: bool, output: &Output) -> Result<String, St
                 config.ceiling.allow_execute,
                 config.ceiling.allow_network
             );
-            let session = load_device_session()?.ok_or("请先运行 kiana login --device-code。")?;
+            let session = load_device_session()
+                .map_err(|e| e.to_string())?
+                .ok_or("请先运行 kiana login --device-code。")?;
             let _guard = files.lock()?.ok_or("本机执行者已经启动。")?;
             let report = readiness::preflight(&config).await;
             if report.ready() {
@@ -272,6 +274,7 @@ impl Config {
         )
         .await
         .map_err(|_| "设备能力登记超时。")?
+        .map_err(|e| e.to_string())
     }
 }
 

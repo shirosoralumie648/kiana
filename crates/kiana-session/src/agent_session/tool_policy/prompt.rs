@@ -1,7 +1,10 @@
 //! 在审批等待期间协调外部提示与取消信号，释放等待任务时同步处理未完成的交互。
 
+mod force_once;
+
 use super::read_prompt::{self, PromptOutcome, PromptResolution};
 use super::*;
+use kiana_policy::{ActionKind, RuleDecision, ShellRuleSuggestion};
 use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 
 async fn permission_prompt_cancelled(
@@ -53,8 +56,8 @@ impl Core {
         &self,
         engine: &PermissionEngine,
         request: &PermissionRequest,
-        prompt: String,
-        reason: String,
+        (prompt, reason): (String, String),
+        force_once: bool,
         tool_call: Option<(&str, &ToolArguments)>,
         signal: Option<&CancellationToken>,
     ) -> Option<String> {
@@ -75,7 +78,7 @@ impl Core {
                     engine,
                     request,
                     reason,
-                    tool_call,
+                    (force_once, tool_call),
                     signal,
                 )
                 .await;
@@ -83,8 +86,10 @@ impl Core {
         let ui_context = lock(&self.extension_ui_context).clone();
         let Some(ui_context) = ui_context else {
             // `--yes`：无交互式 UI 且没有外部审批处理器时，把 `Ask` 当作本次允许。
-            if self.auto_approve_ask.load(Ordering::SeqCst)
+            if !force_once
+                && self.auto_approve_ask.load(Ordering::SeqCst)
                 && !self.is_high_risk_space_approval(request)
+                && !self.private_content_gate_applies(engine, request)
             {
                 self.emit(AgentSessionEvent::PermissionDecided {
                     tool_name: request.tool_name.clone(),
@@ -96,8 +101,14 @@ impl Core {
                 });
                 return None;
             }
-            let message =
-                format!("{prompt}\n\nNo interactive UI is available to approve this action.");
+            if force_once {
+                return force_once::no_ui_denial(self, request, &prompt).await;
+            }
+            let message = if self.is_unattended() {
+                unattended_permission_denial_message(engine, request, &reason)
+            } else {
+                format!("{prompt}\n\nNo interactive UI is available to approve this action.")
+            };
             // 工具收到完整提示；结果对象记录决策原因，目标留空。
             self.report_permission_denial_with_target(
                 request,
@@ -133,14 +144,42 @@ impl Core {
         let signal_cancelled = signal_flag.as_ref().is_some_and(|s| s.is_cancelled());
         let resolution =
             read_prompt::classify_outcome(outcome, signal_cancelled || session_flag.is_cancelled());
-        self.apply_prompt_resolution(
-            engine,
-            request,
-            target,
-            resolution,
-            network_card.then_some(tool_call),
-        )
-        .await
+        let resolution = force_once::downgrade_resolution(resolution, force_once);
+        self.apply_prompt_resolution(engine, request, target, resolution, tool_call, network_card)
+            .await
+    }
+    /// 用户拒绝的统一收尾：记事件与审计、记录本批拒绝、构造给模型的说明。
+    /// 无理由且未开启「拒绝后继续」时在最终文本前加内部停本轮标记。
+    pub(in crate::agent_session) async fn finish_user_rejection(
+        &self,
+        request: &PermissionRequest,
+        reason: Option<&str>,
+        tool_call_id: Option<&str>,
+    ) -> String {
+        let reason = reason.map(str::trim).filter(|reason| !reason.is_empty());
+        let base = match reason {
+            Some(reason) => format!("Permission denied by the user: {reason}"),
+            None => "Permission denied by the user.".to_string(),
+        };
+        self.report_permission_denial(request, "user-reject", &base)
+            .await;
+        self.record_denied_effect(request);
+        let step = self.record_user_rejection(tool_call_id, &request.tool_name);
+        let continue_after_reject = self.continue_after_reject.load(Ordering::SeqCst);
+        let stop_turn = reason.is_none() && !continue_after_reject;
+        let mut message =
+            read_prompt::user_denial_text(request, reason, stop_turn, continue_after_reject, step);
+        let with_hook = self.permission_denied_message(request, base.clone()).await;
+        if let Some(suffix) = with_hook.strip_prefix(&base) {
+            message.push_str(suffix);
+        }
+        message =
+            read_prompt::mark_user_denial(message, step, reason, stop_turn, tool_call_id.is_some());
+        if stop_turn {
+            read_prompt::mark_stop_turn(message)
+        } else {
+            message
+        }
     }
 
     async fn apply_prompt_resolution(
@@ -149,8 +188,9 @@ impl Core {
         request: &PermissionRequest,
         target: String,
         resolution: PromptResolution,
-        // 联网卡才有值，里面是要放行的那次工具调用。
-        network_call: Option<Option<(&str, &ToolArguments)>>,
+        // 发起本次审批的工具调用；联网卡与普通卡都带。
+        tool_call: Option<(&str, &ToolArguments)>,
+        network_card: bool,
     ) -> Option<String> {
         let (decision, prefix) = match resolution {
             PromptResolution::AllowOnce => (ApprovalDecision::AllowOnce, None),
@@ -196,6 +236,17 @@ impl Core {
                     target,
                     approval_id: None,
                 });
+                if source == "user-reject" {
+                    let reason = decision.reject_reason().map(str::to_owned);
+                    return Some(
+                        self.finish_user_rejection(
+                            request,
+                            reason.as_deref(),
+                            tool_call.map(|(id, _)| id),
+                        )
+                        .await,
+                    );
+                }
                 self.report_permission_denial(request, source, &message)
                     .await;
                 return Some(self.permission_denied_message(request, message).await);
@@ -209,9 +260,10 @@ impl Core {
             target,
             approval_id: None,
         });
-        if let Some(tool_call) = network_call {
+        if network_card {
+            let id = tool_call.map(|(id, _)| id);
             return self
-                .finish_network_card(engine, request, decision, tool_call)
+                .finish_network_domain_card(engine, request, decision, id)
                 .await;
         }
         let refusal = match decision {
@@ -231,34 +283,16 @@ impl Core {
         Some(self.permission_denied_message(request, refusal).await)
     }
 
-    pub(super) fn adjust_network_card(
-        &self,
-        engine: &PermissionEngine,
-        request: &PermissionRequest,
-        reason: String,
-    ) -> (String, Vec<PermissionScopeKind>, bool) {
-        let scopes = self.approval_scopes(engine, request);
-        self.network_card_adjustment(engine, request, reason, scopes)
-    }
-
-    async fn finish_network_card(
-        &self,
-        engine: &PermissionEngine,
-        request: &PermissionRequest,
-        decision: ApprovalDecision,
-        tool_call: Option<(&str, &ToolArguments)>,
-    ) -> Option<String> {
-        self.finish_network_domain_card(engine, request, decision, tool_call.map(|(id, _)| id))
-            .await
-    }
-
     // destructive/open-world MCP 工具只能“本次批准”，与 `persist_approval` 的规则一致。
     // `.git`/`.kiana` 安全确认每次都由引擎重新询问，因此也不提供「总是允许」。
-    fn approval_scopes(
+    pub(in crate::agent_session) fn approval_scopes(
         &self,
         engine: &PermissionEngine,
         request: &PermissionRequest,
     ) -> Vec<PermissionScopeKind> {
+        if self.private_content_gate_applies(engine, request) {
+            return Vec::new();
+        }
         let annotations = self.tool_annotations(&request.tool_name);
         if !allows_persistent_approval(annotations.as_ref()) {
             return Vec::new();
@@ -283,16 +317,21 @@ impl Core {
         engine: &PermissionEngine,
         request: &PermissionRequest,
         reason: String,
-        tool_call: Option<(&str, &ToolArguments)>,
+        (force_once, tool_call): (bool, Option<(&str, &ToolArguments)>),
         signal: Option<&CancellationToken>,
     ) -> Option<String> {
+        let decision_reason = if force_once {
+            format!("{reason}\nThis approval applies to this call only and is not remembered.")
+        } else {
+            reason
+        };
         let prompt_request = PermissionPromptRequest {
             tool_name: request.tool_name.clone(),
             input: tool_call.map_or_else(|| request.args.clone(), |(_, args)| args.get()),
             tool_use_id: tool_call.map(|(id, _)| id.to_string()),
             permission_suggestions: Vec::new(),
             blocked_path: request.paths.first().map(|path| path.display().to_string()),
-            decision_reason: Some(reason),
+            decision_reason: Some(decision_reason),
             title: None,
             display_name: None,
             description: None,
@@ -317,6 +356,16 @@ impl Core {
             Ok(PermissionPromptOutcome::Allow { updated_input, .. }) => {
                 let updated_input = updated_input?;
                 if let Some((_, args)) = tool_call {
+                    let candidate =
+                        self.tool_permission_request(&request.tool_name, updated_input.clone());
+                    if candidate != *request
+                        && let Some(matched) = self.denied_effect_match(&candidate)
+                    {
+                        let reason = matched.describe();
+                        self.report_permission_denial(&candidate, "denied-effect", &reason)
+                            .await;
+                        return Some(self.permission_denied_message(&candidate, reason).await);
+                    }
                     // The external approver explicitly approves the input in its response.
                     return self
                         .apply_approved_input(engine, request, args, Some(updated_input), true)
@@ -366,9 +415,180 @@ fn approval_card_request(
         card_request.dangerous = true;
         return (card_request, false);
     }
-    let (reason, always_scopes, network_card) = core.adjust_network_card(engine, request, reason);
+    let scopes = core.approval_scopes(engine, request);
+    let (reason, always_scopes, network_card) =
+        core.network_card_adjustment(engine, request, reason, scopes);
     let mut card_request = build_permission_card_request(request, reason, always_scopes);
     card_request.read_directory = read_prompt::directory_offer(request, engine);
     card_request.read_mentioned = read_prompt::mentioned_in_user_input(core, request);
     (card_request, network_card)
+}
+
+/// 无人值守时给模型的权限拒绝说明：不展示给人看的审批卡尾注，改说明没人能批准、
+/// 不要重试，并仅给出经权限引擎验证有效的 `--allow` 建议。
+fn unattended_permission_denial_message(
+    engine: &PermissionEngine,
+    request: &PermissionRequest,
+    reason: &str,
+) -> String {
+    let mut message = format!(
+        "Permission required for this action:\n{}\n\nReason: {reason}\n\nThis run is non-interactive: no one can approve this action.\nDo not retry the same command or tool call. Use an approach that does not require approval, or skip this step and list in your final reply what was not done and why.",
+        request.approval_summary(),
+    );
+    let suggestion = allow_suggestion(request);
+    if suggestion.rules.is_empty() {
+        message.push_str(
+            "\nNo `--allow` rule can be suggested for this action; the user can review the applicable permissions or approve it interactively.",
+        );
+        return message;
+    }
+    let flags = suggestion
+        .rules
+        .iter()
+        .map(|rule| format!("--allow {}", quote_allow_spec(&rule.display_text())))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let allows = engine
+        .evaluate_with_extra_allow_rules(request, &[("", suggestion.rules.as_slice())])
+        .is_allow();
+    if allows {
+        message.push_str(&format!("\nTo allow it, the user can re-run with: {flags}"));
+    } else {
+        // 不展示经权限引擎验证无效的规则。
+        message.push_str("\nNo effective `--allow` rule can be suggested for this action; the user can review the applicable permissions or approve it interactively.");
+    }
+    if allows && let Some(note) = suggestion.note {
+        message.push('\n');
+        message.push_str(note);
+    }
+    message
+}
+
+struct AllowSuggestion {
+    rules: Vec<PermissionRule>,
+    note: Option<&'static str>,
+}
+
+fn allow_suggestion(request: &PermissionRequest) -> AllowSuggestion {
+    match request.action {
+        ActionKind::Execute => execute_allow_suggestion(request),
+        ActionKind::Network => {
+            if request.hosts.is_empty() {
+                tool_allow_suggestion(request, None)
+            } else {
+                AllowSuggestion {
+                    rules: request
+                        .hosts
+                        .iter()
+                        .map(|host| PermissionRule::domain(host, RuleDecision::Allow))
+                        .collect(),
+                    note: None,
+                }
+            }
+        }
+        ActionKind::Read | ActionKind::Write => match path_allow_prefix(request) {
+            Some(prefix) => AllowSuggestion {
+                rules: vec![PermissionRule::path(prefix, RuleDecision::Allow)],
+                note: None,
+            },
+            None => tool_allow_suggestion(request, None),
+        },
+        ActionKind::Mcp | ActionKind::Other => tool_allow_suggestion(request, None),
+    }
+}
+
+fn execute_allow_suggestion(request: &PermissionRequest) -> AllowSuggestion {
+    if !request.simple_command {
+        return tool_allow_suggestion(
+            request,
+            Some(
+                "This is not a single simple command, so a `command:` prefix rule cannot allow it; the fallback above is a broad tool rule.",
+            ),
+        );
+    }
+    let tokens = shell_allow_tokens(request);
+    if tokens.is_empty() {
+        return tool_allow_suggestion(request, None);
+    }
+    AllowSuggestion {
+        rules: vec![PermissionRule::command(tokens, RuleDecision::Allow)],
+        note: None,
+    }
+}
+
+/// 简单 shell 命令的 `--allow` 词：已知子命令用前两词（如 `git status`），其它命令
+/// 用程序名（如 `curl`），不把完整参数（可能带 secret）放进规则。
+fn shell_allow_tokens(request: &PermissionRequest) -> Vec<String> {
+    if let Some(shell) = request.shell.as_ref()
+        && let Some(ShellRuleSuggestion::Prefix { tokens }) =
+            shell.rule_suggestions().into_iter().next()
+    {
+        return tokens;
+    }
+    request
+        .command_tokens
+        .iter()
+        .find(|word| !looks_like_env_assignment(word))
+        .cloned()
+        .into_iter()
+        .collect()
+}
+
+fn looks_like_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with(|ch: char| ch.is_ascii_digit())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn tool_allow_suggestion(
+    request: &PermissionRequest,
+    note: Option<&'static str>,
+) -> AllowSuggestion {
+    if request.tool_name.is_empty() {
+        return AllowSuggestion {
+            rules: Vec::new(),
+            note,
+        };
+    }
+    AllowSuggestion {
+        rules: vec![PermissionRule::tool(
+            request.tool_name.clone(),
+            RuleDecision::Allow,
+        )],
+        note,
+    }
+}
+
+/// 路径规则的前缀：单路径用该路径本身，多路径取共同祖先；根目录太宽，退回工具规则。
+fn path_allow_prefix(request: &PermissionRequest) -> Option<PathBuf> {
+    let mut paths = request.paths.iter();
+    let mut prefix = paths.next()?.clone();
+    for path in paths {
+        while !path.starts_with(&prefix) {
+            if !prefix.pop() {
+                return None;
+            }
+        }
+    }
+    prefix.parent()?;
+    Some(prefix)
+}
+
+/// 包进 shell 双引号，转义 `\`、`"`、`$` 和反引号，避免照抄时被展开。
+fn quote_allow_spec(spec: &str) -> String {
+    let mut quoted = String::with_capacity(spec.len() + 2);
+    quoted.push('"');
+    for ch in spec.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
 }

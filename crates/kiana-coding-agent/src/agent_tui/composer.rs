@@ -7,6 +7,11 @@ use crate::terminal_ui::composer::{self, Action};
 use crate::terminal_ui::style::*;
 use kiana_tui::text::visible_width;
 
+/// Ultra 只接受纯文字：图片、行号引用和句内 `@path` 都不能带。
+pub(super) fn ultra_plain_text(text: &str, images: usize, references: &[files::Reference]) -> bool {
+    images == 0 && !references.iter().any(|r| r.included(text)) && !files::has_inline_mention(text)
+}
+
 impl Ui {
     pub(super) fn compose_action(&mut self, action: Action) -> Result<(), String> {
         self.queue.sync_edit(self.draft.was_cleared());
@@ -14,6 +19,9 @@ impl Ui {
             Action::Toggle => {
                 self.notice.clear();
                 return self.queue.toggle();
+            }
+            Action::Swap if self.recovered_steer => {
+                return Err("请先发送或清空取回的追加，再暂存文字。".into());
             }
             Action::Swap if !self.images.is_empty() => {
                 return Err("请先发送或移除图片，再暂存文字。".into());
@@ -55,23 +63,39 @@ impl Ui {
         Ok(())
     }
 
-    async fn ultra_submission(&mut self, text: &str) -> Result<(), String> {
+    /// 打开或恢复 Ultra。返回 true 表示这次开了新任务，提交后要清掉草稿。
+    pub(super) async fn ultra_task(&mut self, text: &str) -> Result<bool, String> {
+        self.ensure_writable()?;
         self.idle()?;
-        if !self.images.is_empty() || self.references.iter().any(|r| r.included(text)) {
+        if !ultra_plain_text(text, self.images.len(), &self.references) {
             return Err("Ultra 任务只接受文字，请先移除附件或关闭 Ultra。".into());
         }
         if self.ultra.resume() {
-            return Ok(());
+            return Ok(false);
         }
         let project = crate::terminal_ui::ultra::Project::agent(self.session.clone());
         self.ultra.open(project, text.trim()).await?;
-        self.queue.finish_edit();
-        self.draft = Editor::default();
-        self.recalled = None;
+        Ok(true)
+    }
+
+    async fn ultra_submission(&mut self, text: &str) -> Result<(), String> {
+        self.ensure_writable()?;
+        self.idle()?;
+        if self.ultra_task(text).await? {
+            self.queue.finish_edit();
+            self.draft = Editor::default();
+            self.recalled = None;
+        }
         Ok(())
     }
 
     pub(super) async fn submit(&mut self, rpc: &mut Rpc) -> Result<(), String> {
+        if self.bash.mode {
+            return self.submit_bash(rpc).await;
+        }
+        if self.bash.running.is_some() {
+            return Err("命令仍在运行，请等它结束或按 Esc 停止。".into());
+        }
         if composer::enter_edit(&mut self.queue, Some(&self.draft), !self.images.is_empty()) {
             self.queue.delete_edit();
             self.draft = Editor::default();
@@ -80,7 +104,13 @@ impl Ui {
             self.notice = "已删除排队的消息。".into();
             return Ok(());
         }
+        if self.queue.is_editing() {
+            return self.enqueue();
+        }
         let text = self.draft.text.clone();
+        if self.reclaim_paths && (files::has_inline_mention(&text) || self.images.is_empty()) {
+            return Err("取回的消息曾引用路径图片，请移除 @ 路径并重新附图后发送。".into());
+        }
         if self.keep_text_path.as_ref() != Some(&text) && text.trim_start().starts_with('/')
             || matches!(text.split_whitespace().next(), Some(":work" | ":runtime"))
         {
@@ -88,7 +118,10 @@ impl Ui {
             self.draft = Editor::default();
             self.recalled = None;
             Box::pin(self.command(rpc, text.trim())).await?;
-        } else if self.ultra_mode && !self.events.active() && !text.trim().is_empty() {
+        } else if self.ultra_mode
+            && !self.events.active()
+            && (!text.trim().is_empty() || !self.images.is_empty())
+        {
             return Box::pin(self.ultra_submission(&text)).await;
         } else if (self.events.active() && !self.session.agent().is_streaming()
             || !self.events.active() && !self.steering.is_empty())
@@ -99,6 +132,14 @@ impl Ui {
             // hooks. It can no longer consume a live steering message.
             return self.enqueue();
         } else {
+            if !text.trim().is_empty()
+                && let Some(estimate) = self.stale_cache_prompt()
+            {
+                let pending = stale_cache::Pending::new(estimate);
+                self.notice = pending.notice();
+                self.stale_cache = Some(pending);
+                return Ok(());
+            }
             self.send(rpc, &text).await?;
             self.queue.finish_edit();
             self.keep_text_path = None;
@@ -109,13 +150,22 @@ impl Ui {
     }
 
     pub(super) fn enqueue(&mut self) -> Result<(), String> {
+        self.ensure_writable()?;
+        if self.reclaim_paths {
+            return Err("请先移除路径引用并重新附图，不能排队这条消息。".into());
+        }
         self.queue.sync_edit(self.draft.was_cleared());
         let body = self.draft.text.trim();
+        if self.references.iter().any(|r| r.included(body)) {
+            return Err("带行号引用的消息不能排队，请等这一轮结束后再发送。".into());
+        }
         if body.is_empty()
             || body.starts_with('/')
             || matches!(body.split_whitespace().next(), Some(":work" | ":runtime"))
             || !self.images.is_empty()
             || self.approval.is_some()
+            || self.bash.mode
+            || self.bash.running.is_some()
         {
             return Err("只可排队普通文字。当前输入已保留。".into());
         }
@@ -131,6 +181,8 @@ impl Ui {
         if self.events.active()
             || self.compaction.is_some()
             || !self.steering.is_empty()
+            || self.bash.mode
+            || self.bash.running.is_some()
             || self.queue.is_empty()
             || self.overlay_open()
             || self.approval.is_some()
@@ -149,8 +201,12 @@ impl Ui {
         // send 会读取当前附件。先移出再无条件还原，既防止把新草稿的图片误发给旧请求，
         // 也保证发送失败时用户仍能继续编辑这份草稿。
         let images = std::mem::take(&mut self.images);
+        let reclaim_paths = std::mem::take(&mut self.reclaim_paths);
+        let recovered_steer = std::mem::take(&mut self.recovered_steer);
         let result = self.send(rpc, &body).await;
         self.images = images;
+        self.reclaim_paths = reclaim_paths;
+        self.recovered_steer = recovered_steer;
         if let Err(e) = result {
             self.queue.pause();
             self.notice = e;
@@ -290,10 +346,9 @@ impl Ui {
         };
         let mut left = t.ink(Mint, &format!("{phase}  {state}{}s", elapsed.as_secs()));
         let stop = t.key("Esc", &self.locale.text("native.key.stop"));
-        let permission = t.ink(
-            Hint,
-            &self.locale.permission(self.session.permission_mode()),
-        );
+        let mode = self.session.permission_mode();
+        let (symbol, ink) = permission_badge(mode);
+        let permission = t.ink(ink, &format!("{symbol} {}", self.locale.permission(mode)));
         let right =
             if visible_width(&left) + visible_width(&stop) + visible_width(&permission) + 5 <= w {
                 format!("{stop} · {permission}")
@@ -321,50 +376,4 @@ impl Ui {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn queue(items: &[&str]) -> Queue {
-        let mut queue = Queue::default();
-        for item in items {
-            queue.push_for_test("s", item).unwrap();
-        }
-        queue
-    }
-
-    #[test]
-    fn agent_submit_deletes_only_explicitly_emptied_edit() {
-        let mut queue = queue(&["A", "B"]);
-        queue.take(1).unwrap();
-        let blank = Editor::new("");
-        assert!(composer::enter_edit(&mut queue, Some(&blank), false));
-        queue.delete_edit();
-        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
-    }
-
-    #[test]
-    fn agent_cleared_draft_restores_original_edit() {
-        let mut queue = queue(&["A", "B"]);
-        queue.take(1).unwrap();
-        let cleared = Editor::default();
-        assert!(!composer::enter_edit(&mut queue, Some(&cleared), false));
-        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("A"));
-        queue.sent();
-        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
-    }
-
-    #[test]
-    fn agent_saving_edit_keeps_manual_pause_and_sends_a2_b_once() {
-        let mut queue = queue(&["A", "B"]);
-        queue.toggle().unwrap();
-        queue.take(1).unwrap();
-        queue.push_for_test("s", "A2").unwrap();
-        assert_eq!(queue.next_for_test("s").unwrap(), None);
-        queue.toggle().unwrap();
-        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("A2"));
-        queue.sent();
-        assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("B"));
-        queue.sent();
-        assert_eq!(queue.next_for_test("s").unwrap(), None);
-    }
-}
+mod tests;

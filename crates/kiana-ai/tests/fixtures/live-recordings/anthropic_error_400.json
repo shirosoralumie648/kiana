@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "case": "anthropic_error_400",
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "api": "anthropic-messages",
+  "recorded_at": "2026-12-27",
+  "source": "offline-fixture",
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"boom\"}}"
+  },
+  "expect": {
+    "stop_reason": "error",
+    "error_contains": "boom"
+  }
+}

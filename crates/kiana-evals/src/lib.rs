@@ -83,6 +83,7 @@
 
 pub mod ci_redteam;
 pub mod cli;
+mod directory_builder;
 pub mod docker;
 pub mod harness;
 pub mod metrics;
@@ -92,6 +93,7 @@ pub mod plan;
 pub mod pm_v2_ablation;
 pub mod report;
 pub mod work_d1;
+pub mod work_event_bridge;
 pub use kiana_session::work_d2;
 pub mod work_d2_ablation;
 pub mod work_d3;

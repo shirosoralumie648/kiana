@@ -68,6 +68,9 @@
 // `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
 #![allow(clippy::result_large_err)]
+#[path = "openai_responses_params.rs"]
+mod params;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -80,22 +83,22 @@ use crate::api::github_copilot_headers::{build_copilot_dynamic_headers, has_copi
 use crate::api::lazy::{lazy_api, lazy_stream_error, spawn_forward};
 use crate::api::openai_prompt_cache::provider_cache_key;
 use crate::api::openai_responses_shared::{
-    ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions, HeaderTable,
-    OpenAIResponsesStreamOptions, RequestFailure, convert_responses_messages,
+    HeaderTable, OpenAIResponsesStreamOptions, RequestFailure, convert_responses_messages,
     convert_responses_tools, ensure_response_body, format_thrown_error, get_responses_tool_support,
     header_list, js_string, merge_plain_headers, merge_provider_headers, now_ms,
     openai_client_api_key, openai_stream_route, process_responses_stream, provider_event_stream,
     provider_response, request_with_retry, set_header, truthy,
 };
-use crate::api::simple_options::{build_base_options, resolve_sampling_params};
+use crate::api::simple_options::resolve_sampling_params;
 use crate::api::text_verbosity::{append_warning_once, resolve_text_verbosity};
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::HttpRequest;
-use crate::models::{ProviderStreams, clamp_thinking_level};
+use crate::models::ProviderStreams;
 use crate::types::{
     AssistantMessage, CacheRetention, DoneReason, ErrorReason, Model, ModelThinkingLevel,
     SimpleStreamOptions, StopReason, StreamOptions, ThinkingLevel, TranscriptContext, Usage,
+    WebSearchReplay,
 };
 use crate::utils::identity::{ClientIdentityTarget, get_identity_headers};
 use crate::utils::provider_env::get_provider_env_value;
@@ -477,36 +480,36 @@ fn build_params(
     compat: &OpenAIResponsesCompat,
     grammar_tool_input_properties: &IndexMap<String, String>,
     configuration_update_effort: Option<&str>,
+    replay: Option<&WebSearchReplay>,
 ) -> Result<(Value, Option<String>), AiError> {
     // 把工具相关的 compat 开关一次性放进 convert_options：tool_support 决定顶层是否发
     // tools，tool_options 决定 strict / grammar 的用法；消息转换与工具转换共用这一份配置。
-    let convert_options = ConvertResponsesMessagesOptions {
-        include_system_prompt: None,
-        grammar_tool_input_properties: Some(grammar_tool_input_properties.clone()),
-        supports_mid_convo_system_messages: Some(compat.supports_mid_convo_system_messages),
-        supports_additional_tools: Some(compat.supports_additional_tools),
-        supports_tool_search: Some(compat.supports_tool_search),
-        tool_options: Some(ConvertResponsesToolsOptions {
-            strict: None,
-            supports_strict_mode: Some(compat.supports_strict_mode),
-            supports_openai_grammar_tools: Some(compat.supports_openai_grammar_tools),
-            tool_search_result: false,
-        }),
-        configuration_update_effort: configuration_update_effort.map(str::to_string),
-    };
+    let convert_options = params::convert_options(
+        compat,
+        grammar_tool_input_properties,
+        configuration_update_effort,
+    );
     // 支持级别决定工具如何出现在请求里：None → 顶层 `tools` 发当前工具集；Additions →
     // 顶层 `tools` 只发折叠前缀对应的工具集，前缀之后的新增写进 input 的 `tool_search_call`
     // / `tool_search_output` 项；Changes → 顶层 `tools` 为空，全部工具写进 input 的
     // `additional_tools` 项。消息转换内部会按同一份选项再算一次（`get_responses_tool_support`）。
     let tool_support = get_responses_tool_support(&convert_options);
     let transcript_tools = resolve_transcript_tools(&context.as_context().messages, tool_support);
-    let messages = convert_responses_messages(
+    let mut messages = convert_responses_messages(
         model,
         context,
         &OPENAI_TOOL_CALL_PROVIDERS,
         Some(&convert_options),
     )?;
-
+    crate::api::openai_web_search::append_changes_search(
+        &mut messages,
+        model,
+        context,
+        &options.base,
+        tool_support,
+        replay,
+    )
+    .map_err(|error| *error)?;
     // 这里重新解析一次 cacheRetention（`run_responses_inner` 也算过一次）：两次结果相同，
     // 保持与 TS 在 `buildParams` 内部单独解析的结构一致。
     let cache_retention =
@@ -564,25 +567,27 @@ fn build_params(
         params.insert("service_tier".into(), Value::String(service_tier.into()));
     }
     // 只有顶层工具非空时才发 `tools`：Changes 级别下工具都在 input 的增量条目里，
-    // 这里自然为空。
-    if !transcript_tools.request_tools.is_empty() {
-        params.insert(
-            "tools".into(),
-            Value::Array(convert_responses_tools(
-                &transcript_tools.request_tools,
-                Some(&ConvertResponsesToolsOptions {
-                    strict: None,
-                    supports_strict_mode: Some(compat.supports_strict_mode),
-                    supports_openai_grammar_tools: Some(compat.supports_openai_grammar_tools),
-                    tool_search_result: false,
-                }),
-            )?),
-        );
+    // 这里自然为空。调用方显式开启 `webSearch`、当前是 OpenAI 官方 provider 且本地
+    // 没有 `web_search` 工具时，额外声明 Responses 服务端联网搜索工具；已有本地搜索
+    // 工具时不追加，保证同一请求只暴露一个搜索工具。
+    let mut request_tools = convert_responses_tools(
+        &transcript_tools.request_tools,
+        convert_options.tool_options.as_ref(),
+    )?;
+    crate::api::openai_web_search::append_server_web_search(
+        &mut request_tools,
+        model,
+        context,
+        &options.base.extra,
+        tool_support,
+    )
+    .map_err(|error| *error)?;
+    if !request_tools.is_empty() {
+        params.insert("tools".into(), Value::Array(request_tools));
     }
     if let Some(tool_choice) = &options.tool_choice {
         params.insert("tool_choice".into(), tool_choice.clone());
     }
-
     // summary 按 JS 真值判断；单独的 summary 会把档位隐含为 "medium"（见下面
     // reasoning_effort 的 or_else），因此「只要 summary、不要 effort」也能得到 reasoning。
     let reasoning_summary = options
@@ -807,8 +812,9 @@ async fn run_responses_inner(
     output: &mut AssistantMessage,
     stream: &AssistantMessageEventStream,
     compat: &OpenAIResponsesCompat,
-    configuration_update_effort: Option<&str>,
+    configuration: (Option<&str>, Option<&WebSearchReplay>),
 ) -> Result<(), ResponsesRunError> {
+    let (configuration_update_effort, replay) = configuration;
     let api_key = openai_client_api_key(&model.provider, &options.base)?;
     let cache_retention =
         resolve_cache_retention(options.base.cache_retention, options.base.env.as_ref());
@@ -841,6 +847,7 @@ async fn run_responses_inner(
         compat,
         &grammar_tool_input_properties,
         configuration_update_effort,
+        replay,
     )?;
     if let Some(warning) = verbosity_warning {
         append_warning_once(output, options.base.session_id.as_deref(), warning);
@@ -858,16 +865,12 @@ async fn run_responses_inner(
         body: Some(crate::http::json_body(&params)),
         timeout_ms: options.base.timeout_ms,
     };
-    // 除最终响应外还返回最后一次失败信息：HTTP 非 2xx 时 SDK 错误对象带 status 与解析后的
-    // body，catch 需要用它格式化（见 `ResponsesRunError.last_failure`）。
+    // 最终失败保留 provider 的 status 与响应体。
     let (response, last_failure) = request_with_retry(
         client,
         request,
-        options.base.signal.clone(),
-        super::upstream_gateway::provider_retry_limit(&options.base),
-        options.base.max_retry_delay_ms,
+        &options.base,
         options.base.upstream_gateway.is_none(),
-        options.base.on_retry.clone(),
     )
     .await;
     let response = response.map_err(|error| ResponsesRunError {
@@ -969,8 +972,9 @@ async fn run_responses(
     output: &mut AssistantMessage,
     stream: &AssistantMessageEventStream,
     compat: &OpenAIResponsesCompat,
-    configuration_update_effort: Option<String>,
+    configuration: (Option<String>, Option<WebSearchReplay>),
 ) {
+    let (configuration_update_effort, replay) = configuration;
     let hosted_failure = super::hosted_request_id::HostedFailure::bind(model, &mut options.base);
     let result = run_responses_inner(
         model,
@@ -979,13 +983,12 @@ async fn run_responses(
         output,
         stream,
         compat,
-        configuration_update_effort.as_deref(),
+        (configuration_update_effort.as_deref(), replay.as_ref()),
     )
     .await;
-    let Err(failure) = result else {
+    let Err(mut failure) = result else {
         return;
     };
-    // 取消优先：即使错误本身是 HTTP/解析失败，只要 signal 已触发就按 aborted 上报。
     let aborted = options
         .base
         .signal
@@ -996,8 +999,7 @@ async fn run_responses(
     } else {
         StopReason::Error
     };
-    // 前缀只区分大小写敏感的字面量 `OpenAI` 与其它 provider 名；`format_thrown_error`
-    // 在没有 status/body 时返回纯 message，有则在前面拼 `<prefix> (<status>): `。
+    // 保留 OpenAI 的专用大小写形式。
     let prefix = format!(
         "{} API error",
         if model.provider == "openai" {
@@ -1006,9 +1008,10 @@ async fn run_responses(
             model.provider.as_str()
         }
     );
+    let retry =
+        crate::utils::provider_retry::RateLimitRetry::import_error(output, &mut failure.error);
     let error_message = format_thrown_error(failure.error, failure.last_failure, Some(&prefix));
-    // Sign in with ChatGPT 与其它应用共享订阅额度；ChatGPT Business 还有工作区级上限。
-    // 两个判定都是**子串包含**，因此错误正文里带 code 也能命中；提示语是用户可见文案，改动需同步测试。
+    // 订阅额度错误按服务返回的 code 附加指引。
     output.error_message = Some(
         if error_message.contains("subscription_sharing_usage_limit_exceeded") {
             format!("{error_message}\nCheck your ChatGPT usage: {CHATGPT_USAGE_URL}")
@@ -1021,15 +1024,13 @@ async fn run_responses(
         },
     );
     if let Some(message) = output.error_message.take() {
-        output.error_message = Some(hosted_failure.message(message, aborted));
+        output.error_message = Some(hosted_failure.message_with_retry(message, aborted, retry));
     }
-    // 事件 reason 与 stop_reason 同源：消费方只看事件也能区分取消与失败。
     let reason = if aborted {
         ErrorReason::Aborted
     } else {
         ErrorReason::Error
     };
-    // 先推 error 事件（会顺带写入 durationMs），再用同一份消息提交 `end` 的结果。
     let _ = stream.push(crate::types::AssistantMessageEvent::Error {
         reason,
         error: Box::new(output.clone()),
@@ -1058,7 +1059,15 @@ pub fn stream(
     context: &TranscriptContext,
     options: impl Into<OpenAIResponsesOptions>,
 ) -> AssistantMessageEventStream {
-    let mut options = options.into();
+    stream_with_replay(model, context, options.into(), None)
+}
+
+fn stream_with_replay(
+    model: &Model,
+    context: &TranscriptContext,
+    mut options: OpenAIResponsesOptions,
+    replay: Option<WebSearchReplay>,
+) -> AssistantMessageEventStream {
     let stream = AssistantMessageEventStream::new();
     let model = model.clone();
     let context = context.clone();
@@ -1087,7 +1096,7 @@ pub fn stream(
             &mut output,
             &stream_for_task,
             &compat,
-            configuration_update_effort,
+            (configuration_update_effort, replay),
         )
         .await;
     });
@@ -1110,40 +1119,17 @@ pub fn stream_simple(
     context: &TranscriptContext,
     options: SimpleStreamOptions,
 ) -> Result<AssistantMessageEventStream, AiError> {
-    openai_client_api_key(&model.provider, &options.base)?;
-    let mut base = build_base_options(
-        model,
-        context,
-        Some(&options),
-        options.base.api_key.as_deref(),
-    );
-    // build_base_options leaves extra empty. Preserve the raw value for request-time validation.
-    for key in ["textVerbosity", "fastMode", "serviceTier"] {
-        if let Some(value) = options.base.extra.get(key) {
-            base.extra.insert(key.into(), value.clone());
-        }
-    }
-    // 先按模型支持的档位 clamp；`Off` 表示关闭思考，映射为“不设置 reasoningEffort”。
-    let clamped_reasoning = options
-        .reasoning
-        .map(|level| clamp_thinking_level(model, to_model_thinking_level(level)));
-    let reasoning_effort = clamped_reasoning.and_then(|level| match level {
-        ModelThinkingLevel::Off => None,
-        other => Some(model_level_to_thinking_level(other)),
-    });
-    // 序列化失败会被静默降级为 `None`（请求里不出现 `tool_choice`），不向上报错。
-    let tool_choice = options
-        .tool_choice
-        .and_then(|choice| serde_json::to_value(choice).ok());
-    Ok(stream(
-        model,
-        context,
-        OpenAIResponsesOptions {
-            reasoning_effort,
-            tool_choice,
-            ..OpenAIResponsesOptions::from_stream_options(base)
-        },
-    ))
+    params::stream_simple_impl(model, context, options, None)
+}
+
+/// Stream with a caller-owned Changes-mode search history.
+pub fn stream_simple_with_web_search_replay(
+    model: &Model,
+    context: &TranscriptContext,
+    options: SimpleStreamOptions,
+    replay: WebSearchReplay,
+) -> Result<AssistantMessageEventStream, AiError> {
+    params::stream_simple_impl(model, context, options, Some(replay))
 }
 
 /// `ModelThinkingLevel` → `ThinkingLevel` 的全量映射。
@@ -1225,8 +1211,7 @@ mod golden {
     use super::*;
     use crate::types::TranscriptContext;
     use serde_json::json;
-
-    // fixture 随仓库提交，`responses.params` 是 TS 参考实现的期望输出，不要手改。
+    // 除 #473 的工具声明顺序外，`responses.params` 保留 TS 参考实现的期望输出。
     const REQUEST_BODIES: &str =
         include_str!("../../tests/fixtures/api-openai/request_bodies.json");
 
@@ -1266,6 +1251,7 @@ mod golden {
             &compat,
             &grammar,
             configuration_update_effort.as_deref(),
+            None,
         )
         .expect("build params");
         assert_eq!(

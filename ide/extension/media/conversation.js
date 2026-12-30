@@ -29,13 +29,68 @@ function conversationMath(value) {
   return math;
 }
 
+const bareFileExtensions = new Set([
+  'c',
+  'cfg',
+  'conf',
+  'cpp',
+  'cs',
+  'css',
+  'csv',
+  'go',
+  'h',
+  'hpp',
+  'html',
+  'java',
+  'js',
+  'json',
+  'jsx',
+  'kt',
+  'lock',
+  'md',
+  'mdx',
+  'mjs',
+  'py',
+  'rb',
+  'rs',
+  'scss',
+  'sh',
+  'sql',
+  'swift',
+  'toml',
+  'ts',
+  'tsx',
+  'txt',
+  'vue',
+  'xml',
+  'yaml',
+  'yml',
+]);
+
 function conversationMarkdown(root, text, navigate, codeAction) {
   const element = (tag, value) => {
     const node = document.createElement(tag);
     if (value !== undefined) node.textContent = value;
     return node;
   };
-  const safeFile = /^(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9]+(?::[1-9]\d{0,6})?$/u;
+  const safeFile = (value) => {
+    if (
+      /^[A-Za-z]:/u.test(value) ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(value) ||
+      /[\u0000-\u001f\\]/u.test(value)
+    )
+      return false;
+    const hasLine = /:[1-9]\d{0,6}$/u.test(value);
+    const path = value.replace(/:[1-9]\d{0,6}$/u, '');
+    const extension = /\.([A-Za-z0-9]+)$/u.exec(path)?.[1]?.toLowerCase();
+    return (
+      (hasLine || path.includes('/') || bareFileExtensions.has(extension ?? '')) &&
+      path.length > 0 &&
+      !path.startsWith('/') &&
+      !path.split('/').some((part) => part === '..' || part === '') &&
+      /(?:^|\/)[^/:]+\.[A-Za-z0-9]+$/u.test(path)
+    );
+  };
   const inline = (parent, line) => {
     let cursor = 0;
     for (const token of line.matchAll(
@@ -43,7 +98,7 @@ function conversationMarkdown(root, text, navigate, codeAction) {
     )) {
       parent.append(line.slice(cursor, token.index));
       const candidate = token[1] ?? token[5];
-      if (candidate && safeFile.test(candidate) && !candidate.split('/').some((part) => part === '..')) {
+      if (candidate && safeFile(candidate)) {
         const link = element('button', token[4] ?? candidate);
         link.type = 'button';
         link.className = 'message-file';
@@ -184,6 +239,22 @@ function conversationView(host, post) {
       article.append(details);
     } else if (row.role === 'assistant') {
       conversationMarkdown(article, row.text, (path) => action('open', path), action);
+      if (typeof row.errorText === 'string' && row.errorText) {
+        const note = document.createElement('div');
+        note.className = 'message-error-text';
+        note.textContent = row.errorText;
+        article.append(note);
+      }
+      if (typeof row.errorDetail === 'string' && row.errorDetail) {
+        const detail = document.createElement('details');
+        detail.className = 'message-error-detail';
+        const summary = document.createElement('summary');
+        summary.textContent = '错误详情';
+        const body = document.createElement('pre');
+        body.textContent = row.errorDetail;
+        detail.append(summary, body);
+        article.append(detail);
+      }
       const toolbar = document.createElement('div');
       toolbar.className = 'message-actions';
       for (const [title, kind] of [
@@ -198,6 +269,13 @@ function conversationView(host, post) {
         if (kind === 'retry' && !row.id) continue;
         button.onclick = () => action(kind, kind === 'copy' ? row.text : undefined);
         toolbar.append(button);
+      }
+      if (row.id) {
+        const fork = document.createElement('button');
+        fork.type = 'button';
+        fork.textContent = '从这里分支';
+        fork.onclick = () => post('forkConversation', { entry: row.id });
+        toolbar.append(fork);
       }
       const usage = row.usage;
       if (usage) {
@@ -224,7 +302,20 @@ function conversationView(host, post) {
         button.type = 'button';
         button.textContent = '回到这里';
         button.onclick = () => post('returnToCheckpoint', { entry: row.id });
-        article.append(button);
+        const fork = document.createElement('span');
+        fork.className = 'message-action';
+        fork.setAttribute('role', 'button');
+        fork.tabIndex = 0;
+        fork.textContent = '从这里分支';
+        const branch = () => post('forkConversation', { entry: row.id });
+        fork.onclick = branch;
+        fork.onkeydown = (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            branch();
+          }
+        };
+        article.append(button, fork);
       }
     }
     if (Array.isArray(row.images) && row.images.length > 0) {

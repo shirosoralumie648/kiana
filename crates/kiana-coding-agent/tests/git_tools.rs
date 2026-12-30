@@ -44,7 +44,7 @@ impl GitRunner for FakeGit {
                     .push(args.iter().map(|arg| (*arg).to_owned()).collect());
                 (0, " M src/main.rs\n?? notes.txt\n")
             }
-            ["-c", _, "diff", ..] => {
+            ["-c", _, "--literal-pathspecs", "diff", ..] => {
                 self.diffs.lock().unwrap().push((
                     args.iter().map(|arg| (*arg).to_owned()).collect(),
                     max_bytes,
@@ -236,8 +236,8 @@ async fn diff_forwards_scopes_literal_path_arguments_and_caps() {
         let calls = runner.diffs.lock().unwrap();
         let (args, cap) = calls.last().unwrap();
         assert_eq!(*cap, limit);
-        assert_eq!(args[7], "--relative");
-        assert_eq!(args[10..], tail);
+        assert_eq!(args[8], "--relative");
+        assert_eq!(args[11..], tail);
     }
 }
 
@@ -294,4 +294,53 @@ async fn system_git_reports_a_clean_repository_and_an_empty_staged_diff() {
     assert_eq!(diff.is_error, None, "{}", text(&diff));
     assert_eq!(text(&diff), "");
     assert_eq!(diff.details["truncated"], false);
+}
+
+fn assert_parameter_descriptions(tool: &str, schema: &Value, path: &str) {
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (name, property) in properties {
+            let child = format!("{path}.{name}");
+            let description = property
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                !description.trim().is_empty(),
+                "{tool}: parameter {child} is missing a non-empty description"
+            );
+            assert_parameter_descriptions(tool, property, &child);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        let child = format!("{path}[]");
+        let description = items
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !description.trim().is_empty(),
+            "{tool}: array items {child} are missing a non-empty description"
+        );
+        assert_parameter_descriptions(tool, items, &child);
+    }
+}
+
+#[tokio::test]
+async fn git_tool_parameters_have_non_empty_descriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    make_repository(dir.path());
+    let extension = load(dir.path(), Arc::new(FakeGit::default()), 100, 100).await;
+    for name in ["git_status", "git_diff"] {
+        let definition = &extension.tools[name].definition;
+        assert_parameter_descriptions(name, &definition.parameters, name);
+    }
+    let diff = &extension.tools["git_diff"].definition.parameters;
+    for field in ["scope", "maxBytes"] {
+        assert!(
+            diff["properties"][field]["description"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty()),
+            "git_diff.{field} is missing a description"
+        );
+    }
 }

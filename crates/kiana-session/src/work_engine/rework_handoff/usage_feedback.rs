@@ -3,8 +3,11 @@
 //! 反馈只保存在本地 Work 账本目录下，不修改 Work 的验收记录和交付结构。
 //! 没有反馈的交付维持“未知”，不能计成满意。
 
+pub(super) mod link;
+mod recovery;
 mod storage;
 mod submission;
+pub(super) mod ui;
 mod view;
 
 use std::time::Duration;
@@ -17,13 +20,17 @@ use crate::work_d0::WorkUid;
 use super::super::{WorkEngine, WorkEngineError};
 use super::safe_text;
 
-pub(super) use storage::{feedback_path, load_feedback_file, persist_feedback_file};
+pub(super) use storage::{
+    encode_feedback_file, feedback_path, load_feedback_file, persist_feedback_file,
+};
 pub(super) use submission::{commit_feedback_plan, prepare_feedback_submission};
 pub(super) use view::{
     feedback_overview_value, preview_feedback_target, project_feedback, response_text,
 };
 
-const FEEDBACK_VERSION: u32 = 1;
+const FEEDBACK_VERSION: u32 = 3;
+const PREVIOUS_FEEDBACK_VERSION: u32 = 2;
+const LEGACY_FEEDBACK_VERSION: u32 = 1;
 const MAX_FEEDBACK_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FEEDBACK_RECORDS: usize = 256;
 const MAX_TEXT_CHARS: usize = 2048;
@@ -84,6 +91,8 @@ impl FeedbackHandling {
 pub(crate) enum OutcomeStatus {
     /// 只记录，没有请求返工。
     Recorded,
+    /// 反馈已落盘，但返工请求尚未确认。
+    ReworkPending,
     /// 已请求返工，等待新的交付。
     ReworkRequested,
     /// 修复后的新交付已经出现。
@@ -94,6 +103,7 @@ impl OutcomeStatus {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Recorded => "已记录",
+            Self::ReworkPending => "返工请求待确认",
             Self::ReworkRequested => "已请求返工",
             Self::ReworkCompleted => "返工已完成",
         }
@@ -140,6 +150,15 @@ pub(crate) struct FeedbackOutcome {
     pub(crate) follow_up_run_seq: Option<u64>,
 }
 
+/// 崩溃恢复时必须核对的原始控制提交条件。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PendingRework {
+    pub(crate) command_id: String,
+    pub(crate) expected_revision: u64,
+    pub(crate) owner_epoch: u64,
+}
+
 /// 持久化的一条实际使用反馈。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -159,12 +178,20 @@ pub(crate) struct UsageFeedback {
     pub(crate) newer_delivery_version_at_submit: Option<String>,
     pub(crate) baseline_tip_run_id: Option<String>,
     pub(crate) baseline_tip_run_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) complete_run_baseline: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rework_owner_epoch: Option<u64>,
     pub(crate) original_acceptance: OriginalAcceptance,
     pub(crate) outcome: FeedbackOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_rework: Option<PendingRework>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) follow_up_evidence: Option<link::FollowupEvidence>,
 }
 
 fn feedback_version() -> u32 {
-    FEEDBACK_VERSION
+    LEGACY_FEEDBACK_VERSION
 }
 
 /// 本地反馈文件，按会话和 Work 隔离。
@@ -175,6 +202,8 @@ pub(crate) struct UsageFeedbackFile {
     version: u32,
     #[serde(default)]
     pub(crate) feedback: Vec<UsageFeedback>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    followup_previews: Vec<link::PreviewSlot>,
 }
 
 impl Default for UsageFeedbackFile {
@@ -182,6 +211,7 @@ impl Default for UsageFeedbackFile {
         Self {
             version: FEEDBACK_VERSION,
             feedback: Vec::new(),
+            followup_previews: Vec::new(),
         }
     }
 }
@@ -202,10 +232,6 @@ impl FeedbackPlan {
     /// 本次提交是否真正触发返工。
     pub(crate) fn request_rework(&self) -> bool {
         self.rework_reason.is_some()
-    }
-
-    pub(crate) fn rework_reason(&self) -> Option<&str> {
-        self.rework_reason.as_deref()
     }
 
     /// 是否命中已有记录，没有创建新的记录或返工。
@@ -263,6 +289,7 @@ pub(crate) struct UsageFeedbackView {
     pub(crate) outcome: FeedbackOutcome,
     pub(crate) status_label: &'static str,
     pub(crate) correspondence: Option<FeedbackCorrespondence>,
+    pub(crate) follow_up_evidence: Option<link::FollowupEvidence>,
     pub(crate) text: String,
 }
 
@@ -344,18 +371,90 @@ impl WorkEngine {
             Duration::from_secs(2),
         )?;
         let mut file = load_feedback_file(&root, &session, uid)?;
+        let wants_rework = request.handling == FeedbackHandling::RequestRework;
         let plan =
             prepare_feedback_submission(&header, &file, request, crate::approval_broker::now_ms())?;
         let duplicate = plan.is_duplicate();
-        let rework_requested = plan.request_rework();
-        let reason = plan.rework_reason().map(str::to_owned);
-        if let Some(reason) = reason {
-            self.rework(header.work_id, Some(reason)).await?;
+        if plan.request_rework() {
+            self.ensure_execution()?;
         }
-        let record = commit_feedback_plan(&mut file, plan)?;
-        if !duplicate {
+        let mut record = commit_feedback_plan(&mut file, plan)?;
+        if file
+            .feedback
+            .iter()
+            .filter(|item| item.id == record.id)
+            .count()
+            != 1
+            || file
+                .feedback
+                .iter()
+                .filter(|item| item.dedup_key == record.dedup_key)
+                .count()
+                != 1
+        {
+            return Err(WorkEngineError::State(
+                "Feedback identity is ambiguous; review the stored records before changing them."
+                    .into(),
+            ));
+        }
+        let pending = wants_rework && record.pending_rework.is_some();
+        if pending {
+            self.ensure_execution()?;
+        }
+        if pending
+            && file
+                .feedback
+                .iter()
+                .any(|item| item.id != record.id && item.pending_rework.is_some())
+        {
+            return Err(WorkEngineError::Refused(
+                "Another feedback rework request is awaiting confirmation.".into(),
+            ));
+        }
+        if pending
+            && !duplicate
+            && header.control.review.disposition
+                == crate::work_d0::control::ReviewDisposition::ChangeRequested
+            && header.control.last_change.as_ref().is_none_or(|change| {
+                Some(change.command_id.as_str())
+                    != record
+                        .pending_rework
+                        .as_ref()
+                        .map(|pending| pending.command_id.as_str())
+            })
+        {
+            return Err(WorkEngineError::Refused(
+                "Another change request is pending. Review it before requesting another rework."
+                    .into(),
+            ));
+        }
+        if !duplicate || pending {
+            encode_feedback_file(&file)?;
+            // Retry the durable write even for a duplicate pending operation:
+            // a previous rename may have succeeded while directory sync failed.
+            // Never change Work state until this write has fully succeeded.
             persist_feedback_file(&root, &session, uid, &file)?;
         }
+        let rework_requested = if pending {
+            let requested_at_ms = self
+                .finish_pending_usage_rework(uid, &session, &record)
+                .await?;
+            let slot = file
+                .feedback
+                .iter_mut()
+                .find(|item| item.id == record.id)
+                .ok_or_else(|| {
+                    WorkEngineError::State("Usage feedback changed while saving.".into())
+                })?;
+            slot.outcome.status = OutcomeStatus::ReworkRequested;
+            slot.outcome.rework_requested_at_ms = Some(requested_at_ms);
+            slot.pending_rework = None;
+            record = slot.clone();
+            persist_feedback_file(&root, &session, uid, &file)?;
+            true
+        } else {
+            false
+        };
         let view = project_feedback(&header, &record, &file.feedback);
         let text = response_text(&view, duplicate, rework_requested);
         Ok(UsageFeedbackResponse {

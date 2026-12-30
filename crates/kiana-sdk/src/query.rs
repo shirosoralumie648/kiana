@@ -1,5 +1,6 @@
 //! Query event streams, completion results, and cancellation.
 
+use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -20,10 +21,15 @@ use crate::{
 /// Kiana 为当前查询写出的协议消息。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProtocolEvent {
+    /// 会话头消息（`session` / `header` 类型），携带会话 ID。
     Header(Value),
+    /// 尚未强类型化的流事件 JSON。
     Event(Value),
+    /// 查询的终态结果对象。
     Result(ResultObject),
+    /// Kiana 发来、需要宿主回应的控制请求。
     ControlRequest(ControlRequest),
+    /// 宿主发回 Kiana 的控制响应。
     ControlResponse(ControlResponse),
 }
 
@@ -148,9 +154,13 @@ impl ResultObjectExt for ResultObject {
 /// 采用 headless 协议类型的查询事件。未来新增的流事件保留原始 JSON。
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypedProtocolEvent {
+    /// 已反序列化为强类型的流事件。
     Stream(StreamEvent),
+    /// 查询的终态结果对象。
     Result(ResultObject),
+    /// 需要宿主回应的控制请求。
     ControlRequest(ControlRequest),
+    /// 宿主发回的控制响应。
     ControlResponse(ControlResponse),
 }
 
@@ -200,7 +210,8 @@ impl TryFrom<ProtocolEvent> for TypedProtocolEvent {
 /// 在结果到达前丢弃查询会请求中断。若子进程未在宽限时间内结束该轮，SDK 会终止会话。
 #[derive(Debug)]
 pub struct Query {
-    events: Option<mpsc::UnboundedReceiver<Result<ProtocolEvent, SdkError>>>,
+    events: Option<mpsc::Receiver<Result<ProtocolEvent, SdkError>>>,
+    pending: VecDeque<Result<ProtocolEvent, SdkError>>,
     result: Option<ResultObject>,
     registration: Option<crate::process::QueryRegistration>,
     cancel: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
@@ -208,12 +219,14 @@ pub struct Query {
 
 impl Query {
     pub(crate) fn new(
-        events: mpsc::UnboundedReceiver<Result<ProtocolEvent, SdkError>>,
+        events: mpsc::Receiver<Result<ProtocolEvent, SdkError>>,
         registration: crate::process::QueryRegistration,
         cancel: Option<CancellationToken>,
+        startup: Vec<Result<ProtocolEvent, SdkError>>,
     ) -> Self {
         Self {
             events: Some(events),
+            pending: startup.into(),
             result: None,
             registration: Some(registration),
             cancel: cancel.map(|token| Box::pin(token.cancelled_owned())),
@@ -334,6 +347,7 @@ impl Query {
     fn finish(&mut self) {
         self.registration.take();
         self.events.take();
+        self.pending.clear();
         self.cancel.take();
     }
 
@@ -350,7 +364,10 @@ impl Query {
             self.finish();
             return Poll::Ready(Some(Err(SdkError::Cancelled)));
         }
-        let event = ready!(events.poll_recv(cx));
+        let event = match self.pending.pop_front() {
+            Some(event) => Some(event),
+            None => ready!(events.poll_recv(cx)),
+        };
         match &event {
             Some(Ok(ProtocolEvent::Result(result))) => {
                 self.result = Some(result.clone());

@@ -18,6 +18,10 @@ test('anonymous analytics counts v1/v2, masks rare groups and limits readers to 
   ]};
   assert.equal((await send(v2)).status,204);
   assert.equal((await send(v2)).status,204); // Anonymous retries may repeat.
+  for (const buildId of ['v1.2.3-aaa-linux-x86_64','v1.2.3-bbb-linux-x86_64']) {
+    const events=Array(5).fill({event:'crash',stack:['0000000000001234'],buildId});
+    assert.equal((await send({version:2,release:'1.2.3',events})).status,204);
+  }
   assert.equal((await send({version:2,release:'untrusted private release label',events:Array(5).fill(install)})).status,204);
   assert.equal((await send({version:2,release:'1.2.3',events:[{...install,accountId:'should-not-appear'}]})).status,400);
   assert.equal((await send({version:1,events:[{...install,ip:'should-not-appear'}]})).status,400);
@@ -36,8 +40,12 @@ test('anonymous analytics counts v1/v2, masks rare groups and limits readers to 
   assert.equal(totals.first_turn.durationMs,420);
   assert.equal(totals.session.total,20);
   assert.equal(totals.command.total,30);
-  assert.equal(totals.crash.samples,10);
+  assert.equal(totals.crash.samples,20);
   assert.ok(output.breakdowns.some(row=>row.event==='install'&&row.release==='other'&&row.samples===10));
   assert.ok(output.breakdowns.some(row=>row.event==='crash'&&row.release==='1.2.3'&&row.newFingerprint===1));
+  const crashLabels=output.breakdowns.filter(row=>row.event==='crash'&&row.label.startsWith('v1.2.3-'));
+  assert.equal(crashLabels.length,2);
+  assert.equal(new Set(crashLabels.map(row=>row.label)).size,2);
+  assert.ok(crashLabels.every(row=>row.samples===5&&row.newFingerprint===1));
   assert.doesNotMatch(JSON.stringify(output),/windows|untrusted private release label|accountId|deviceId|should-not-appear/u);
 });

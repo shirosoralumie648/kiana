@@ -3,6 +3,7 @@
 port forwarding, ambient key, system sshd or filesystem access via SSH.
 """
 import fcntl
+import json
 import os
 import pty
 import select
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import termios
 import threading
+import time
 import unittest
 
 import test_unified_terminal as tui
@@ -93,9 +95,21 @@ def connection(conn, key, argv, cwd, env):
             client.wait(timeout=5)
 
 
+class SshEnvironment(unittest.TestCase):
+    """Linux 上 SSH 测试依赖缺失时要明确失败，不能静默跳过整个文件。"""
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux CI only")
+    def test_ssh_fixture_dependencies_are_installed(self):
+        self.assertIsNotNone(paramiko, "Linux 上需要 paramiko 才能跑 SSH 终端测试")
+        self.assertTrue(shutil.which("ssh"), "Linux 上需要 OpenSSH ssh")
+        self.assertTrue(shutil.which("ssh-keygen"), "Linux 上需要 ssh-keygen")
+
+
 @unittest.skipUnless(sys.platform == "linux" and paramiko and shutil.which("ssh")
                      and shutil.which("ssh-keygen"), "requires OpenSSH and Paramiko on Linux")
-class Ssh(tui.Shell):
+class SshCase(tui.Shell):
+    """SSH fixture shared by the Ssh and SshAuto cases; carries no tests."""
+
     def start(self):
         self.ident = self.root / "fixture-key"
         subprocess.run(["ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-f", self.ident],
@@ -152,6 +166,20 @@ class Ssh(tui.Shell):
     def expect_startup(self):
         self.expect(self.target)
 
+    def wait_status(self, status, timeout=5):
+        path = self.sock.with_suffix(".json")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if json.loads(path.read_text()).get("status") == status:
+                    return
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        self.fail(f"状态文件 status 不是 {status!r}")
+
+
+class Ssh(SshCase):
     def test_ssh_disconnect_while_running(self):
         self.send("LONG_AGENT", "AGENT_FIRST")
         self.key(tui.SWITCH, "Kiana Work")
@@ -168,6 +196,86 @@ class Ssh(tui.Shell):
         self.key(tui.SWITCH, "AGENT_LAST")
         self.assertIn("AGENT_FIRST", "".join(self.rows().values()))
         self.assertEqual(len(self.requests), 1)
+        self.quit()
+        self.thread.join(timeout=5)
+        self.assertFalse(self.thread.is_alive())
+        self.assertFalse(self.sock.exists())
+
+
+@unittest.skipUnless(sys.platform == "linux" and paramiko and shutil.which("ssh")
+                     and shutil.which("ssh-keygen"), "requires OpenSSH and Paramiko on Linux")
+class SshAuto(SshCase):
+    """普通 kiana 默认常驻：SSH 短断线后重新 ssh 进来，按 Enter 接上。"""
+
+    env_changes = {"KIANA_KEEP_ALIVE": "1"}
+    reopening = False
+
+    def start(self):
+        super().start()
+        deadline = time.monotonic() + 5
+        socks = []
+        while time.monotonic() < deadline:
+            socks = sorted((self.root / "agent" / "terminals").glob("*.sock"))
+            if socks:
+                break
+            time.sleep(0.05)
+        self.assertTrue(socks, "自动常驻终端没有创建套接字：\n" + "\n".join(self.rows().values()))
+        self.sock = socks[0]
+
+    def launch_agent(self):
+        self.argv = [*self.cli[:2]]
+        self.transport()
+
+    def expect_startup(self):
+        if self.reopening:
+            # The reconnect prompt is a plain line, before synchronized TUI paints.
+            deadline = time.monotonic() + 12
+            data = bytearray()
+            while time.monotonic() < deadline and self.proc.poll() is None:
+                if select.select([self.master], [], [], 0.1)[0]:
+                    try:
+                        part = os.read(self.master, 65536)
+                    except OSError:
+                        break
+                    if not part:
+                        break
+                    self.output += part
+                    data.extend(part)
+                    if "按 Enter 接上" in data.decode(errors="replace"):
+                        break
+            self.assertIn("上次的任务还在进行", data.decode(errors="replace"))
+            self.assertIn("按 Enter 接上", data.decode(errors="replace"))
+            self.press("\r")
+        self.expect("Kiana Agent")
+
+    def stop_server(self):
+        self.server.release.set()
+        directory = self.root / "agent" / "terminals"
+        names = {p.stem for p in directory.glob("*.sock")} | {p.stem for p in directory.glob("*.json")}
+        for name in sorted(names):
+            subprocess.run([*self.cli[:2], "terminal", "--stop", "--name", name],
+                           env=self.env, cwd=self.project, capture_output=True, timeout=10,
+                           check=False)
+
+    def test_ssh_short_disconnect_auto_mode_reconnects_with_enter(self):
+        self.send("LONG_AGENT", "AGENT_FIRST")
+        self.proc.kill()
+        self.proc.wait(timeout=4)
+        self.thread.join(timeout=5)
+        self.assertFalse(self.thread.is_alive())
+        self.server.release.set()
+        self.assertTrue(self.server.finished.wait(timeout=5))
+        self.reopening = True
+        self.transport()
+        self.reopening = False
+        # The reconnect's first complete paint may already contain the reply;
+        # expect_startup consumed that paint while waiting for Kiana Agent.
+        if "AGENT_LAST" not in "".join(self.rows().values()):
+            self.expect("AGENT_LAST")
+        self.assertIn("AGENT_LAST", "".join(self.rows().values()))
+        self.assertIn("AGENT_FIRST", "".join(self.rows().values()))
+        self.assertEqual(len(self.requests), 1)
+        self.wait_status("done")
         self.quit()
         self.thread.join(timeout=5)
         self.assertFalse(self.thread.is_alive())

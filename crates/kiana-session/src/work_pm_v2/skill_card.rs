@@ -213,15 +213,16 @@ pub struct SkillCard {
     owner_text: Option<String>,
     lifecycle: SkillCardLifecycle,
     generation: u128,
-    verified_tasks: BTreeMap<SkillTaskId, i8>,
+    verified_tasks: BTreeMap<SkillTaskId, (bool, bool)>,
+    required_tasks: BTreeSet<SkillTaskId>,
     consecutive_failures: u8,
 }
 impl SkillCard {
     pub(crate) fn comparisons(&self) -> (usize, usize) {
         let results = self.verified_tasks.values();
         (
-            results.clone().filter(|&&n| n > 0).count(),
-            results.filter(|&&n| n < 0).count(),
+            results.clone().filter(|&&(a, b)| !a && b).count(),
+            results.filter(|&&(a, b)| a && !b).count(),
         )
     }
 
@@ -230,7 +231,7 @@ impl SkillCard {
     }
     /// The host freezes this identity on the skill arm of a paired trial.
     pub fn evaluation_revision(&self) -> CandidateRevision {
-        let digest = canonical_json_digest(&json!({
+        let mut identity = json!({
             "id": self.id.to_string(),
             "scope": self.scope.binding().map(|(repo, fingerprint)| (repo.to_string(), fingerprint)),
             "route": self.route,
@@ -238,7 +239,11 @@ impl SkillCard {
             "source_task": self.source_task,
             "instruction": self.evaluation_instruction(),
             "generation": self.generation.to_string(),
-        }));
+        });
+        if !self.required_tasks.is_empty() {
+            identity["required_tasks"] = json!(self.required_tasks);
+        }
+        let digest = canonical_json_digest(&identity);
         CandidateRevision(format!("skill-card-{digest}"))
     }
     fn reset_evidence(&mut self, lifecycle: SkillCardLifecycle) {
@@ -348,6 +353,7 @@ impl SkillCardLibrary {
             lifecycle: Candidate,
             generation: 0,
             verified_tasks: BTreeMap::new(),
+            required_tasks: BTreeSet::new(),
             consecutive_failures: 0,
         };
         self.cards.insert(id, card);
@@ -409,7 +415,7 @@ impl SkillCardLibrary {
         let Entry::Vacant(result) = card.verified_tasks.entry(task) else {
             return Err(DuplicateTrial);
         };
-        result.insert(i8::from(trial_passed) - i8::from(base_passed));
+        result.insert((base_passed, trial_passed));
         if card.lifecycle == Active {
             let next = card.consecutive_failures + 1;
             card.consecutive_failures = if trial_passed { 0 } else { next };
@@ -419,13 +425,40 @@ impl SkillCardLibrary {
         }
         Ok(())
     }
+    /// Freeze required holdouts before recording any trial for this candidate.
+    pub(crate) fn require_holdouts(
+        &mut self,
+        id: u64,
+        tasks: impl IntoIterator<Item = SkillTaskId>,
+    ) -> Result<(), SkillCardError> {
+        let card = self.cards.get_mut(&id).ok_or(UnknownCard)?;
+        let tasks: BTreeSet<_> = tasks.into_iter().collect();
+        if card.lifecycle != Candidate
+            || !card.verified_tasks.is_empty()
+            || !card.required_tasks.is_empty()
+            || tasks.is_empty()
+            || !tasks.is_subset(&self.holdout_tasks)
+        {
+            return Err(InvalidLifecycle);
+        }
+        card.required_tasks = tasks;
+        Ok(())
+    }
+
     pub fn promote_to_active(&mut self, id: u64) -> Result<(), SkillCardError> {
         let card = self.cards.get_mut(&id).ok_or(UnknownCard)?;
         if !matches!(card.lifecycle, Candidate | NeedsRevalidation) {
             return Err(InvalidLifecycle);
         }
         let (gains, regressions) = card.comparisons();
-        if !beneficial(gains, regressions) {
+        if !beneficial(gains, regressions)
+            || card.required_tasks.iter().any(|task| {
+                !card
+                    .verified_tasks
+                    .get(task)
+                    .is_some_and(|&(_, candidate)| candidate)
+            })
+        {
             return Err(InsufficientBenefit);
         }
         card.lifecycle = Active;

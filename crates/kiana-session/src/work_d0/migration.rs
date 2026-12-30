@@ -6,7 +6,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
@@ -19,11 +19,13 @@ use kiana_core::storage::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use backup::{backup_manifest, read_backup, read_backup_json, sync_directory, write_backup};
+use backup::{
+    backup_manifest, join_error, read_backup, read_backup_json, sync_directory, write_backup_at,
+};
 
 use crate::acceptance::AcceptanceStatus;
 use crate::subagent::work::{RunId, WORK_PROTOCOL_VERSION, WorkTerminal};
-use crate::subagent::work_store::WORK_RECORD_VERSION;
+use crate::subagent::work_store::SUPPORTED_WORK_RECORD_VERSIONS;
 
 use super::ledger::{
     DurableWorkLedgerV3, JournalEntry, LedgerEvent, LedgerSnapshot, RunTerminalOutcome,
@@ -167,31 +169,54 @@ pub fn dry_run_v2_to_v3(storage_dir: &Path) -> Result<MigrationDryRunReport, Mig
 }
 
 async fn scan_sources(storage_dir: &Path) -> Result<MigrationDryRunReport, MigrationError> {
-    let source_root = storage_dir.canonicalize()?;
+    // canonicalize/is_file 与目录枚举都是同步磁盘操作，放进阻塞线程池，避免卡住主线程。
+    let probe_dir = storage_dir.to_path_buf();
+    let (source_root, is_file, has_main) =
+        tokio::task::spawn_blocking(move || -> Result<(PathBuf, bool, bool), MigrationError> {
+            let source_root = probe_dir.canonicalize()?;
+            let is_file = probe_dir.is_file();
+            let has_main = !is_file && probe_dir.join(MAIN_FILE).is_file();
+            Ok((source_root, is_file, has_main))
+        })
+        .await
+        .map_err(join_error)??;
     let mut sources = Vec::new();
-    if storage_dir.is_file() {
-        sources.push(scan_export(storage_dir, file_name(storage_dir)?)?);
-    } else if storage_dir.join(MAIN_FILE).is_file() {
+    if is_file {
+        sources.push(scan_export(storage_dir, file_name(storage_dir)?).await?);
+    } else if has_main {
         if let Some(report) = scan_native(storage_dir, &source_root, ".".into()).await? {
             sources.push(report);
         }
     } else {
-        let mut entries = fs::read_dir(storage_dir)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let kind = entry.file_type()?;
-            if kind.is_dir() && path.join(MAIN_FILE).is_file() {
+        let list_dir = storage_dir.to_path_buf();
+        let entries = tokio::task::spawn_blocking(
+            move || -> Result<Vec<(PathBuf, bool, bool)>, MigrationError> {
+                let mut entries = fs::read_dir(&list_dir)?.collect::<Result<Vec<_>, _>>()?;
+                entries.sort_by_key(|entry| entry.file_name());
+                let mut listed = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let path = entry.path();
+                    let kind = entry.file_type()?;
+                    let is_dir_with_main = kind.is_dir() && path.join(MAIN_FILE).is_file();
+                    let is_json_export = kind.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|extension| extension == "json")
+                        && path.file_name().is_some_and(|name| name != MANIFEST_FILE);
+                    listed.push((path, is_dir_with_main, is_json_export));
+                }
+                Ok(listed)
+            },
+        )
+        .await
+        .map_err(join_error)??;
+        for (path, is_dir_with_main, is_json_export) in entries {
+            if is_dir_with_main {
                 if let Some(report) = scan_native(&path, &source_root, file_name(&path)?).await? {
                     sources.push(report);
                 }
-            } else if kind.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "json")
-                && path.file_name().is_some_and(|name| name != MANIFEST_FILE)
-            {
-                sources.push(scan_export(&path, file_name(&path)?)?);
+            } else if is_json_export {
+                sources.push(scan_export(&path, file_name(&path)?).await?);
             }
         }
     }
@@ -205,8 +230,12 @@ fn file_name(path: &Path) -> io::Result<String> {
         .ok_or_else(|| io::Error::other("migration source name is not valid UTF-8"))
 }
 
-fn scan_export(path: &Path, name: String) -> Result<MigrationSourceReport, MigrationError> {
-    let bytes = fs::read(path)?;
+async fn scan_export(path: &Path, name: String) -> Result<MigrationSourceReport, MigrationError> {
+    // 导出的 v2 JSON 可能很大，整份读取放进阻塞线程池。
+    let read_path = path.to_path_buf();
+    let bytes = tokio::task::spawn_blocking(move || fs::read(&read_path))
+        .await
+        .map_err(join_error)??;
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(value) => Ok(plan(name, &canonical_json_string(&value), &value)),
         Err(error) => {
@@ -227,23 +256,34 @@ async fn scan_native(
     source_root: &Path,
     name: String,
 ) -> Result<Option<MigrationSourceReport>, MigrationError> {
-    let temp_root = std::env::temp_dir().canonicalize()?;
-    if temp_root.starts_with(source_root) {
-        return Err(io::Error::other("temporary directory is inside the migration source").into());
-    }
-    let temp = tempfile::tempdir_in(temp_root)?;
-    // main 在最后一次提交确认后才引用 sidecar，先冻结 main 可忽略随后追加的尾部。
-    fs::copy(path.join(MAIN_FILE), temp.path().join(MAIN_FILE))?;
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let is_sidecar = name.to_str().is_some_and(|name| {
-            name.ends_with(".jsonl") && (name.starts_with("doc-") || name.starts_with("task-"))
-        });
-        if is_sidecar && entry.file_type()?.is_file() {
-            fs::copy(entry.path(), temp.path().join(name))?;
+    // 建临时目录、复制 main 与 sidecar、枚举源目录都是同步磁盘操作，整体放进阻塞线程池。
+    let source_path = path.to_path_buf();
+    let source_root = source_root.to_path_buf();
+    let temp = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, MigrationError> {
+        let temp_root = std::env::temp_dir().canonicalize()?;
+        if temp_root.starts_with(&source_root) {
+            return Err(
+                io::Error::other("temporary directory is inside the migration source").into(),
+            );
         }
-    }
+        let temp = tempfile::tempdir_in(temp_root)?;
+        // main 在最后一次提交确认后才引用 sidecar，先冻结 main 可忽略随后追加的尾部。
+        fs::copy(source_path.join(MAIN_FILE), temp.path().join(MAIN_FILE))?;
+        for entry in fs::read_dir(&source_path)? {
+            let entry = entry?;
+            let entry_name = entry.file_name();
+            let is_sidecar = entry_name.to_str().is_some_and(|entry_name| {
+                entry_name.ends_with(".jsonl")
+                    && (entry_name.starts_with("doc-") || entry_name.starts_with("task-"))
+            });
+            if is_sidecar && entry.file_type()?.is_file() {
+                fs::copy(entry.path(), temp.path().join(entry_name))?;
+            }
+        }
+        Ok(temp)
+    })
+    .await
+    .map_err(join_error)??;
     let storage = open_node_jsonl_storage(
         temp.path()
             .to_str()
@@ -513,7 +553,7 @@ fn convert(key: &str, raw: &Value) -> Result<(MigrationIdentity, WorkConversion)
                 .forked_from
                 .as_ref()
                 .is_some_and(|uid| !uid.trim().is_empty());
-        if run.version != WORK_RECORD_VERSION
+        if !SUPPORTED_WORK_RECORD_VERSIONS.contains(&run.version)
             || run.protocol != WORK_PROTOCOL_VERSION
             || run.request.protocol != run.protocol
             || run_key.trim().is_empty()
@@ -707,7 +747,23 @@ pub async fn adopt_v2_to_v3(
         migrated_works: report.conversion_plan.len(),
         journal_seq: JournalSeq(1),
     };
-    write_backup(store, backup_dir, &receipt, &archive)?;
+    // 写备份文件、校验与目录 fsync 都是同步磁盘操作，参数搬进阻塞线程池。
+    let backup_slot = store.slot().to_owned();
+    let backup_storage_path = store.storage_path();
+    let backup_dir_owned = backup_dir.to_path_buf();
+    let backup_receipt = receipt.clone();
+    let backup_archive = archive.clone();
+    tokio::task::spawn_blocking(move || {
+        write_backup_at(
+            &backup_slot,
+            backup_storage_path.as_deref(),
+            &backup_dir_owned,
+            &backup_receipt,
+            &backup_archive,
+        )
+    })
+    .await
+    .map_err(join_error)??;
     crash(&crash_hook, MigrationCrashPoint::C1BeforeCommitAfterFreeze)?;
     let states = report
         .conversion_plan
@@ -759,7 +815,11 @@ async fn resume(
         .adoption
         .filter(|receipt| receipt.migration_id == migration_id)
         .ok_or(MigrationError::AdoptionConflict)?;
-    let (manifest, _) = read_backup(backup_dir)?;
+    // 读取并校验备份文件（含 SHA-256）放进阻塞线程池。
+    let backup_dir_owned = backup_dir.to_path_buf();
+    let (manifest, _) = tokio::task::spawn_blocking(move || read_backup(&backup_dir_owned))
+        .await
+        .map_err(join_error)??;
     if manifest != backup_manifest(store, &receipt) {
         return Err(MigrationError::AdoptionConflict);
     }
@@ -912,7 +972,11 @@ pub async fn rollback_from_backup(
     backup_dir: &Path,
     target_dir: &Path,
 ) -> Result<(), MigrationError> {
-    let (manifest, bytes) = read_backup(backup_dir)?;
+    // 读取并校验备份文件（含 SHA-256）放进阻塞线程池。
+    let backup_dir_owned = backup_dir.to_path_buf();
+    let (manifest, bytes) = tokio::task::spawn_blocking(move || read_backup(&backup_dir_owned))
+        .await
+        .map_err(join_error)??;
     let source: JsonObject = read_backup_json(&bytes)?;
     let wire = Value::from_iter(source.clone());
     let text = std::str::from_utf8(&bytes).map_err(storage_failure)?;
@@ -921,7 +985,11 @@ pub async fn rollback_from_backup(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let stage = tempfile::tempdir_in(parent)?;
+    // 建隔离临时目录也是磁盘写入，放进阻塞线程池。
+    let stage_parent = parent.to_path_buf();
+    let stage = tokio::task::spawn_blocking(move || tempfile::tempdir_in(stage_parent))
+        .await
+        .map_err(join_error)??;
     let store = DurableWorkLedgerV3::new(stage.path(), manifest.slot);
     store
         .transact::<()>(&RestoreV2(&source))
@@ -935,14 +1003,23 @@ pub async fn rollback_from_backup(
     let slot = store.storage_path().expect("durable rollback slot");
     let target_slot = target_dir.join(slot.file_name().expect("durable slot name"));
     drop(store);
-    sync_directory(&slot)?;
-    fs::create_dir(target_dir)?;
-    if let Err(error) = fs::rename(&slot, target_slot) {
-        let _ = fs::remove_dir(target_dir);
-        return Err(error.into());
-    }
-    sync_directory(target_dir)?;
-    sync_directory(parent)?;
+    // 发布槽位：fsync 临时槽位、建目标目录、rename、失败清理、再 fsync 目录，整体放进
+    // 阻塞线程池；失败清理不能被调用方取消打断（这里不接取消）。
+    let target_dir_owned = target_dir.to_path_buf();
+    let parent_owned = parent.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), MigrationError> {
+        sync_directory(&slot)?;
+        fs::create_dir(&target_dir_owned)?;
+        if let Err(error) = fs::rename(&slot, &target_slot) {
+            let _ = fs::remove_dir(&target_dir_owned);
+            return Err(error.into());
+        }
+        sync_directory(&target_dir_owned)?;
+        sync_directory(&parent_owned)?;
+        Ok(())
+    })
+    .await
+    .map_err(join_error)??;
     Ok(())
 }
 

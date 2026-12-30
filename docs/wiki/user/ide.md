@@ -36,7 +36,9 @@
 
 在项目终端输入 `:work home` 会回到这一个项目的首页。要接着处理其他项目或个人安排，从命令面板打开标有 Personal PM 的工作台。
 
-每次运行命令都会新建一个集成终端。Agent 和 Work 可同时使用。多根工作区的 Agent 和项目 Work 会先提示选择目录。个人工作台在受信任的空窗口也能打开。扩展把所在主机的用户主目录设为[终端初始目录](https://code.visualstudio.com/api/references/vscode-api#TerminalOptions)，管理目录由 Kiana 按个人档案确定。Agent 和项目 Work 需要至少一个可供终端访问的项目目录。关闭对应终端会结束该 Kiana 进程；重载 VS Code 窗口后，需要重新运行命令。Agent 和 Work 的使用方式见[使用 Agent 和 Work](agent-and-work.md)。
+侧栏「进行中」会列出活动工单、最近有结果的工单和未读失败汇报。没有回执的失败也会保留在侧栏，显示尚无验收结果；打开侧栏不会自动把汇报标成已读。选择失败汇报可在 Work 面板查看对应工单。处理并确认后，该汇报会从侧栏待处理列表移到近期结果中；真正没有工单时仍显示空提示。
+
+每次运行命令都会新建一个集成终端。Agent 和 Work 可同时使用。同一对话在另一个窗口或终端打开时，新窗口只读跟随并自动同步新内容，输入 `/takeover` 请求接手；原窗口活动结束并完成核对后转为只读。多根工作区的 Agent 和项目 Work 会先提示选择目录。个人工作台在受信任的空窗口也能打开。扩展把所在主机的用户主目录设为[终端初始目录](https://code.visualstudio.com/api/references/vscode-api#TerminalOptions)，管理目录由 Kiana 按个人档案确定。Agent 和项目 Work 需要至少一个可供终端访问的项目目录。关闭对应终端会结束该 Kiana 进程；重载 VS Code 窗口后，需要重新运行命令。Agent 和 Work 的使用方式见[使用 Agent 和 Work](agent-and-work.md)。
 
 ### 配置
 
@@ -61,6 +63,14 @@
 ### 工作区信任与适用范围
 
 扩展只在受信任的工作区启用命令，不支持虚拟工作区。工作区应使用本地或 VS Code Remote 文件系统，并且 Kiana 必须能从终端访问对应目录。安装和调用扩展不会自动启用后文的 MCP 集成服务。
+
+### 回复中的文件跳转
+
+**已做**（#756，最后核对 2026-12-29）回复中的反引号路径和行号支持中文目录、空格及 `#`。含目录分隔符或已知文件扩展名的根目录路径可直接跳转；其他根目录文件可加 `./` 明确引用。带明确行号的文件名也可跳转。网址和普通代码如 `console.log`、`user.name` 不生成文件跳转。无目录的根文件按常见扩展名启发式识别，像 `config.json` 这样的代码成员与同名根文件无法仅凭文本区分。点击后只在当前可信项目根目录内解析真实文件并跳到指定行；不存在或无法读取的文件、无效行号不会打开，并会显示原因提示。`ide/tests/conversation-links.test.mjs` 覆盖渲染入口和 VS Code 扩展动作入口。Closes #756。
+
+### 项目规则
+
+保存项目规则时，适用路径可用逗号或换行分隔；glob 花括号里的逗号保留在同一条路径中，例如 `src/**/*.{ts,tsx}`。留空仍按开场加载处理，路径是否合法由保存接口校验。
 
 ## 二、外部 IDE 集成（MCP 锁文件协议）
 
@@ -151,7 +161,7 @@ kiana --offline
 
 #### 诊断
 
-宿主接入诊断扩展后，`ide.diagnostics.enabled` 控制 `ide_diagnostics` 的注册。工具通过 `ide/getDiagnostics` 查询诊断，可传 `uri` 限定单个文件，省略时查询全部。文本摘要最多列 20 个文件，字符上限取 `ide.diagnostics.maxSummaryChars` 和 4000 中的较小值。
+宿主接入诊断扩展后，只有 `ide.diagnostics.enabled` 为真且 IDE 已连接时才注册 `ide_diagnostics`。未连接时该工具不出现在模型可见的工具表中；IDE 连接或断开后，空闲会话会重建扩展以刷新工具表。工具通过 `ide/getDiagnostics` 查询诊断，可传 `uri` 限定单个文件，省略时查询全部。文本摘要最多列 20 个文件，字符上限取 `ide.diagnostics.maxSummaryChars` 和 4000 中的较小值。若连接在注册后断开，调用会返回带连接指引的工具错误。
 
 ### 外部 IDE 设置键
 
@@ -161,12 +171,17 @@ kiana --offline
 | `ide.initializeTimeoutMs` | 正整数 | `30000` | MCP 握手超时，单位为毫秒。 |
 | `ide.diffTool` | 字符串 | `"auto"` | `"auto"` 使用可用的 IDE 差异确认，`"native"` 走常规写入流程。 |
 | `ide.contextSharing.enabled` | 布尔值 | `true` | 控制逐轮上下文推送。 |
-| `ide.diagnostics.enabled` | 布尔值 | `true` | 控制宿主诊断工具的注册。 |
+| `ide.diagnostics.enabled` | 布尔值 | `true` | 允许宿主在 IDE 已连接时注册诊断工具；未连接时不注册。 |
 | `ide.diagnostics.maxSummaryChars` | 正整数 | `4000` | 文本摘要的字符上限，运行时最高取 4000。 |
+
+## 三、JetBrains IDE（ACP）
+
+PyCharm、IntelliJ IDEA、WebStorm 等 JetBrains 自家 IDE 通过 Agent Client Protocol（ACP）接入 Kiana：运行 `kiana ide install jetbrains` 把 Kiana 条目写进 `~/.jetbrains/acp.json` 的 `agent_servers`，再到 AI Chat 的 Configure ACP Agents 里选择 Kiana。安装、撤销、当前能力和限制见 [JetBrains IDE 接入（ACP）](jetbrains.md)。
 
 ## 相关页面
 
 - [快速开始](getting-started.md)
+- [JetBrains IDE 接入（ACP）](jetbrains.md)
 - [交互模式（TUI）](interactive-mode.md)
 - [IDE、Git 与审查集成](integrations.md)
 - [CLI 参考](cli.md)

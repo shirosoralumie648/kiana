@@ -83,14 +83,19 @@ pub fn normalize_workspace_relative(
     for component in relative.components() {
         match component {
             Component::Normal(part) => {
-                let text = part.to_string_lossy();
+                let Some(text) = part.to_str() else {
+                    return Err(ProvenanceError::OutsideWorkdir {
+                        path: path.to_string_lossy().into_owned(),
+                        workdir: workdir.to_string_lossy().into_owned(),
+                    });
+                };
                 if text.eq_ignore_ascii_case(".git") {
                     return Err(ProvenanceError::OutsideWorkdir {
                         path: path.to_string_lossy().into_owned(),
                         workdir: workdir.to_string_lossy().into_owned(),
                     });
                 }
-                parts.push(text.into_owned());
+                parts.push(text.to_owned());
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {

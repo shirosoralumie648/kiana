@@ -147,11 +147,51 @@ impl SkillTool {
         self.invoke_inner(name, InvocationSource::User(raw_arguments))
     }
 
+    /// 渲染 `context: fork` 技能交给子代理的正文（不登记激活）。
+    ///
+    /// 校验与用户路径一致（`user-invocable`、`arguments` 占位符替换），但只返回
+    /// `<skill>` 块，不写激活台账；技能在子代理里单独执行，主对话不接收正文。
+    pub fn render_user_fork(&self, name: &str, raw_arguments: &str) -> Result<String, String> {
+        let (content, _) = self.render_inner(name, InvocationSource::User(raw_arguments))?;
+        Ok(content)
+    }
+
     fn invoke_inner(
         &self,
         name: &str,
         source: InvocationSource<'_>,
     ) -> Result<SkillToolOutcome, String> {
+        let (content, files) = self.render_inner(name, source)?;
+        let definition = self
+            .definitions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|definition| definition.name() == name)
+            .cloned()
+            .ok_or_else(|| format!("Unknown skill: {name}"))?;
+        let mut activation =
+            SkillActivation::from_metadata(definition.name(), &definition.metadata);
+        if let Some(ttl) = *self
+            .ttl
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            activation = activation.with_ttl(ttl);
+        }
+        self.activations.activate(activation.clone());
+        Ok(SkillToolOutcome {
+            content,
+            activation,
+            files,
+        })
+    }
+
+    fn render_inner(
+        &self,
+        name: &str,
+        source: InvocationSource<'_>,
+    ) -> Result<(String, Vec<String>), String> {
         // Snapshot only the selected skill and release the registry lock
         // before consulting current session policy or reading its directory.
         let definition = self
@@ -213,22 +253,7 @@ impl SkillTool {
         content.push_str("\n<skill_content>\n");
         content.push_str(&escape_xml(&body));
         content.push_str("\n</skill_content>\n</skill>");
-
-        let mut activation =
-            SkillActivation::from_metadata(definition.name(), &definition.metadata);
-        if let Some(ttl) = *self
-            .ttl
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
-            activation = activation.with_ttl(ttl);
-        }
-        self.activations.activate(activation.clone());
-        Ok(SkillToolOutcome {
-            content,
-            activation,
-            files,
-        })
+        Ok((content, files))
     }
 }
 

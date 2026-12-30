@@ -1,15 +1,14 @@
 //! WP19-S14 跨会话统计缓存，按版本读取并增量更新，写入使用非阻塞文件锁。
 
 use std::collections::BTreeMap;
-use std::fs::{self, Metadata, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, Metadata};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use kiana_core::file_lock::FileLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uuid::Uuid;
 
 use crate::session_maintenance::check_regular_or_missing;
 use crate::stats::{
@@ -257,27 +256,9 @@ fn cache_io<T>(path: &Path, result: io::Result<T>) -> Result<T, StatsError> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let temp = parent.join(format!(".stats-cache-{}.tmp", Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp)?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    kiana_core::atomic_file::write_atomic(
+        path,
+        bytes,
+        kiana_core::atomic_file::AtomicWriteMode::Private,
+    )
 }

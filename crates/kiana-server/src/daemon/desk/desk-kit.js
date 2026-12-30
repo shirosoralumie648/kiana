@@ -10,7 +10,7 @@ const node = (tag, text, cls) => {
 };
 const states = {
   queued: '待接单', waiting: '等待前置', running: '执行中',
-  accepted: '已验收', cancelled: '已取消', needs_review: '待核对', failed: '派工失败', outdated: '已过期',
+  accepted: '已验收', accepted_manual: '已验收（人工）', cancelled: '已取消', needs_review: '待核对', reworked: '已退回返工', failed: '派工失败', outdated: '已过期',
 };
 const checks = {passed: '通过', failed: '未通过', unverified: '尚未验证'};
 function greet() {

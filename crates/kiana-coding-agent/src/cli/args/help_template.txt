@@ -15,7 +15,7 @@
   {app} --version                查看版本号
 
 {bold_open}配置{bold_close}
-  {app} --list-models [关键词]   列出可用模型
+  {app} --list-models [关键词]   列出可用模型（用 all 查看全部）
   {app} auth login --provider <名称>   配置渠道密钥
   {app} auth device-code         获取设备码并登录
   {app} login --device-code      使用设备码登录
@@ -25,6 +25,8 @@
   {app} install <来源>           安装扩展或技能包
   {app} packages                 管理已安装的资源
   {app} skill lint [路径…]      检查技能包里的问题
+  {app} ide install jetbrains    配置 JetBrains IDE 的 ACP 入口
+  {app} ide uninstall jetbrains  移除 JetBrains IDE 的 ACP 入口
   {app} update --check           检查更新
   --model <渠道/模型>            为本会话选择模型
   --permission-mode <mode>       设置权限档位，例如 read-only 或 workspace

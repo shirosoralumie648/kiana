@@ -137,6 +137,7 @@ fn make_request(
 fn success_result(request: &WorkRequest, evidence: Vec<WorkEvidence>) -> WorkResult {
     WorkResult {
         protocol: request.protocol,
+        execution: None,
         work_id: request.work_id,
         run_id: Some(request.run_id.clone()),
         terminal: WorkTerminal::Success { output: None },
@@ -255,6 +256,7 @@ async fn oversized_test_output_spills_to_artifact_store_and_verifies_passed() {
             "call-big-test",
             &output_value,
             ReceiptStatus::Succeeded,
+            None,
             None,
         );
         let spilled = &receipts.receipts()[0];
@@ -403,6 +405,7 @@ async fn dirty_working_tree_mutation_after_tool_execution_invalidates_receipt_as
             args_artifact: None,
             output_artifact: None,
             status: "succeeded".into(),
+            failure_stage: None,
             host_builtin: Some(true),
             signed_receipt: None,
         }];
@@ -470,6 +473,7 @@ async fn dirty_working_tree_mutation_after_tool_execution_invalidates_receipt_as
                 args_artifact: None,
                 output_artifact: None,
                 status: "succeeded".into(),
+                failure_stage: None,
                 host_builtin: Some(true),
                 signed_receipt: None,
             }],

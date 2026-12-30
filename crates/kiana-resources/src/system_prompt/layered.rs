@@ -135,9 +135,13 @@ fn build_layered(
     sections.insert("mode_contract".into(), contract.into());
     sections.insert(
         "truth_and_cockpit".into(),
-        templates::TRUTH_AND_COCKPIT.into(),
+        format!(
+            "{}\n\n{}",
+            templates::TRUTH_AND_COCKPIT,
+            templates::SAFETY_AND_BOUNDARIES
+        ),
     );
-    insert_tool_sections(&mut sections, &options, &declared_tools, false);
+    insert_tool_sections(&mut sections, &options, &declared_tools);
     if include_docs {
         sections.insert("docs".into(), DEFAULT_DOCS.into());
     }

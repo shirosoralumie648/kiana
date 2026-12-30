@@ -42,6 +42,7 @@ async fn report_fixture() -> Harness {
                 original_bytes: 30,
                 truncated: true,
                 depth: 0,
+                rule_trigger: None,
             },
             InstructionFile {
                 path: imported,
@@ -52,6 +53,7 @@ async fn report_fixture() -> Harness {
                 original_bytes: 10,
                 truncated: false,
                 depth: 1,
+                rule_trigger: None,
             },
         ],
         diagnostics: vec![

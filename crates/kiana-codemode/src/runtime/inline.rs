@@ -109,6 +109,10 @@ enum ForwardItem {
 /// 返回的 launcher 可以多次调用：每次新建一个 VM 与一个转发任务。inline 栈档在首次需要时准备。
 ///
 /// TS: `inline.ts#inlineLauncher`。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "VM 线程的 post 回调是同步的且 run_vm_thread 已进入 tokio runtime handle 上下文，blocking_send 会 panic；有界 try_send 满时丢消息会丢失输出/终态或宿主投递结果，故出站与入站转发保留无界通道，由 forward_messages 在 host_event_loop 闸门边界逐批消费、deliver_results 串行投递；单轮同步脚本大量输出仍可能堆积，剩余风险已列入遗留项"
+)]
 pub fn inline_launcher(wasm: CodemodeWasmModule, interrupt_budget: u32) -> VmLauncher {
     Arc::new(move |data: VmStartData, events: Arc<dyn VmEvents>| {
         let wasm = wasm.clone();

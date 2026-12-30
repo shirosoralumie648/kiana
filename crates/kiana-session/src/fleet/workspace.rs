@@ -97,6 +97,10 @@ fn git_path(bytes: &[u8]) -> Result<PathBuf, FleetError> {
     Ok(PathBuf::from(path))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fleet git 子进程需保留参数、工作目录与输出语义"
+)]
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, FleetError> {
     let output = Command::new("git").current_dir(root).args(args).output()?;
     if !output.status.success() {

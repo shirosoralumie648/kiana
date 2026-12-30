@@ -105,6 +105,12 @@ export interface ResultBudget {
   used: number;
 }
 
+/** Visible text channel and display text in a response containing a refusal. */
+export interface ResultContentBlock {
+  kind: "text" | "refusal";
+  text: string;
+}
+
 /** The terminal stream-json result, including output, usage, and failure metadata. */
 export interface ResultObject {
   /** Discriminator when the result is carried as a stream event. */
@@ -115,6 +121,8 @@ export interface ResultObject {
   is_error: boolean;
   /** Final result text. */
   result: string;
+  /** Ordered visible text blocks, present when the model explicitly refused. */
+  content_blocks?: ResultContentBlock[] | null;
   /** Identifier of the session that produced the result. */
   session_id: string;
   /** Number of turns reported by Kiana. */

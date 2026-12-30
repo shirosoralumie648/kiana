@@ -21,7 +21,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{MemoryConfig, MemoryScope, ScopePaths};
-use crate::entry::{MemoryEntryDraft, MemoryType};
+use crate::entry::{MemoryAlias, MemoryEntryDraft, MemoryType};
 use crate::error::{MemoryError, MemoryResult, io_error};
 use crate::index::IndexEntry;
 use crate::lock::FileLock;
@@ -122,6 +122,10 @@ pub struct ManifestEntry {
     /// 距今天数（floor）。
     pub age_days: u64,
     pub preference_scope: Option<crate::entry::PreferenceScope>,
+    /// 合并后保留的旧名称及来源版本。
+    pub aliases: Vec<MemoryAlias>,
+    /// 取代本条记忆的条目 id。
+    pub superseded_by: Option<String>,
     pub(crate) expires_at_ms: u64,
 }
 
@@ -138,6 +142,17 @@ pub struct Manifest {
     pub truncated: bool,
     /// 被跳过的坏文件。
     pub errors: Vec<ScanError>,
+}
+
+/// Recall-only scan: keep inactive headers as context, but do not offer them as candidates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecallScan {
+    /// All read headers, including context required for scope and alias validation.
+    pub manifest: Manifest,
+    /// Number of entries belonging to the original, unexpanded manifest.
+    pub base_count: usize,
+    /// Paths whose reliable headers show an inactive validity interval.
+    pub inactive_paths: Vec<PathBuf>,
 }
 
 /// 单次写入操作。

@@ -99,6 +99,8 @@
 //! 先看 [`ContextHost`] 与 [`ExtensionContext`]（Rust 视图），再看 [`JsExtensionContext`] 的
 //! 原生方法与 `js/context.js` 的外观，最后看 `handle_context_call` 的分派与各 `spawn_*` 宿主任务。
 
+mod callback_commands;
+use callback_commands::process_callback_command;
 mod direct_tool;
 
 use std::path::{Path, PathBuf};
@@ -1018,7 +1020,45 @@ enum CallbackCommand {
 /// 宿主任务手里的回调桥（`Send + Sync`；函数本体留在 JS 线程的泵任务里）。
 #[derive(Clone)]
 struct CallbackBridge {
-    tx: tokio::sync::mpsc::UnboundedSender<CallbackCommand>,
+    tx: tokio::sync::mpsc::Sender<CallbackCommand>,
+    /// 有界队列满时暂存的 `Release`，由泵任务优先取走，避免回调表项泄漏。
+    pending_releases: Arc<Mutex<Vec<u64>>>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+/// 泵任务：优先释放 `pending_releases`，再按序处理通道里的回调命令。
+async fn run_callback_pump(
+    apply: crate::engine::HostCallback,
+    release: crate::engine::HostCallback,
+    mut rx: tokio::sync::mpsc::Receiver<CallbackCommand>,
+    pending_releases: Arc<Mutex<Vec<u64>>>,
+    wake: Arc<tokio::sync::Notify>,
+) {
+    loop {
+        let pending: Vec<u64> = {
+            let mut pending = lock(&pending_releases);
+            std::mem::take(&mut *pending)
+        };
+        // Every command already queued when a release overflowed must run before
+        // that release. Snapshot the queue length so a busy producer cannot delay
+        // releases indefinitely.
+        let queued = if pending.is_empty() { 0 } else { rx.len() };
+        for _ in 0..queued {
+            if let Ok(command) = rx.try_recv() {
+                process_callback_command(&apply, &release, command);
+            }
+        }
+        for callback_id in pending {
+            release.invoke(vec![HostValue::Number(callback_id as f64)]);
+        }
+        let command = tokio::select! {
+            biased;
+            _ = wake.notified() => continue,
+            command = rx.recv() => command,
+        };
+        let Some(command) = command else { break };
+        process_callback_command(&apply, &release, command);
+    }
 }
 
 /// 全局回调调用序号。
@@ -1042,42 +1082,21 @@ impl CallbackBridge {
         let release: Function<'js> = kiana.get("releaseCallback")?;
         let apply = sender.capture(apply);
         let release = sender.capture(release);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CallbackCommand>();
-        tokio::task::spawn_local(async move {
-            while let Some(command) = rx.recv().await {
-                match command {
-                    CallbackCommand::Invoke {
-                        callback_id,
-                        args,
-                        call_id,
-                        ctx_handle,
-                        record_error,
-                        reply,
-                    } => {
-                        // 先登记等待者，再调用 JS：`applyCallback` 在回调同步抛出（或返回
-                        // 已决 Promise）时会**同步**调用 `__kiana_ctx_callback_done`，之后
-                        // 再登记就永远等不到结果。
-                        if let Some(reply) = reply {
-                            lock(&CALLBACK_WAITERS).insert(call_id, reply);
-                        }
-                        let sent = apply.invoke(vec![
-                            HostValue::Number(callback_id as f64),
-                            HostValue::Json(args),
-                            HostValue::Number(call_id as f64),
-                            HostValue::Number(ctx_handle as f64),
-                            HostValue::Bool(record_error),
-                        ]);
-                        if !sent && let Some(reply) = lock(&CALLBACK_WAITERS).remove(&call_id) {
-                            let _ = reply.send(Err("extension runtime is shut down".to_owned()));
-                        }
-                    }
-                    CallbackCommand::Release { callback_id } => {
-                        release.invoke(vec![HostValue::Number(callback_id as f64)]);
-                    }
-                }
-            }
-        });
-        Ok(Some(Self { tx }))
+        let (tx, rx) = tokio::sync::mpsc::channel::<CallbackCommand>(64);
+        let pending_releases = Arc::new(Mutex::new(Vec::new()));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        tokio::task::spawn_local(run_callback_pump(
+            apply,
+            release,
+            rx,
+            Arc::clone(&pending_releases),
+            Arc::clone(&wake),
+        ));
+        Ok(Some(Self {
+            tx,
+            pending_releases,
+            wake,
+        }))
     }
 
     /// 触发回调（不等待结果）。
@@ -1086,7 +1105,8 @@ impl CallbackBridge {
     /// `__kiana_ctx_callback_done(0, …)` 找不到等待者（正常现象）；回调抛错则记入
     /// `kiana.recordError("host", …)`（这类 fire-and-forget 回调没有别的错误出口）。
     fn fire(&self, callback_id: u64, args: JsonValue) {
-        let _ = self.tx.send(CallbackCommand::Invoke {
+        // fire-and-forget：队列满时丢弃这次通知，不阻塞宿主任务。
+        let _ = self.tx.try_send(CallbackCommand::Invoke {
             callback_id,
             args,
             call_id: 0,
@@ -1108,19 +1128,20 @@ impl CallbackBridge {
     ) -> LocalBoxFuture<'static, Result<JsonValue, String>> {
         let (reply, wait) = tokio::sync::oneshot::channel();
         let call_id = NEXT_CALL_ID.fetch_add(1, Ordering::SeqCst);
-        let sent = self
-            .tx
-            .send(CallbackCommand::Invoke {
-                callback_id,
-                args,
-                call_id,
-                ctx_handle,
-                record_error: false,
-                reply: Some(reply),
-            })
-            .is_ok();
+        let tx = self.tx.clone();
         Box::pin(async move {
-            if !sent {
+            if tx
+                .send(CallbackCommand::Invoke {
+                    callback_id,
+                    args,
+                    call_id,
+                    ctx_handle,
+                    record_error: false,
+                    reply: Some(reply),
+                })
+                .await
+                .is_err()
+            {
                 return Err("extension runtime is shut down".to_owned());
             }
             // future 被丢弃（宿主任务取消）时把等待者从全局表里摘掉，避免 JS 永远不回信
@@ -1135,8 +1156,14 @@ impl CallbackBridge {
 
     /// 释放 JS 回调表项。
     fn release(&self, callback_id: u64) {
-        if callback_id != 0 {
-            let _ = self.tx.send(CallbackCommand::Release { callback_id });
+        if callback_id != 0
+            && matches!(
+                self.tx.try_send(CallbackCommand::Release { callback_id }),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+            )
+        {
+            lock(&self.pending_releases).push(callback_id);
+            self.wake.notify_one();
         }
     }
 }

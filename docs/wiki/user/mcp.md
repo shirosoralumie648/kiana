@@ -22,7 +22,9 @@ kiana mcp login example
 
 ## 会话里的服务器面板
 
-输入 `/mcp`，或者点底栏的「MCP 1 个失败」。每行都标出来源、连接状态和工具数。用 ↑↓ 选中服务器，按 Enter 查看工具名称和最近一次错误。修好配置依赖后选「重连」。选「本会话停用」会断开连接并撤下工具，选「恢复连接」即可恢复。停用状态不写入配置。未信任的项目只提示已跳过，面板不会解析清单或启动其中的进程。
+同一连接上的提示模板变更按通知顺序生效；较旧响应（含失败）不能覆盖较新的模板或诊断。断开或更换连接后旧响应失效。连接初始化期间收到工具或提示模板变更时，发布的目录包含该变更。工具列表刷新失败时标明暂用旧列表，恢复后保留错误原文并标为历史；其他错误独立保留。
+
+输入 `/mcp`，或者点底栏的 MCP 状态。每行都标出来源、连接状态和工具数。用 ↑↓ 选中服务器，按 Enter 查看工具名称和最近一次错误。修好配置依赖后选「重连」。选「本会话停用」会断开连接并撤下工具，选「恢复连接」即可恢复。停用状态不写入配置。未信任的项目只提示已跳过，面板不会解析清单或启动其中的进程。
 
 选「添加服务器」后输入名称，再输入 HTTP(S) 地址或本地命令。程序和参数按空白分隔，不经过 shell。路径带空格时可输入 JSON 数组，如 `["node","/opt/my tools/server.js"]`。不要把凭据放进命令或地址。需要自定义请求头时请使用下方的配置方式。
 
@@ -71,13 +73,17 @@ MCP 配置按 `user` → `project` → `local` 的顺序合并。
 
 ### 项目服务器批准
 
-受信任项目的共享服务器还需单独批准。当前终端没有项目服务器审批面板。
+受信任项目的共享服务器还需单独批准。普通 Agent 终端首次发现待审批的连接时，会逐个显示配置文件、命令及参数，或 HTTP 地址。敏感参数和地址中的凭据会遮盖。底栏和 `/mcp` 列表显示「等待你批准」。请选择以下操作。
 
-批准只读取 User 层的 `<agentDir>/settings.json` 与 Local 层的 `.kiana/settings.local.json`。仓库提供的 `.kiana/settings.json` 无权批准自身的 MCP 服务器。三项批准设置都位于 `permissions` 下。
+- 「允许」保存当前项目这份配置的批准，立即连接并刷新工具。服务要求 OAuth 时，终端进入现有登录流程。
+- 「这次不用」跳过本次会话的这份配置。
+- 「不再询问」保存对这份配置的决定。它保持断开，也可以随时在 `/mcp` 主动批准。
 
-- `disabledMcpjsonServers` 中的拒绝优先于所有批准。
-- `enabledMcpjsonServers` 批准列出的服务器。`enableAllProjectMcpServers: true` 批准当前项目的全部共享服务器，仍受显式拒绝与管理员策略约束。需要通过 `kiana config set` 或编辑 Local settings 保存这些设置。
-- 其余服务器保持 `pending approval`。非交互会话继续运行并跳过这些服务器，`mcp list` 也只报告待批准状态。
+打开 `/mcp` 可以重新检查、批准或撤销。撤销会断开本会话的连接并撤下工具。已打开的其他会话会在下一次请求前复核审批。重新打开面板或重新启动会话时，程序重读项目配置。有效配置改动后，旧批准失效，核对页面显示发生变化的字段。若文件刚好在确认过程中发生变化，面板要求重新核对。
+
+审批保存在 `<agentDir>/mcp-project-approvals.json`，其中只有版本、项目路径、服务器名、决定和配置摘要。旧版 `permissions.enabledMcpjsonServers` 和 `permissions.enableAllProjectMcpServers` 保留原样，但新版会请用户重新批准，因为旧设置没有记录用户核对过的配置。`permissions.disabledMcpjsonServers` 和管理员策略仍然优先。项目提供的设置文件不能自行授予批准。
+
+非交互会话和 `kiana mcp list/login` 不会连接尚未批准的项目服务器。通用 Host 状态只报告连接状态，不包含审批页的命令、参数、地址或凭据。
 
 ### 管理员策略
 
@@ -281,6 +287,7 @@ kiana mcp logout <server>
 | `timeout` | number | `60` | 每次请求的超时秒数，必须为正数 |
 | `enabledTools` / `enabled_tools` | string[] | — | 只启用匹配 glob 的工具（支持 `*`、`?`、`[]`、`**`；非法模式按字面量匹配） |
 | `disabledTools` / `disabled_tools` | string[] | — | 禁用匹配 glob 的工具；exclude 优先于 include |
+| `writeContracts` | object[] | — | 写合同声明：把读工具返回的对象 ID/版本与写工具的条件参数连起来。仅在全局或本机作用域的配置条目生效；字段与行为见[协作文档：写入前带上读取版本](mcp-write-outcomes.md#协作文档写入前带上读取版本) |
 
 `oauth` 对象字段：
 
@@ -308,6 +315,7 @@ kiana mcp logout <server>
 - `oauth.clientRegistration` 为 `cimd` 且设置了 `callbackUrl` 时，主机必须是 `localhost` 或 `127.0.0.1`（不能是 `[::1]`），路径必须是 `/callback`。
 
 加载 `mcp.json` 时还会检查顶层 `autoEnableCodemode` 是否为布尔；类型错误只记一条配置错误，同一文件里的服务器条目仍会继续加载。
+- `writeContracts` 由 MCP 扩展在工具列表就绪后校验：必须是数组，读/写工具必须在该服务器的 `tools/list` 中且未被过滤或隐藏，对应输入 schema 必须真的声明了对象 ID 与条件版本参数；不满足时拒绝启用该条合同，并在配置错误中给出 `writeContracts:` 开头的中文提示。字段格式与限制见[协作文档：写入前带上读取版本](mcp-write-outcomes.md#协作文档写入前带上读取版本)。
 
 ## stdio 与 Streamable HTTP
 
@@ -341,14 +349,22 @@ kiana mcp logout <server>
 
 注意触达工具（codemode / tool_search）的激活规则：
 
-- 只要有启用的服务器使用 `codemode`（默认值），MCP 扩展就会自动把 `codemode` 工具加入激活集合。`mcp.json` 顶层 `autoEnableCodemode: false` 可以关闭这一自动激活，此时需要自己通过 `--tools +codemode` 或 `defaultTools` 启用。
+- 只要有启用的服务器使用 `codemode`（默认值），MCP 扩展就会自动把 `codemode` 工具加入激活集合。`mcp.json` 顶层 `autoEnableCodemode: false` 可以关闭这一自动激活，此时需要自己通过 `--tools +codemode` 或 `defaultTools` 启用。按模型默认开启与 MCP 自动激活相互独立：`autoEnableCodemode: false` 只关闭 MCP 触发的自动激活，显式 `--tools +codemode`/`defaultTools` 仍可开启；`--exclude-tools` 和普通 `--tools` 名单仍可关闭。
 - 只要有启用的服务器使用 `deferred`，MCP 扩展就会自动激活 `tool_search`；这个自动激活没有对应的关闭开关。
 - 因此默认的 `codemode` 服务器无需额外参数即可从 codemode 脚本调用；想让 MCP 工具直接出现在模型工具表中，才需要 `--exposure direct`（或 `toolExposure` 单独设置）。
 - 旧别名 `codemode-deferred` 在配置校验时按 `codemode` 处理。
 
 ### 系统提示中的服务器摘要
 
-内置 MCP 扩展在 `BeforeAgentStart` 通过 `systemPromptSections` 写入 `mcp_servers`。该段列出已启用、通过治理检查且配置了 `codemode` 或 `deferred` 暴露方式的服务器，包括经 `toolExposure` 配置的方式。每台取非空 `description` 的首行，缺省时取已收到的 `initialize` 响应中 instructions 的首行。每台摘要最多 250 个 UTF-16 码元，整段最多 4096 个码元。纯 `direct` 或 `hidden` 服务器不出现在此段。
+内置 MCP 扩展在 `BeforeAgentStart` 通过 `systemPromptSections` 写入 `mcp_servers`。该段列出已启用、通过治理检查且配置了 `codemode` 或 `deferred` 暴露方式的服务器，包括经 `toolExposure` 配置的方式。
+
+每台服务器占一行：`- mcp__<命名空间> (<codemode|tool_search>)[: 摘要]`。摘要取非空 `description` 的首行，缺省时取已收到的 `initialize` 响应中 instructions 的首行。已连上的服务器在服务器行下列出可经 codemode 或 `tool_search` 调用的工具，每行 `  - mcp__<服务器>__<工具>[: 一句用途]`；用途取工具 `description` 的首行，没有时取 `title`。`direct` 和 `hidden` 工具不列在此段。
+
+工具少时同时列出全部工具名和一句用途；空间不够时先省略用途、保留全部工具名。整段放不下时从后省略整台服务器，并写 `- … N more servers; find their tools with searchTools()`；连第一台服务器的工具名都放不下时保留该服务器行、尽量列出工具名，剩下的写 `  - … N more tools; use searchTools() to find them`。每条摘要最多 250 个 UTF-16 码元，整段最多 4096 个 UTF-16 码元。纯 `direct` 或 `hidden` 服务器不出现在此段。
+
+在 `-p`（文本与 JSON 输出）下，第一次模型请求前会等待已启用的 MCP 服务器连上，最多等 10 秒（内置扩展的 `startup_wait_ms` 选项，默认 10000）。等待期间连上的服务器，其工具和 instructions 会出现在第一次请求里；超时仍未连上的服务器会被告知模型尚未连上，任务继续执行。交互界面（TUI）只等待 `direct` 服务器，避免拖慢首屏。
+
+服务器自己写的 instructions 不论使用哪种 exposure，都会在服务器连上后通过一条 `mcp-instructions` 自定义消息交给模型一次。之后服务器中途连上、断开、重新连上或工具列表变化时，会在之后的轮次（下一次用户请求前）通过追加的提示消息告知模型，不改写之前已发送的消息或系统提示段落。
 
 扩展可以通过 `systemPromptSections` 设置命名段落。值为 `null` 时删除对应段落。没有符合条件的 MCP 服务器时，扩展会删除 `mcp_servers` 段落。
 
@@ -465,10 +481,13 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 | 登录超时 | 默认 300 秒；浏览器无法访问回环回调地址、回调端口被占用或授权未完成都会超时 |
 | 回调端口报 `EADDRINUSE` | 换 `oauth.callbackPort`，或去掉固定端口让系统分配 |
 | 项目服务器被忽略 | 项目未受信任。用 `--approve` 信任本次运行，或在普通交互启动时通过项目信任选择器保存决定；在本地 Agent 会话中可用 `/trust` 更改信任范围并重载项目资源 |
-| 项目服务器显示 `pending approval` | 在 User 或 Local settings 中检查 `permissions.enabledMcpjsonServers`、`permissions.disabledMcpjsonServers` 与 `permissions.enableAllProjectMcpServers` |
+| 项目服务器等待审批 | 在 Agent 终端打开 `/mcp` 核对并批准。若服务器被本机设置拒绝，请检查 `permissions.disabledMcpjsonServers` |
 | 服务器显示 `blocked by policy` | 查看 `mcp list` 中的规则标签和冲突诊断 |
 | `config error: server "..." ...` | JSON 形状或字段校验失败；按本页“校验规则”修正 |
 | MCP 工具调用报 `has been updated` | 服务器通过 `notifications/tools/list_changed` 更新了参数或返回约定；按刷新后的工具定义重新准备调用，不要自动重放写操作 |
+| 写入被拦截，提示缺少或过期的读取回执 | 先用合同声明的读工具读取该对象；冲突后自动重读失败或写入结果未知都会让旧回执过期。检查读工具是否可用、结果是否带版本 |
+| 写入冲突后提示重读失败 | 旧写入未重发，旧回执已过期；修复读工具或等其可用后重新读取对象，再基于新版本重新起草并确认 |
+| 配置错误里有 `writeContracts:` | 按本页“校验规则”和[协作文档：写入前带上读取版本](mcp-write-outcomes.md#协作文档写入前带上读取版本)修正合同；不满足条件的合同不会启用，也不会把写工具标成已防覆盖 |
 | MCP 工具不出现在模型工具表 | `codemode` 服务器的工具本来就不直接声明，要经 codemode 脚本调用；`autoEnableCodemode: false` 时还要手动启用 `codemode`。要直接声明给模型，改用 `--exposure direct`；`deferred` 工具由 `tool_search` 按需加载 |
 | MCP 工具被过滤 | 检查 `--exclude-tools`、`--no-tools`；使用普通 `--tools` 名单时确认 `codemode`/`tool_search` 也在名单里，并检查名单中是否出现了 `mcp__` 条目 |
 | 服务器连接被沙箱拒绝 | 后端不可用会 fail-closed；安装 bubblewrap，或显式设置 `KIANA_SANDBOX=none`（仅在你接受无沙箱时） |
@@ -493,4 +512,6 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 - [沙箱](sandbox.md)：bubblewrap / Landlock 后端、策略与 fail-closed 行为。
 - [配置与设置](settings.md)：`KIANA_CODING_AGENT_DIR`、项目信任与 settings 分层。
 - [交互模式（TUI）](interactive-mode.md)介绍当前会话操作。可在 Agent 标签用 `/mcp` 管理和登录服务器，也可以在终端用 `kiana mcp` 管理配置和登录。
+- [MCP 写入结果与读回](mcp-write-outcomes.md)：`kianaEffects`、`writeContracts`、读取回执、冲突差异与重确认。
 - [CLI 参考](cli.md)：`--no-mcp`、`--no-extensions` 等启动选项。
+- [CLI 参考](cli.md#kiana-import)：`kiana import` 可把其他工具的 MCP 连接导入为 Kiana 的 `mcp.json`。

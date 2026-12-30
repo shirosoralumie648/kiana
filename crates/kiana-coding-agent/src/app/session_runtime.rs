@@ -2,6 +2,7 @@
 //! The factory also runs on session navigation. Keep credentials and permission overrides
 //! scoped to the newly constructed session and surface initialization failures to the caller.
 
+pub(super) mod account;
 mod legacy_work;
 mod models;
 
@@ -37,7 +38,7 @@ use kiana_session::agent_session_runtime::{
 use kiana_session::agent_session_services::{
     AgentSessionRuntimeDiagnostic, AgentSessionServices, BudgetOverrides,
     CreateAgentSessionFromServicesOptions, LoopGuardOverrides, SessionRuntimeExtensions,
-    create_agent_session_from_services_with_continuity_default,
+    create_agent_session_from_services_with_startup_source,
 };
 use kiana_session::integrations::ide::IdeIntegration;
 use kiana_session_core::session_manager::SessionManager;
@@ -79,8 +80,9 @@ pub(super) struct CreateRuntimeCaptures {
 pub(super) type IdeRuntimes =
     Arc<Mutex<HashMap<String, (IdeSettings, Weak<crate::ide::IdeRuntime>)>>>;
 
-/// A local Work application or server has a persistent notification channel.
-/// A standalone Agent keeps its prior opt-in background policy.
+/// A local interactive session, Work application, or server has a persistent
+/// notification channel, so background tasks default on. `-p` / RPC / JSON
+/// modes still keep continuity opt-in.
 pub fn default_interactive_continuity(
     app_mode: AppMode,
     work_host: bool,
@@ -91,7 +93,7 @@ pub fn default_interactive_continuity(
     ((app_mode == AppMode::Interactive || work_host) && !help && !has_list_models).then(|| {
         let mut options =
             kiana_session::continuity::ContinuityOptions::local_host(agent_dir.join("continuity"));
-        options.background = work_host;
+        options.background = true;
         options
     })
 }
@@ -103,10 +105,11 @@ pub(super) async fn create_runtime_factory(
     let CreateAgentSessionRuntimeFactoryOptions {
         cwd,
         agent_dir,
-        session_manager,
+        mut session_manager,
         session_start_event,
         project_trust_context,
     } = options;
+    let startup_bound_takeover = session_manager.take_startup_bound_takeover();
     // 阶段 1：项目信任。`is_initial_runtime` 区分首次创建与会话替换
     // （`session_start_event.is_none()`）；两个共享槽位分别收集
     // 信任回调产生的 Warning 诊断与无法通过回调签名返回的错误（见下方说明）。
@@ -120,8 +123,26 @@ pub(super) async fn create_runtime_factory(
         project_trust_context,
     )
     .await?;
-    let (services, integrations) =
-        load_runtime_services(&mut captures, &mut project, &cwd, &agent_dir).await?;
+    let has_custom_extensions = captures.extension_factories.iter().any(|extension| {
+        !matches!(
+            extension,
+            InlineExtension::Named {
+                builtin: Some(true),
+                ..
+            }
+        )
+    });
+    let xlsx_guard = kiana_host::xlsx_form_guard::XlsxFormGuardState::new(cwd.clone());
+    // Service loading owns the resource loader and its reload future. Keep that
+    // state out of the session factory, which also holds the session constructor.
+    let (services, integrations) = Box::pin(load_runtime_services(
+        &mut captures,
+        &mut project,
+        &cwd,
+        &agent_dir,
+        Some(xlsx_guard.guard()),
+    ))
+    .await?;
     let settings_manager = services.settings_manager.clone();
     let SessionPlanning {
         plan_mode,
@@ -143,13 +164,26 @@ pub(super) async fn create_runtime_factory(
         legacy_settings_diagnostic,
         &cwd,
     );
-    let mut built = models::session_models(
+    let (mut built, account_binding) = match account::prepare(
         &captures,
-        &model_runtime,
-        &settings_manager,
-        !session_manager.build_session_context().messages.is_empty(),
+        &services,
+        &mut session_manager,
+        has_custom_extensions,
     )
-    .await?;
+    .await?
+    {
+        Some((built, binding)) => (built, Some(binding)),
+        None => (
+            models::session_models(
+                &captures,
+                &model_runtime,
+                &settings_manager,
+                !session_manager.build_session_context().messages.is_empty(),
+            )
+            .await?,
+            None,
+        ),
+    };
     diagnostics.append(&mut built.diagnostics);
 
     let result = create_runtime_session(RuntimeSessionOptions {
@@ -160,12 +194,15 @@ pub(super) async fn create_runtime_factory(
         session_start_event,
         services,
         built,
+        account_binding,
         diagnostics,
         integrations,
         plan_mode,
         legacy_settings_plan,
+        startup_bound_takeover,
     })
     .await?;
+    xlsx_guard.bind(&result.session);
     Ok(result)
 }
 
@@ -311,10 +348,12 @@ struct RuntimeSessionOptions {
     session_start_event: Option<SessionStartEvent>,
     services: AgentSessionServices,
     built: BuiltSessionOptions,
+    account_binding: Option<kiana_config::auth::account_bindings::SessionAccountBinding>,
     diagnostics: Vec<AgentSessionRuntimeDiagnostic>,
     integrations: RuntimeIntegrations,
     plan_mode: PlanMode,
     legacy_settings_plan: bool,
+    startup_bound_takeover: bool,
 }
 
 async fn create_runtime_session(
@@ -328,10 +367,12 @@ async fn create_runtime_session(
         session_start_event,
         services,
         built,
+        account_binding,
         mut diagnostics,
         integrations,
         plan_mode,
         legacy_settings_plan,
+        startup_bound_takeover,
     } = options;
     let settings_manager = services.settings_manager.clone();
     // 阶段 8：创建会话本身。服务按值交给会话构造入口，
@@ -354,7 +395,10 @@ async fn create_runtime_session(
         runtime_workspace_integrations(&captures, &cwd, &settings_manager, &integrations).await;
     let continuity_default =
         legacy_work::prepare_continuity(&captures, &agent_dir, &settings_manager, &session_manager);
-    let created = create_agent_session_from_services_with_continuity_default(
+    let takeover_sources =
+        models::takeover_sources(&captures.parsed, built.cli_thinking_from_model);
+    let defer_model_selection = built.defer_model_selection;
+    let created = create_agent_session_from_services_with_startup_source(
         CreateAgentSessionFromServicesOptions {
             services,
             session_manager,
@@ -382,17 +426,22 @@ async fn create_runtime_session(
         },
         SessionRuntimeExtensions {
             remote_tools,
+            account_binding,
             memory_enabled_override: captures.parsed.memory,
             cli_agent_definitions,
             structured_output_schema: captures.structured_output_schema,
             host_only_tool_names: mcp_permission_tool.into_iter().map(str::to_owned).collect(),
             ide_runtime,
             git_status_snapshot,
+            skip_default_model_discovery: defer_model_selection,
         },
         continuity_default,
+        takeover_sources,
     )
     .await
     .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
+    super::session_handoff::finish_startup_takeover(&created.session, startup_bound_takeover)
+        .await?;
     diagnostics.extend(configure_created_session(
         &created.session,
         &captures.parsed,

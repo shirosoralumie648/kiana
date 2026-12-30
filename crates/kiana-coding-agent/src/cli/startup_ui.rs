@@ -55,9 +55,9 @@
 //! `LocalSet` 上 `await` 这些函数（`app.rs` 与 `cli/session_picker.rs` 都是如此）。
 //! 组件与宿主本来就在同一线程（`config_selector` 的回调是 `Rc<dyn Fn()>`，
 //! `session_picker` 的 `RequestRenderFn` 则是 `Arc<dyn Fn() + Send + Sync>`）；重绘信号
-//! 仍走 `tokio::sync::mpsc` 的无界通道，是为了让这两类同步回调都能把“需要重绘”送回
-//! async 驱动循环用 `recv().await` 消费，而不是在组件回调里直接碰 `TuiMainScreen`
-//! 的借用。
+//! 仍走 `tokio::sync::mpsc` 的容量 1 有界通道（满时合并），是为了让这两类同步回调都能用
+//! `try_send` 把“需要重绘”送回 async 驱动循环用 `recv().await` 消费，而不是在组件回调里
+//! 直接碰 `TuiMainScreen` 的借用。
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -638,7 +638,7 @@ pub(crate) async fn drive_until_settled<T>(
     // 构造组件（不配置倒计时），组件不会持有重绘回调，因此这里只造一个**永远没有消息**的
     // 重绘通道。发送端必须绑定到变量（而不是 `_`）保持通道存活到驱动结束；若通道关闭，
     // `select!` 的 `Some(())` 分支不会匹配，循环只由 10 ms 节拍推进。
-    let (_render_tx, mut render_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (_render_tx, mut render_rx) = tokio::sync::mpsc::channel::<()>(1);
     drive_until_settled_with_render(ui, receiver, &mut render_rx).await
 }
 
@@ -648,9 +648,9 @@ pub(crate) async fn drive_until_settled<T>(
 /// 传 `Rc<dyn Fn()>`（`RequestRenderCallback` 定义在 `kiana_tui::components::loader`），
 /// `cli/session_picker.rs` 传 `RequestRenderFn = Arc<dyn Fn() + Send + Sync>`
 /// （`kiana_selectors::components::session_selector`）。驱动循环是 async 的：
-/// `tokio::sync::mpsc` 的无界通道让两类同步回调都能把重绘请求排队（发送不会阻塞），
-/// 循环里用 `try_recv` / `recv().await` 消费（这里不用 `Arc`/`Send` 约束，通道两端
-/// 都在同一个线程）。
+/// `tokio::sync::mpsc` 的容量 1 有界通道让两类同步回调都能用 `try_send` 发出重绘请求
+/// （发送不会阻塞，满时合并），循环里用 `try_recv` / `recv().await` 消费（这里不用
+/// `Arc`/`Send` 约束，通道两端都在同一个线程）。
 ///
 /// 调用方必须保证至少一个发送端存活到驱动结束（`cli/session_picker.rs` 与
 /// `cli/config_selector.rs` 都保留着原始的 `render_tx` 绑定）；通道关闭后 `select!` 里的
@@ -658,7 +658,7 @@ pub(crate) async fn drive_until_settled<T>(
 pub(crate) async fn drive_until_settled_with_render<T>(
     ui: &Rc<RefCell<TuiMainScreen>>,
     receiver: &mut tokio::sync::oneshot::Receiver<T>,
-    render_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    render_rx: &mut tokio::sync::mpsc::Receiver<()>,
 ) -> DriveOutcome<T> {
     // 每一轮的顺序固定：
     // 1. 泵一次终端：把 stdin 的字节送进 TUI 的待处理输入队列；

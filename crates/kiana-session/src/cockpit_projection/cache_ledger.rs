@@ -11,6 +11,7 @@ use kiana_ai::types::{Message, Model, PromptCacheTier, SystemMessage, Usage, Use
 use kiana_ai::utils::text::get_system_message_text;
 use kiana_ai::utils::transcript::get_current_system_message;
 use kiana_resources::system_prompt::DYNAMIC_BOUNDARY;
+pub use kiana_session_core::cache_stats::CacheMissReason;
 use kiana_session_core::messages::{
     COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, CompactionSummaryMessage,
 };
@@ -20,15 +21,6 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::lock;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CacheMissReason {
-    NormalSuffixGrowth,
-    CompactionRepay,
-    UpstreamTtlExpired,
-    ModelOrPrefixChanged,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct CacheMissCount {
@@ -46,6 +38,7 @@ pub struct CacheLedgerSnapshot {
     pub compaction_repay: CacheMissCount,
     pub upstream_ttl_expired: CacheMissCount,
     pub model_or_prefix_changed: CacheMissCount,
+    pub provider_miss: CacheMissCount,
 }
 
 impl CacheLedgerSnapshot {
@@ -59,6 +52,7 @@ impl CacheLedgerSnapshot {
             CacheMissReason::CompactionRepay => &mut self.compaction_repay,
             CacheMissReason::UpstreamTtlExpired => &mut self.upstream_ttl_expired,
             CacheMissReason::ModelOrPrefixChanged => &mut self.model_or_prefix_changed,
+            CacheMissReason::ProviderMiss => &mut self.provider_miss,
         };
         count.requests = count.requests.saturating_add(1);
         count.tokens = count.tokens.saturating_add(tokens);
@@ -332,16 +326,17 @@ impl SettledCacheRequest {
         if request.compaction.is_some() && request.compaction != self.context.compaction {
             return CacheMissReason::CompactionRepay;
         }
-        if usage.cache_read < self.cached_tokens
-            && self.ttl_seconds.is_some_and(|seconds| {
+        if usage.cache_read < self.cached_tokens {
+            if self.ttl_seconds.is_some_and(|seconds| {
                 request
                     .started
                     .saturating_duration_since(self.completed)
                     .as_secs_f64()
                     >= seconds
-            })
-        {
-            return CacheMissReason::UpstreamTtlExpired;
+            }) {
+                return CacheMissReason::UpstreamTtlExpired;
+            }
+            return CacheMissReason::ProviderMiss;
         }
         CacheMissReason::NormalSuffixGrowth
     }

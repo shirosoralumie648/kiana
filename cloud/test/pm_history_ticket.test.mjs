@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {startCloud,waitFor} from './fixture.mjs';
+import {expectWork,startCloud,waitFor} from './fixture.mjs';
 import {setup} from './model_fixture.mjs';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -63,25 +63,34 @@ test('stopped planning cannot dispatch; stale confirmation fails; staged retry l
   assert.equal(detail.timeline[0].kind,'created');
   assert.equal((await command('stale',{type:'cancel',taskId:ticket.taskId},detail.revision-1)).status,409);
   ws.send({type:'stream_chunk',taskId:ticket.taskId,content:JSON.stringify({
-    type:'approval_request',requestId:'approval-1',ticketId:'local-ticket',project:'docs',
+    type:'approval_request',requestId:'approval-1',instanceId:'fixture-instance',ticketId:'local-ticket',project:'docs',
     workId:1,runId:'device-run',tool:'exec',summary:'read-only summary marker',reason:'Confirm fixture step',
     expiresAt:Date.now()+60_000,allowOnce:false,allowTicket:false
   })});
+  // The legacy executor receives the probe but does not advertise v2 support.
+  await expectWork(ws,ticket.taskId,{type:'approval_capability_probe_v2'});
   detail=await waitFor(async()=>{
     const current=await (await f.send(path,owner)).json();
     return current.ticket.approvals.length===1&&current;
   });
   assert.ok(detail.timeline.some(event=>event.kind==='execution_acknowledged'));
-  assert.equal((await command('decide',{type:'decide',taskId:ticket.taskId,requestId:'approval-1',
-    decision:'deny',confirmed:true},detail.revision)).status,200);
-  assert.match((await ws.read('stream_chunk')).content,/approval_decision/u);
+  assert.equal((await command('decide',{type:'decide',taskId:ticket.taskId,requestId:'approval-1',instanceId:'fixture-instance',
+    decision:'deny',reason:'这次只留草稿',confirmed:true},detail.revision)).status,200);
+  await expectWork(ws,ticket.taskId,{type:'approval_decision',requestId:'approval-1',
+    decision:'deny',reason:'这次只留草稿'});
   detail=await (await f.send(path,owner)).json();
   assert.deepEqual(detail.approvalHistory.map(({actorKind,executorDevice,tool,outcome})=>({actorKind,executorDevice,tool,outcome})),
     [{actorKind:'browser',executorDevice:runner.id,tool:'exec',outcome:'deny'}]);
   assert.doesNotMatch(JSON.stringify(detail.approvalHistory),/read-only summary marker|Confirm fixture step/u);
+  // The unresolved decision requires a new probe on the replacement connection.
+  ws.ws.terminate();
+  await ws.closed;
+  const resumed=await f.connect(runner);
+  await expectWork(resumed,ticket.taskId,{type:'approval_capability_probe_v2'});
   const cancelled=await command('cancel',{type:'cancel',taskId:ticket.taskId},detail.revision);
   assert.equal(cancelled.status,200);
-  await ws.read('task_cancel');
+  await waitFor(()=>resumed.messages.length,6000);
+  assert.deepEqual(resumed.messages.shift(),{type:'task_cancel',taskId:ticket.taskId});
   detail=await (await f.send(path,owner)).json();
   assert.equal(detail.ticket.state,'cancelled');
   assert.ok(detail.timeline.some(event=>event.kind==='state_changed'&&event.detail==='cancelled'));
@@ -118,7 +127,7 @@ test('real local D1 serves bounded history pages on ten thousand archived rows',
   const sql=`WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
    INSERT INTO pm_console_messages(desk,revision,position,at,role,text)
    SELECT desk,0,n,${Date.now()},'user',printf('synthetic archive row %05d',n)
-   FROM (SELECT desk FROM pm_console_snapshots LIMIT 1),numbers`;
+   FROM (SELECT desk FROM pm_console_snapshots_v3 LIMIT 1),numbers ORDER BY n`;
   const cwd=fileURLToPath(new URL('..',import.meta.url));
   const wrangler=fileURLToPath(new URL('../node_modules/wrangler/bin/wrangler.js',import.meta.url));
   const env={...process.env,WRANGLER_SEND_METRICS:'false',CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false'};

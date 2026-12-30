@@ -1,6 +1,8 @@
 //! 检查定时任务目录和文件的类型、归属与访问权限。平台相关规则集中在此处。
 
-use std::fs::{self, File, Metadata, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, Metadata, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -34,6 +36,24 @@ pub(super) fn ensure_private_directory(path: &Path) -> io::Result<()> {
             "cannot verify private Cron directory permissions on this platform",
         ))
     }
+}
+
+/// 创建并返回某个任务的可写状态目录：`<state_root>/<job_id>`。
+///
+/// 目录必须私有（0o700）、不属于符号链接，并校验 `job_id` 是单个普通路径段。
+pub(super) fn ensure_job_state_directory(state_root: &Path, job_id: &str) -> io::Result<PathBuf> {
+    let mut components = Path::new(job_id).components();
+    let valid_id = matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+        && !job_id.contains('\\')
+        && !job_id.contains('\0');
+    if !valid_id {
+        return Err(permission_error("invalid cron job id for state directory"));
+    }
+    ensure_private_directory(state_root)?;
+    let directory = state_root.join(job_id);
+    ensure_private_directory(&directory)?;
+    fs::canonicalize(&directory)
 }
 
 pub(super) fn validate_directory(metadata: &Metadata) -> io::Result<()> {

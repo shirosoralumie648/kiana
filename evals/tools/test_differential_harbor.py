@@ -195,6 +195,68 @@ class DifferentialRunnerTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
         self.run.assert_not_called()
 
+    def test_task_tier_reads_task_timeout_and_records_tier_in_manifest_and_attempts(self):
+        root = self.plan_path.parent.parent.parent
+        (root / "smoke" / "task.toml").write_text(
+            "schema_version = '1.1'\n\n[agent]\ntimeout_sec = 3600\n"
+        )
+        self.assertEqual(runner.read_task_timeout(root, "smoke"), 3600)
+        self.assertIsNone(runner.read_task_timeout(root, "new-task"))
+        self.argv = [
+            "run_differential_harbor.py", "--dataset", str(root),
+            "--data-root", str(root), "--run-id", "pilot", "--env-file", "",
+            "--agents", "kiana", "--task", "smoke", "--k", "1",
+            "--eval-tier", "task", "--max-cost-usd", "0.01",
+        ]
+        with patch.object(sys, "argv", self.argv):
+            self.run.side_effect = self.fake_harbor
+            self.assertEqual(runner.main(), 0)
+
+        manifest = json.loads((self.plan_path.parent / "run_manifest.json").read_text())
+        self.assertEqual(manifest["eval_tier"], "task")
+        self.assertEqual(manifest["max_cost_usd"], 0.01)
+        self.assertEqual(manifest["task_timeouts"], {"smoke": 3600})
+        plan = json.loads(self.plan_path.read_text())
+        self.assertEqual({trial["eval_tier"] for trial in plan["trials"]}, {"task"})
+        attempts = [
+            json.loads(line)
+            for line in (self.plan_path.parent / "attempts.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual([row["eval_tier"] for row in attempts], ["task"])
+
+        cmd, env = runner.build_harbor_cmd(
+            "kiana", root, ["smoke"], self.plan_path.parent / "job",
+            "workbuddy/deepseek-v4.1-flash", "http://host.docker.internal:3426",
+            1, 1, "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "openai_responses",
+            1.5, "low", 60, "trial-1",
+            eval_tier="task", task_timeout_sec=3600, max_cost_usd=0.01,
+            wiretap_dir=self.plan_path.parent / "wiretap",
+        )
+        self.assertEqual(env["KIANA_TIER"], "task")
+        self.assertEqual(env["KIANA_TASK_TIMEOUT_SEC"], "3600")
+        self.assertNotIn("KIANA_MAX_TURNS", env)
+        self.assertEqual(env["KIANA_MAX_COST_USD"], "0.01")
+        self.assertEqual(env["KIANA_WIRETAP_DIR"], str(self.plan_path.parent / "wiretap"))
+        self.assertEqual(env["KIANA_THINKING"], "low")
+
+    def test_task_tier_rejects_task_without_timeout(self):
+        self.argv.extend(["--eval-tier", "task", "--dry-run"])
+        with self.assertRaises(SystemExit) as error:
+            runner.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("timeout_sec", self.stderr.getvalue())
+        self.run.assert_not_called()
+
+    def test_max_cost_must_be_positive(self):
+        for value in ("0", "-1", "nan"):
+            with self.subTest(value=value):
+                argv = self.argv + ["--max-cost-usd", value, "--dry-run"]
+                with patch.object(sys, "argv", argv):
+                    with self.assertRaises(SystemExit) as error:
+                        runner.main()
+                self.assertEqual(error.exception.code, 2)
+        self.run.assert_not_called()
+
     def test_dry_run_freezes_matrix_and_refuses_to_overwrite_changed_tasks(self):
         self.argv.append("--dry-run")
         self.assertEqual(runner.main(), 0)

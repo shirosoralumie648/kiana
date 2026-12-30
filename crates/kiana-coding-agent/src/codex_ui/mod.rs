@@ -64,6 +64,10 @@ async fn connect(listener: TcpListener, token: &str) -> io::Result<Socket> {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "codex 子进程需保留 TTY/stdio 继承、参数透传与进程组/信号语义"
+)]
 pub(crate) async fn launch(
     runtime: &kiana_session::AgentSession,
     mut rpc: Rpc,

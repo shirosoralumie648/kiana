@@ -53,6 +53,7 @@
 #![allow(clippy::result_large_err)]
 
 mod cleanup;
+mod follower;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -642,55 +643,8 @@ impl AgentSessionRuntime {
         session_path: &str,
         options: Option<SwitchSessionOptions>,
     ) -> Result<SessionReplacementResult, AgentSessionRuntimeError> {
-        let options = options.unwrap_or_default();
-        let session = self.session();
-        if self
-            .emit_before_switch(
-                &session,
-                kiana_ext_api::events::SessionBeforeSwitchReason::Resume,
-                Some(session_path.to_string()),
-            )
-            .await?
-        {
-            return Ok(SessionReplacementResult { cancelled: true });
-        }
-
-        let previous_session_file = session.session_file();
-        let mut session_manager =
-            SessionManager::open(session_path, None, options.cwd_override.as_deref())?;
-        // Take ownership before tearing down the active session. AgentSession construction records
-        // a busy lease as a permanent execution refusal, so discovering it after teardown would
-        // replace a usable session with one that cannot run.
-        session_manager.acquire_existing_writer_lease()?;
-        let cwd = self.cwd();
-        assert_session_cwd(&session_manager, &cwd)
-            .map_err(AgentSessionRuntimeError::MissingSessionCwd)?;
-        let target_file = session_manager.get_session_file().map(str::to_string);
-        let services = self.services();
-        let project_trust_context = options
-            .project_trust_context_factory
-            .as_ref()
-            .map(|factory| factory(session_manager.get_cwd()));
-        let result = (self.create_runtime)(CreateAgentSessionRuntimeFactoryOptions {
-            cwd: session_manager.get_cwd().to_string(),
-            agent_dir: services.agent_dir.clone(),
-            session_manager,
-            session_start_event: Some(session_start_event(
-                SessionStartReason::Resume,
-                previous_session_file,
-            )),
-            project_trust_context,
-        })
-        .await?;
-        self.teardown_current(
-            &session,
-            kiana_ext_api::events::SessionShutdownReason::Resume,
-            target_file,
-        )
-        .await;
-        self.apply(result);
-        self.finish_session_replacement(options.with_session).await;
-        Ok(SessionReplacementResult { cancelled: false })
+        self.switch_session_with_access(session_path, options, false)
+            .await
     }
 
     /// `newSession(options?)`。
@@ -1032,6 +986,7 @@ impl AgentSessionRuntime {
     ) -> Result<SessionReplacementResult, AgentSessionRuntimeError> {
         let process_cwd = process_cwd();
         let resolved_path = resolve_path(input_path, &process_cwd);
+        // 单次 stat 检查源文件是否存在，不遍历目录，留在主线程上不会明显变慢。
         if !Path::new(&resolved_path).exists() {
             return Err(AgentSessionRuntimeError::SessionImportFileNotFound(
                 SessionImportFileNotFoundError {
@@ -1048,10 +1003,22 @@ impl AgentSessionRuntime {
                 "ENOENT: no such file or directory, mkdir ''".to_string(),
             ));
         }
+        // 单次 stat 检查目标目录是否存在；递归创建放到阻塞线程池。
         if !Path::new(&session_dir).exists() {
-            std::fs::create_dir_all(&session_dir).map_err(|error| {
-                AgentSessionRuntimeError::Other(node_fs_error(&error, "mkdir", &session_dir, None))
-            })?;
+            let mkdir_dir = session_dir.clone();
+            tokio::task::spawn_blocking(move || std::fs::create_dir_all(&mkdir_dir))
+                .await
+                .map_err(|join_error| {
+                    AgentSessionRuntimeError::Other(format!("mkdir task failed: {join_error}"))
+                })?
+                .map_err(|error| {
+                    AgentSessionRuntimeError::Other(node_fs_error(
+                        &error,
+                        "mkdir",
+                        &session_dir,
+                        None,
+                    ))
+                })?;
         }
 
         let basename = Path::new(&resolved_path)
@@ -1070,6 +1037,7 @@ impl AgentSessionRuntime {
                 .map(|extension| format!(".{}", extension.to_string_lossy()))
                 .unwrap_or_default();
             let mut suffix = 1_u32;
+            // 每个候选名只做一次 stat，冲突时最多试几个后缀；不是目录遍历。
             while Path::new(&destination_path).exists() {
                 destination_path = join_path(&session_dir, &format!("{name}-{suffix}{extension}"));
                 suffix += 1;
@@ -1088,71 +1056,37 @@ impl AgentSessionRuntime {
 
         let previous_session_file = session.session_file();
         if !source_already_stored {
-            let staging_template = std::env::temp_dir()
-                .join("kiana-import-XXXXXX")
-                .to_string_lossy()
-                .into_owned();
-            let staging_dir = tempfile::Builder::new()
-                .prefix("kiana-import-")
-                .tempdir()
-                .map_err(|error| {
-                    AgentSessionRuntimeError::Other(node_fs_error(
-                        &error,
-                        "mkdtemp",
-                        &staging_template,
-                        None,
-                    ))
-                })?;
-            let staging_path = staging_dir.path().join(&basename);
-            let staging_path_string = staging_path.to_string_lossy().into_owned();
-            let source_metadata = std::fs::metadata(&resolved_path).map_err(|error| {
-                AgentSessionRuntimeError::Other(node_fs_error(
-                    &error,
-                    "copyfile",
-                    &resolved_path,
-                    Some(&destination_path),
-                ))
-            })?;
-            if source_metadata.is_dir() {
-                return Err(AgentSessionRuntimeError::Other(format!(
-                    "EISDIR: illegal operation on a directory, copyfile '{}' -> '{}'",
-                    resolved_path, destination_path
-                )));
-            }
-            std::fs::copy(&resolved_path, &staging_path).map_err(|error| {
-                AgentSessionRuntimeError::Other(node_fs_error(
-                    &error,
-                    "copyfile",
-                    &resolved_path,
-                    Some(&destination_path),
-                ))
-            })?;
-            std::fs::set_permissions(&staging_path, source_metadata.permissions()).map_err(
-                |error| {
-                    AgentSessionRuntimeError::Other(node_fs_error(
-                        &error,
-                        "copyfile",
-                        &resolved_path,
-                        Some(&destination_path),
-                    ))
-                },
-            )?;
-
-            let validation_manager =
-                SessionManager::open(&staging_path_string, Some(&session_dir), cwd_override)?;
-            let cwd = self.cwd();
-            assert_session_cwd(&validation_manager, &cwd)
-                .map_err(AgentSessionRuntimeError::MissingSessionCwd)?;
-            drop(validation_manager);
-
-            copy_file_exclusive(&staging_path_string, &destination_path, &resolved_path)?;
+            // 建临时目录、metadata/copy/set_permissions、打开校验、独占复制都是同步磁盘
+            // 操作，整体放进阻塞线程池；错误文案由辅助函数原样保留。
+            // 公开签名没有取消 token，因此这一段不可取消（见 issue #525 遗留项）。
+            let import_source = resolved_path.clone();
+            let import_destination = destination_path.clone();
+            let import_session_dir = session_dir.clone();
+            let import_cwd_override = cwd_override.map(str::to_owned);
+            let import_cwd = self.cwd();
+            tokio::task::spawn_blocking(move || {
+                stage_import_copy(
+                    &import_source,
+                    &import_destination,
+                    &import_session_dir,
+                    import_cwd_override.as_deref(),
+                    &import_cwd,
+                )
+            })
+            .await
+            .map_err(|join_error| {
+                AgentSessionRuntimeError::Other(format!("import copy task failed: {join_error}"))
+            })??;
         }
 
         let cleanup_copy = || {
             if !source_already_stored {
+                // 失败清理只删本次新建的单个副本文件；失败不能掩盖原始错误，保持同步。
                 let _ = std::fs::remove_file(&destination_path);
             }
         };
+        // 打开刚复制/已存在的目标会话文件（读单个文件校验格式）。返回值 SessionManager
+        // 由后续运行时持有，必须留在调用方线程；这里仍是同步磁盘读取（见 issue #525 遗留项）。
         let session_manager =
             SessionManager::open(&destination_path, Some(&session_dir), cwd_override)
                 .inspect_err(|_| cleanup_copy())?;
@@ -1354,6 +1288,79 @@ fn extract_user_message_text(message: &AgentMessage) -> String {
         },
         _ => String::new(),
     }
+}
+
+/// `import_from_jsonl` 的复制阶段：建临时目录、metadata/copy/权限、打开校验、独占复制。
+///
+/// 全是同步磁盘操作，整体在 `spawn_blocking` 里执行；所有错误文案保持原样（Node 风格
+/// 文本与 `EISDIR` 逐字不变）。公开签名没有取消 token，因此这一阶段不可取消（见
+/// issue #525 遗留项）。
+fn stage_import_copy(
+    resolved_path: &str,
+    destination_path: &str,
+    session_dir: &str,
+    cwd_override: Option<&str>,
+    cwd: &str,
+) -> Result<(), AgentSessionRuntimeError> {
+    let basename = Path::new(resolved_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| resolved_path.to_string());
+    let staging_template = std::env::temp_dir()
+        .join("kiana-import-XXXXXX")
+        .to_string_lossy()
+        .into_owned();
+    let staging_dir = tempfile::Builder::new()
+        .prefix("kiana-import-")
+        .tempdir()
+        .map_err(|error| {
+            AgentSessionRuntimeError::Other(node_fs_error(
+                &error,
+                "mkdtemp",
+                &staging_template,
+                None,
+            ))
+        })?;
+    let staging_path = staging_dir.path().join(&basename);
+    let staging_path_string = staging_path.to_string_lossy().into_owned();
+    let source_metadata = std::fs::metadata(resolved_path).map_err(|error| {
+        AgentSessionRuntimeError::Other(node_fs_error(
+            &error,
+            "copyfile",
+            resolved_path,
+            Some(destination_path),
+        ))
+    })?;
+    if source_metadata.is_dir() {
+        return Err(AgentSessionRuntimeError::Other(format!(
+            "EISDIR: illegal operation on a directory, copyfile '{}' -> '{}'",
+            resolved_path, destination_path
+        )));
+    }
+    std::fs::copy(resolved_path, &staging_path).map_err(|error| {
+        AgentSessionRuntimeError::Other(node_fs_error(
+            &error,
+            "copyfile",
+            resolved_path,
+            Some(destination_path),
+        ))
+    })?;
+    std::fs::set_permissions(&staging_path, source_metadata.permissions()).map_err(|error| {
+        AgentSessionRuntimeError::Other(node_fs_error(
+            &error,
+            "copyfile",
+            resolved_path,
+            Some(destination_path),
+        ))
+    })?;
+
+    let validation_manager =
+        SessionManager::open(&staging_path_string, Some(session_dir), cwd_override)?;
+    assert_session_cwd(&validation_manager, cwd)
+        .map_err(AgentSessionRuntimeError::MissingSessionCwd)?;
+    drop(validation_manager);
+
+    copy_file_exclusive(&staging_path_string, destination_path, resolved_path)
 }
 
 /// `copyFileSync(src, dest, COPYFILE_EXCL)`。

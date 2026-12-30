@@ -1258,7 +1258,9 @@ Promise 包装；`signal?.aborted` → reject `Error("Operation aborted")`；`se
       2. `truncation.truncated` → `` `${formatSize(DEFAULT_MAX_BYTES)} limit reached` ``（`50.0KB limit reached`），
          `details.truncation = truncation`；
       3. `linesTruncated` → `` `Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines` ``，
-         `details.linesTruncated = true`；
+         `details.linesTruncated = true`；（Rust #355：`submatches` 非空且行被截断时，在同一条通知后追加逐条
+         `path:line offset=… limit=1 byteStart=… byteEnd=… previewVersion=… (hit i/n)` 片段入口，最多 8 条；
+         无 `submatches` 时保持上述原文。）
     - `notices.length > 0` → `output += `\n\n[${notices.join(". ")}]``；
     - resolve `{content:[{type:"text", text: output}], details: Object.keys(details).length > 0 ? details : undefined}`。
 

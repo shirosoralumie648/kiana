@@ -62,7 +62,7 @@ class Stub(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["content-length"])))
         self.server.requests.append(request)
         text = json.dumps(request["messages"], ensure_ascii=False)
-        answer = "终端确认稿" if "WEEKEND" in text else "已收到管家消息"
+        answer = "网页专属回复" if "WEB_ONLY" in text else ("终端确认稿" if "WEEKEND" in text else "已收到管家消息")
         if "Form a flat Work team" in text:
             answer = json.dumps(dict(reply="可并行交付", plan=dict(
                 name="发布小组", goal="发布说明", lead="编辑", packages=[
@@ -155,10 +155,12 @@ class Desk(unittest.TestCase):
         (agent / "settings.json").write_text(json.dumps(dict(defaultProvider="fixture", defaultModel="local-test")))
         binary = Path(os.environ.get("KIANA_TEST_BIN") or local_binary()).resolve()
         self.cli = [binary, "--offline", "work"]
+        # 普通 kiana 默认常驻；这些旧 PTY 用例显式关掉，走原来关窗就停的路径。
         self.env = dict(PATH=os.environ["PATH"], HOME=str(root), USERPROFILE=str(root), LANG="C.UTF-8",
                         KIANA_CODING_AGENT_DIR=str(agent), KIANA_CONTINUITY_DIR=str(root / "state"),
                         KIANA_CODEX_BIN=str(root / "absent"), TERM="xterm-256color",
-                        KIANA_OFFLINE="1", KIANA_TELEMETRY="0", OTEL_SDK_DISABLED="true")
+                        KIANA_OFFLINE="1", KIANA_TELEMETRY="0", OTEL_SDK_DISABLED="true",
+                        KIANA_KEEP_ALIVE="0")
         self.start()
 
     def start(self):
@@ -345,7 +347,8 @@ class Desk(unittest.TestCase):
         self.assertEqual(settled()["messages"][-1][0], "TERMINAL_ONLY")
         call("turn", dict(text="STALE_TAB", revision=start["revision"]), 409)
         call("turn", dict(text="WEB_ONLY", revision=call()["revision"]), 202)
-        self.expect("WEB_ONLY")
+        screen = self.expect("网页专属回复", 2)
+        self.assertIn("WEB_ONLY", screen)
         self.assertEqual([x[0] for x in settled()["messages"]], ["TERMINAL_ONLY", "WEB_ONLY"])
         self.create_team()
         self.assertEqual(call("work")["teams"][0]["name"], "产品研发组")
@@ -479,11 +482,43 @@ class Desk(unittest.TestCase):
         revised = self.key("\x1b[200~-only\x1b[201~\r", "修改要求")
         self.assertIn("add-tests-only", revised)
         self.assertIn("关联原工单", revised)
-        self.assertEqual(len(self.tickets()), 1)
+        self.assertEqual(self.tickets(), [row])
+        self.assertEqual(len(self.requests), before)
+        self.assertNotIn("PRIVATE_SITE_SOURCE", json.dumps(self.requests[:2]))
         self.key("\x1b", "工单详情")
+        self.assertEqual(self.tickets(), [row])
+        self.assertEqual(len(self.requests), before)
         self.key("a", "已标为已读")
         self.assertTrue(self.tickets()[0]["activity"]["reports"][0]["read"])
         self.assertEqual(len(self.requests), before)
+        original, = self.tickets()
+        self.key("r", "返工要求")
+        self.key("\x1b[200~add-tests-only\x1b[201~\r", "修改要求")
+        self.assertEqual(self.tickets(), [original])
+        self.assertEqual(len(self.requests), before)
+        deadline = time.monotonic() + 45
+        self.press("\r")
+        self.expect("已通过验收", 45)
+        # The original ticket's identical report can still be on screen. Wait
+        # for the rework ticket itself and its receipt, while draining the PTY
+        # so an unconsumed repaint cannot block the worker's completion.
+        rows = self.tickets()
+        while time.monotonic() < deadline and self.proc.poll() is None:
+            children = [ticket for ticket in rows if ticket["id"] != original["id"]]
+            if (len(children) == 1 and children[0]["state"] == "accepted"
+                    and len(children[0]["activity"]["reports"]) == 1):
+                break
+            drain_pty(self.master, lambda: self.proc.poll() is not None,
+                      min(deadline, time.monotonic() + .2))
+            rows = self.tickets()
+        self.assertEqual(len(rows), 2)
+        parent = next(ticket for ticket in rows if ticket["id"] == original["id"])
+        child = next(ticket for ticket in rows if ticket["id"] != original["id"])
+        self.assertEqual(parent, original)
+        self.assertEqual(child["activity"]["parent"], original["id"])
+        self.assertEqual(child["state"], "accepted")
+        self.assertEqual(len(child["activity"]["reports"]), 1)
+        self.assertGreater(len(self.requests), before)
 
     def test_confirmed_child_outlives_desk_and_only_reports_once(self):
         self.linked_desk()

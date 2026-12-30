@@ -20,7 +20,30 @@ impl Ui {
     pub(super) fn draw_screen(&mut self, screen: &mut Screen) {
         let (cols, rows) = screen.size();
         let old = std::mem::replace(&mut self.hits, Hits::new(0, 0));
-        let changed = screen.show(self.render(cols, rows, screen.mouse_enabled()));
+        let pending = self.progress.action
+            + self.approvals.cards.len()
+            + usize::from(self.session.has_dispatch_card() || self.session.has_private_brief());
+        let working = self.pending.is_some()
+            || self.client.busy()
+            || self.local.busy()
+            || self.progress.working > 0;
+        if working {
+            self.busy_since.get_or_insert_with(Instant::now);
+        } else {
+            self.busy_since = None;
+        }
+        let minutes = self
+            .busy_since
+            .map_or(0, |since| since.elapsed().as_secs() / 60);
+        let enabled = self
+            .session
+            .settings_manager()
+            .get_terminal_title_settings()
+            .enabled;
+        let title = self.locale.work_title(enabled, pending, working, minutes);
+        self.sync_session_status(screen, pending, working, minutes, title.as_deref());
+        screen.set_title(title.as_deref());
+        let changed = self.show_usage_review_frame(screen, cols, rows);
         if changed {
             self.after_brief_paint(cols, rows);
         }
@@ -38,7 +61,7 @@ impl Ui {
 
     fn hints(&self) -> &str {
         if self.form.is_some() {
-            return "Enter 下一项或保存   Ctrl+S 保存   Esc 放弃   ↑↓ 切换字段";
+            return self.form_hints();
         }
         if self.cmd.is_some() {
             return "Enter 执行   ↑↓ 选择   Tab 补全   Esc 取消";
@@ -69,7 +92,6 @@ impl Ui {
                 "Enter 新请求   /refine 补充   /adopt 保存分工   /stop 停止   Esc 返回"
             }
             Page::Owners(_) => "Enter 定位任务步骤   ↑↓ 选择   Esc 返回",
-            Page::Dispatch => self.card_hints(),
             Page::Ticket(id) => self.ticket_hints(id),
             Page::Progress => "Enter 详情   R 重试   S 换人   D 完成   L 记录   B 分工   Esc 返回",
             Page::Tasks => "Enter 详情   B 分工与阻塞   F 筛选   A 委派   ↑↓ 选择",
@@ -173,6 +195,9 @@ impl Ui {
             return Some(menu::compose(t, e, "›", "输入命令", w, cap, false));
         }
         if let Some(f) = &self.form {
+            if f.usage_reviewing() {
+                return None;
+            }
             let field = &f.fields[f.at];
             if !field.choices.is_empty() {
                 let label = format!(
@@ -201,15 +226,16 @@ impl Ui {
         if self.page.chat() {
             let blank = Editor::default();
             let e = self.drafts.get(&self.draft_key()).unwrap_or(&blank);
-            return Some(menu::compose(
-                t,
-                e,
-                "›",
-                &self.placeholder(w),
-                w,
-                cap,
-                rows >= 18,
-            ));
+            return Some(menu::compose_accented(menu::AccentedCompose {
+                theme: t,
+                editor: e,
+                prompt: "›",
+                placeholder: &self.placeholder(w),
+                width: w,
+                height: cap,
+                padded: rows >= 18,
+                accent: permission_badge(self.session.permission_mode()).1,
+            }));
         }
         None
     }
@@ -262,6 +288,9 @@ impl Ui {
             || self.find.is_some()
             || mention
             || self.shortcut.is_some();
+        if !editing && self.page == Page::Dispatch {
+            return super::dispatch::draw_hints(self.card_hints(), self.locale, t, (w, y), hits);
+        }
         let mut hints = if editing {
             Shortcut::from_row(keys)
         } else {
@@ -276,12 +305,7 @@ impl Ui {
             && !self.page.chat()
             && !matches!(
                 self.page,
-                Page::Document(..)
-                    | Page::Browser
-                    | Page::Site(_)
-                    | Page::Dispatch
-                    | Page::Run(_)
-                    | Page::Ticket(_)
+                Page::Document(..) | Page::Browser | Page::Site(_) | Page::Run(_) | Page::Ticket(_)
             )
         {
             hints.insert(
@@ -289,11 +313,8 @@ impl Ui {
                 Shortcut::new("Ctrl+F", self.locale.text("native.key.find")),
             );
         }
-        let display_status = !editing
-            && !matches!(
-                self.page,
-                Page::Dispatch | Page::Ticket(_) | Page::Run(_) | Page::Site(_)
-            );
+        let display_status =
+            !editing && !matches!(self.page, Page::Ticket(_) | Page::Run(_) | Page::Site(_));
         let status = if display_status {
             self.footer_status()
         } else {
@@ -417,14 +438,14 @@ impl Ui {
                 ),
             ));
         }
-        if let Some(text) = self.reminders.banner()
-            && rows > 8
-            && !modal
-        {
-            before.push(t.ink(Peach, &clip(text, w)));
+        if rows > 8 && !modal {
+            for text in self.reminders.banners() {
+                before.push(t.ink(Peach, &clip(&text, w)));
+            }
         }
         if rows >= 12 && !modal && self.form.is_none() && self.page == Page::Home {
             self.unlocks.lines(t, w, &mut before, &mut composer_hits);
+            self.pr_watches.lines(t, w, &mut before, &mut composer_hits);
         }
         if rows >= 15 && w >= 35 && !modal && self.form.is_none() && self.cmd.is_none() {
             self.brief_prompt
@@ -471,7 +492,7 @@ impl Ui {
     }
     pub(super) fn render(&mut self, cols: usize, rows: usize, mouse_enabled: bool) -> String {
         let t = self.theme;
-        if let Some(frame) = self.approvals.frame(t, cols, rows) {
+        if let Some(frame) = self.exit_or_approval_frame(cols, rows) {
             return frame;
         }
         if let Some(help) = &self.help {
@@ -520,6 +541,7 @@ impl Ui {
             self.before_input(w, rows, modal, prompt_rows, lines.len());
         let height =
             rows.saturating_sub(lines.len() + before.len() + prompt_rows + usize::from(rows > 2));
+        self.prepare_usage_review(w, height);
         let mut body_hits = Hits::new(w, height);
         let mut body = if let Some(f) = &self.form {
             self.form_body(f, w, height, &mut body_hits)
@@ -567,5 +589,32 @@ impl Ui {
         self.hits = Hits::new(cols.saturating_sub(1), rows);
         self.hits.place(inset, 0, hits);
         t.frame(&lines, cols, rows, cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_ui::locale::Locale;
+
+    #[test]
+    fn work_title_prefers_pending_and_can_be_disabled() {
+        assert_eq!(
+            Locale::Chinese.work_title(true, 2, true, 3).as_deref(),
+            Some("Kiana · 需要你 2")
+        );
+        assert_eq!(
+            Locale::Chinese.work_title(true, 0, true, 2).as_deref(),
+            Some("Kiana · 在做 · 2 分钟")
+        );
+        assert_eq!(
+            Locale::Chinese.work_title(true, 0, false, 0).as_deref(),
+            Some("Kiana · 做完了")
+        );
+        assert_eq!(Locale::Chinese.work_title(false, 2, true, 3), None);
+        assert_eq!(
+            Locale::English.work_title(true, 1, false, 0).as_deref(),
+            Some("Kiana · Needs you 1")
+        );
     }
 }

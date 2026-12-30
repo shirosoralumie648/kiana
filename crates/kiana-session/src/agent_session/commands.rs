@@ -2,6 +2,7 @@
 //! 会话门面与 Core 的 prompt 流程使用这里的命令和输入处理方法。
 
 use super::*;
+use crate::requirements::RequirementSource;
 
 impl Core {
     // -- prompt / 运行循环 --------------------------------------------------
@@ -38,6 +39,7 @@ impl Core {
                     .as_ref()
                     .is_some_and(|tool| tool.deactivate(name));
                 if deactivated {
+                    self.sync_skill_runtime();
                     return format!("Skill \"{name}\" deactivated.");
                 }
                 return text.to_string();
@@ -100,12 +102,22 @@ impl Core {
         };
         // 用户路径与模型 `skill` 工具共用同一套 activation/参数校验：`allowed-tools` 只在
         // 激活存活期间生效，`arguments` 的必填/未知校验也在这里执行。
-        if definition.is_some() {
+        if let Some(definition) = definition.as_ref() {
+            // `context: fork` 需要起子代理，同步路径原样返回，交给异步入口处理。
+            if definition.metadata.context == kiana_resources::skills::SkillContext::Fork {
+                return text.to_string();
+            }
+            if let Err(error) = self.validate_skill_overrides(definition) {
+                self.emit_skill_failure(&skill.file_path, error.clone());
+                return error;
+            }
+            self.emit_skill_support_notice(definition);
             let tool = self.ensure_skill_tool();
             if let Err(error) = tool.activate_user(&skill.name, &args) {
                 self.emit_skill_expansion_error(&skill.file_path, error);
                 return text.to_string();
             }
+            self.sync_skill_runtime();
         }
         let skill_block = format!(
             "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
@@ -119,7 +131,7 @@ impl Core {
     }
 
     /// `_extensionRunner.emitError({ extensionPath, event: "skill_expansion", error })`。
-    fn emit_skill_expansion_error(&self, extension_path: &str, error: String) {
+    pub(super) fn emit_skill_expansion_error(&self, extension_path: &str, error: String) {
         if let Some(runner) = self.runner() {
             runner.emit_error(ExtensionError {
                 extension_path: extension_path.to_string(),
@@ -226,19 +238,50 @@ impl Core {
         kind: PendingMessageKind,
         text: String,
         images: Option<Vec<ImageContent>>,
+        requirement: Option<(String, RequirementSource)>,
     ) -> PendingMessageId {
         let mut content = vec![text_content(text)];
         if let Some(images) = images {
             content.extend(images.into_iter().map(UserContentBlock::Image));
         }
-        let id = self.agent.enqueue_tracked_message(
+        let message = AgentMessage::Standard(Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Blocks(content),
+            timestamp: now_ms(),
+        }));
+        let id = if let Some((original_text, source)) = requirement {
+            let weak = lock(&self.self_ref).clone();
+            let session_id = self.session_id();
+            self.agent.enqueue_tracked_message_with_delivery(
+                kind,
+                message,
+                move |message, edited| {
+                    let Some(core) = weak.upgrade() else {
+                        return;
+                    };
+                    // The persistence listener confirms this exact message after its append.
+                    // Dispose removes this subscription before returning.
+                    let subscription = lock(&core.subscription);
+                    if subscription.is_none() || core.session_id() != session_id {
+                        return;
+                    }
+                    let text = if edited {
+                        agent_message_text(message)
+                    } else {
+                        original_text
+                    };
+                    core.record_requirement_best_effort(&text, source);
+                },
+            )
+        } else {
+            self.agent.enqueue_tracked_message(kind, message)
+        };
+        if matches!(
             kind,
-            AgentMessage::Standard(Message::User(UserMessage {
-                role: UserRole::User,
-                content: UserContent::Blocks(content),
-                timestamp: now_ms(),
-            })),
-        );
+            PendingMessageKind::Steering | PendingMessageKind::FollowUp
+        ) {
+            self.pending_state().steering.notify_waiters();
+        }
         self.emit_queue_update();
         id
     }
@@ -268,6 +311,8 @@ impl Core {
         behavior: DeliverMode,
         source: InputSource,
     ) -> Result<QueuedInputDisposition, AgentSessionError> {
+        let original_text = text.clone();
+        let requirement_source = RequirementSource::from_input_source(Some(source));
         if text.starts_with('/') {
             self.throw_if_extension_command(&text)?;
         }
@@ -285,19 +330,21 @@ impl Core {
         else {
             return Ok(QueuedInputDisposition::Handled);
         };
-        let mut expanded = self.expand_skill_command(&text);
+        let mut expanded = self.expand_skill_command_async(&text).await;
         expanded = kiana_resources::prompts::expand_prompt_template(
             &expanded,
             &self.prompt_templates_snapshot(),
         );
-        match behavior {
-            DeliverMode::Steer => {
-                self.queue_message(PendingMessageKind::Steering, expanded, images)
-            }
-            DeliverMode::FollowUp => {
-                self.queue_message(PendingMessageKind::FollowUp, expanded, images)
-            }
+        let kind = match behavior {
+            DeliverMode::Steer => PendingMessageKind::Steering,
+            DeliverMode::FollowUp => PendingMessageKind::FollowUp,
         };
+        self.queue_message(
+            kind,
+            expanded,
+            images,
+            Some((original_text, requirement_source)),
+        );
         Ok(QueuedInputDisposition::Queued)
     }
 }

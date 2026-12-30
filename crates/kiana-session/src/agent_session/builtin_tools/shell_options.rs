@@ -118,6 +118,10 @@ impl Core {
         let root = PathBuf::from(self.workspace_execution_cwd());
         (
             BashToolOptions {
+                read_changes: Some((
+                    Arc::clone(&self.read_state),
+                    self.instruction_path_filter(true),
+                )),
                 operations: bash_operations,
                 spawn_hook: spawn_hook.clone(),
                 prepare_environment: Some(project_environment::prepare(

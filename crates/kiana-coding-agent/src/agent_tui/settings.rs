@@ -3,8 +3,10 @@
 use super::*;
 use kiana_ai::{
     models::thinking::{clamp_thinking_level, get_supported_thinking_levels},
-    types::{Model, ModelThinkingLevel as Level},
+    types::{Message, Model, ModelThinkingLevel as Level, UserContent, UserContentBlock},
 };
+use kiana_config::models::recommendation::{self, ModelFacts, ModelTier, TaskContext};
+use kiana_config::models::runtime::FieldSource;
 use kiana_policy::PermissionMode as Mode;
 use kiana_session::agent_session::ModelMutationOptions;
 use std::collections::HashMap;
@@ -36,6 +38,8 @@ enum Confirmation {
 struct Efforts {
     levels: Vec<Level>,
     selected: usize,
+    // 模型不能关闭思考（没有 Off 档）时记录最低支持档，用于显示「最少思考」。
+    minimum_level: Option<Level>,
 }
 
 impl Efforts {
@@ -49,10 +53,26 @@ impl Efforts {
         }
         let level = clamp_thinking_level(model, preferred);
         let selected = levels.iter().position(|v| *v == level).unwrap_or_default();
-        Some(Self { levels, selected })
+        let minimum_level = if levels.contains(&Level::Off) {
+            None
+        } else {
+            levels.iter().copied().find(|level| *level != Level::Off)
+        };
+        Some(Self {
+            levels,
+            selected,
+            minimum_level,
+        })
     }
     fn level(&self) -> Level {
         self.levels[self.selected]
+    }
+    fn name(&self, level: Level) -> String {
+        if self.minimum_level == Some(level) {
+            "最少思考".to_owned()
+        } else {
+            level_name(level)
+        }
     }
 }
 
@@ -201,7 +221,9 @@ impl Ui {
             if kind == Picker::Permissions {
                 self.choose_permission(&id).await?;
             } else {
-                if id == selection::SHOW_ALL {
+                if let Some(tier) = model_list::tier_from_id(&id) {
+                    self.apply_tier(tier).await?;
+                } else if id == selection::SHOW_ALL {
                     self.set_all_models(!self.feed.model_list.all);
                 } else if self
                     .choices()
@@ -244,6 +266,77 @@ impl Ui {
         self.preview_model_switch(model, effort, persist).await
     }
 
+    /// 按当前会话的任务在 `/model` 三档里推荐，并走现有切换报价。
+    async fn apply_tier(&mut self, tier: ModelTier) -> Result<(), String> {
+        self.idle()?;
+        if self.selection.save {
+            return Err("三档选择目前只作用于本会话，默认模型请直接选具体模型。".into());
+        }
+        let (prompt, image_count) = self.last_user_message();
+        let task = TaskContext {
+            prompt: &prompt,
+            image_count,
+            message_count: self.session.message_count(),
+            long_task: self.session.goal_state().is_live(),
+        };
+        let runtime = self.session.model_runtime();
+        let models = model_catalog::available(&self.session);
+        let picked = recommendation::recommend(
+            &models,
+            |model| {
+                let profile = runtime.model_profile(model);
+                ModelFacts {
+                    image_input: profile.image_input,
+                    tools: profile.tools,
+                    price_known: profile.origins.cost != FieldSource::Unknown,
+                }
+            },
+            tier,
+            &task,
+        );
+        let Some(rec) = picked else {
+            self.notice = "没有满足当前任务的模型，保留当前模型".into();
+            return Ok(());
+        };
+        let notice = format!(
+            "按「{}」推荐 {}/{}：{}",
+            rec.tier.label(),
+            rec.model.provider,
+            rec.model.id,
+            rec.reason
+        );
+        self.preview_model_switch(rec.model, None, false).await?;
+        if let Some(pending) = self.selection.quote.as_mut() {
+            pending.notice = Some(notice.clone());
+        }
+        self.notice = notice;
+        Ok(())
+    }
+
+    /// 最后一条用户消息的文本和图片数，用来判断当前任务。
+    fn last_user_message(&self) -> (String, usize) {
+        for message in self.session.messages().iter().rev() {
+            let Some(Message::User(user)) = message.as_standard() else {
+                continue;
+            };
+            let mut text = String::new();
+            let mut images = 0;
+            match &user.content {
+                UserContent::Text(value) => text.push_str(value),
+                UserContent::Blocks(blocks) => {
+                    for block in blocks {
+                        match block {
+                            UserContentBlock::Text(part) => text.push_str(&part.text),
+                            UserContentBlock::Image(_) => images += 1,
+                        }
+                    }
+                }
+            }
+            return (text, images);
+        }
+        (String::new(), 0)
+    }
+
     async fn commit_model_switch(
         &mut self,
         model: Model,
@@ -266,7 +359,10 @@ impl Ui {
         self.context_percent.take();
         self.close_picker();
         let effort = if self.session.supports_thinking() {
-            format!(" · 推理强度 {}", level_name(self.session.thinking_level()))
+            format!(
+                " · 推理强度 {}",
+                level_name_for(self.session.model().as_ref(), self.session.thinking_level())
+            )
         } else {
             String::new()
         };
@@ -291,6 +387,10 @@ impl Ui {
                 .get(self.selected)
                 .cloned()
                 .ok_or("没有选中的模型。")?;
+            if let Some(tier) = model_list::tier_from_id(&selected.id) {
+                self.notice = format!("「{}」按当前任务推荐，按 Enter 选择。", tier.label());
+                return Ok(true);
+            }
             let text = model_catalog::details(&self.session, &selected.id)?;
             self.close_picker();
             self.feed.note(false, text);
@@ -395,6 +495,14 @@ impl Ui {
 
 fn level_name(level: Level) -> String {
     model_catalog::effort_label(&format!("{level:?}").to_lowercase()).to_owned()
+}
+
+fn level_name_for(model: Option<&Model>, level: Level) -> String {
+    if model.is_some_and(|model| model_catalog::is_minimum_thinking_level(model, level)) {
+        "最少思考".to_owned()
+    } else {
+        level_name(level)
+    }
 }
 
 #[cfg(test)]

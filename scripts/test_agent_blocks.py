@@ -81,7 +81,18 @@ class RuleModel(agent.Model):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-class SessionGrants(mouse.Mouse):
+class ApprovalTerminal(mouse.Mouse):
+    def assert_stopped_at_first_step(self, view, command):
+        # PTY paints can include older denials. Check the last command before the stop.
+        turn, stopped, _ = view.rpartition("本轮已停止")
+        self.assertTrue(stopped, view)
+        _, shown, result = turn.rpartition(f"运行 {command}")
+        self.assertTrue(shown, turn)
+        self.assertRegex(result, r"^\s+已拒绝\s+│ 已拒绝，本轮停在第 1 步。可以直接告诉它换个做法。\s+·\s+$")
+        self.assertNotIn("This turn has stopped at step", view)
+
+
+class SessionGrants(ApprovalTerminal):
     args = ["--app", "agent", "--permission-mode", "default"]
     width = 90
     height = 24
@@ -111,15 +122,22 @@ class SessionGrants(mouse.Mouse):
         self.key("\x1b", "描述任务")
         self.server.command = "cargo test --help"
         self.send("再次测试", "请求运行命令")
-        self.key("\x1b", "完成第4次请求")
+        view = self.key("\x1b", "本轮已停止")
+        self.assert_stopped_at_first_step(view, self.server.command)
+        if "描述任务" not in view:
+            self.expect("描述任务")
+        self.assertEqual(len(self.requests), 7)
         self.quit()
 
     def test_dangerous_command_defaults_to_reject_without_prefix(self):
         self.server.command = "rm --help"
         view = self.send("检查", "高风险")
         self.assertNotIn("本会话允许同类命令", view)
-        self.confirm("完成第1次请求")
-        self.assertIn("denied", str(self.requests[-1]["messages"][-1]).lower())
+        view = self.confirm("本轮已停止")
+        self.assert_stopped_at_first_step(view, self.server.command)
+        if "描述任务" not in view:
+            self.expect("描述任务")
+        self.assertEqual(len(self.requests), 1)
         self.quit()
 
 
@@ -146,7 +164,7 @@ class ApprovalHistoryModel(agent.Model):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-class ApprovalHistory(mouse.Mouse):
+class ApprovalHistory(ApprovalTerminal):
     args = ["--app", "agent", "--permission-mode", "default"]
     width = 88
     height = 36
@@ -166,7 +184,11 @@ class ApprovalHistory(mouse.Mouse):
         self.assertIn("本会话允许这条命令", view)
         self.assertNotIn("高风险", view)
         self.assertNotIn("命令可能有危险", view)
-        self.key("\x1b", "已收到决定")
+        view = self.key("\x1b", "本轮已停止")
+        self.assert_stopped_at_first_step(view, "for i in 1 2 3 4 5 6; do echo line $i; sleep 1; done")
+        if "描述任务" not in view:
+            self.expect("描述任务")
+        self.assertEqual(len(self.requests), 3)
         self.quit()
 
 
@@ -209,10 +231,10 @@ class Blocks(BlocksTerminal):
 
     def test_group_then_expand_middle_tool_without_mouse(self):
         done = self.send("BLOCK_TOOLS", "回复已完成")
-        self.assertIn("读了 3 个文件", done)
+        self.assertIn("等 3 个文件", done)
         self.assertNotIn("CONTENT_1", done)
         self.key("\x1b[1;5A", "复制")
-        self.key("\x1b[1;5A", "读了 3 个文件")
+        self.key("\x1b[1;5A", "等 3 个文件")
         self.key("\r", "file1.txt")
         self.key("\x1b[1;5B", "file0.txt")
         self.key("\x1b[1;5B", "file1.txt")
@@ -230,7 +252,9 @@ class Blocks(BlocksTerminal):
         self.key("c", "已复制当前内容")
         payload = base64.b64encode("开头的可见内容\n最后一行".encode())
         self.assertIn(b"\x1b]52;c;" + payload + b"\x07", self.output)
-        self.key("\x1b", "描述任务")
+        # End leaves transcript focus with a complete escape sequence, so
+        # the following Ctrl+D cannot be combined with a standalone Escape.
+        self.key("\x1b[F", "描述任务")
         self.quit()
 
     def test_scroll_is_anchored_until_end(self):

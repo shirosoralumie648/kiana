@@ -49,6 +49,11 @@ impl AgentSession {
         lock(&self.core.invocation).permission_interrupted
     }
 
+    /// 最后一个在当前宿主调用中结束的 assistant，调用开始时清空。
+    pub fn last_invocation_assistant(&self) -> Option<kiana_ai::types::AssistantMessage> {
+        lock(&self.core.invocation).last_assistant.clone()
+    }
+
     pub fn last_invocation_stop_reason(&self) -> Option<StopReason> {
         lock(&self.core.invocation).last_stop_reason
     }
@@ -99,7 +104,6 @@ impl AgentSession {
     }
 
     /// TS 的公开 `agent` 字段（`session.agent`）。
-    ///
     /// `modes/rpc/rpc-mode.ts` 与 `modes/print-mode.ts` 额外订阅 `session.agent`，在每个
     /// agent 事件后 `await waitForRawStdoutBackpressure()`（stdout 背压）；没有这个访问器
     /// 时 `kiana-server` 无法复刻该订阅。
@@ -180,7 +184,6 @@ impl AgentSession {
 
     /// `dispose()`。
     /// 第 9 周：把内存遥测交给 OTLP exporter；没有 exporter 时 no-op。
-    ///
     /// 应在 tokio runtime 退出前调用（`AgentSessionRuntime::dispose` 已接线）。
     pub async fn flush_telemetry(&self) {
         let _ = self.core.telemetry.flush().await;
@@ -206,13 +209,6 @@ impl AgentSession {
         }
     }
 
-    pub(crate) async fn dispose_and_reap(&self) {
-        self.dispose();
-        if let Some(remote) = &self.core.remote_tools {
-            remote.shutdown().await;
-        }
-    }
-
     pub fn dispose(&self) {
         // 技能激活只在会话内有效；销毁时全部撤销（`allowed-tools` 不会泄漏到后续会话）。
         self.core.end_skill_session();
@@ -220,6 +216,8 @@ impl AgentSession {
         self.core.abort_compaction();
         self.core.abort_branch_summary();
         self.core.config_watch_cancel.cancel();
+        self.core.cancel_background_model();
+        self.core.cancel_pending_questions();
         for (_id, token) in lock(&self.core.bash_abort).iter() {
             token.cancel();
         }
@@ -253,6 +251,7 @@ impl AgentSession {
 
     /// `refreshContext()`。
     pub fn refresh_context(&self) {
+        let _activity = self.core.follower_activity();
         self.core.refresh_finalized_context();
     }
 
@@ -262,7 +261,6 @@ impl AgentSession {
     }
 
     /// 当前会话的 shell cwd，随内建 bash 工具中的 `cd` 更新。
-    ///
     /// bash 工具发现目录越界或失效时，会将它重置为会话启动目录。
     pub fn session_cwd(&self) -> String {
         self.core.session_cwd()
@@ -347,22 +345,35 @@ impl AgentSession {
     /// 等价于用户 `/skill:<name>`：校验 `user-invocable` 并登记激活，`allowed-tools`
     /// 立即生效。没有加载技能或名字未知时返回可操作错误。
     pub fn activate_skill(&self, name: &str) -> Result<(), String> {
+        let definition = self.core.skill_definition(name);
+        if let Some(definition) = definition.as_ref() {
+            self.core.validate_skill_overrides(definition)?;
+        }
         let guard = lock(&self.core.skill_tool);
         let Some(tool) = guard.as_ref() else {
             return Err("no skills are loaded for this session".to_string());
         };
         tool.activate_user(name, "")
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        drop(guard);
+        self.core.sync_skill_runtime();
+        if let Some(definition) = definition.as_ref() {
+            self.core.emit_skill_support_notice(definition);
+        }
+        Ok(())
     }
 
     /// 撤销一个技能的激活（`allowed-tools` 立即失效，同一请求重新回到 `Ask`）。
     ///
     /// 返回是否找到并撤销。用户入口是 `/skill:deactivate <name>`；宿主也可以直接调用。
     pub fn deactivate_skill(&self, name: &str) -> bool {
-        lock(&self.core.skill_tool)
+        let deactivated = lock(&self.core.skill_tool)
             .as_ref()
-            .is_some_and(|tool| tool.deactivate(name))
+            .is_some_and(|tool| tool.deactivate(name));
+        if deactivated {
+            self.core.sync_skill_runtime();
+        }
+        deactivated
     }
 
     /// 设置技能激活 TTL（`None` 表示直到显式撤销/会话结束）。
@@ -421,9 +432,12 @@ impl AgentSession {
         if !self.core.visible_in_tool_catalog(name) {
             return None;
         }
-        lock(&self.core.tool_definitions)
-            .get(name)
-            .map(|entry| entry.definition.clone())
+        let mut definition = lock(&self.core.tool_definitions)
+            .get(name)?
+            .definition
+            .clone();
+        self.core.apply_dynamic_tool_definition(&mut definition);
+        Some(definition)
     }
 
     /// 更新宿主专用工具名单，并立即重建模型端的工具清单。
@@ -545,9 +559,7 @@ impl AgentSession {
 
     /// 返回根指令和本会话已注入的子目录指令原文及诊断。
     pub fn instruction_snapshot(&self) -> InstructionsResult {
-        let mut result = self.loader().get_instructions();
-        lock(&self.core.nested_instructions).append_to(&mut result);
-        result
+        self.core.instruction_snapshot()
     }
 
     /// `get extensionRunner()`。
@@ -557,7 +569,7 @@ impl AgentSession {
 
     /// `get sessionManager()`（返回当前状态的快照管理器）。
     pub fn session_manager(&self) -> Arc<dyn ReadonlySessionManager> {
-        if let Some(side) = lock(&self.core.side_session).as_ref() {
+        if let Some(side) = lock(&self.core.side_session).active.as_ref() {
             return Arc::clone(&side.snapshot) as Arc<dyn ReadonlySessionManager>;
         }
         Arc::clone(&self.core.snapshot) as Arc<dyn ReadonlySessionManager>
@@ -566,6 +578,7 @@ impl AgentSession {
     /// TS 的 `sessionManager` 是公开的可变字段（测试/嵌入方直接调用 `appendMessage` 等）。
     /// Rust 的变更方法需要 `&mut self`，因此用闭包暴露同一对象；快照视图在调用后刷新。
     pub fn with_session_manager_mut<R>(&self, f: impl FnOnce(&mut SessionManager) -> R) -> R {
+        let _activity = self.core.follower_activity();
         self.core.with_session_mut(f)
     }
 

@@ -2,6 +2,7 @@
 //! 包含等待登录时使用的凭据摘要回归测试。
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -469,23 +470,16 @@ fn project_approval_controls_mcp_menu_actions() {
     entry.scope = Some(McpServerScope::Project);
     lock(&shared).servers.push(McpServer::new(entry));
 
-    for (status, description, actions) in [
-        (Pending, "pending approval", &["approve"][..]),
-        (Rejected, "rejected", &[][..]),
-        (PolicyDenied, "blocked by policy", &[][..]),
+    for (status, description) in [
+        (Pending, "等待你批准"),
+        (Rejected, "rejected"),
+        (PolicyDenied, "管理员策略禁止连接"),
     ] {
         lock(&shared).servers[0].project_approval = Some(status);
         let server = find_server(&shared, "x").unwrap();
         assert!(!server.is_available());
         assert_eq!(describe_state(&server, true), description);
-        let menu = server_menu(&shared, "x");
-        assert_eq!(
-            menu.items
-                .iter()
-                .map(|item| item.value.as_str())
-                .collect::<Vec<_>>(),
-            actions,
-        );
+        assert!(server_menu(&shared, "x").items.is_empty());
     }
 }
 
@@ -731,15 +725,18 @@ use kiana_config::auth::storage::{AuthStorageBackend, FileAuthStorageBackend};
 
 #[allow(clippy::arc_with_non_send_sync)]
 fn test_local() -> (Rc<LocalOnly>, Arc<dyn ExtensionApi>) {
-    let (sender, _receiver) = mpsc::unbounded_channel();
+    let (sender, _receiver) = mpsc::channel(8);
     let api: Arc<dyn ExtensionApi> = Arc::new(FakeExtensionApi::new());
     let local = Rc::new(LocalOnly {
         panel: RefCell::default(),
         announced_instructions: RefCell::default(),
+        announced_servers: RefCell::default(),
         token: 0,
         kiana: Arc::downgrade(&api),
         lifetime: tokio_util::sync::CancellationToken::new(),
         sender,
+        queued_tools: Arc::new(Mutex::new(HashMap::new())),
+        wake: Arc::new(tokio::sync::Notify::new()),
         listeners: RefCell::new(Vec::new()),
         pending: RefCell::new(None),
         background_actions: RefCell::new(Vec::new()),

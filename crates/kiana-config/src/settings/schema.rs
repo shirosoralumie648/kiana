@@ -318,9 +318,7 @@ macro_rules! settings_object {
             pub fn from_map(mut raw: IndexMap<String, Value>) -> Self {
                 let mut parsed = Self::default();
                 $(
-                    if let Some(raw_value) = raw.shift_remove($key) {
-                        settings_object!(@parse_field parsed, $field, $ty, $key, raw_value $(, $schema $(; $parse)?)?);
-                    }
+                    settings_object!(@parse_field parsed, $field, $key, raw $(, $schema $(; $parse)?)?);
                 )*
                 // 剩下的是未知键，保持它们在输入中的相对顺序。
                 parsed.extra.extend(raw);
@@ -385,20 +383,15 @@ macro_rules! settings_object {
             }
         }
     };
-    (@parse_field $parsed:ident, $field:ident, $ty:ty, $key:literal, $value:ident, $schema:expr; $parse:path) => {
-        $parsed.$field = $parse($value);
-    };
-    (@parse_field $parsed:ident, $field:ident, $ty:ty, $key:literal, $value:ident $(, $schema:expr)?) => {
-        if $value.is_null() {
-            $parsed.extra.insert($key.to_string(), $value);
-        } else {
-            match serde_json::from_value::<$ty>($value.clone()) {
-                Ok(value) => $parsed.$field = Some(value),
-                Err(_) => {
-                    $parsed.extra.insert($key.to_string(), $value);
-                }
-            }
+    (@parse_field $parsed:ident, $field:ident, $key:literal, $raw:ident, $schema:expr; $parse:path) => {
+        if let Some(value) = $raw.shift_remove($key) {
+            $parsed.$field = $parse(value);
         }
+    };
+    (@parse_field $parsed:ident, $field:ident, $key:literal, $raw:ident $(, $schema:expr)?) => {
+        $crate::settings::raw_values::parse_field(
+            &mut $raw, $key, &mut $parsed.$field, &mut $parsed.extra,
+        );
     };
     (@field_schema $ty:ty) => {
         <$ty as FieldTypeSchema>::schema()
@@ -549,7 +542,7 @@ settings_enum! {
         Idle = "idle",
     }
 }
-
+settings_enum! { pub enum CacheRetentionMode { Auto = "auto", FiveMinutes = "5m", OneHour = "1h", } }
 settings_enum! {
     /// `tuiMode`：`"regular" | "fullscreen"`。
     pub enum TuiMode {
@@ -1324,6 +1317,10 @@ fn parse_fallback_models(value: Value) -> Option<Vec<String>> {
     )
 }
 
+fn parse_fallback_disabled(value: Value) -> Option<Vec<String>> {
+    parse_fallback_models(value)
+}
+
 fn parse_env(value: Value) -> Option<IndexMap<String, Value>> {
     Some(SettingsRecord::Env.normalize(value)?.into_iter().collect())
 }
@@ -1518,7 +1515,7 @@ settings_object! {
         http_idle_timeout_ms: TimeoutSetting = "httpIdleTimeoutMs",
         http: HttpSettings = "http" => http_schema(),
         credentials: CredentialsSettings = "credentials" => credentials_schema(),
-        cache_warming: CacheWarmingMode = "cacheWarming",
+        cache_warming: CacheWarmingMode = "cacheWarming", cache_retention: CacheRetentionMode = "cacheRetention",
         websocket_connect_timeout_ms: TimeoutSetting = "websocketConnectTimeoutMs",
         tui_mode: TuiMode = "tuiMode",
         fullscreen_exit_output: FullscreenExitOutput = "fullscreenExitOutput",
@@ -1542,6 +1539,7 @@ settings_object! {
         security: HttpHookSecuritySettings = "security" => closed_object::<HttpHookSecuritySettings>(),
         sandbox: SandboxSettings = "sandbox",
         memory: MemorySettings = "memory" => memory_schema(),
+        fallback_disabled: Vec<String> = "fallbackDisabled" => Vec::<String>::schema(); parse_fallback_disabled,
         fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
         fast_model: String = "fastModel",
         fast_mode: bool = "fastMode",
@@ -1631,7 +1629,7 @@ settings_object! {
         http_idle_timeout_ms: TimeoutSetting = "httpIdleTimeoutMs",
         http: HttpSettings = "http" => http_schema(),
         credentials: CredentialsSettings = "credentials" => credentials_schema(),
-        cache_warming: CacheWarmingMode = "cacheWarming",
+        cache_warming: CacheWarmingMode = "cacheWarming", cache_retention: CacheRetentionMode = "cacheRetention",
         websocket_connect_timeout_ms: TimeoutSetting = "websocketConnectTimeoutMs",
         tui_mode: TuiMode = "tuiMode",
         fullscreen_exit_output: FullscreenExitOutput = "fullscreenExitOutput",
@@ -1653,6 +1651,7 @@ settings_object! {
         security: HttpHookSecuritySettings = "security" => closed_object::<HttpHookSecuritySettings>(),
         sandbox: SandboxSettings = "sandbox",
         memory: MemorySettings = "memory" => memory_schema(),
+        fallback_disabled: Vec<String> = "fallbackDisabled" => Vec::<String>::schema(); parse_fallback_disabled,
         fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
         fast_model: String = "fastModel",
         fast_mode: bool = "fastMode",
