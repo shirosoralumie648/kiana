@@ -120,7 +120,7 @@ impl BackgroundTaskManager {
         } else {
             BackgroundTaskStatus::Queued
         };
-        let prepared = self.prepare(spec, true, status).await?;
+        let prepared = self.prepare(spec, None, true, status).await?;
         let PreparedTask {
             task_id,
             output_path,
@@ -144,7 +144,7 @@ impl BackgroundTaskManager {
                     permits,
                     TaskLaunch {
                         grant,
-                        cleanup_queued: true,
+                        kind: super::LaunchKind::Promoted,
                     },
                 )
                 .await;

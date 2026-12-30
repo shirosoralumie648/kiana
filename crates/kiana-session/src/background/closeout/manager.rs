@@ -173,6 +173,7 @@ impl BackgroundTaskManager {
         session_id: &str,
         turn_id: &str,
         source: ChargeSource,
+        cancel: CancellationToken,
     ) -> Result<TaskGrant, BackgroundTaskError> {
         let mut registry = self
             .inner
@@ -191,7 +192,7 @@ impl BackgroundTaskManager {
             source,
             state: Arc::new(Mutex::new(state)),
             task_id: task_id.to_string(),
-            cancel: CancellationToken::new(),
+            cancel,
             control: self.inner.closeout_control.clone(),
             attempts: registry.attempts.clone(),
         };

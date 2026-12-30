@@ -450,7 +450,14 @@ struct PreparedTask {
 
 struct TaskLaunch {
     grant: closeout::TaskGrant,
-    cleanup_queued: bool,
+    kind: LaunchKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchKind {
+    Ordinary,
+    Work,
+    Promoted,
 }
 
 struct Inner {
@@ -551,6 +558,7 @@ impl BackgroundTaskManager {
         let prepared = self
             .prepare(
                 spec,
+                None,
                 true,
                 if queued {
                     BackgroundTaskStatus::Queued
@@ -582,7 +590,7 @@ impl BackgroundTaskManager {
                     permits,
                     TaskLaunch {
                         grant,
-                        cleanup_queued: false,
+                        kind: LaunchKind::Ordinary,
                     },
                 )
                 .await;
@@ -606,7 +614,7 @@ impl BackgroundTaskManager {
     /// 临时 `LocalSet`；没有常驻句柄时在写 journal / 打开输出文件之前返回
     /// [`BackgroundTaskError::NoRuntime`]，不留任何半初始化的记录。
     ///
-    /// 排队任务在观察到取消后直接结束。运行中的取消是**协作式**的：
+    /// 普通排队任务取消后直接结束，带工单的任务仍需落账。运行中的取消是协作式的。
     /// `cancel` 只取消 token，不 abort future、也不抢写 journal
     /// 终态——`!Send` Work 的生命周期需要在取消后继续运行到写出自己的终态，否则
     /// Work 账本会停在 Running；task 终态则由该终态映射而来，两条账不会互相矛盾。
@@ -619,6 +627,24 @@ impl BackgroundTaskManager {
         F: FnOnce(BackgroundTaskContext) -> Fut + 'static,
         Fut: std::future::Future<Output = TaskOutcome> + 'static,
     {
+        self.start_local_with_cancel(spec, None, work).await
+    }
+
+    pub(crate) async fn start_local_with_cancel<F, Fut>(
+        self: &Arc<Self>,
+        spec: BackgroundTaskSpec,
+        host: Option<CancellationToken>,
+        work: F,
+    ) -> Result<BackgroundTaskHandle, BackgroundTaskError>
+    where
+        F: FnOnce(BackgroundTaskContext) -> Fut + 'static,
+        Fut: std::future::Future<Output = TaskOutcome> + 'static,
+    {
+        let kind = if spec.work_backed {
+            LaunchKind::Work
+        } else {
+            LaunchKind::Ordinary
+        };
         // 先拿到会话线程的常驻 `LocalSet`，再写 journal / 打开输出文件。临时的
         // `LocalSet` 上下文只能证明“此刻可以 spawn_local”；任务会随着宿主临时
         // executor 结束被一起丢掉。没有常驻句柄时直接失败，created record 与
@@ -637,6 +663,7 @@ impl BackgroundTaskManager {
         let prepared = self
             .prepare(
                 spec,
+                host,
                 false,
                 if queued {
                     BackgroundTaskStatus::Queued
@@ -666,10 +693,7 @@ impl BackgroundTaskManager {
                     work,
                     immediate,
                     permits,
-                    TaskLaunch {
-                        grant,
-                        cleanup_queued: false,
-                    },
+                    TaskLaunch { grant, kind },
                 )
                 .await;
         });
@@ -695,7 +719,8 @@ impl BackgroundTaskManager {
         F: FnOnce(BackgroundTaskContext) -> Fut,
         Fut: std::future::Future<Output = TaskOutcome>,
     {
-        let permit = match immediate {
+        let queued = immediate.is_none();
+        let _permit = match immediate {
             Some(permit) => Some(permit),
             None => tokio::select! {
                 biased;
@@ -713,22 +738,29 @@ impl BackgroundTaskManager {
                 }
             },
         };
-        let cancelled =
-            !launch.cleanup_queued && (permit.is_none() || context.cancel.is_cancelled());
-        let admission = if launch.cleanup_queued || cancelled {
+        // 已在运行的前台命令转入后台后只需接管。其余任务出队仍要重新检查许可。
+        let admission = if launch.kind == LaunchKind::Promoted {
             Ok(())
         } else {
             launch.grant.admit()
         };
-        let outcome = if cancelled {
+        let cancelled = context.is_cancelled();
+        let outcome = if cancelled && queued && launch.kind == LaunchKind::Ordinary {
             TaskOutcome::cancelled()
-        } else if admission.is_ok() {
-            let work = kiana_tools::bash::with_background_task(work(context));
-            closeout::with_task_grant(launch.grant, work).await
-        } else if let Err(error) = admission {
+        } else if let Err(error) = admission
+            && !cancelled
+        {
             TaskOutcome::failed(error.to_string())
         } else {
-            TaskOutcome::cancelled()
+            // 已获槽位的任务可协作清理，Work 即使没有槽位也要写取消终态。
+            // 闭包构造和轮询都保留同一份已撤销的许可，受管请求仍由 submit 拦截。
+            let work = kiana_tools::bash::with_background_task(async move { work(context).await });
+            let result = closeout::with_task_grant(launch.grant, work).await;
+            if cancelled && launch.kind == LaunchKind::Ordinary {
+                TaskOutcome::cancelled()
+            } else {
+                result
+            }
         };
         if let Err(error) = self.finish_task(task_id, outcome).await {
             self.record_error(error.to_string());

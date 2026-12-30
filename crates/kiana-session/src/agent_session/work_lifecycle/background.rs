@@ -109,3 +109,34 @@ impl AgentSession {
         }
     }
 }
+
+/// 保留已分配的 Run 身份，不为未启动的 Worker 写会话链接或执行证据。
+pub(super) fn cancelled_before_launch(
+    request: &crate::subagent::WorkRequest,
+    parent: &str,
+    worker_ids: &[String],
+) -> crate::subagent::SubagentRunOutcome {
+    use crate::subagent::{
+        SubagentLink, SubagentRunOutcome, SubagentTerminal, SubagentTerminalState,
+    };
+    SubagentRunOutcome {
+        terminal: SubagentTerminalState::with_terminal(SubagentTerminal::Cancelled, None),
+        execution: None,
+        messages: Vec::new(),
+        usage: Default::default(),
+        receipts: Vec::new(),
+        receipt_scopes: Vec::new(),
+        output: None,
+        acceptance: None,
+        session_file: None,
+        isolation: None,
+        link: SubagentLink::new(
+            parent,
+            worker_ids.first().unwrap_or(&request.run_id.0).as_str(),
+            request.run_id.0.clone(),
+            request.profile.clone(),
+            request.depth,
+        ),
+        review_gate: None,
+    }
+}
