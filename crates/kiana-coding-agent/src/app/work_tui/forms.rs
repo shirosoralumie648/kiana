@@ -81,6 +81,7 @@ enum Edit {
     },
     Retry(String, String),
     SiteAnswer,
+    RunningReply(Box<projects::Ticket>),
     Dispatch,
     Reissue(String),
     Confirm(Box<Action>),
@@ -488,6 +489,9 @@ impl Form {
         }
         if let Edit::Reissue(id) = &self.edit {
             return ui.open_card(Some(id), Some(&self.get(0)));
+        }
+        if let Edit::RunningReply(ticket) = &self.edit {
+            return ticket.review_running_reply(ui, &self.get(0));
         }
         if matches!(self.edit, Edit::SiteAnswer) {
             return ui.edit_answer(self.get(0));

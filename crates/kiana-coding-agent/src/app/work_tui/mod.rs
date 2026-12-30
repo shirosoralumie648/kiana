@@ -50,6 +50,7 @@ fn uid(prefix: &str) -> String {
 enum Page {
     Home,
     Progress,
+    ProgressPreview(String),
     Dispatch,
     Ticket(String),
     Tasks,
@@ -92,6 +93,7 @@ impl Page {
         match self {
             Self::Tasks
             | Self::Ticket(_)
+            | Self::ProgressPreview(_)
             | Self::Run(_)
             | Self::Owners(_)
             | Self::Staff(PlanningScope::Checkpoint { .. }) => 1,
@@ -123,21 +125,7 @@ struct Item {
     title: String,
     detail: String,
     tag: String,
-}
-impl Item {
-    fn new(
-        key: impl Into<String>,
-        title: impl Into<String>,
-        detail: impl Into<String>,
-        tag: impl Into<String>,
-    ) -> Self {
-        Self {
-            key: key.into(),
-            title: title.into(),
-            detail: detail.into(),
-            tag: tag.into(),
-        }
-    }
+    progress: Option<progress::ListStatus>,
 }
 struct Ui {
     nav: crate::terminal_ui::shell::Navigation,
@@ -157,6 +145,7 @@ struct Ui {
     board: Rc<Board>,
     portfolio: Value,
     progress: kiana_session::personal_home::progress::Progress,
+    progress_view: progress::ViewState,
     card: Option<dispatch::Review>,
     approvals: crate::terminal_ui::approvals::Approvals,
     card_painted: bool,
@@ -211,6 +200,8 @@ impl Ui {
         let (history, _) = client.snapshot();
         let extension_keys = crate::agent_tui::ExtensionKeys::load(&session);
         let extension_notice = extension_keys.notice().to_owned();
+        let mut progress_view = progress::ViewState::default();
+        let progress = progress_view.overview(&board, &portfolio);
         Ok(Self {
             nav: Default::default(),
             locale: Default::default(),
@@ -226,7 +217,8 @@ impl Ui {
             session,
             extension_keys,
             office,
-            progress: kiana_session::personal_home::progress::overview(&board, &portfolio),
+            progress,
+            progress_view,
             card: None,
             card_painted: false,
             board,
@@ -344,10 +336,13 @@ impl Ui {
         let board = board.unwrap_or_else(|_| Rc::clone(&self.board));
         let portfolio = self.session.desk_overview()?;
         let chat_changed = self.sync_chat();
-        let progress = kiana_session::personal_home::progress::overview(&board, &portfolio);
+        let progress = self.progress_view.overview(&board, &portfolio);
         let progress_changed = self.progress != progress;
         self.progress = progress;
         if board.revision == self.board.revision && portfolio == self.portfolio {
+            if progress_changed {
+                self.sync_selection();
+            }
             return Ok(chat_changed || progress_changed);
         }
         self.board = board;
@@ -603,6 +598,7 @@ const _: fn(Page) = |page| match page {
     Page::Home | Page::Progress | Page::Teams => (), // PTY matrix
     Page::Dispatch
     | Page::Ticket(_)
+    | Page::ProgressPreview(_)
     | Page::Tasks
     | Page::Files
     | Page::Flows

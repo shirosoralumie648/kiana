@@ -449,8 +449,13 @@ impl Ui {
     }
 
     pub(super) async fn sync_handoff(&mut self) -> bool {
-        // Only opening a ticket or a record explicitly requests project data.
-        if let Page::Ticket(id) = self.page.clone() {
+        // Cursor movement alone must never read local project data.
+        let ticket = match &self.page {
+            Page::Ticket(id) => Some(id.clone()),
+            Page::ProgressPreview(key) => key.strip_prefix("ticket/").map(str::to_owned),
+            _ => None,
+        };
+        if let Some(id) = ticket {
             self.ensure_handoff(&id);
         } else {
             self.handoff.stop();

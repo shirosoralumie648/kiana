@@ -39,6 +39,9 @@ fn actions(view: &Value) -> Vec<Hint> {
         };
         return vec![("Y", confirm), discard];
     }
+    if view["runningFollowUp"].is_string() {
+        return vec![("Enter", "native.dispatch.send"), discard];
+    }
     let ticket = card["ticket"].is_string();
     let mut keys = Vec::new();
     if card["linked"] == true {
