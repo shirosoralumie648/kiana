@@ -9,6 +9,20 @@ use kiana_sandbox::{
     classify_denial,
 };
 
+impl Core {
+    pub(super) fn configure_session_bash(&self, bash: &mut ToolDefinition) {
+        bash.parameters["properties"]["purpose"] = serde_json::json!({
+            "type": "string",
+            "description": "Optional. When a command may need approval, explain in one short sentence why it is needed for the user's task. Omit secrets. This note cannot request or grant permissions."
+        });
+        bash.execute = Arc::new(SessionBashExecute {
+            core: lock(&self.self_ref).clone(),
+            policy: self.execution_policy(),
+            inner: Arc::clone(&bash.execute),
+        });
+    }
+}
+
 impl ToolDefinitionExecute for SessionBashExecute {
     fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
         let Some(core) = self.core.upgrade() else {
@@ -89,7 +103,9 @@ impl ToolDefinitionExecute for SessionBashExecute {
             }
             if !s.valid(&core, signal, retry.network())
                 || !s.can_retry(&retry)
-                || !s.approve(&core, signal, reason, retry.network()).await
+                || !s
+                    .approve(&core, signal, reason, retry.network(), &mut result.content)
+                    .await
             {
                 return Ok(result);
             }
@@ -333,6 +349,7 @@ impl Snapshot {
         signal: Option<&CancellationToken>,
         reason: String,
         network: bool,
+        content: &mut Vec<kiana_ai::types::UserContentBlock>,
     ) -> bool {
         let Some(ui) = lock(&core.extension_ui_context)
             .clone()
@@ -409,7 +426,12 @@ impl Snapshot {
                     scope: ApprovalScope::Session,
                 }
             }
-            Some(PermissionCardChoice::Reject { reason }) => ApprovalDecision::Reject { reason },
+            Some(PermissionCardChoice::Reject { reason }) => {
+                if let Some(feedback) = retry_feedback(reason.as_deref()) {
+                    content.push(feedback);
+                }
+                ApprovalDecision::Reject { reason }
+            }
             _ => ApprovalDecision::Reject {
                 reason: Some("重跑审批已取消或权限已变化".into()),
             },
@@ -423,5 +445,51 @@ impl Snapshot {
             approval_id: None,
         });
         !matches!(decision, ApprovalDecision::Reject { .. })
+    }
+}
+
+/// Keep the original failure and append only feedback supplied by the user.
+fn retry_feedback(reason: Option<&str>) -> Option<kiana_ai::types::UserContentBlock> {
+    use kiana_ai::types::{TextContent, UserContentBlock};
+    use kiana_ext_api::ui::{APPROVAL_PROMPT_CANCELLED_REASON, APPROVAL_UI_UNAVAILABLE_REASON};
+
+    let reason = reason?;
+    if reason.trim().is_empty()
+        || matches!(
+            reason,
+            APPROVAL_PROMPT_CANCELLED_REASON | APPROVAL_UI_UNAVAILABLE_REASON
+        )
+    {
+        return None;
+    }
+    Some(UserContentBlock::Text(TextContent {
+        text: format!(
+            "The user declined the retry. Do not retry this action. User feedback: {reason}"
+        ),
+        ..Default::default()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_feedback;
+    use kiana_ext_api::ui::{APPROVAL_PROMPT_CANCELLED_REASON, APPROVAL_UI_UNAVAILABLE_REASON};
+
+    #[test]
+    fn retry_feedback_keeps_user_spacing_and_excludes_system_markers() {
+        for reason in [
+            None,
+            Some("  "),
+            Some(APPROVAL_PROMPT_CANCELLED_REASON),
+            Some(APPROVAL_UI_UNAVAILABLE_REASON),
+        ] {
+            assert!(retry_feedback(reason).is_none());
+        }
+        let Some(kiana_ai::types::UserContentBlock::Text(block)) =
+            retry_feedback(Some("  先说明原因\n  "))
+        else {
+            panic!("missing rejection feedback");
+        };
+        assert!(block.text.ends_with("User feedback:   先说明原因\n  "));
     }
 }

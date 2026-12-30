@@ -120,6 +120,33 @@ fn policy_message(raw: &str, tool: &Value) -> String {
     }.to_owned()
 }
 
+/// Only the in-process built-in bash card has this argument contract. The
+/// final arguments can come from extensions. Never parse this note as policy.
+pub(super) fn command_purpose(method: &str, source: &Value, locale: Locale) -> Option<String> {
+    if method != "item/commandExecution/requestApproval"
+        || source["builtin"] != true
+        || source["toolName"] != "bash"
+    {
+        return None;
+    }
+    let raw = source["args"]["purpose"].as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let label = if locale == Locale::English {
+        "Purpose (model or extension)"
+    } else {
+        "用途（模型或扩展填写）"
+    };
+    let mut chars = raw.chars();
+    let mut text: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    let line = feed::literal(&text).replace(['\n', '\u{2028}', '\u{2029}'], " ");
+    Some(format!("{label}  {line}"))
+}
+
 #[derive(Default)]
 pub(super) struct Scope {
     pub(super) project: bool,

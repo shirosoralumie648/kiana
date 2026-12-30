@@ -114,8 +114,7 @@ fn decision(response: &Value) -> PermissionCardChoice {
         Some("Reject") => {
             let reason = response["reason"]
                 .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
             PermissionCardChoice::Reject { reason }
         }
@@ -251,7 +250,7 @@ mod tests {
         }
         assert!(
             matches!(decision(&json!({"value":"Reject","reason":"  请先测试  "})),
-            PermissionCardChoice::Reject {reason:Some(s)} if s=="请先测试")
+            PermissionCardChoice::Reject {reason:Some(s)} if s=="  请先测试  ")
         );
         assert!(matches!(
             decision(&json!({"value":"Allow once"})),

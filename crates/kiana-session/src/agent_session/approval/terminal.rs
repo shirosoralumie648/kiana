@@ -1,68 +1,52 @@
 //! Approval cards used by the owning session and its authorized workers.
 
 use super::*;
+use crate::agent_session::hooks::HookPromptFailure;
 
-/// 结构化审批：三次以内的选择（主选择 → 作用域 / 拒绝原因）。
-///
-/// 使用 `ExtensionUiContext::select` 而不是旧的 Yes/No `confirm`，这样 TUI 与 RPC 都能
-/// 展示「只允许一次 / 总是允许 / 拒绝」。选择器关闭或返回未知值时按拒绝处理
-/// （fail-closed）。
+/// PreToolUse 的独立选择框。只有明确选择 Reject 才返回用户拒绝，
+/// 关闭选择框或收到无效选项都阻止执行，但不能归因为用户拒绝。
 pub(in crate::agent_session) async fn ask_for_approval(
     ui_context: &dyn ExtensionUiContext,
     prompt: &str,
-) -> ApprovalDecision {
+) -> Result<ApprovalDecision, HookPromptFailure> {
     let title = format!("Permission required\n{prompt}");
     let options = vec![
         APPROVAL_ALLOW_ONCE.to_string(),
         APPROVAL_ALWAYS.to_string(),
         APPROVAL_REJECT.to_string(),
     ];
-    let Some(choice) = ui_context.select(&title, &options, None).await else {
-        return ApprovalDecision::Reject {
-            reason: Some("Approval was cancelled.".to_string()),
-        };
-    };
+    let choice = ui_context
+        .select(&title, &options, None)
+        .await
+        .ok_or(HookPromptFailure::NoSelection)?;
     match choice.as_str() {
-        APPROVAL_ALLOW_ONCE => ApprovalDecision::AllowOnce,
+        APPROVAL_ALLOW_ONCE => Ok(ApprovalDecision::AllowOnce),
         APPROVAL_ALWAYS => {
             let scopes = vec![
                 APPROVAL_SCOPE_SESSION.to_string(),
                 APPROVAL_SCOPE_PROJECT.to_string(),
                 APPROVAL_SCOPE_LOCAL.to_string(),
             ];
-            let Some(scope) = ui_context
+            let scope = ui_context
                 .select("Remember this permission?", &scopes, None)
                 .await
-            else {
-                return ApprovalDecision::Reject {
-                    reason: Some("Approval was cancelled.".to_string()),
-                };
-            };
+                .ok_or(HookPromptFailure::NoSelection)?;
             let scope = match scope.as_str() {
                 APPROVAL_SCOPE_SESSION => ApprovalScope::Session,
                 APPROVAL_SCOPE_PROJECT => ApprovalScope::Project,
                 APPROVAL_SCOPE_LOCAL => ApprovalScope::Local,
-                _ => {
-                    return ApprovalDecision::Reject {
-                        reason: Some("Unknown permission scope.".to_string()),
-                    };
-                }
+                _ => return Err(HookPromptFailure::InvalidScope),
             };
-            ApprovalDecision::AllowAlways { scope }
+            Ok(ApprovalDecision::AllowAlways { scope })
         }
         APPROVAL_REJECT => {
             let reason = ui_context
                 .input("Reason for rejecting (optional)", None, None)
                 .await
-                .and_then(|reason| {
-                    let reason = reason.trim().to_string();
-                    (!reason.is_empty()).then_some(reason)
-                });
-            ApprovalDecision::Reject { reason }
+                .filter(|reason| !reason.trim().is_empty());
+            Ok(ApprovalDecision::Reject { reason })
         }
-        _ => ApprovalDecision::Reject {
-            reason: Some("Unknown permission choice.".to_string()),
-        },
+        _ => Err(HookPromptFailure::InvalidChoice),
     }
 }
 

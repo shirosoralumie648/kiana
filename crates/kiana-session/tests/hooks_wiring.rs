@@ -1403,3 +1403,99 @@ async fn timeout_is_visible_and_blocking_startup_check_warns_once() {
     })
     .await;
 }
+
+/// Exercise the tool pipeline directly, including the model-facing result.
+async fn hook_ask_result(session: &AgentSession, id: &str) -> String {
+    use kiana_agent_core::agent_loop::{RunToolCallOptions, run_tool_call};
+    use kiana_ai::types::ToolCall;
+
+    let agent = session.agent();
+    let result = run_tool_call(
+        ToolCall {
+            id: id.to_string(),
+            name: "bash".into(),
+            arguments: serde_json::from_value(json!({"command":"pwd"})).unwrap(),
+            ..Default::default()
+        },
+        RunToolCallOptions {
+            tools: agent.tools(),
+            assistant_message: Default::default(),
+            context: Default::default(),
+            signal: None,
+            on_update: None,
+            before_tool_call: Some(agent.before_tool_call().unwrap()),
+            after_tool_call: agent.after_tool_call(),
+        },
+    )
+    .await;
+    assert!(result.is_error, "{result:?}");
+    kiana_session::continuity::tool_result_text(&result.result.content)
+}
+
+#[tokio::test]
+async fn pre_tool_use_ask_keeps_feedback_separate_from_missing_decisions() {
+    use common::ScriptedUi;
+    use kiana_ext_api::types::ExtensionMode;
+
+    run(async {
+        let harness = create_session(settings_with_hooks(json!({
+            "PreToolUse": [{"matcher":"bash","hooks":[{"type":"command","command":"sh .ask.sh"}]}]
+        }), Some(json!({"mode":"default","ask":["bash"]})), None), &[(".ask.sh", r#"cat >/dev/null
+printf '%s' '{"decision":"ask","reason":"review the directory"}'
+"#)]).await;
+        let session = &harness.session;
+        assert!(!session.has_interactive_ui());
+        assert_eq!(
+            hook_ask_result(session, "no-ui").await,
+            "review the directory\nNo interactive approval UI is available."
+        );
+        let cancelled = "Approval was cancelled or the interface returned no selection.";
+        let blank = "Permission denied by the user.";
+        for (i, (choices, input, expected)) in [
+            (vec![None], None, cancelled),
+            (vec![Some("Always allow"), None], None, cancelled),
+            (vec![Some("other")], None, "Unknown permission choice."),
+            (
+                vec![Some("Always allow"), Some("other")],
+                None,
+                "Unknown permission scope.",
+            ),
+            (vec![Some("Reject")], None, blank),
+            (vec![Some("Reject")], Some("   "), blank),
+            (
+                vec![Some("Reject")],
+                Some("  Allow once\n  先说明原因  "),
+                "Permission denied by the user:   Allow once\n  先说明原因  ",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ui = ScriptedUi::new(
+                choices.into_iter().map(|s| s.map(str::to_owned)).collect(),
+                vec![input.map(str::to_owned)],
+            );
+            session.set_extension_ui(ui.clone(), ExtensionMode::Tui);
+            let result = hook_ask_result(session, &format!("ask-{i}")).await;
+            assert_eq!(result, format!("review the directory\n{expected}"));
+            assert_eq!(
+                ui.select_titles.lock().unwrap()[0],
+                "Permission required\nreview the directory"
+            );
+        }
+        // An affirmative hook answer still has to pass the separate tool policy.
+        let ui = ScriptedUi::new(
+            vec![Some("Allow once".into()), Some("Reject".into())],
+            vec![Some("policy feedback".into())],
+        );
+        session.set_extension_ui(ui.clone(), ExtensionMode::Tui);
+        let text = hook_ask_result(session, "policy").await;
+        assert!(
+            text.contains("Permission denied by the user: policy feedback"),
+            "{text}"
+        );
+        assert_eq!(ui.select_count(), 2);
+        harness.cleanup();
+    })
+    .await;
+}

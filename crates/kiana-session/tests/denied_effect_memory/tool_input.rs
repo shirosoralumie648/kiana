@@ -236,6 +236,8 @@ async fn every_builtin_parameter_survives_tool_call_dispatch() {
                 .map(|tool| (tool.name, tool.parameters)),
         );
         assert!(tools["bash"]["properties"]["background"].is_object());
+        assert_eq!(tools["bash"]["properties"]["purpose"]["type"], "string");
+        assert_eq!(tools["bash"]["required"], json!(["command"]));
         for (name, schema) in tools {
             let mut input = sample(&schema);
             input["future"] = json!({"nested":[null, 1, true]});
@@ -254,6 +256,58 @@ async fn every_builtin_parameter_survives_tool_call_dispatch() {
                 name
             );
         }
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bash_purpose_neither_grants_a_write_nor_changes_the_users_feedback() {
+    run(async {
+        let _engine = install_engine();
+        let project = TempProject::new();
+        let session = session(&project).await;
+        let reason = "  先读一下\n  保留原文件  ";
+        let ui = CardUi::new(vec![Some(PermissionCardChoice::Reject {
+            reason: Some(reason.to_string()),
+        })]);
+        session.set_extension_ui(ui.clone(), ExtensionMode::Tui);
+        session.set_permission_mode(PermissionMode::ReadOnly);
+        let outcome = call(
+            &session,
+            "write",
+            "bash",
+            json!({
+                "command":"echo changed > untouched.txt","purpose":"只是查看"
+            }),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(!project.project_dir().join("untouched.txt").exists());
+        assert_eq!(ui.calls(), 0);
+
+        session.set_permission_mode(PermissionMode::Default);
+        session.set_permission_rules(vec![PermissionRule::tool("bash", RuleDecision::Ask)]);
+        let outcome = call(
+            &session,
+            "ask",
+            "bash",
+            json!({
+                "command":"pwd","purpose":"检查当前工作目录"
+            }),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert_eq!(ui.calls(), 1);
+        let result = tool_result_text(&outcome.result.content);
+        assert!(
+            result.contains(&format!("Permission denied by the user: {reason}\n")),
+            "{result}"
+        );
+        let cards = ui.seen.lock().unwrap();
+        assert_eq!(cards[0].args["purpose"], "检查当前工作目录");
+        assert!(!cards[0].decision_reason.contains("检查当前工作目录"));
+        drop(cards);
         session.dispose();
     })
     .await;

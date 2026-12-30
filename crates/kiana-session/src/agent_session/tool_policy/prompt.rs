@@ -155,7 +155,7 @@ impl Core {
         reason: Option<&str>,
         tool_call_id: Option<&str>,
     ) -> String {
-        let reason = reason.map(str::trim).filter(|reason| !reason.is_empty());
+        let reason = reason.filter(|reason| !reason.trim().is_empty());
         let base = match reason {
             Some(reason) => format!("Permission denied by the user: {reason}"),
             None => "Permission denied by the user.".to_string(),

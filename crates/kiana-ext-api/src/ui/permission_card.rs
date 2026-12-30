@@ -92,8 +92,7 @@ async fn choose(
             let reason = ui
                 .input("Reason for rejecting (optional)", None, opts)
                 .await
-                .map(|answer| answer.trim().to_owned())
-                .filter(|reason| !reason.is_empty());
+                .filter(|reason| !reason.trim().is_empty());
             PermissionCardChoice::Reject { reason }
         }
         Some(_) => reject("Unknown permission choice."),
