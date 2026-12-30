@@ -5,10 +5,24 @@ use super::*;
 #[derive(Default)]
 pub(in crate::agent_session) struct PromptQueueHandoff {
     closed: AtomicBool,
+    collecting_start_notes: AtomicBool,
     reopened: tokio::sync::Notify,
 }
 
+pub(super) struct StartNotes<'a>(&'a AtomicBool);
+
+impl Drop for StartNotes<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl PromptQueueHandoff {
+    pub(super) fn collect_start_notes(&self) -> StartNotes<'_> {
+        self.collecting_start_notes.store(true, Ordering::SeqCst);
+        StartNotes(&self.collecting_start_notes)
+    }
+
     pub(in crate::agent_session) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
     }
@@ -52,6 +66,50 @@ impl Drop for RunPromptDelivery<'_> {
 }
 
 impl Core {
+    pub(in crate::agent_session) fn send_extension_message(
+        self: Arc<Self>,
+        message: CustomMessage,
+        trigger_turn: Option<bool>,
+        deliver_as: Option<DeliverAs>,
+    ) {
+        // sendMessage returns synchronously. A spawned task may first run after
+        // the pre-request flush, even if it never waits on the prompt handoff.
+        if trigger_turn == Some(false)
+            && deliver_as != Some(DeliverAs::NextTurn)
+            && self
+                .prompt_queue_handoff
+                .collecting_start_notes
+                .load(Ordering::SeqCst)
+        {
+            let text = agent_message_text(&message.to_agent_message());
+            lock(&self.pending_custom_messages).push(message);
+            self.record_requirement_best_effort(&text, RequirementSource::System);
+            return;
+        }
+        let error_runner = self.runner();
+        spawn_local_dispatch(async move {
+            if let Err(error) = self
+                .send_custom_message(message, trigger_turn, deliver_as)
+                .await
+                && let Some(runner) = error_runner
+            {
+                Self::report_send_error(&runner, &error);
+            }
+        });
+    }
+
+    pub(in crate::agent_session) fn report_send_error(
+        runner: &ExtensionRunner,
+        error: &dyn std::fmt::Display,
+    ) {
+        runner.emit_error(ExtensionError {
+            extension_path: "<runtime>".to_string(),
+            event: "send_message".to_string(),
+            error: error.to_string(),
+            stack: None,
+        });
+    }
+
     pub(in crate::agent_session) async fn wait_for_custom_message_delivery(&self) {
         // Settled handlers can send messages synchronously. The existing
         // settled dispatch defers triggers and persists non-triggering input.

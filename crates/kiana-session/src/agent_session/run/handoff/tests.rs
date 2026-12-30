@@ -219,3 +219,91 @@ async fn deferred_prompt_waits_if_another_run_started_first() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn start_note_reaches_history_once_while_user_prompt_still_waits() {
+    let temp = tempfile::tempdir().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let session = session_without_provider(&temp).await;
+            let core = &session.core;
+            core.is_agent_run_active.store(true, Ordering::SeqCst);
+            core.prompt_queue_handoff.close();
+            let delivery = RunPromptDelivery(core);
+            let notes = core.prompt_queue_handoff.collect_start_notes();
+            let mut prompt = Box::pin(core.prompt(
+                "late".to_string(),
+                PromptOptions {
+                    streaming_behavior: Some(StreamingBehavior::Steer),
+                    ..Default::default()
+                },
+            ));
+            assert!(matches!(futures::poll!(&mut prompt), Poll::Pending));
+            Arc::clone(core).send_extension_message(custom_note("start note"), Some(false), None);
+            assert_eq!(lock(&core.pending_custom_messages).len(), 1);
+            drop(notes);
+            assert!(
+                !core
+                    .prompt_queue_handoff
+                    .collecting_start_notes
+                    .load(Ordering::SeqCst)
+            );
+            core.flush_pending_custom_messages();
+            core.flush_pending_custom_messages();
+            assert_eq!(
+                core.agent
+                    .messages()
+                    .iter()
+                    .filter(|message| agent_message_text(message) == "start note")
+                    .count(),
+                1
+            );
+            assert!(lock(&core.pending_next_turn_messages).is_empty());
+            assert!(!core.agent.has_queued_messages());
+            drop(delivery);
+            assert_stopped_before_dispatch(timeout(Duration::from_secs(10), prompt).await.unwrap());
+            session.dispose();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn failed_start_note_write_reports_send_message_to_extension() {
+    let temp = tempfile::tempdir().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let session = session_without_provider(&temp).await;
+            let core = &session.core;
+            let cwd = temp.path().to_str().unwrap();
+            let mut writer = SessionManager::create(cwd, Some(cwd), None).unwrap();
+            writer
+                .append_message(AgentMessage::Standard(Message::User(UserMessage {
+                    role: UserRole::User,
+                    content: UserContent::Text("first".into()),
+                    timestamp: 1,
+                })))
+                .unwrap();
+            let reader =
+                SessionManager::open_read_only(writer.get_session_file().unwrap(), None, None)
+                    .unwrap();
+            core.with_session_mut(|manager| *manager = reader);
+            let errors = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&errors);
+            let unsubscribe = core.runner_required().on_error(Arc::new(move |error| {
+                lock(&sink).push(error);
+            }));
+            let notes = core.prompt_queue_handoff.collect_start_notes();
+            Arc::clone(core).send_extension_message(custom_note("blocked"), Some(false), None);
+            drop(notes);
+            core.flush_pending_custom_messages();
+            unsubscribe();
+            let failure = core.take_persistence_error().expect("read-only session");
+            let errors = lock(&errors);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].event, "send_message");
+            assert_eq!(errors[0].error, failure);
+            drop(errors);
+            session.dispose();
+        })
+        .await;
+}
