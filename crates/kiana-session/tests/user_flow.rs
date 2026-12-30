@@ -311,8 +311,27 @@ nodes:
 
 #[tokio::test]
 async fn flow_resume_requires_explicit_retry_for_a_possibly_dispatched_node() {
+    check_explicit_retry("zh-CN", "可能已产生外部影响，请核对后再显式重跑").await;
+}
+
+#[tokio::test]
+async fn flow_resume_requires_explicit_retry_in_english() {
+    check_explicit_retry(
+        "en",
+        "may have caused external effects; reconcile before explicit replay",
+    )
+    .await;
+}
+
+async fn check_explicit_retry(locale: &str, guidance: &str) {
     common::run(async {
-        let harness = common::create_harness(common::HarnessOptions::default()).await;
+        let harness = common::create_harness(common::HarnessOptions {
+            settings: Some(common::settings_from_json(
+                json!({"ui": {"locale": locale}}),
+            )),
+            ..Default::default()
+        })
+        .await;
         let approver = approve_fixture_commands(
             &harness,
             &[
@@ -335,7 +354,16 @@ async fn flow_resume_requires_explicit_retry_for_a_possibly_dispatched_node() {
         let runs = run_ids(&harness);
         assert_eq!(runs.len(), 1);
         let run_id = runs[0].clone();
-        assert!(first.contains(&format!("/flow resume {run_id}")), "{first}");
+        assert!(
+            first.contains(&format!("核对结果：/flow resume {run_id}\n")),
+            "{first}"
+        );
+        assert!(first.contains(guidance), "{first}");
+        assert!(
+            first.contains(&format!("确认需要重新执行：/flow resume {run_id} --retry")),
+            "{first}"
+        );
+        assert_eq!(approver.requested.lock().unwrap().len(), 4);
         assert_eq!(
             std::fs::read_to_string(root.join("counts.txt")).unwrap(),
             "1\n2\n3\n"
@@ -345,10 +373,13 @@ async fn flow_resume_requires_explicit_retry_for_a_possibly_dispatched_node() {
         let blocked = flow(&harness, &format!("/flow resume {run_id}"))
             .await
             .unwrap();
-        assert!(
-            blocked.contains("reconcile before explicit replay"),
-            "{blocked}"
-        );
+        assert!(blocked.contains(guidance), "{blocked}");
+        assert_eq!(blocked, first, "resume must preserve the failed operation");
+        assert!(matches!(
+            harness.session.work_engine().workflow_status(&run_id).unwrap(),
+            WorkflowStatus::Failed { node_id, .. } if node_id == "step4"
+        ));
+        assert_eq!(approver.requested.lock().unwrap().len(), 4);
         assert_eq!(
             std::fs::read_to_string(root.join("counts.txt")).unwrap(),
             "1\n2\n3\n"

@@ -15,7 +15,7 @@ Kiana   Agent 编程助手和 Work 个人管家
   kiana --version                查看版本号
 
 配置
-  kiana --list-models [关键词]   列出可用模型
+  kiana --list-models [关键词]   列出可用模型（用 all 查看全部）
   kiana auth login --provider <名称>   配置渠道密钥
   kiana auth device-code         获取设备码并登录
   kiana login --device-code      使用设备码登录

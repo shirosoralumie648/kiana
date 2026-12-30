@@ -351,6 +351,15 @@ fn narrow_approval(provider: &str, language: Language) {
         25,
         19,
         language,
+        &["本轮已停止"],
+    );
+    command(&mut terminal, "Render the geometry response");
+    Frame::sized(
+        &mut terminal,
+        Surface::Agent,
+        25,
+        19,
+        language,
         &["Geometry complete."],
     );
     terminal.quit();
@@ -397,7 +406,12 @@ fn agent_command(fixture: &Sandbox) -> std::process::Command {
 fn mock(request: &Request) -> ResponseTemplate {
     let data: Value = request.body_json().expect("terminal fixture request");
     let messages = data["messages"].as_array().unwrap();
-    if messages.iter().any(|msg| msg["role"] == "tool") {
+    if messages.iter().any(|msg| {
+        msg["role"] == "user"
+            && msg["content"]
+                .to_string()
+                .contains("Render the geometry response")
+    }) {
         return crate::u3_terminal::completion_chunk(
             json!({"content": format!("{TABLE}\n\nGeometry complete.")}),
             "stop",
@@ -411,7 +425,27 @@ fn run_case(provider: &str, width: u16, language: Language) {
     let mut terminal = Terminal::spawn(agent_command(&fixture), width, ROWS);
     let agent = Frame::capture(&mut terminal, Surface::Agent, width, language);
     agent.last_hint(language.choose("Enter 发送", "Enter Send"));
-    agent.find(MODEL);
+    for label in [MODEL, language.choose("? 改文件先问", "? Ask before edits")] {
+        let (_, row) = agent.find(label);
+        agent.check(
+            row == agent.rows.len() - 1,
+            row,
+            &format!("{label:?} is not in the footer"),
+        );
+    }
+    // At 60 columns the English pointer and command hints yield to the model.
+    if matches!(language, Language::En) {
+        if width == 60 {
+            let row = agent.rows.len() - 1;
+            agent.check(
+                !agent.rows[row].contains("Shift+Drag") && !agent.rows[row].contains("Ctrl+P"),
+                row,
+                "optional hints should not displace the model",
+            );
+        } else {
+            agent.last_hint("Shift+Drag Select text");
+        }
+    }
 
     command(&mut terminal, "Render the geometry fixture");
     let approval = Frame::capture(&mut terminal, Surface::Approval, width, language);
@@ -419,6 +453,8 @@ fn run_case(provider: &str, width: u16, language: Language) {
     approval.find("must-not-run.txt");
     terminal.output.clear();
     terminal.send("\x1b");
+    Frame::wait(&mut terminal, Surface::Agent, width, language, "本轮已停止");
+    command(&mut terminal, "Render the geometry response");
     Frame::sized(
         &mut terminal,
         Surface::Agent,

@@ -17,6 +17,7 @@ use kiana_ext_api::events::{
 };
 use kiana_ext_api::types::ExtensionApi;
 use kiana_policy::PermissionMode;
+use kiana_session::agent_session::ExtensionBindings;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session_core::recovery::{RecoveryClass, RecoveryContinuation};
 use kiana_session_core::session_manager::SessionManager;
@@ -1632,15 +1633,20 @@ async fn auto_continue_budget_and_freshness_cas() {
     .await;
 }
 
-fn background_test_options(state_dir: &std::path::Path) -> ContinuityOptions {
-    ContinuityOptions {
+async fn background_harness(state_dir: &std::path::Path) -> Harness {
+    let options = ContinuityOptions {
         state_dir: state_dir.to_path_buf(),
         execution: false,
         checkpoints: false,
         background: true,
         acceptance: false,
         ..ContinuityOptions::new(state_dir)
-    }
+    };
+    create_harness(HarnessOptions {
+        continuity: Some(options),
+        ..Default::default()
+    })
+    .await
 }
 
 fn parse_background_task_id(text: &str) -> String {
@@ -1706,12 +1712,15 @@ async fn start_background_bash(harness: &Harness, command: &str) -> String {
 async fn foreground_timeout_promotes_command_and_delivers_output_tail() {
     run(async {
         let state_dir = tempfile::tempdir().expect("state dir");
-        let options = background_test_options(state_dir.path());
-        let harness = create_harness(HarnessOptions {
-            continuity: Some(options),
-            ..Default::default()
-        })
-        .await;
+        let harness = background_harness(state_dir.path()).await;
+        let ui = ScriptedUi::new(vec![Some("Allow once".into())], Vec::new());
+        harness
+            .session
+            .bind_extensions(ExtensionBindings {
+                ui_context: Some(ui.clone()),
+                ..Default::default()
+            })
+            .await;
         harness.set_responses(vec![
             faux_tool_response(
                 tool_call(
@@ -1741,6 +1750,7 @@ async fn foreground_timeout_promotes_command_and_delivers_output_tail() {
             messages.contains("moved to the background"),
             "promotion explains that the command keeps running: {messages}"
         );
+        assert_eq!(ui.select_count(), 1, "approve the long command once");
         let task_id = parse_background_task_id(&messages);
         assert!(task_id.starts_with("task_"), "{task_id}");
 
@@ -1817,12 +1827,7 @@ async fn foreground_timeout_promotes_command_and_delivers_output_tail() {
 async fn foreground_command_within_timeout_does_not_create_background_task() {
     run(async {
         let state_dir = tempfile::tempdir().expect("state dir");
-        let options = background_test_options(state_dir.path());
-        let harness = create_harness(HarnessOptions {
-            continuity: Some(options),
-            ..Default::default()
-        })
-        .await;
+        let harness = background_harness(state_dir.path()).await;
         harness.set_responses(vec![
             faux_tool_response(
                 tool_call(
@@ -1868,12 +1873,7 @@ async fn foreground_command_within_timeout_does_not_create_background_task() {
 async fn background_task_tools_report_output_wait_timeout_and_cancel() {
     run(async {
         let state_dir = tempfile::tempdir().expect("state dir");
-        let options = background_test_options(state_dir.path());
-        let harness = create_harness(HarnessOptions {
-            continuity: Some(options.clone()),
-            ..Default::default()
-        })
-        .await;
+        let harness = background_harness(state_dir.path()).await;
 
         let task_id = start_background_bash(
             &harness,
@@ -2009,11 +2009,7 @@ async fn background_task_tools_report_output_wait_timeout_and_cancel() {
             "{missing}"
         );
 
-        let other = create_harness(HarnessOptions {
-            continuity: Some(options),
-            ..Default::default()
-        })
-        .await;
+        let other = background_harness(state_dir.path()).await;
         let cross = match other
             .session
             .execute_tool_for_host("background_task", json!({"task_id": task_id}), None)
