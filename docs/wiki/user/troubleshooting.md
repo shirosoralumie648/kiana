@@ -37,7 +37,9 @@ kiana mcp list --json
 kiana list
 ```
 
-在已信任的项目根目录运行 `kiana doctor` 或 Agent 的 `/doctor`，若同时发现 `.prettierrc` 等独立配置文件和项目内的 `node_modules/.bin/prettier`（Windows 为 `prettier.cmd`），会显示 `formatter.prettier`，建议先用 `--check` 检查一个改过的文件。这项提示只查看文件信息，不解析配置内容，不下载、运行或启用格式化工具。仅在 `package.json` 中配置 Prettier 的项目暂不提示（#402）。
+在已信任的项目根目录运行 `kiana doctor` 或 Agent 的 `/doctor`，如果项目内有 `node_modules/.bin/prettier`（Windows 为 `prettier.cmd`）和 Prettier 配置，报告会显示 `formatter.prettier`，建议先用 `--check` 检查一个改过的文件。诊断不会下载、运行或启用格式化工具。
+
+这项检查只看当前目录。它先找 `.prettierrc` 等独立配置文件，没找到才读取不超过 4 MiB 的普通文件 `package.json`，识别顶层 `prettier` 配置对象。符号链接形式的清单、依赖声明、脚本和指向共享配置的字符串都不会触发提示。报告不验证配置是否适用于某个文件，也不展开文件匹配规则（#402）。
 
 首次安装时，使用系统可用的默认沙箱且尚无会话记录，`sandbox` 和 `config.watch` 都显示 `OK`。缺少本机凭据文件时可以使用免密渠道，离线时遥测关闭也属于预期状态。已有会话却没有监听心跳、心跳损坏或过期、凭据文件为空和遥测导出失败仍会显示警告。沙箱后端不可用时请查看同一行的原因。用 `kiana doctor --strict` 同时检查警告和错误。
 

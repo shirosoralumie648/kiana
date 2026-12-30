@@ -754,6 +754,21 @@ fn doctor_suggests_project_prettier_only_with_trust_config_and_local_executable(
     assert!(trusted.contains("未启用自动格式化"));
     trust.set(cwd.to_str().unwrap(), Some(false)).unwrap();
     assert!(!report().contains("formatter.prettier"));
+    trust.set(cwd.to_str().unwrap(), Some(true)).unwrap();
+    fs::remove_file(&config).unwrap();
+    {
+        use std::io::Write;
+        fs::File::create(cwd.join("package.json"))
+            .unwrap()
+            .write_all(br#"{"prettier":{"plugins":["private-plugin"]}}"#)
+            .unwrap();
+    }
+    let package = report();
+    assert!(package.contains("formatter.prettier"));
+    assert!(package.contains("package.json"));
+    assert!(!package.contains("private-plugin"));
+    trust.set(cwd.to_str().unwrap(), Some(false)).unwrap();
+    assert!(!report().contains("formatter.prettier"));
     assert!(!cwd.join("prettier-invoked").exists());
     fs::remove_dir_all(root).unwrap();
 }

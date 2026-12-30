@@ -9,9 +9,9 @@ use kiana_config::resolve_config_value::get_config_value_env_var_names;
 use kiana_core::redact::{has_credential_format, is_literal_secret};
 use serde_json::Value;
 
+use super::MAX_CONFIG_BYTES;
 use super::logs::open_regular;
 
-const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SECRETS: usize = 512;
 
 #[derive(Default)]

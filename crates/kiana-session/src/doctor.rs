@@ -85,6 +85,7 @@ use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use protocol_fixture::probe_work_protocol_fixture;
 use system_checks::{free_bytes, probe_crashes, probe_sandbox};
 
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const CONFIG_AUDIT_CHECK: &str = "config.audit";
 const CONFIG_WATCH_CHECK: &str = "config.watch";
 
@@ -138,7 +139,11 @@ async fn collect_checks_and_config(
 
     // 只检查当前目录下固定的文件名，不查 PATH、不遍历目录、不加载项目代码。
     if settings.project_trusted {
-        checks.extend(health::prettier_check(cwd));
+        let project = cwd.to_owned();
+        match tokio::task::spawn_blocking(move || health::prettier_check(&project)).await {
+            Ok(check) => checks.extend(check),
+            Err(_) => kiana_core::tracing::debug!("doctor skipped Prettier after worker failure"),
+        }
     }
 
     let models_path = agent_dir.join("models.json");
