@@ -158,24 +158,52 @@ test('closing quiet hours keeps the old batch while new work wakes once',
     socket.send({type:'task_terminal',taskId,status:'completed',output:{
       state:'accepted',ticketId:'work-'+id,receipt:{workId:1,runId:'run-'+id,checks:'passed',
         checkResults:[{family:'file_exists',status:'passed'}]}}});
-    await socket.read('stream_chunk');
+    await expectWork(socket,taskId,{type:'task_ack'});
     return taskId;
   };
   // Keep enough time to enqueue A before the next minute boundary.
   const inMinute=Date.now()%60000;
   if(inMinute>40000)await new Promise(resolve=>setTimeout(resolve,60000-inMinute+100));
-  const minute=Math.floor(Date.now()/60000)%1440;
+  const minuteIndex=Math.floor(Date.now()/60000);
+  const minute=minuteIndex%1440;
+  const dueAt=(minuteIndex+1)*60000;
   await send(owner,{filters:{quietEnabled:true,quietStart:(minute+1439)%1440,
     quietEnd:(minute+1)%1440,quietOffset:0}});
   const before=await send(owner);
   const a=await complete('quiet-a');
   await waitFor(async()=>(await send(owner)).revision>before.revision);
   assert.equal(f.messages.length,0);
+  // An unclaimed B wakes both browsers again after 30s. Issue it inside
+  // the last 20s before A's deadline so that retry cannot stand in for A.
+  await waitFor(()=>Date.now()>=dueAt-20000,45000);
   await send(owner,{filters:{quietEnabled:false}});
   const b=await complete('quiet-b');
   await waitFor(()=>f.messages.length===2);
+  const endpoints=['/device-phone','/device-phone-desktop'];
+  assert.deepEqual([...f.messages].sort(),endpoints);
+  for(const auth of [owner,other]){
+    // Status reads do not claim B. Verify each immediate delivery independently.
+    const status=await waitFor(async()=>{
+      const current=await send(auth);
+      return current.lastDeliveredAt&&current;
+    });
+    assert.ok(status.lastDeliveredAt<dueAt);
+    assert.deepEqual(status.items.map(item=>item.ticketId),[b]);
+    assert.deepEqual(status.digestBatches,[]);
+  }
   // Defer reading B until after A's scheduled wake, then race the two wake reads.
   await waitFor(()=>f.messages.length===4,70000);
+  assert.deepEqual(f.messages.slice(2).sort(),endpoints);
+  for(const auth of [owner,other]){
+    const batch=await waitFor(async()=>{
+      const [current]=(await send(auth)).digestBatches;
+      return current?.providerResult==='accepted'&&current;
+    });
+    assert.equal(batch.dueAt,dueAt);
+    assert.equal(batch.attempt,1);
+    assert.deepEqual(Object.values(batch.scope),[a]);
+  }
+  assert.equal(f.messages.length,4);
   for(const auth of [owner,other]){
     const responses=await Promise.all([f.send(path+'?wake=2&partial=1',auth),f.send(path+'?wake=2&partial=1',auth)]);
     const bodies=await Promise.all(responses.map(r=>r.json()));
