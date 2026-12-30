@@ -1,7 +1,7 @@
 const get = id => document.getElementById(id);
 const category = {action:'需要处理',billing:'账单',security:'安全',progress:'任务进展',product:'产品公告'};
 const channel = {inbox:'站内',email:'邮件',push:'推送'};
-const resultText = {accepted:'已受理',temporary:'暂时失败',rejected:'投递被拒绝',disabled:'已关闭',
+const resultText = {already_read:'已读，无需发送',accepted:'已受理',temporary:'暂时失败',rejected:'投递被拒绝',disabled:'已关闭',
   not_configured:'未配置',no_target:'无可用接收地址',expired:'通知已过期'};
 const targets = {
   invitation:['有新的邀请','/overview'], billing_due:['有账单需要处理','/usage'],
@@ -205,6 +205,7 @@ async function settings() {
     });
     return form;
   }));
+  get('notice-unread').elements.enabled.checked=Boolean(data.unreadProgressEmail);
   quietForm.elements.start.value=formatMinute(data.quiet?.start);
   quietForm.elements.end.value=formatMinute(data.quiet?.end);
   quietForm.elements.mode.value=data.quiet?.timezone ? 'local' : 'fixed';
@@ -243,6 +244,10 @@ async function settings() {
   get('notice-delivery').replaceChildren(...data.delivery.map(row=>make('li',
     category[row.category]+' · '+channel[row.channel]+' · '+(resultText[row.result]??'处理完成')+' · '+date(row.at))));
 }
+get('notice-unread').onsubmit=safely(async()=>{
+  await api('/settings','PUT',{unread_progress_email:get('notice-unread').elements.enabled.checked});
+  status.textContent='进展邮件设置已保存。';
+});
 quietForm.onsubmit=safely(async()=>{
   const mode=quietForm.elements.mode.value;
   const timezone=quietForm.elements.timezone.value.trim();

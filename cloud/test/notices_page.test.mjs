@@ -11,7 +11,7 @@ class Element {
     this.children=[];
     this.hidden=false;
     this.value='';
-    this.elements={start:{value:''},end:{value:''},mode:{value:''},offset:{value:''},timezone:{value:''},address:{value:''}};
+    this.elements={start:{value:''},end:{value:''},mode:{value:''},offset:{value:''},timezone:{value:''},address:{value:''},enabled:{checked:false}};
     this.attributes={};
   }
   append(...nodes) {
@@ -342,4 +342,22 @@ test('quiet editor preserves saved zone and reports invalid zone without submitt
   await form.onsubmit({preventDefault(){}});
   assert.equal(writes[0].timezone,'America/New_York');
   assert.equal(writes[0].mode,'local');
+});
+
+test('progress unread email choice is loaded and saved independently',async()=>{
+  const requests=[];
+  const ui=await page(async(url,options={})=>{
+    if (String(url).endsWith('/settings') && options.method==='PUT') {
+      requests.push(JSON.parse(options.body));
+      return response(null,204);
+    }
+    if (String(url).endsWith('/settings')) return response({mailEnabled:true,categories:[],preferences:[],quiet:null,emails:[],delivery:[{category:'progress',channel:'email',result:'already_read',at:1}],unreadProgressEmail:true});
+    return response({items:[],before:null});
+  });
+  assert.match(ui.get('notice-delivery').children[0].textContent,/已读，无需发送/);
+  const form=ui.get('notice-unread');
+  assert.equal(form.elements.enabled.checked,true);
+  form.elements.enabled.checked=false;
+  await form.onsubmit({preventDefault(){}});
+  assert.deepEqual(requests,[{unread_progress_email:false}]);
 });

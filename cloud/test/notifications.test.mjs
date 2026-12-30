@@ -175,3 +175,41 @@ test('concurrent sweeps do not duplicate a rescheduled email', {timeout:120000},
   assert.deepEqual(ticks.map(r=>r.status),[200,200]);
   assert.equal(sink.seen.length,1);
 });
+
+test('opted-in progress email batches quiet windows and rechecks unread events', {timeout:240000}, async t=>{
+  const sink=await mailSink(t);
+  const fixture=await startCloud(t,{
+    KIANA_NOTICE_MAIL_URL:sink.origin,
+    KIANA_NOTICE_MAIL_TOKEN:mailKey,
+    KIANA_NOTICE_LOCAL_ORIGIN:'http://127.0.0.1:1234',
+  },undefined,true);
+  const {send,browser,origin}=fixture;
+  const owner=await browser(217,'/notices');
+  const account=(await (await send('/api/auth/status',owner)).json()).accountId;
+  const settings=data=>send(prefix+'/settings',{...owner,method:'PUT',data});
+  assert.equal((await settings({category:'progress',inbox:true,email:true,push:false})).status,204);
+  assert.equal((await settings({unread_progress_email:true})).status,204);
+  update(fixture,`INSERT INTO notice_emails(account_id,id,address,created_at,verified_at)
+    VALUES('${account}','fixture-unread','fixture-unread@example.invalid',1,1)`);
+  const tick=async()=>assert.equal((await fetch(origin+'/__scheduled?cron=*/15+*+*+*+*')).status,200);
+  const now=Date.now();
+  const utcMinute=Math.floor(now/60000)%1440;
+  assert.equal((await settings({start:(utcMinute+1439)%1440,end:(utcMinute+2)%1440,offset:0})).status,204);
+  for(let i=1;i<=3;i++) update(fixture,`INSERT INTO notice_events(account_id,category,kind,source_id,at_ms,in_inbox)
+    VALUES('${account}','progress','task_progress','fixture-${i}',${now-i*1800000},1)`);
+  await tick();
+  assert.equal(sink.seen.length,0);
+  const inbox=await (await send(prefix+'?category=progress',owner)).json();
+  for(const item of inbox.items.slice(0,2)) assert.equal((await send(prefix+'/read',{...owner,data:{id:item.id}})).status,204);
+  assert.equal((await settings({start:null,end:null,offset:0})).status,204);
+  await tick();
+  assert.equal(sink.seen.length,1);
+  await tick();
+  assert.equal(sink.seen.length,1);
+  // A late event in a frozen window is not consumed by the previous batch.
+  update(fixture,`INSERT INTO notice_events(account_id,category,kind,source_id,at_ms,in_inbox)
+    VALUES('${account}','progress','task_progress','fixture-late',${now-1800000},1)`);
+  await tick();
+  assert.equal(sink.seen.length,2);
+  assert.notEqual(sink.seen[0].id,sink.seen[1].id);
+});
