@@ -721,6 +721,7 @@ class PushDigestSqlTest(unittest.TestCase):
         sql = digest_items("pm_push_device", "1")
         rows = conn.execute(sql, (30500, "desk-a", 500, 500, 500)).fetchall()
         self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["digest_only"], 1)
         row = conn.execute("SELECT * FROM pm_push_device").fetchone()
         self.assertEqual(row["event"], "accepted")
         self.assertEqual(row["delivered_count"], 3)
@@ -730,8 +731,12 @@ class PushDigestSqlTest(unittest.TestCase):
         )
         self.assertEqual(row["pending"], "{}")
         self.assertIsNone(row["due_at"])
-        # A lost transport wake leaves a durable ready retry until a claim wins.
-        self.assertEqual((row["inflight_ready"], row["inflight_until"]), (1, 30500))
+        # The digest has a separate durable transport record; browser ACK
+        # retry state is not evidence that a push provider received it.
+        self.assertEqual((row["inflight_ready"], row["inflight_until"]), (0, 0))
+        batch = conn.execute("SELECT scope,state,attempt FROM pm_push_digest_transport").fetchone()
+        self.assertEqual(eval_json(batch["scope"]), {"h1": "task-1", "h2": "task-2", "h3": True})
+        self.assertEqual((batch["state"], batch["attempt"]), ("queued", 0))
 
     def test_pause_blocks_due_and_resumes_once_without_changing_later(self):
         conn = database()
@@ -802,18 +807,25 @@ class PushDigestSqlTest(unittest.TestCase):
                     add_legacy(conn, "sid", "desk-a", "https://push.example/a", 1000, paused_pending=summary)
                 else:
                     add_device(conn, "sid", "device", "acct-a", "desk-a", "https://push.example/a", 1000, paused_pending=summary)
-                fresh = fill(sql_of(path, "UPDATE {} SET paused_items=?,paused_pending=?"), table, trusted,
+                fresh = fill(sql_of(path, "UPDATE {} SET paused_items=?1,paused_pending=?2"), table, trusted,
                              waiting=bounded_items(candidates, "max(item_overflow,?28)"))
-                due = fill(sql_of(path, "UPDATE {} SET pause_due=?,pause_due_retry_at=?,pause_legacy_summary=?"), table, trusted)
+                missing = fill(sql_of(path, "SELECT json_group_object(j.key,j.value) FROM json_each(?4)"), trusted, table, table)
+                due = fill(sql_of(path, "UPDATE {} SET pause_due=?,pause_due_retry_at=?,pause_legacy_summary=?"), table, trusted, missing=missing)
                 args = ("[]", "{}", 0, summary, 1, 1, 30500, 0, "accepted", 1, "accepted", "accepted",
                         1, "accepted", 120500, 1, "[]", 0, 0, "sid", "desk-a", 500, 500, 0, "[]", summary, 0, 0, 0)
-                self.assertEqual(len(conn.execute(fresh, args).fetchall()), 1)
+                rows = conn.execute(fresh, args).fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["digest_only"], 1)
                 query = "SELECT event,pause_summary,inflight_ready FROM " + table
-                self.assertEqual(tuple(conn.execute(query).fetchone()), (None, summary, 1))
+                self.assertEqual(tuple(conn.execute(query).fetchone()), (None, summary, 0))
+                self.assertIn(summary, [row[0] for row in conn.execute("SELECT scope FROM pm_push_digest_transport WHERE trusted=? AND session_digest='sid' AND state='queued'", (trusted,))])
                 conn.execute("UPDATE " + table + " SET pause_summary='{}',pause_due=?,inflight_ready=0", (summary,))
-                self.assertEqual(len(conn.execute(due, ("{}", 0, 0, summary, 1, 1, 30500,
-                                                       "sid", "desk-a", 500, 500, summary, 0)).fetchall()), 1)
-                self.assertEqual(tuple(conn.execute(query).fetchone()), (None, summary, 1))
+                rows = conn.execute(due, ("{}", 0, 0, summary, 1, 1, 30500,
+                                          "sid", "desk-a", 500, 500, summary, 0)).fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["digest_only"], 1)
+                self.assertEqual(tuple(conn.execute(query).fetchone()), (None, summary, 0))
+                self.assertIn(summary, [row[0] for row in conn.execute("SELECT scope FROM pm_push_digest_transport WHERE trusted=? AND session_digest='sid' AND state='queued'", (trusted,))])
                 conn.execute("UPDATE " + table + " SET event='accepted',delivered_count=3,paused_pending=?", (summary,))
                 self.assertEqual(len(conn.execute(fresh, args).fetchall()), 1)
                 row = conn.execute("SELECT event,delivered_count,pause_summary FROM " + table).fetchone()
@@ -828,7 +840,7 @@ class PushDigestSqlTest(unittest.TestCase):
                    paused_overflow=1, pause_until=500, pause_retry_at=400)
         path = PUSH / "digest.rs"
         candidates = sql_of(path, "SELECT value,0 AS age,CAST(key AS INTEGER) AS position FROM json_each(CASE WHEN")
-        sql = fill(sql_of(path, "UPDATE {} SET paused_items=?,paused_pending=?"), "pm_push_device", "1",
+        sql = fill(sql_of(path, "UPDATE {} SET paused_items=?1,paused_pending=?2"), "pm_push_device", "1",
                    waiting=bounded_items(candidates, "max(item_overflow,?28)"))
         args = ("[]", "{}", 0, "{}", 1, 1, 30500, 0, "accepted", 0, "accepted",
                 "accepted", 0, "accepted", 120500, 0, "[]", 0, 0, "computer", "desk-a",
@@ -1044,6 +1056,12 @@ class PushDigestSqlTest(unittest.TestCase):
         conn.execute("UPDATE pm_push_device SET deferred_until=NULL WHERE session_digest='sid-d'")
         self.assertEqual(conn.execute(sql, ("desk-a", 100)).fetchone()["due"], 700)
         conn.execute("UPDATE pm_push SET due_at=NULL")
+        self.assertIsNone(conn.execute(sql, ("desk-a", 100)).fetchone()["due"])
+        conn.execute("INSERT INTO pm_push_digest_transport(id,trusted,session_digest,desk,endpoint,scope,remaining,due_at,state,next_at,updated_at) VALUES('batch',1,'sid-d','desk-a','https://push.example/d','{}','{}',120,'queued',250,120)")
+        self.assertEqual(conn.execute(sql, ("desk-a", 100)).fetchone()["due"], 250)
+        conn.execute("UPDATE pm_push_device SET pause_until=300 WHERE session_digest='sid-d'")
+        self.assertEqual(conn.execute(sql, ("desk-a", 100)).fetchone()["due"], 300)
+        conn.execute("UPDATE pm_push_digest_transport SET state='unknown'")
         self.assertIsNone(conn.execute(sql, ("desk-a", 100)).fetchone()["due"])
 
     def test_preference_hold_and_combine(self):
@@ -1597,6 +1615,273 @@ class PushPreferenceSqlTest(unittest.TestCase):
             tuple(row), (1, 0, 1, "[]", None, None, 0, 1)
         )
         self.assertIsNone(conn.execute(load, ("desk-missing",)).fetchone())
+
+
+class DigestTransportSqlTest(unittest.TestCase):
+    def setUp(self):
+        self.db = database()
+        add_account(self.db, "acct-a")
+        add_device(self.db, "sid", "11111111-1111-4111-8111-111111111111",
+                   "acct-a", "desk-a", "https://push.example/device", 9_000_000_000_000,
+                   pending='{"a":"task-a"}', due_at=500)
+        self.flush = digest_items("pm_push_device", "1")
+        self.claim = sql_of(PUSH / "transport.rs", "UPDATE pm_push_digest_transport SET state='unknown'")
+        self.finish = sql_of(PUSH / "transport.rs", "UPDATE pm_push_digest_transport SET provider_result=?1")
+
+    def batch(self):
+        self.db.execute(self.flush, (30500, "desk-a", 500, 500, 500)).fetchall()
+        return self.db.execute("SELECT * FROM pm_push_digest_transport ORDER BY rowid DESC LIMIT 1").fetchone()
+
+    def test_paused_digest_resumes_as_a_durable_batch(self):
+        self.db.execute("UPDATE pm_push_device SET pending='{}',due_at=NULL,pause_due=?,pause_due_retry_at=400 WHERE session_digest='sid'", ('{"a":"task-a"}',))
+        missing = fill(sql_of(PUSH / "digest.rs", "SELECT json_group_object(j.key,j.value) FROM json_each(?4)"), "1", "pm_push_device", "pm_push_device")
+        sql = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET pause_due=?"), "pm_push_device", "1", missing=missing)
+        args = ("{}", 0, 0, '{"a":"task-a"}', 1, 1, 30500,
+                "sid", "desk-a", 500, 500, '{"a":"task-a"}', 0)
+        result = self.db.execute(sql, args).fetchone()
+        self.assertEqual(result["digest_only"], 1)
+        row = self.db.execute("SELECT pause_due,pause_summary,inflight_ready FROM pm_push_device").fetchone()
+        self.assertEqual((json.loads(row["pause_due"]),json.loads(row["pause_summary"]),row["inflight_ready"]),
+                         ({}, {"a":"task-a"}, 0))
+        batch = self.db.execute("SELECT scope,state FROM pm_push_digest_transport").fetchone()
+        self.assertEqual((json.loads(batch["scope"]), batch["state"]), ({"a":"task-a"}, "queued"))
+
+    def test_paused_pending_summary_is_captured_once(self):
+        self.db.execute("UPDATE pm_push_device SET pending='{}',due_at=NULL,paused_pending=?,pause_retry_at=400 WHERE session_digest='sid'", ('{"a":"task-a"}',))
+        path = PUSH / "digest.rs"
+        candidates = sql_of(path, "SELECT value,0 AS age,CAST(key AS INTEGER) AS position FROM json_each(CASE WHEN")
+        sql = fill(sql_of(path, "UPDATE {} SET paused_items=?1,paused_pending=?2"), "pm_push_device", "1",
+                   waiting=bounded_items(candidates, "max(item_overflow,?28)"))
+        args = ("[]", "{}", 0, '{"a":"task-a"}', 1, 1, 30500, 0, "accepted", 1,
+                "accepted", "accepted", 1, "accepted", 120500, 1, "[]", 0, 0,
+                "sid", "desk-a", 500, 500, 400, "[]", '{"a":"task-a"}', 0, 0, 0)
+        self.assertEqual(self.db.execute(sql, args).fetchone()["digest_only"], 1)
+        self.assertEqual(self.db.execute(sql, args).fetchall(), [])
+        batch = self.db.execute("SELECT scope,state FROM pm_push_digest_transport").fetchone()
+        self.assertEqual((json.loads(batch["scope"]), batch["state"]), ({"a":"task-a"}, "queued"))
+        self.assertEqual(self.db.execute("SELECT inflight_ready FROM pm_push_device").fetchone()[0], 0)
+
+    def test_two_due_batches_keep_ids_before_and_after_pause_release(self):
+        move = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET pause_due=(SELECT json_group_object"), "pm_push_device")
+        for due in (100, 200):
+            self.db.execute("UPDATE pm_push_device SET pending=?,due_at=?,pause_recover=1 WHERE session_digest='sid'", ('{"a":"task-a"}', due))
+            self.assertEqual(self.db.execute(move, (500, "desk-a", 500, 500, 500)).rowcount, 1)
+        held = self.db.execute("SELECT id,due_at,state,scope FROM pm_push_digest_transport ORDER BY due_at").fetchall()
+        self.assertEqual([r["due_at"] for r in held], [100, 200])
+        self.assertEqual([r["state"] for r in held], ["held", "held"])
+        self.assertNotEqual(held[0]["id"], held[1]["id"])
+        missing = fill(sql_of(PUSH / "digest.rs", "SELECT json_group_object(j.key,j.value) FROM json_each(?4)"), "1", "pm_push_device", "pm_push_device")
+        release = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET pause_due=?"), "pm_push_device", "1", missing=missing)
+        args = ("{}", 0, 0, '{"a":"task-a"}', 1, 1, 30500,
+                "sid", "desk-a", 500, 500, '{"a":"task-a"}', 0)
+        self.assertEqual(self.db.execute(release, args).fetchone()["digest_only"], 1)
+        after = self.db.execute("SELECT id,due_at,state FROM pm_push_digest_transport ORDER BY due_at").fetchall()
+        self.assertEqual([(r["id"], r["due_at"], r["state"]) for r in after],
+                         [(r["id"], r["due_at"], "queued") for r in held])
+
+    def test_claim_reads_only_matching_ticket_and_subscription(self):
+        first = self.batch()
+        sql = sql_of(PUSH / "route.rs", "SELECT id FROM pm_push_digest_transport t WHERE trusted=?1")
+        items = json.dumps([{"kind":"accepted","ticketId":"task-a"}])
+        self.assertEqual(self.db.execute(sql, (1, "sid", "desk-a", items, 1, "{}")).fetchone()[0], first["id"])
+        self.assertEqual(self.db.execute(sql, (0, "sid", "desk-a", items, 1, "{}")).fetchall(), [])
+        self.assertEqual(self.db.execute(sql, (1, "sid", "desk-a", "[]", 1, "{}")).fetchall(), [])
+        summary = json.dumps({"a":"task-a"})
+        self.assertEqual(self.db.execute(sql, (1, "sid", "desk-a", "[]", 0, summary)).fetchone()[0], first["id"])
+
+    def test_expired_renewal_never_reactivates_old_batch(self):
+        first = self.batch()
+        self.db.execute("UPDATE pm_push_device SET expires_at=100")
+        self.db.execute("UPDATE pm_push_device SET expires_at=9000000000000")
+        self.assertIsNone(self.db.execute("SELECT id FROM pm_push_digest_transport WHERE id=?", (first["id"],)).fetchone())
+        self.assertEqual(self.db.execute(self.claim, (900, 1, "sid", "https://push.example/device")).fetchall(), [])
+
+    def test_endpoint_takeover_cannot_receive_deleted_sessions_batch(self):
+        endpoint = "https://push.example/browser"
+        add_legacy(self.db, "old", "desk-a", endpoint, 9000000000000, pending='{"a":"task-a"}', due_at=500)
+        self.db.execute(digest_items("pm_push", "0"), (30500, "desk-a", 500, 500, 500)).fetchall()
+        old = self.db.execute(self.claim, (600, 0, "old", endpoint)).fetchone()
+        self.assertEqual(old["attempt"], 1)
+        self.db.execute("DELETE FROM browser_sessions WHERE digest='old'")
+        add_legacy(self.db, "new", "desk-a", endpoint, 9000000000000)
+        self.assertEqual(self.db.execute(self.finish, ("queued", 700, 650, old["id"], 1)).rowcount, 0)
+        self.assertEqual(self.db.execute(self.claim, (800, 0, "new", endpoint)).fetchall(), [])
+
+    def test_changed_endpoint_drops_old_batch_and_late_result(self):
+        first = self.batch()
+        self.db.execute(self.claim, (600, 1, "sid", "https://push.example/device")).fetchall()
+        self.db.execute("UPDATE pm_push_device SET endpoint='https://push.example/new' WHERE session_digest='sid'")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pm_push_digest_transport").fetchone()[0], 0)
+        self.assertEqual(self.db.execute(self.finish, ("accepted", 900, 800, first["id"], 1)).rowcount, 0)
+        self.assertEqual(self.db.execute(self.claim, (900, 1, "sid", "https://push.example/new")).fetchall(), [])
+
+    def test_pause_release_filters_remaining_and_acknowledges_valid_part(self):
+        move = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET pause_due=(SELECT json_group_object"), "pm_push_device")
+        self.db.execute("UPDATE pm_push_device SET pending=?,due_at=100,pause_recover=1 WHERE session_digest='sid'", ('{"a":"task-a","b":"task-b"}',))
+        self.db.execute(move, (500, "desk-a", 500, 500, 500))
+        first = self.db.execute("SELECT id FROM pm_push_digest_transport").fetchone()[0]
+        # A previous, unacknowledged summary may still contain b; it must not
+        # reintroduce b after this batch's current preferences filtered it out.
+        self.db.execute("UPDATE pm_push_device SET pause_summary=? WHERE session_digest='sid'", ('{"old":"task-b"}',))
+        missing = fill(sql_of(PUSH / "digest.rs", "SELECT json_group_object(j.key,j.value) FROM json_each(?4)"), "1", "pm_push_device", "pm_push_device")
+        release = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET pause_due=?"), "pm_push_device", "1", missing=missing)
+        args = ("{}", 0, 0, '{"a":"task-a"}', 1, 1, 30500,
+                "sid", "desk-a", 500, 500, '{"a":"task-a","b":"task-b"}', 0)
+        self.db.execute(release, args).fetchall()
+        batch = self.db.execute("SELECT scope,remaining,state FROM pm_push_digest_transport WHERE id=?", (first,)).fetchone()
+        self.assertEqual(json.loads(batch["scope"]), {"a":"task-a", "b":"task-b"})
+        self.assertEqual((json.loads(batch["remaining"]), batch["state"]), ({"a":"task-a"}, "queued"))
+        body = json.dumps({"digestBatchIds":[first], "items":[], "pauseSummary":{"a":"task-a"}})
+        self.db.execute("UPDATE pm_push_device SET inflight_id='c',inflight_version='v',inflight_body=?", (body,))
+        remaining = sql_of(PUSH / "device.rs", "typeof(j.value)='text' AND (NOT EXISTS").replace("TABLE_NAME", "pm_push_device")
+        ack = (sql_of(PUSH / "device.rs", "UPDATE pm_push_digest_transport SET\n      state=CASE")
+               .replace("{table}", "pm_push_device").replace("{remaining}", remaining))
+        self.assertEqual(self.db.execute(ack, ("sid", "desk-a", "c", 700, "v", 1, "[]")).rowcount, 1)
+        self.assertEqual(self.db.execute("SELECT state FROM pm_push_digest_transport WHERE id=?", (first,)).fetchone()[0], "acknowledged")
+
+    def test_history_cleanup_removes_old_unknown_without_rearming(self):
+        old = self.batch()
+        self.db.execute(self.claim, (600, 1, "sid", "https://push.example/device")).fetchall()
+        self.db.execute("UPDATE pm_push_digest_transport SET updated_at=10 WHERE id=?", (old["id"],))
+        cleanup = sql_of(SERVICE / "notices" / "delivery.rs", "DELETE FROM pm_push_digest_transport WHERE id IN")
+        self.assertEqual(self.db.execute(cleanup, (11,)).rowcount, 1)
+        self.assertEqual(self.db.execute(self.claim, (90000, 1, "sid", "https://push.example/device")).fetchall(), [])
+        self.assertEqual(self.db.execute("SELECT inflight_ready FROM pm_push_device").fetchone()[0], 0)
+
+    def test_capture_failure_rolls_back_the_due_queue(self):
+        self.db.execute("CREATE TRIGGER fail_digest BEFORE INSERT ON pm_push_digest_transport BEGIN SELECT RAISE(ABORT, 'fail'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.batch()
+        row = self.db.execute("SELECT pending,due_at,items FROM pm_push_device WHERE session_digest='sid'").fetchone()
+        self.assertEqual((row["pending"], row["due_at"], row["items"]), ('{"a":"task-a"}', 500, '[]'))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pm_push_digest_transport").fetchone()[0], 0)
+
+    def test_snapshot_retry_and_late_result_are_scoped_to_attempt(self):
+        first = self.batch()
+        self.assertEqual(json.loads(first["scope"]), {"a": "task-a"})
+        args = (600, 1, "sid", "https://push.example/device")
+        claimed = self.db.execute(self.claim, args).fetchall()
+        self.assertEqual((claimed[0]["id"], claimed[0]["attempt"]), (first["id"], 1))
+        # A definite 503 is retryable. The old attempt cannot finish twice.
+        self.assertEqual(self.db.execute(self.finish, ("queued", 700, 600, first["id"], 1)).rowcount, 1)
+        self.assertEqual(self.db.execute(self.claim, (699, *args[1:])).fetchall(), [])
+        second = self.db.execute(self.claim, (700, *args[1:])).fetchone()
+        self.assertEqual(second["attempt"], 2)
+        self.assertEqual(self.db.execute(self.finish, ("accepted", 900, 800, first["id"], 1)).rowcount, 0)
+        self.assertEqual(self.db.execute(self.finish, ("accepted", 900, 800, first["id"], 2)).rowcount, 1)
+        self.assertEqual(self.db.execute(self.claim, (1000, *args[1:])).fetchall(), [])
+
+    def test_delayed_ack_only_marks_its_snapshot(self):
+        first = self.batch()
+        self.db.execute(self.claim, (600, 1, "sid", "https://push.example/device")).fetchall()
+        body = json.dumps({"digestBatchIds": [first["id"]], "items": [
+            {"kind": "accepted", "ticketId": "task-a"}]})
+        self.db.execute("UPDATE pm_push_device SET inflight_id='old',inflight_version='v1',inflight_body=?,pending=?,due_at=500 WHERE session_digest='sid'", (body, '{"b":"task-b"}'))
+        newer = self.batch()
+        remaining = sql_of(PUSH / "device.rs", "typeof(j.value)='text' AND (NOT EXISTS").replace("TABLE_NAME", "pm_push_device")
+        ack = (sql_of(PUSH / "device.rs", "UPDATE pm_push_digest_transport SET\n      state=CASE")
+               .replace("{table}", "pm_push_device").replace("{remaining}", remaining))
+        self.assertEqual(self.db.execute(ack, ("sid", "desk-a", "old", 700, "v1", 1, "[]")).rowcount, 1)
+        states = {row["id"]: row["state"] for row in self.db.execute("SELECT id,state FROM pm_push_digest_transport")}
+        self.assertEqual(states, {first["id"]: "acknowledged", newer["id"]: "queued"})
+        self.assertEqual(self.db.execute(self.finish, ("accepted", 800, 700, first["id"], 1)).rowcount, 1)
+        after = {r["id"]: (r["state"], r["provider_result"], r["attempt"]) for r in
+                 self.db.execute("SELECT id,state,provider_result,attempt FROM pm_push_digest_transport")}
+        self.assertEqual(after, {first["id"]: ("acknowledged", "accepted", 1), newer["id"]: ("queued", "unattempted", 0)})
+        self.assertEqual(self.db.execute(self.finish, ("accepted", 800, 700, first["id"], 1)).rowcount, 0)
+        self.assertEqual(self.db.execute(ack, ("sid", "desk-a", "old", 700, "stale", 1, "[]")).rowcount, 0)
+
+    def test_summary_ack_binds_its_original_batch(self):
+        first = self.batch()
+        body = json.dumps({"digestBatchIds":[first["id"]], "items":[], "pauseSummary":{"a":"task-a"}})
+        self.db.execute("UPDATE pm_push_device SET inflight_id='c',inflight_version='v',inflight_body=?", (body,))
+        remaining = sql_of(PUSH / "device.rs", "typeof(j.value)='text' AND (NOT EXISTS").replace("TABLE_NAME", "pm_push_device")
+        ack = (sql_of(PUSH / "device.rs", "UPDATE pm_push_digest_transport SET\n      state=CASE")
+               .replace("{table}", "pm_push_device").replace("{remaining}", remaining))
+        self.assertEqual(self.db.execute(ack, ("sid", "desk-a", "c", 700, "v", 1, "[]")).rowcount, 1)
+        self.assertEqual(self.db.execute("SELECT state FROM pm_push_digest_transport").fetchone()[0], "acknowledged")
+
+    def test_ack_before_provider_reply_preserves_both_results(self):
+        for partial in (False, True):
+            for result in ("accepted", "queued", "unknown"):
+                with self.subTest(partial=partial, result=result):
+                    self.check_early_ack(partial, result)
+
+    def check_early_ack(self, partial, result):
+        self.db.execute("UPDATE pm_push_device SET pending=?,due_at=500", ('{"a":"task-a","b":"task-b"}',))
+        batch = self.batch()
+        args = (1, "sid", "https://push.example/device")
+        self.assertEqual(self.db.execute(self.claim, (600, *args)).fetchone()["id"], batch["id"])
+        items = [{"kind":"accepted", "ticketId":"task-a"}, {"kind":"accepted", "ticketId":"task-b"}]
+        body = json.dumps({"digestBatchIds":[batch["id"]], "items":items})
+        self.db.execute("UPDATE pm_push_device SET inflight_id='c',inflight_version='v',inflight_body=?", (body,))
+        remaining = sql_of(PUSH / "device.rs", "typeof(j.value)='text' AND (NOT EXISTS").replace("TABLE_NAME", "pm_push_device")
+        ack = (sql_of(PUSH / "device.rs", "UPDATE pm_push_digest_transport SET\n      state=CASE")
+               .replace("{table}", "pm_push_device").replace("{remaining}", remaining))
+        failed = json.dumps(items[1:] if partial else [])
+        self.assertEqual(self.db.execute(ack, ("sid", "desk-a", "c", 650, "v", 1, failed)).rowcount, 1)
+        before = self.db.execute("SELECT * FROM pm_push_digest_transport WHERE id=?", (batch["id"],)).fetchone()
+        self.assertEqual(json.loads(before["remaining"]), {"b":"task-b"} if partial else {})
+        self.assertEqual(self.db.execute(self.finish, (result, 800, 700, batch["id"], 2)).rowcount, 0)
+        self.assertEqual(self.db.execute(self.finish, (result, 800, 700, batch["id"], 1)).rowcount, 1)
+        self.assertEqual(self.db.execute(self.finish, ("queued", 900, 750, batch["id"], 1)).rowcount, 0)
+        after = self.db.execute("SELECT * FROM pm_push_digest_transport WHERE id=?", (batch["id"],)).fetchone()
+        expected = "pending_ack" if result == "queued" else result
+        self.assertEqual(after["state"], expected if partial else "acknowledged")
+        self.assertEqual(after["provider_result"], result)
+        self.assertEqual(after["attempt"], 1)
+        for key in ("remaining", "scope", "due_at", "next_at"):
+            self.assertEqual(after[key], before[key])
+        self.assertEqual(self.db.execute(self.claim, (9000000000000, *args)).fetchall(), [])
+
+    def test_partial_ack_keeps_only_failed_items_for_next_claim(self):
+        self.check_partial_ack("accepted")
+
+    def test_partial_ack_after_timeout_never_invents_provider_acceptance(self):
+        self.check_partial_ack("unknown")
+
+    def test_partial_ack_after_503_stops_batch_retry(self):
+        self.check_partial_ack("queued")
+
+    def check_partial_ack(self, result):
+        self.db.execute("UPDATE pm_push_device SET pending=? WHERE session_digest='sid'", ('{"a":"task-a","b":"task-b"}',))
+        first = self.batch()
+        args = (1, "sid", "https://push.example/device")
+        claimed = self.db.execute(self.claim, (600, *args)).fetchone()
+        self.assertEqual(claimed["id"], first["id"])
+        self.assertEqual(self.db.execute(self.finish, (result, 650, 620, first["id"], 1)).rowcount, 1)
+        items = [{"kind":"accepted", "ticketId":"task-a"}, {"kind":"accepted", "ticketId":"task-b"}]
+        body = json.dumps({"digestBatchIds":[first["id"]], "items":items})
+        self.db.execute("UPDATE pm_push_device SET inflight_id='c1',inflight_version='v1',inflight_body=?", (body,))
+        remaining = sql_of(PUSH / "device.rs", "typeof(j.value)='text' AND (NOT EXISTS").replace("TABLE_NAME", "pm_push_device")
+        ack = (sql_of(PUSH / "device.rs", "UPDATE pm_push_digest_transport SET\n      state=CASE")
+               .replace("{table}", "pm_push_device").replace("{remaining}", remaining))
+        self.db.execute(ack, ("sid", "desk-a", "c1", 700, "v1", 1, json.dumps(items[1:])))
+        row = self.db.execute("SELECT state,remaining,scope FROM pm_push_digest_transport").fetchone()
+        self.assertEqual((row["state"], json.loads(row["remaining"])), (result if result != "queued" else "pending_ack", {"b":"task-b"}))
+        self.assertEqual(json.loads(row["scope"]), {"a":"task-a", "b":"task-b"})
+        self.assertEqual(self.db.execute(self.claim, (750, *args)).fetchall(), [])
+        self.assertEqual(self.db.execute(self.finish, ("queued", 800, 760, first["id"], 1)).rowcount, 0)
+        body = json.dumps({"digestBatchIds":[first["id"]], "items":items[1:]})
+        self.db.execute("UPDATE pm_push_device SET inflight_id='c2',inflight_version='v2',inflight_body=?", (body,))
+        self.db.execute(ack, ("sid", "desk-a", "c2", 800, "v2", 1, "[]"))
+        self.assertEqual(self.db.execute("SELECT state FROM pm_push_digest_transport").fetchone()[0], "acknowledged")
+
+        row = self.db.execute("SELECT provider_result,remaining FROM pm_push_digest_transport").fetchone()
+        self.assertEqual((row["provider_result"], json.loads(row["remaining"])), (result, {}))
+
+    def test_unknown_restart_new_batch_and_revocation(self):
+        first = self.batch()
+        self.db.execute(self.claim, (600, 1, "sid", "https://push.example/device")).fetchall()
+        # An unknown attempt remains unknown on restart; a later delivery has a new identity.
+        self.assertEqual(self.db.execute(self.claim, (90000, 1, "sid", "https://push.example/device")).fetchall(), [])
+        self.db.execute("UPDATE pm_push_device SET pending=?,due_at=500 WHERE session_digest='sid'", ('{"b":"task-b"}',))
+        newer = self.batch()
+        self.assertNotEqual(first["id"], newer["id"])
+        self.assertEqual(json.loads(newer["scope"]), {"b": "task-b"})
+        self.db.execute("DELETE FROM pm_push_device WHERE session_digest='sid'")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pm_push_digest_transport").fetchone()[0], 0)
+        self.assertEqual(self.db.execute(self.finish, ("accepted", 1000, 900, first["id"], 1)).rowcount, 0)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ pub(crate) struct Target {
     pub(super) endpoint: String,
     #[serde(default)]
     pub(super) trusted: i64,
+    #[serde(default)]
+    pub(super) digest_only: i64,
 }
 
 const SUCCESS_LEGACY: &str =
@@ -28,10 +30,24 @@ pub(super) async fn send_ref(db: &D1Database, keys: &Keys, targets: Vec<Target>)
     futures::future::join_all(targets.into_iter().map(|target| async move {
         // A pause can start after a producer claimed this target. Leave its
         // durable ready/lease state intact so the alarm can retry on resume.
-        let table = if target.trusted != 0 { "pm_push_device" } else { "pm_push" };
-        let sql = format!("SELECT 1 AS allowed FROM {table} WHERE session_digest=? AND endpoint=? AND expires_at>? AND pause_until<=?");
-        let args = [target.session_digest.as_str().into(), target.endpoint.as_str().into(), ms(now()), ms(now())];
-        if !matches!(one::<Value>(db, &sql, &args).await, Ok(Some(_))) { return; }
+        let Some(token) = super::transport::acquire(db, &target).await.ok().flatten() else {
+            return;
+        };
+        if !super::transport::allowed(db, &target)
+            .await
+            .unwrap_or(false)
+        {
+            let _ = super::transport::unlock(db, &target, &token).await;
+            return;
+        }
+        let Ok(attempts) = super::transport::claim(db, &target, now()).await else {
+            let _ = super::transport::unlock(db, &target, &token).await;
+            return;
+        };
+        if target.digest_only != 0 && attempts.is_empty() {
+            let _ = super::transport::unlock(db, &target, &token).await;
+            return;
+        }
         let delivery = wake(&target.endpoint, &keys.secret, &keys.public, &keys.subject).await;
         crate::service::ops::dependency(
             crate::service::ops::Dependency::Push,
@@ -39,6 +55,8 @@ pub(super) async fn send_ref(db: &D1Database, keys: &Keys, targets: Vec<Target>)
                 .as_ref()
                 .is_ok_and(|status| (200..300).contains(status)),
         );
+        let _ = super::transport::finish(db, attempts, &delivery, now()).await;
+        let _ = super::transport::unlock(db, &target, &token).await;
         let trusted = target.trusted != 0;
         let args: Vec<JsValue> = vec![
             target.session_digest.as_str().into(),

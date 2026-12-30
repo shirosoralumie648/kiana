@@ -47,6 +47,11 @@ pub(in crate::service) async fn sweep(env: &Env) -> Api<()> {
           WHERE n.state='pending' AND EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=n.id)
           AND NOT EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=n.id AND d.state<>'invalid'))",&[])?,
     ]).await?;
+    // Transport history is bounded, including unknown outcomes. Removing an
+    // old record never schedules a send or creates a new attempt.
+    run(&db, "DELETE FROM pm_push_digest_transport WHERE id IN (
+        SELECT id FROM pm_push_digest_transport WHERE updated_at<?1 ORDER BY updated_at,id LIMIT 500)",
+        &[ms(at.saturating_sub(90 * 24 * 60 * 60 * 1000))]).await?;
     // Recover account alarms that could not be scheduled by the event path.
     #[derive(Deserialize)]
     struct DueAccount {
@@ -56,11 +61,13 @@ pub(in crate::service) async fn sweep(env: &Env) -> Api<()> {
       SELECT b.account_id,min(p.alarm_retry_at) AS due FROM pm_push p JOIN browser_sessions b ON b.digest=p.session_digest
       WHERE p.alarm_retry_at<=?1 AND p.expires_at>?1 AND b.expires_at>?1 AND
         (p.inflight_id IS NOT NULL OR p.inflight_ready=1 OR p.paused_items<>'[]' OR p.paused_pending<>'{}'
-         OR p.pause_due<>'{}' OR p.pause_legacy_summary<>0 OR p.paused_notice_at IS NOT NULL OR p.paused_quota=1)
+         OR p.pause_due<>'{}' OR p.pause_legacy_summary<>0 OR p.paused_notice_at IS NOT NULL OR p.paused_quota=1
+         OR EXISTS(SELECT 1 FROM pm_push_digest_transport t WHERE t.trusted=0 AND t.session_digest=p.session_digest AND t.endpoint=p.endpoint AND t.state='queued'))
       GROUP BY b.account_id UNION ALL SELECT account_id,min(alarm_retry_at) FROM pm_push_device
       WHERE alarm_retry_at<=?1 AND expires_at>?1 AND
         (inflight_id IS NOT NULL OR inflight_ready=1 OR paused_items<>'[]' OR paused_pending<>'{}'
-         OR pause_due<>'{}' OR pause_legacy_summary<>0 OR paused_notice_at IS NOT NULL OR paused_quota=1) GROUP BY account_id
+         OR pause_due<>'{}' OR pause_legacy_summary<>0 OR paused_notice_at IS NOT NULL OR paused_quota=1
+         OR EXISTS(SELECT 1 FROM pm_push_digest_transport t WHERE t.trusted=1 AND t.session_digest=pm_push_device.session_digest AND t.endpoint=pm_push_device.endpoint AND t.state='queued')) GROUP BY account_id
     ) GROUP BY account_id ORDER BY min(due),account_id LIMIT 100",&[ms(at)])?.all().await?.results()?;
     for account in accounts {
         let retry = at.saturating_add(900_000);

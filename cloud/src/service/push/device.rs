@@ -139,6 +139,27 @@ pub(super) async fn ack_claim(
     }
     let failed = kiana_json::stringify_native(&Value::Array(retry));
     let mut statements = Vec::new();
+    // Remove only items this exact claim displayed successfully; overflow and
+    // failed items remain associated with the original transport batch.
+    let remaining = "typeof(j.value)='text' AND (NOT EXISTS(SELECT 1 FROM json_each((SELECT inflight_body FROM TABLE_NAME WHERE session_digest=?1 AND desk=?2 AND inflight_id=?3 AND inflight_version=?5),'$.items') i WHERE json_extract(i.value,'$.kind')='accepted' AND json_extract(i.value,'$.ticketId')=j.value) AND NOT EXISTS(SELECT 1 FROM json_each((SELECT inflight_body FROM TABLE_NAME WHERE session_digest=?1 AND desk=?2 AND inflight_id=?3 AND inflight_version=?5),'$.pauseSummary') p WHERE p.value=j.value) OR EXISTS(SELECT 1 FROM json_each(?7) r WHERE json_extract(r.value,'$.kind')='accepted' AND json_extract(r.value,'$.ticketId')=j.value))".replace("TABLE_NAME",selection.table.name());
+    let batch_ack = format!("UPDATE pm_push_digest_transport SET
+      state=CASE WHEN EXISTS(SELECT 1 FROM json_each(remaining) j WHERE {remaining}) THEN
+        CASE WHEN state='queued' THEN 'pending_ack' ELSE state END
+        ELSE 'acknowledged' END,
+      ack_started=1,remaining=(SELECT json_group_object(j.key,j.value) FROM json_each(remaining) j WHERE {remaining}), updated_at=?4
+      WHERE trusted=?6 AND session_digest=?1 AND desk=?2 AND state IN ('queued','unknown','accepted','pending_ack','exhausted','rejected')
+      AND id IN (SELECT value FROM json_each((SELECT inflight_body FROM {table} WHERE session_digest=?1
+        AND desk=?2 AND inflight_id=?3 AND expires_at>?4 AND pause_until<=?4 AND inflight_version=?5),'$.digestBatchIds'))", table=selection.table.name());
+    let batch_args = [
+        sid.into(),
+        desk.into(),
+        claim.into(),
+        ms(at),
+        expected_version.into(),
+        ms(u64::from(selection.table == Table::Device)),
+        failed.as_str().into(),
+    ];
+    statements.push(stmt(db, &batch_ack, &batch_args)?);
     if selection.table == Table::Device {
         statements.push(stmt(db,"UPDATE pm_push_device SET
           notice_at=CASE WHEN json_extract(inflight_body,'$.notice')=1
