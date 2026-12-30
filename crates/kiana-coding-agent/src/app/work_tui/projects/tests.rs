@@ -17,6 +17,20 @@ impl DeskExecutor for Answers {
     fn projects(&self) -> Vec<String> {
         vec!["gallery".into()]
     }
+    fn dispatch_policy(
+        &self,
+        alias: &str,
+        sources: &[String],
+    ) -> Option<kiana_server::daemon::DispatchPolicy> {
+        assert_eq!(alias, "gallery");
+        assert!(sources.is_empty());
+        Some(kiana_server::daemon::DispatchPolicy {
+            mode: "ask".into(),
+            engagement: "direct".into(),
+            budget: "10000".into(),
+            project_pm_budget: 10000,
+        })
+    }
     async fn report_site(&self, _: &str) -> bool {
         panic!("reply must not request a site report")
     }
@@ -78,6 +92,13 @@ async fn desk(dir: &TempProject, answers: Rc<Answers>) -> (Ui, String) {
     enqueue("另一个任务");
     let path = personal_home::directory(&root).join("portfolio.json");
     let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let running = saved["tickets"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["id"] != id)
+        .unwrap();
+    running["state"] = json!("running");
     let question = saved["tickets"]
         .as_array_mut()
         .unwrap()
@@ -170,6 +191,104 @@ async fn reply_requires_a_current_question_and_an_explicit_confirmation() {
                     "B".into()
                 )]
             );
+            ui.session.dispose();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn running_reply_only_appends_after_a_full_review_and_never_launches() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = TempProject::new();
+            let (mut ui, original) = desk(&dir, Rc::new(Answers::default())).await;
+            ui.key("\x1b[B").await.unwrap();
+            let row = ui.progress_running().unwrap().clone();
+            let id = row["id"].as_str().unwrap();
+            let ticket = Ticket::capture(&ui, &row).unwrap();
+            let mut progress = row.clone();
+            progress["toolProgress"] = json!({"status":"running","current":4,"total":8});
+            assert!(ticket.same_task(&progress));
+            let mut missing = row.clone();
+            missing
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| key != "toolProgress");
+            assert!(Ticket::capture(&ui, &missing).unwrap().same_task(&progress));
+            assert!(Ticket::capture(&ui, &progress).unwrap().same_task(&missing));
+            progress["state"] = json!("queued");
+            assert!(!ticket.same_task(&progress));
+
+            ui.key("r").await.unwrap();
+            ui.key("A").await.unwrap();
+            ui.key("\r").await.unwrap();
+            assert!(ui.page == Page::Dispatch);
+            assert!(ui.key("\r").await.is_err());
+            ui.render(24, 8, false);
+            assert!(!ui.card_painted);
+            assert!(ui.key("\r").await.is_err());
+            ui.key("\x1b").await.unwrap();
+            assert_eq!(ui.progress_running(), Some(&row));
+
+            ui.key("r").await.unwrap();
+            ui.key("B").await.unwrap();
+            let auth = ui.local.executor.take();
+            assert!(ui.key("\r").await.is_err());
+            assert!(ui.form.is_some());
+            ui.local.executor = auth;
+            ui.key("\r").await.unwrap();
+            let screen = ui.render(80, 24, false);
+            assert!(screen.contains("另一个任务") && screen.contains("留言"));
+            assert!(ui.card_painted);
+            let auth = ui.local.executor.take();
+            assert!(ui.key("\r").await.is_err());
+            ui.local.executor = auth;
+            assert!(!ui.local.busy());
+            assert_eq!(ui.progress_running(), Some(&row));
+
+            ui.key("r").await.unwrap();
+            ui.key("C").await.unwrap();
+            ui.key("\r").await.unwrap();
+            assert!(ui.render(80, 24, false).contains("仅给当前助手追加要求"));
+            ui.key("\r").await.unwrap();
+            assert!(ui.page == Page::Progress);
+            assert!(ui.local.busy());
+            assert!(ui.message.contains("正在等助手确认"));
+            ui.local.stop().await;
+            ui.key("\x1b[A").await.unwrap();
+            assert_eq!(ui.selected, format!("ticket/{original}"));
+            ui.finish_running_reply(id, true);
+            assert!(ui.message.is_empty());
+            ui.message = "切换后的新提示".into();
+            ui.finish_running_reply(id, false);
+            assert_eq!(ui.message, "切换后的新提示");
+            ui.key("\x1b[B").await.unwrap();
+            ui.finish_running_reply(id, true);
+            assert_eq!(ui.message, "切换后的新提示");
+            ui.message.clear();
+            ui.finish_running_reply(id, false);
+            assert!(ui.message.contains("未收到助手确认"));
+            ui.message.clear();
+            ui.finish_running_reply(id, true);
+            assert!(ui.message.contains("助手已收到"));
+            let snapshot = ui.session.desk_overview().unwrap();
+            let rows = snapshot["tickets"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            let updated = rows.iter().find(|r| r["id"] == id).unwrap();
+            assert_eq!(updated["state"], "running");
+            assert_eq!(updated["origin"].as_array().unwrap().len(), 1);
+            assert_eq!(updated["origin"][0]["source"], "follow-up");
+            assert_eq!(updated["origin"][0]["text"], "C");
+            assert!(updated["activity"]["confirmRequested"].is_null());
+            assert!(rows.iter().find(|r| r["id"] == original).unwrap()["origin"].is_null());
+
+            ui.key("r").await.unwrap();
+            ui.key("C").await.unwrap();
+            ui.key("\r").await.unwrap();
+            ui.render(80, 24, false);
+            ui.key("\r").await.unwrap();
+            assert!(ui.message.contains("没有重复添加"));
+            assert!(!ui.local.busy());
             ui.session.dispose();
         })
         .await;

@@ -340,6 +340,8 @@ impl Ui {
                 self.progress_view.show_completed = !self.progress_view.show_completed;
                 self.sync_selection();
             }
+        } else if action == "r" && self.progress_running().is_some() {
+            self.edit_running_reply()?;
         } else if (preview || action == "r") && self.progress_question().is_some() {
             self.request_question(action == "r")?;
         } else if preview {

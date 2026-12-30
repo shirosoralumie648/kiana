@@ -2,8 +2,10 @@
 //! original command line. The same receiver as the web desk pins the actual
 //! brief, project identity and versions again when it starts the child.
 use super::*;
+mod reply;
 use kiana_server::daemon::DeskExecutor;
 use kiana_session::personal_home::portfolio::BatchStep;
+pub(super) use reply::Running;
 
 const STALE: &str = "派工、项目或对话已更新。请返回 F6 重新核对。";
 const DISABLED: &str = "未授权这个项目。可在已登记目录运行 kiana work --project-dir .";
@@ -11,7 +13,7 @@ const BUSY: &str = "请等当前对话或项目请求完成。";
 const UNAVAILABLE: &str = "暂不能接单。请检查工单状态、项目约定和上游版本。";
 
 #[derive(Clone, PartialEq, Eq)]
-struct Ticket {
+pub(super) struct Ticket {
     id: String,
     alias: String,
     row: Value,
@@ -63,6 +65,7 @@ enum Update {
     Preview(Preview, Lookup),
     Reply(Ticket, String),
     Finished(bool),
+    FollowUp { id: String, ack: bool },
 }
 
 pub(super) struct Local {
@@ -102,7 +105,7 @@ impl Ticket {
             view["charters"][&self.alias] == self.charter
                 && view["tickets"]
                     .as_array()
-                    .is_some_and(|rows| rows.contains(&self.row))
+                    .is_some_and(|rows| rows.iter().any(|row| self.same_task(row)))
         })
     }
 
@@ -409,6 +412,11 @@ impl Ui {
         let update = task
             .await
             .map_err(|_| "项目请求中断。请回到 F6 核对结果。")??;
+        if let Update::FollowUp { id, ack } = update {
+            self.refresh()?;
+            self.finish_running_reply(&id, ack);
+            return Ok(true);
+        }
         if let Update::Finished(ok) = update {
             self.refresh()?;
             self.message = if ok {

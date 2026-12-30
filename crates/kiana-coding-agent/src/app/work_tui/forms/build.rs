@@ -15,6 +15,16 @@ fn roles(t: &Team) -> Result<Vec<(String, String)>> {
         .collect())
 }
 impl Form {
+    pub(in crate::app::work_tui) fn running_reply(ticket: projects::Ticket) -> Self {
+        Self::new(
+            "追加要求",
+            "仅发给当前任务。按 Enter 核对后再发送，Esc 放弃。",
+            vec![Field::text("留言", "")],
+            Edit::RunningReply(Box::new(ticket)),
+            None,
+        )
+    }
+
     pub fn follow_up(team: &Team, r: &Run, index: usize, d: &Delivery) -> Result<Self> {
         if d.superseded || r.status() != Status::Completed {
             return Err("请选择已完成任务的当前交付版本。".into());

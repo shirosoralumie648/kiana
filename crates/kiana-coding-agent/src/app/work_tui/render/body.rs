@@ -14,7 +14,7 @@ impl Ui {
                     if english { "Preview" } else { "预览" }.into(),
                 ),
             );
-            if self.progress_question().is_some() {
+            if self.progress_question().is_some() || self.progress_running().is_some() {
                 shortcuts.insert(
                     1,
                     Shortcut::new("R", if english { "Reply" } else { "答复" }.into()),
@@ -88,10 +88,21 @@ impl Ui {
                         // A title or a clipped action alone is not a review.
                         // Make room for the project and first policy/warning.
                         self.card_painted = cap >= 4 && w >= visible_width("Enter 开始   Esc 放弃");
-                        if self.card_painted {
-                            dispatch::card_lines(t, self.card.as_ref(), w)
-                        } else {
+                        if !self.card_painted {
                             wrap("请放大终端核对派工卡。Esc 放弃。", w)
+                        } else if let Some(crate::app::work_tui::dispatch::Review::Running(
+                            review,
+                        )) = &self.card
+                        {
+                            let body = dispatch::running_lines(t, review, w);
+                            self.card_painted = !body.is_empty() && body.len() <= cap;
+                            if self.card_painted {
+                                body
+                            } else {
+                                wrap("请放大终端核对完整留言。Esc 放弃。", w)
+                            }
+                        } else {
+                            dispatch::card_lines(t, self.card.as_ref(), w)
                         }
                     }
                     Page::Ticket(id) => self

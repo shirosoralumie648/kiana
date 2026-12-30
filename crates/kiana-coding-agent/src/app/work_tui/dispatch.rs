@@ -8,6 +8,7 @@ use kiana_server::daemon::{DispatchChoice, DispatchReview};
 pub(super) enum Review {
     Dispatch(Box<DispatchReview>, Option<String>),
     Private(Value),
+    Running(Box<projects::Running>),
 }
 
 impl Review {
@@ -15,6 +16,7 @@ impl Review {
         match self {
             Self::Dispatch(card, _) => card.view(),
             Self::Private(brief) => serde_json::json!({"private":true, "card":brief}),
+            Self::Running(reply) => reply.view(),
         }
     }
 }
@@ -79,6 +81,12 @@ impl Ui {
         let review = self.card.take().ok_or("请重新打开派工卡。")?;
         self.previous();
         let answer = match review {
+            Review::Running(reply) => {
+                if confirm {
+                    return reply.confirm(self);
+                }
+                return Ok(());
+            }
             Review::Private(data) => {
                 let token = data["key"].as_str().ok_or("草稿已失效。")?;
                 if !cancel && data["device"].is_string() {
