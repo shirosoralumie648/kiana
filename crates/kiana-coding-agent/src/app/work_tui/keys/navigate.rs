@@ -2,6 +2,15 @@
 use super::*;
 
 impl Ui {
+    pub(super) fn show_help(&mut self) {
+        let help = crate::terminal_ui::help::Help::localized(true, self.locale);
+        self.help = Some(if self.page == Page::Dispatch {
+            help.with_context("native.dispatch.actions", self.card_hints())
+        } else {
+            help
+        });
+    }
+
     pub(super) fn navigate(&mut self, k: &str) -> bool {
         let is = |name| matches_key(k, name);
         for (i, page) in ROOTS.iter().enumerate() {
@@ -27,7 +36,10 @@ impl Ui {
                 return true;
             }
         }
-        if is("f8") {
+        if is("f8")
+            || (self.page == Page::Dispatch
+                && (k == "?" || kiana_tui::keys::decode_printable_key(k).as_deref() == Some("?")))
+        {
             self.show_help();
             return true;
         }

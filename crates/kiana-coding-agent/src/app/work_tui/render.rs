@@ -92,7 +92,6 @@ impl Ui {
                 "Enter 新请求   /refine 补充   /adopt 保存分工   /stop 停止   Esc 返回"
             }
             Page::Owners(_) => "Enter 定位任务步骤   ↑↓ 选择   Esc 返回",
-            Page::Dispatch => self.card_hints(),
             Page::Ticket(id) => self.ticket_hints(id),
             Page::Progress => "Enter 详情   R 重试   S 换人   D 完成   L 记录   B 分工   Esc 返回",
             Page::Tasks => "Enter 详情   B 分工与阻塞   F 筛选   A 委派   ↑↓ 选择",
@@ -289,6 +288,9 @@ impl Ui {
             || self.find.is_some()
             || mention
             || self.shortcut.is_some();
+        if !editing && self.page == Page::Dispatch {
+            return super::dispatch::draw_hints(self.card_hints(), self.locale, t, (w, y), hits);
+        }
         let mut hints = if editing {
             Shortcut::from_row(keys)
         } else {
@@ -303,12 +305,7 @@ impl Ui {
             && !self.page.chat()
             && !matches!(
                 self.page,
-                Page::Document(..)
-                    | Page::Browser
-                    | Page::Site(_)
-                    | Page::Dispatch
-                    | Page::Run(_)
-                    | Page::Ticket(_)
+                Page::Document(..) | Page::Browser | Page::Site(_) | Page::Run(_) | Page::Ticket(_)
             )
         {
             hints.insert(
@@ -316,11 +313,8 @@ impl Ui {
                 Shortcut::new("Ctrl+F", self.locale.text("native.key.find")),
             );
         }
-        let display_status = !editing
-            && !matches!(
-                self.page,
-                Page::Dispatch | Page::Ticket(_) | Page::Run(_) | Page::Site(_)
-            );
+        let display_status =
+            !editing && !matches!(self.page, Page::Ticket(_) | Page::Run(_) | Page::Site(_));
         let status = if display_status {
             self.footer_status()
         } else {
