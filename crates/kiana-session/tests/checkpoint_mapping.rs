@@ -83,11 +83,21 @@ async fn checkpoint_mapping_is_durable_before_the_tool_and_reuses_unchanged_snap
             reloaded.get_leaf_entry(),
             Some(SessionEntry::Message(message)) if message.message.role() == "assistant"
         ));
+        let restored = reloaded.get_branch(None);
+        let messages = restored.iter()
+            .filter_map(SessionEntry::message)
+            .collect::<Vec<_>>();
         assert_eq!(
-            reloaded.get_branch(None).iter().filter_map(SessionEntry::message)
-                .map(|message| message.role()).collect::<Vec<_>>(),
-            ["user", "assistant", "toolResult", "assistant"]
+            messages.iter().map(|message| message.role()).collect::<Vec<_>>(),
+            ["system", "user", "assistant", "toolResult", "assistant"]
         );
+        assert!(matches!(messages[0], AgentMessage::Standard(Message::System(system))
+            if system.sections.as_ref().is_some_and(|sections| !sections.is_empty())));
+        assert_eq!(Some(messages[0]), branch.iter().find_map(SessionEntry::message));
+        let turn = restored.iter()
+            .find(|entry| entry.id() == mapping.turn_entry_id)
+            .expect("restored checkpoint turn");
+        assert_eq!(turn.message(), Some(messages[1]));
 
         call.id = "write-two".into();
         harness.set_responses(vec![
