@@ -514,9 +514,12 @@ impl Core {
                     final_message.role(),
                     "system" | "user" | "assistant" | "toolResult"
                 ) {
-                    match self
-                        .with_session_mut(|manager| manager.append_message(final_message.clone()))
-                    {
+                    let reminder = delivery
+                        .as_ref()
+                        .is_some_and(QueuedMessageDelivery::is_loop_reminder);
+                    match self.with_session_mut(|manager| {
+                        subscription::append_standard_message(manager, final_message, reminder)
+                    }) {
                         Ok(id) => entry_id = Some(id),
                         Err(error) => {
                             self.record_persistence_error(&error);
