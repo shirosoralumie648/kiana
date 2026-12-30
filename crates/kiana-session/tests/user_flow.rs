@@ -533,9 +533,29 @@ async fn another_session_in_the_same_project_resumes_a_failed_run() {
         );
 
         std::fs::write(root.join("ready"), "yes").unwrap();
+        write_workflow(
+            &harness,
+            "reopenfail",
+            &REOPEN_FAIL_FLOW.replace("failcounts.txt", "edited.txt"),
+        );
+        let blocked = flow(&harness, &format!("/flow resume {run_id}"))
+            .await
+            .unwrap();
+        assert!(blocked.contains("echo 1 >> failcounts.txt"), "{blocked}");
+        assert_eq!(blocked, first, "resume must show the saved workflow");
+        assert!(second_approver.requested.lock().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("failcounts.txt")).unwrap(),
+            "1\n"
+        );
+
         let resumed = flow(&harness, &format!("/flow resume {run_id} --retry"))
             .await
             .unwrap();
+        assert!(
+            resumed.starts_with(&format!("流程 {run_id} 已结束")),
+            "{resumed}"
+        );
         assert!(resumed.contains("已结束"), "{resumed}");
         assert!(resumed.contains("通过"), "{resumed}");
         assert_eq!(

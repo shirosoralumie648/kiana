@@ -1572,14 +1572,15 @@ fn read_only_review_tools_allow_only_allowlisted_git_inspection() {
     use kiana_policy::{PermissionMode, PermissionPolicy, RuleDecision};
     use serde_json::json;
 
-    let cwd = std::env::temp_dir();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().canonicalize().unwrap();
     let request = |tool: &str| {
-        kiana_policy::PermissionRequest::from_tool_call_with(
-            tool,
-            &json!({"scope": "all"}),
-            cwd.clone(),
-            false,
-        )
+        let args = if tool == "git_diff" {
+            json!({"scope": "all"})
+        } else {
+            json!({})
+        };
+        kiana_policy::PermissionRequest::from_tool_call_with(tool, &args, cwd.clone(), false)
     };
     let tools = kiana_session::subagent::ToolPermissionSet::from_ids(
         ["read", "git_status", "git_diff"]
@@ -1598,6 +1599,14 @@ fn read_only_review_tools_allow_only_allowlisted_git_inspection() {
         kiana_session::subagent::SubagentApprovalMode::Headless,
     )
     .with_bundled_extension_tools(bundled.clone());
+    // 仅凭工具来源和 HEAD 还不能确认 Git 管理目录属于当前工作区。
+    let git_dir = cwd.join(".git");
+    std::fs::create_dir_all(git_dir.join("refs")).unwrap();
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    for tool in ["git_status", "git_diff"] {
+        assert!(context.evaluate(&request(tool)).is_deny(), "{tool}");
+    }
+    std::fs::create_dir(git_dir.join("objects")).unwrap();
     for tool in ["git_status", "git_diff"] {
         assert!(context.evaluate(&request(tool)).is_allow(), "{tool}");
     }

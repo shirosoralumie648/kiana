@@ -223,7 +223,11 @@ async fn run(
         .map_err(|error| {
             format!("{error}\n流程 {run_id} 已保存，可用 /flow status {run_id} 查看。\n{preview}")
         })?;
-    Ok(format!("{preview}\n\n{}", describe_run(&run_id, &status)))
+    Ok(describe_with_preview(&preview, &run, &status))
+}
+
+fn describe_with_preview(preview: &str, run: &WorkflowRun, status: &WorkflowStatus) -> String {
+    format!("{preview}\n\n{}", describe_run(run.id(), status))
 }
 
 fn status(engine: &WorkEngine, rest: &str) -> Result<String, String> {
@@ -281,17 +285,19 @@ async fn resume(
         None => engine.resume_workflow_checked(&fleet, id).await,
     }
     .map_err(error_text)?;
-    let retry_target = match run.status() {
+    let initial = run.status();
+    let revision = run.graph_revision();
+    let retry_target = match &initial {
         WorkflowStatus::Finished { .. } => return Err(format!("流程 {id} 已经结束，不能继续。")),
         WorkflowStatus::Failed { node_id, .. } if retry => Some(node_id),
         _ => None,
     };
-    let mut status = engine
-        .advance_workflow_with_cancel(&run, cancel)
+    let (mut status, cancelled) = engine
+        .advance_observing_cancel(&run, cancel)
         .await
         .map_err(error_text)?;
     if let WorkflowStatus::Failed { node_id, .. } = &status
-        && retry_target.as_ref() == Some(node_id)
+        && retry_target == Some(node_id)
     {
         run.replay_node_async(node_id).await.map_err(error_text)?;
         status = engine
@@ -299,7 +305,20 @@ async fn resume(
             .await
             .map_err(error_text)?;
     }
+    if !retry
+        && unchanged_failure(&initial, &status, cancelled)
+        && run.graph_revision() == revision
+        && !run.cancellation_token().is_cancelled()
+    {
+        // The project YAML may have changed since this run was started.
+        let preview = preview_for_session(session, engine, &run.definition());
+        return Ok(describe_with_preview(&preview, &run, &status));
+    }
     Ok(describe_run(id, &status))
+}
+
+fn unchanged_failure(initial: &WorkflowStatus, status: &WorkflowStatus, cancelled: bool) -> bool {
+    !cancelled && matches!(status, WorkflowStatus::Failed { .. }) && status == initial
 }
 
 async fn approve(
@@ -371,5 +390,28 @@ impl WorkEngine {
             ));
         }
         self.start_with_owner(fleet, definition, run_id, inputs, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_observed_only_by_the_linked_token_suppresses_the_failure_preview() {
+        let parent = CancellationToken::new();
+        let linked = parent.child_token();
+        let failure = WorkflowStatus::Failed {
+            node_id: "step4".into(),
+            message: "execution timed out".into(),
+        };
+        assert!(unchanged_failure(&failure, &failure, linked.is_cancelled()));
+        linked.cancel();
+        assert!(!parent.is_cancelled());
+        assert!(!unchanged_failure(
+            &failure,
+            &failure,
+            linked.is_cancelled()
+        ));
     }
 }

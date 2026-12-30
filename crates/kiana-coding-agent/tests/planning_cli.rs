@@ -106,14 +106,27 @@ impl Workspace {
     }
 
     fn start(&self, args: &[&str], env: &[(&str, &str)]) -> (Value, String, String) {
+        self.start_with_context_window(args, env, Some(128_000))
+    }
+
+    fn start_with_context_window(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        context_window: Option<u32>,
+    ) -> (Value, String, String) {
         let root = self.root.path();
+        let mut model = json!({"id": "test-model", "name": "Test Model"});
+        if let Some(window) = context_window {
+            model["contextWindow"] = json!(window);
+        }
         fs::write(
             root.join("agent/models.json"),
             json!({"providers": {"test": {
                 "api": "openai-completions",
                 "baseUrl": "http://127.0.0.1:1",
                 "apiKey": "test",
-                "models": [{"id": "test-model", "name": "Test Model"}]
+                "models": [model]
             }}})
             .to_string(),
         )
@@ -305,6 +318,16 @@ fn old_settings_plan_mode_warns_once_and_uses_read_only() {
 fn default_settings_have_no_deprecation_warning() {
     let (_, _, stderr) = Workspace::new().start(&[], &[]);
     assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn missing_context_window_only_warns_about_models_json() {
+    let (_, _, stderr) =
+        Workspace::new().start_with_context_window(&[], &[("KIANA_LANG", "zh")], None);
+    assert_eq!(
+        stderr.lines().collect::<Vec<_>>(),
+        ["这个模型的上下文窗口未知，可以在 models.json 中填写 contextWindow。"]
+    );
 }
 
 #[test]
