@@ -2,6 +2,12 @@ use super::*;
 
 #[tokio::test]
 async fn legacy_cache_is_not_restored_or_conditionally_revalidated() {
+    check_legacy_cache("openai", None).await;
+    check_legacy_cache("openai", Some(1)).await;
+    check_legacy_cache("my-gateway", Some(1)).await;
+}
+
+async fn check_legacy_cache(provider: &str, version: Option<u64>) {
     use kiana_ai::models::{InMemoryModelsStore, ModelsStore, ModelsStoreEntry};
     use wiremock::matchers::{header, header_exists, method, path};
     use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
@@ -15,7 +21,7 @@ async fn legacy_cache_is_not_restored_or_conditionally_revalidated() {
 
     let server = MockServer::start().await;
     let target =
-        super::super::GatewayCatalog::new("openai", "openai-responses", false, &server.uri(), None)
+        super::super::GatewayCatalog::new(provider, "openai-responses", false, &server.uri(), None)
             .unwrap();
     let auth = super::super::ModelAuth::default();
     let store = InMemoryModelsStore::default();
@@ -25,6 +31,9 @@ async fn legacy_cache_is_not_restored_or_conditionally_revalidated() {
         ..Default::default()
     };
     old.extra.insert("declared".into(), json!({}));
+    if let Some(version) = version {
+        old.extra.insert(DERIVATION_VERSION.into(), json!(version));
+    }
     store
         .write(&key, old.clone(), Default::default())
         .await
@@ -36,13 +45,17 @@ async fn legacy_cache_is_not_restored_or_conditionally_revalidated() {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("etag", "new")
-                .set_body_json(json!({"data":[{"id":"example"}]})),
+                .set_body_json(
+                    json!({"data":[{"id":"example"}, {"id":"small","context_window":8192}]}),
+                ),
         )
         .expect(1)
         .mount(&server)
         .await;
     let fresh = target.fetch(&[], &auth, Some(&old)).await.unwrap();
-    assert!(current_cache("openai", &fresh));
+    assert!(current_cache(&fresh));
+    assert_eq!(fresh.models[0].model().context_window, None);
+    assert_eq!(fresh.models[1].model().context_window, Some(8192));
     server.verify().await;
     server.reset().await;
     Mock::given(method("GET"))
@@ -53,7 +66,9 @@ async fn legacy_cache_is_not_restored_or_conditionally_revalidated() {
         .mount(&server)
         .await;
     let unchanged = target.fetch(&[], &auth, Some(&fresh)).await.unwrap();
-    assert!(current_cache("openai", &unchanged));
+    assert!(current_cache(&unchanged));
+    assert_eq!(unchanged.models[0].model().context_window, None);
+    assert_eq!(unchanged.models[1].model().context_window, Some(8192));
     server.verify().await;
 }
 

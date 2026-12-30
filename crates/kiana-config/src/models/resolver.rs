@@ -505,6 +505,17 @@ pub struct RestoreModelResult {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait ModelResolverRuntime: Send + Sync {
+    /// Ordered local definitions. Legacy single-model hosts can expose a private
+    /// registration without a models file. Catalog listings never imply a choice.
+    fn configured_model_ids(&self) -> Vec<(String, String)> {
+        runtime::local_registration(self)
+    }
+
+    /// Only a local provider setting may authorize a different endpoint.
+    fn configured_endpoint(&self, _model: &Model) -> bool {
+        false
+    }
+
     /// True for an authenticated catalog, including a known empty one.
     fn has_account_catalog(&self, _provider: &str) -> bool {
         false
@@ -525,35 +536,7 @@ pub trait ModelResolverRuntime: Send + Sync {
     ) -> Result<Vec<Model>, AuthError>;
 }
 
-#[async_trait]
-impl ModelResolverRuntime for ModelRuntime {
-    fn has_account_catalog(&self, provider: &str) -> bool {
-        ModelRuntime::has_account_catalog(self, provider)
-    }
-    fn get_models(&self) -> Vec<Model> {
-        ModelRuntime::get_models(self, None)
-    }
-
-    fn get_model(&self, provider: &str, model_id: &str) -> Option<Model> {
-        ModelRuntime::get_model(self, provider, model_id)
-    }
-
-    fn has_configured_auth(&self, provider: &str) -> bool {
-        ModelRuntime::has_configured_auth(self, provider)
-    }
-
-    fn get_available_snapshot(&self) -> Vec<Model> {
-        ModelRuntime::get_available_snapshot(self)
-    }
-
-    async fn get_available(
-        &self,
-        provider: Option<&str>,
-        options: AuthOperationOptions,
-    ) -> Result<Vec<Model>, AuthError> {
-        ModelRuntime::get_available(self, provider, options).await
-    }
-}
+mod runtime;
 
 // ---------------------------------------------------------------------------
 // 核心解析
@@ -4013,7 +3996,7 @@ pub fn resolve_cli_model(options: &ResolveCliModelOptions<'_>) -> ResolveCliMode
 }
 
 mod selection;
-pub use selection::is_known_non_chat_model;
+pub use selection::{is_known_non_chat_model, model_selection_hint};
 
 /// 不悄悄替换设置里的默认模型：命中返回原模型；列表未取到返回原名自定义模型并附
 /// 未核对提示；账号列表已取到但缺失时 `model` 为 `None`、`fallback_message` 说明可用型号。
@@ -4038,12 +4021,12 @@ pub fn resolve_configured_default_model(
 /// 初始模型优先级。
 /// 1. 作用域模型的第一个（不在继续/恢复会话时）；
 /// 2. 设置里的已保存默认模型（且认证已配置）；
-/// 3. 推荐型号，或账号目录中证据充分的候选；
+/// 3. 按顺序选择手填型号，再尝试推荐型号或账号目录中证据充分的候选；
 /// 4. 没有可信候选时提示用户选择。
 ///
 /// The legacy options carry an explicit default for scoped and saved models.
 pub async fn find_initial_model(options: &FindInitialModelOptions<'_>) -> InitialModelResult {
-    find_initial_model_impl(options, None)
+    selection::combined(options, None)
 }
 
 /// Select an initial model and resolve its default thinking from the full settings.
@@ -4051,13 +4034,15 @@ pub async fn find_initial_model_with_settings(
     options: &FindInitialModelOptions<'_>,
     settings: &Settings,
 ) -> InitialModelResult {
-    find_initial_model_impl(options, Some(settings))
+    selection::combined(options, Some(settings))
 }
 
-fn find_initial_model_impl(
+/// Keep the selection notice independent of the thinking default. A session
+/// can replace that default with an explicit level after model resolution.
+pub fn find_initial_model_for_session(
     options: &FindInitialModelOptions<'_>,
     settings: Option<&Settings>,
-) -> InitialModelResult {
+) -> (InitialModelResult, Option<String>) {
     let legacy_defaults = Settings {
         default_thinking_level: options.default_thinking_level,
         ..Settings::default()
@@ -4087,12 +4072,15 @@ fn find_initial_model_impl(
     if !options.is_continuing
         && let Some(scoped) = options.scoped_models.first()
     {
-        return finish(
-            Some(&scoped.model),
-            scoped
-                .thinking_level
-                .or_else(|| per_model(&scoped.model.provider, &scoped.model.id)),
-            &legacy_defaults,
+        return (
+            finish(
+                Some(&scoped.model),
+                scoped
+                    .thinking_level
+                    .or_else(|| per_model(&scoped.model.provider, &scoped.model.id)),
+                &legacy_defaults,
+            ),
+            None,
         );
     }
 
@@ -4109,10 +4097,13 @@ fn find_initial_model_impl(
         if let Some(found) = options.model_runtime.get_model(provider, model_id)
             && options.model_runtime.has_configured_auth(&found.provider)
         {
-            return finish(
-                Some(&found),
-                per_model(provider, model_id),
-                &legacy_defaults,
+            return (
+                finish(
+                    Some(&found),
+                    per_model(provider, model_id),
+                    &legacy_defaults,
+                ),
+                None,
             );
         }
         if options
@@ -4128,16 +4119,16 @@ fn find_initial_model_impl(
                 settings,
             )
         {
-            return result;
+            return (result, None);
         }
     }
 
     let available = options.model_runtime.get_available_snapshot();
-    let model = selection::preferred(&available, provider, options.model_runtime);
+    let (model, notice) = selection::preferred(&available, provider, options.model_runtime);
     let explicit_thinking = settings
         .and(model)
         .and_then(|model| per_model(&model.provider, &model.id));
-    selection::prompt(finish(model, explicit_thinking, &defaults))
+    (finish(model, explicit_thinking, &defaults), notice)
 }
 
 /// `restoreModelFromSession(savedProvider, savedModelId, currentModel, shouldPrintMessages, modelRuntime)`。
@@ -4218,7 +4209,7 @@ pub async fn restore_model_from_session(
 
     // 只尝试同渠道可信的自动候选。
     let available_models = model_runtime.get_available_snapshot();
-    if let Some(fallback_model) =
+    if let (Some(fallback_model), _) =
         selection::preferred(&available_models, Some(saved_provider), model_runtime)
     {
         if should_print_messages {

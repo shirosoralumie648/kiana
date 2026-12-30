@@ -52,3 +52,17 @@ pub fn terminal_prompt_error(error: &AgentSessionError) -> String {
         _ => error.to_string(),
     }
 }
+
+/// Called after local commands have run. Keep configuration errors ahead of
+/// model selection, even when another provider remains usable.
+pub(super) fn prompt_error(session: &dyn super::PrintSession, error: &AgentSessionError) -> String {
+    let runtime_error = session.model_runtime_error();
+    if (matches!(error, AgentSessionError::NoModelSelected)
+        || matches!(error, AgentSessionError::NoApiKey {provider} if provider == "unknown"))
+        && models_config_error(runtime_error.as_deref()).is_none()
+        && let Some(hint) = session.model_selection_hint()
+    {
+        return hint;
+    }
+    terminal_prompt_error_for_runtime(error, runtime_error.as_deref())
+}

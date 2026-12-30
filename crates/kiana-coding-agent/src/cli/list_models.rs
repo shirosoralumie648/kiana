@@ -228,6 +228,12 @@ fn model_row(runtime: &ModelRuntime, model: &Model) -> Row {
         if local { format!("~{text}") } else { text }
     };
     let origins = account.as_ref().map(|p| &p.origins);
+    let window_source = origins.map(|f| f.context_window).or_else(|| {
+        runtime
+            .model_provider_config(&model.provider)
+            .filter(|config| config.models.iter().flatten().any(|m| m.id == model.id))
+            .map(|_| runtime.model_profile(model).origins.context_window)
+    });
     let images = model.input.contains(&ModelInputModality::Image);
     let estimate = account
         .as_ref()
@@ -238,11 +244,7 @@ fn model_row(runtime: &ModelRuntime, model: &Model) -> Row {
     Row {
         provider: model.provider.clone(),
         model: model.id.clone(),
-        context: context_label(
-            model.context_window,
-            origins.map(|f| f.context_window),
-            estimate,
-        ),
+        context: context_label(model.context_window, window_source, estimate),
         max_out: tokens(
             model.max_tokens,
             origins.is_some_and(|f| f.max_tokens == FieldSource::Local),
@@ -276,7 +278,7 @@ fn context_label(
     {
         return format!("{} (estimated)", format_token_count(value));
     }
-    if actual.is_none() && source == Some(FieldSource::Unknown) {
+    if source == Some(FieldSource::Unknown) {
         return "?".into();
     }
     let value = format_token_count(actual.unwrap_or(0));
@@ -302,6 +304,10 @@ mod tests {
             "64K"
         );
         assert_eq!(context_label(None, Some(FieldSource::Unknown), None), "?");
+        assert_eq!(
+            context_label(Some(128_000), Some(FieldSource::Unknown), None),
+            "?"
+        );
     }
 
     #[test]

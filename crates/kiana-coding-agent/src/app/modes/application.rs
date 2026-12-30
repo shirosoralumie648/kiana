@@ -76,6 +76,9 @@ pub(super) async fn dispatch_mode(dispatch: ModeDispatch) -> CliResult<i32> {
             ));
         }
     }
+    if matches!(dispatch.app_mode, AppMode::Interactive | AppMode::Print) {
+        report_model_choice(&dispatch);
+    }
     match dispatch.app_mode {
         AppMode::Rpc => {
             print_timings();
@@ -99,5 +102,26 @@ pub(super) async fn dispatch_mode(dispatch: ModeDispatch) -> CliResult<i32> {
         }
         AppMode::Interactive => Box::pin(run_interactive_mode(dispatch)).await,
         AppMode::Print | AppMode::Json => Box::pin(run_headless_mode(dispatch)).await,
+    }
+}
+
+fn report_model_choice(dispatch: &ModeDispatch) {
+    let session = dispatch.runtime.session();
+    let Some(model) = session.selected_model() else {
+        return;
+    };
+    if session
+        .model_runtime()
+        .model_profile(&model)
+        .origins
+        .context_window
+        == kiana_config::models::runtime::FieldSource::Unknown
+    {
+        dispatch.output.write_line_stderr(
+            "这个模型的上下文窗口未知，可以在 models.json 中填写 contextWindow。",
+        );
+    }
+    if let Some(notice) = &dispatch.model_fallback_message {
+        dispatch.output.write_line_stderr(notice);
     }
 }
