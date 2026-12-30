@@ -76,7 +76,12 @@ for(const storage of ['cloud','host']){
     const sent=await call(b,'send','生成签收单','--write','--accept','file:reviewed.md exists','--wait');
     const review=sent.tickets[0];
     assert.equal(review.approvals.length,1,JSON.stringify(review));
-    const {requestId:request,instanceId}=review.approvals[0];
+    // The first card can precede the executor's capability handshake.
+    const {requestId:request}=review.approvals[0];
+    const instanceId=review.approvals[0].instanceId??await waitFor(async()=>{
+      const ticket=(await call(b,'status')).tickets.find(t=>t.taskId===review.taskId);
+      return ticket.approvals.find(c=>c.requestId===request)?.instanceId;
+    });
     assert.ok(typeof instanceId==='string'&&instanceId.length>0);
     const approve=['work','pm','approve',review.taskId,request];
     const unconfirmed=b.run([...approve,instanceId]);
@@ -89,9 +94,22 @@ for(const storage of ['cloud','host']){
     assert.equal((await call(b,'status')).tickets[0].approvals[0].instanceId,instanceId);
     const before=Date.now();
     const decision=await call(a,'approve',review.taskId,request,instanceId,'--confirm');
-    assert.equal(decision.tickets[0].approvals.length,0);
-    assert.equal((await call(b,'status')).tickets[0].approvals.length,0);
+    const submitted=decision.tickets[0];
+    assert.equal(submitted.approvals[0].instanceId,instanceId);
+    assert.equal(submitted.pendingApprovals.length,1);
+    const pending=submitted.pendingApprovals[0];
+    assert.equal(pending.requestId,request);
+    assert.equal(pending.instanceId,instanceId);
+    assert.equal(pending.decision,'once');
+    assert.ok(pending.decisionId);
+    const applied=await waitFor(async()=>{
+      const ticket=(await call(b,'status')).tickets.find(t=>t.taskId===review.taskId);
+      return ticket.approvalReceipts?.some(r=>r.requestId===request&&r.decisionId===pending.decisionId&&r.outcome==='applied')&&ticket;
+    },2000-(Date.now()-before));
+    assert.equal(applied.approvals.length,0);
+    assert.equal(applied.pendingApprovals?.length??0,0);
     assert.ok(Date.now()-before<2000,'decision should be visible to another client within two seconds');
+    assert.equal((await call(a,'status')).tickets.find(t=>t.taskId===review.taskId).approvals.length,0);
     await waitFor(async()=> (await call(b,'status')).tickets[0].state==='accepted',22000);
     assert.equal(readFileSync(join(a.cwd,'reviewed.md'),'utf8'),'approved');
     const duplicate=b.run([...approve,instanceId,'--confirm']);
