@@ -70,13 +70,12 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
         section("接单会话模型", &model_text(&view), false);
         let mode = policy["mode"].as_str().unwrap_or_default();
         let route = policy["engagement"].as_str().unwrap_or_default();
-        let budget = policy["budget"].as_str().unwrap_or_default();
+        let budget = view["workBudget"]
+            .as_str()
+            .unwrap_or("无法核对本次派工预算，请重新打开派工卡。");
         section(
             "执行权限与预算",
-            &format!(
-                "{mode} · 会话上限 {budget} · 路由 {route}\n走项目 PM 时，规划和执行共享 {} token 上限。",
-                policy["projectPmBudget"]
-            ),
+            &format!("{mode} · 路由 {route}\n{budget}"),
             view["permissionWarning"].is_string(),
         );
     }

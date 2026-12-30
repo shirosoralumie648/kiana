@@ -579,6 +579,47 @@ fn change_summary_counts_only_builtin_successes_without_private_arguments() {
 }
 
 #[test]
+fn budget_preview_distinguishes_the_work_pool_from_the_first_assignment() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    link(home.path(), project.path(), "photos").unwrap();
+    let id = enqueue(
+        home.path(),
+        "photos",
+        "修改字段",
+        vec!["file:a exists".into()],
+    )
+    .unwrap();
+    let mut card = DispatchCard::existing(home.path(), &id, None).unwrap();
+    let direct = card.budget_summary("auto", 16_000, "无额外限制");
+    assert!(direct.contains("直接派给助手，上限 16000 token"));
+    assert!(direct.contains("工单总上限 16000 token · 10 轮"));
+    assert!(direct.contains("会话共享限制 · 无额外限制"));
+    let forced = card.budget_summary("project", 20_000, "7000 token");
+    assert!(forced.contains("规划和执行共享 20000 token"));
+    assert!(forced.contains("工单总上限 20000 token"));
+    assert!(forced.contains("会话共享限制 · 7000 token"));
+
+    // The quoted request influences the delegation but not the Work pool.
+    let follow = DispatchCard::existing(home.path(), &id, Some("改成多阶段交付")).unwrap();
+    let preview = follow.budget_summary("auto", 16_000, "无额外限制");
+    assert!(preview.contains("规划和执行共享 16000 token"));
+    assert!(preview.contains("工单总上限 16000 token"));
+
+    card.ticket = None;
+    card.draft = Some("fixture".into());
+    card.add_check("file:b exists").unwrap();
+    card.add_check("file:c exists").unwrap();
+    let auto = card.budget_summary("auto", 16_000, "无额外限制");
+    assert!(auto.contains("规划和执行共享 16000 token"));
+    assert!(auto.contains("工单总上限 64000 token · 40 轮"));
+    assert!(
+        card.budget_summary("direct", 16_000, "无额外限制")
+            .contains("直接派给助手，上限 64000 token")
+    );
+}
+
+#[test]
 fn queued_follow_up_appends_only_the_new_quote_and_rejects_a_stale_card() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -638,6 +679,10 @@ fn running_follow_up_appends_only_and_does_not_launch() {
     .unwrap();
     let before = projection::snapshot(root).unwrap().tickets[0].clone();
     let card = DispatchCard::existing(root, &id, Some("继续处理边界情况")).unwrap();
+    assert_eq!(
+        card.budget_summary("auto", 16_000, "无额外限制"),
+        "只追加要求，沿用执行中的预算，不增加额度。"
+    );
     let confirmed = card.confirm(root, None, true).unwrap();
     assert_eq!(confirmed.id, id);
     assert!(confirmed.review_key.is_none());

@@ -106,6 +106,14 @@ pub(super) fn manual_pending(t: &Value, extra: Option<&Extra>) -> bool {
 }
 
 pub(super) fn conclusion(t: &Value, extra: Option<&Extra>) -> String {
+    let verdict = verdict(t, extra);
+    if let Some(notice) = token_stop_notice(t, extra) {
+        return format!("{notice}\n{verdict}");
+    }
+    verdict
+}
+
+fn verdict(t: &Value, extra: Option<&Extra>) -> String {
     if unavailable(t, extra) {
         let prior = match state(t) {
             "accepted_manual" if t["activity"]["deskConfirmation"].is_object() => {
@@ -239,6 +247,9 @@ fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
         return format!("自动检查没有通过：{check}");
     }
     if let Some(stop) = stop_reason(t, extra) {
+        if stop == "token_capped" {
+            return "助手提前停止，尚未确认交付".into();
+        }
         return stop_reason_reason(&stop);
     }
     if rejected(t, extra) {
@@ -314,7 +325,12 @@ pub(super) fn changed_text(t: &Value, extra: Option<&Extra>) -> Vec<String> {
                 .as_ref()
                 .is_some_and(|terminal| terminal.status != "success")
                 || matches!(state, "failed" | "needs_review");
-            if interrupted {
+            if stop_reason(t, Some(extra)).as_deref() == Some("token_capped") {
+                lines.push(format!(
+                    "已保存 {} 条工具记录（{summary}）。",
+                    extra.steps.len()
+                ));
+            } else if interrupted {
                 lines.push(format!(
                     "做到了哪一步，已保存：共 {} 步（{summary}）。",
                     extra.steps.len()
@@ -525,6 +541,8 @@ pub(super) fn next_text(t: &Value, extra: Option<&Extra>, risks: &[String]) -> S
                 "按 L 查看执行记录，请核对原始要求和执行证据，此单无法在个人工作台确认收下。".into()
             } else if completed_pending(t, extra) {
                 "按 L 核对答复、改动和检查结果，再判断是否需要补充验证。".into()
+            } else if stop_reason(t, extra).as_deref() == Some("token_capped") {
+                "按 L 核对已保存的改动和检查结果。按 R 会从原目标重新派工，已有改动不会自动撤销，请先核对预算和可能重复的操作。".into()
             } else if state == "failed"
                 || t["receipt"]["progress"]["workerStatus"] == "failed"
                 || extra

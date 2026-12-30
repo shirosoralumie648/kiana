@@ -335,6 +335,58 @@ fn failed_ticket_explains_why_and_offers_row_actions() {
 }
 
 #[test]
+fn token_stop_leads_with_the_real_model_step_without_hiding_a_rejected_delivery() {
+    let mut row = failed();
+    row["receipt"]["lifecycle"] = json!("rejected");
+    let p = &mut row["receipt"]["progress"];
+    p["toolCalls"] = json!(9);
+    p["workerTokens"] = json!(17000);
+    p["leadTokens"] = json!(1919);
+    p["workerStatus"] = json!("failed");
+    p["stopReason"] = json!("token_capped");
+    p["execution"] = json!({"status":"token_budget","limit":14081,"used":16857,"step":4});
+    let mut extra = files_extra();
+    extra.terminal.as_mut().unwrap().status = "failed".into();
+    extra.terminal.as_mut().unwrap().stop_reason = Some("token_capped".into());
+    extra.first_protection_failure = Some("受保护文件 test_inventory.py 被修改。".into());
+    let screen = card(&row, Some(&extra), true);
+    assert!(screen.starts_with("结论\n用到了 token 上限，停在第 4 步。"));
+    assert!(screen.contains("计入助手独立额度 16857 token，上限 14081 token"));
+    assert!(screen.contains("助手总用量（token）：17000"));
+    assert!(screen.contains("规划用量（token）：1919"));
+    assert!(!screen.contains("第 9 步"));
+    assert!(screen.contains("没做成：受保护文件 test_inventory.py 被修改。"));
+    assert!(screen.contains("测试命令（未通过）"));
+    assert!(screen.contains("README.md  +2 −1"));
+    assert!(screen.contains("已有改动不会自动撤销"));
+    assert!(!screen.contains("按 D 标成完成"));
+}
+
+#[test]
+fn a_stop_code_alone_never_identifies_the_budget_pool_or_the_model_step() {
+    let mut row = example();
+    let p = &mut row["receipt"]["progress"];
+    p["workerStatus"] = json!("failed");
+    p["stopReason"] = json!("token_capped");
+    p["toolCalls"] = json!(9);
+    p["checks"] = json!("unverified");
+    p["reasonCode"] = json!("checks_unverifiable");
+    for execution in [
+        Value::Null,
+        json!({"status":"token_budget","limit":30,"used":20,"step":4}),
+        json!({"status":"token_budget","limit":20,"used":30,"step":0}),
+    ] {
+        row["receipt"]["progress"]["execution"] = execution;
+        let line = text::conclusion(&row, None);
+        assert!(line.starts_with("用到了 token 上限，助手已停止。"));
+        assert!(!line.contains("第 ") && !line.contains("独立上限"));
+        assert!(!line.contains("独立额度"));
+    }
+    row["receipt"]["progress"]["stopReason"] = json!("model_length_capped");
+    assert!(!text::conclusion(&row, None).contains("token 上限"));
+}
+
+#[test]
 fn timeout_card_says_where_it_stopped_and_what_was_saved() {
     let mut t = example();
     t["state"] = json!("failed");
