@@ -97,7 +97,9 @@ async fn verify_http_requires_bearer_and_uses_owner_reply() {
         response
     }
     let denied = post(server.clone(), &body, "wrong").await;
-    assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+    assert!(denied.starts_with("HTTP/1.1 403 "));
+    let error: Value = serde_json::from_str(denied.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(error["error"]["code"], "E_TOKEN_INVALID");
     assert!(requests.try_recv().is_err());
     let receive = async {
         let (received, reply) = requests.recv().await.unwrap();
@@ -105,6 +107,7 @@ async fn verify_http_requires_bearer_and_uses_owner_reply() {
         reply.send(ApprovalPresence::Unknown).unwrap();
     };
     let (response, ()) = tokio::join!(post(server, &body, "secret"), receive);
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    assert!(response.contains("\"state\":\"unknown\""), "{response}");
+    assert!(response.starts_with("HTTP/1.1 200 "));
+    let result: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(result["state"], "unknown");
 }
