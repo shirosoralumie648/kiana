@@ -231,6 +231,7 @@ fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
     );
     let packet = events.event(&json!({
         "type":"extension_ui_request","method":"permission_card","id":"r","toolName":"edit",
+        "builtin":true,"worker":false,"localEditPreviewId":"edit1",
         "args":{"path":"README.md","edits":[{"oldText":"Hello","newText":"Hello Kiana"}]},
         "cwd":cwd,"decisionReason":"Ask"
     }));
@@ -249,12 +250,58 @@ fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
     );
 }
 
+#[test]
+fn remote_or_unproven_edit_never_previews_a_local_file_at_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.md"), "local-only text\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let args = json!({"path":"notes.md","edits":[{"oldText":"text","newText":"changed"}],
+                      "localEditPreviewId":"edit1"});
+    for fields in [
+        json!({}),
+        json!({"builtin":true,"worker":false}),
+        json!({"builtin":true,"worker":false,"localEditPreviewId":true}),
+        json!({"builtin":true,"worker":false,"localEditPreviewId":"stale"}),
+        json!({"worker":false,"localEditPreviewId":"edit1"}),
+        json!({"builtin":true,"worker":false,"localEditPreviewId":"edit1","cwd":"/elsewhere"}),
+    ] {
+        let mut events = Events::default();
+        events.set_cwd(cwd);
+        events.start("thread", "turn");
+        assert!(events.event(&json!({
+            "type":"tool_execution_start","toolCallId":"edit1","toolName":"edit","args":args,
+        })).is_empty());
+        let mut card = json!({
+            "type":"extension_ui_request","method":"permission_card","id":"r","toolName":"edit",
+            "args":args,"cwd":cwd,
+        });
+        card.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let packet = events.event(&card);
+        let change = &packet[0]["params"]["item"]["changes"][0];
+        assert!(change["diff"].is_null());
+        assert_eq!(
+            change["previewError"],
+            "无法确认本机修改目标，未读取本机文件"
+        );
+        assert_eq!(packet[1]["method"], "item/fileChange/requestApproval");
+        assert_eq!(
+            events
+                .answer(&json!({"id":"r","result":{"decision":"accept"}}))
+                .unwrap()["value"],
+            "Allow once"
+        );
+    }
+}
+
 fn request_edit_preview(events: &mut Events, start: &Value) -> Value {
     assert!(events.event(start).is_empty());
     let id = start["toolCallId"].as_str().unwrap();
     let packet = events.event(&json!({
         "type":"extension_ui_request","method":"permission_card","id":format!("ask-{id}"),
         "toolName":"edit","cwd":events.cwd,"builtin":true,"args":events.tools[id].args,
+        "worker":false,"localEditPreviewId":id,
     }));
     assert_eq!(packet[0]["method"], "item/started");
     assert_eq!(packet[1]["method"], "item/fileChange/requestApproval");

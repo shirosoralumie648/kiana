@@ -10,6 +10,7 @@ impl RpcUiContext {
         &self,
         request: PermissionCardRequest,
         opts: Option<ExtensionUIDialogOptions>,
+        local_edit_id: Option<String>,
     ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
         let Some(send) = self.send_dialog.as_ref() else {
             return request.present_via_select(self, opts);
@@ -41,7 +42,7 @@ impl RpcUiContext {
                         reason: Some(APPROVAL_UI_UNAVAILABLE_REASON.to_owned()),
                     },
                     |id| {
-                        send(&json!({
+                        let mut packet = json!({
                             "type":"extension_ui_request", "method":"permission_card", "id":id,
                             "worker":self.worker, "allowSession":session,
                             "allowProject":project,
@@ -49,7 +50,16 @@ impl RpcUiContext {
                             "args":request.args, "cwd":request.cwd,
                             "decisionReason":request.decision_reason, "dangerous":request.dangerous,
                             "readDirectory":read_dir_value, "readMentioned":read_mentioned,
-                        }))
+                        });
+                        if !self.worker
+                            && request.builtin
+                            && request.tool_name == "edit"
+                            && let Some(id) = local_edit_id.as_deref()
+                            && !id.is_empty()
+                        {
+                            packet["localEditPreviewId"] = json!(id);
+                        }
+                        send(&packet)
                     },
                     move |response| scoped_decision(response, session, project, read_dir),
                 )

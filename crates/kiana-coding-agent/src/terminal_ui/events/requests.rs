@@ -68,10 +68,17 @@ impl Events {
                 }
                 tool.args = original;
                 tool.item = item;
-            } else if event["cwd"] == self.cwd
+            } else if event["builtin"] == true
+                && event["worker"] == false
+                && !tool_id.is_empty()
+                && event["localEditPreviewId"].as_str() == Some(tool_id.as_str())
+                && event["cwd"] == self.cwd
                 && let Some(changes) = file_changes(&tool.name, &tool.args, &self.cwd)
             {
                 tool.item["changes"] = changes;
+            } else {
+                tool.item["changes"][0]["previewError"] =
+                    json!("无法确认本机修改目标，未读取本机文件");
             }
             let item = tool.item.clone();
             output.push(self.item(&item, false));

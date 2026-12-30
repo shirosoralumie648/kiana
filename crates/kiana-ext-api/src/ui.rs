@@ -84,6 +84,7 @@ pub use kiana_config::settings::PlanApprovalChoice;
 
 mod permission_card;
 pub use permission_card::{APPROVAL_PROMPT_CANCELLED_REASON, APPROVAL_UI_UNAVAILABLE_REASON};
+use permission_card::{display_arg, truncate_display};
 
 /// 扩展 UI 对话框的选项。
 ///
@@ -201,21 +202,6 @@ impl PermissionCardRequest {
         }
         title
     }
-}
-
-/// `args` 里第一个存在的字符串字段。
-fn display_arg<'a>(args: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|key| args.get(*key).and_then(serde_json::Value::as_str))
-}
-
-fn truncate_display(value: &str, limit: usize) -> String {
-    if value.chars().count() <= limit {
-        return value.to_string();
-    }
-    let mut truncated = value.chars().take(limit).collect::<String>();
-    truncated.push('…');
-    truncated
 }
 
 /// 事件/标题里的参数脱敏：敏感键整体替换，其余字符串截断（与权限层的审计摘要同一
@@ -698,6 +684,16 @@ pub trait ExtensionUiContext: Send + Sync {
             Some(delegate) => delegate.permission_card(request),
             None => permission_card::show(self, request, None),
         }
+    }
+
+    /// 本机会话可指定允许生成预览的内建 edit 调用 ID，缺省沿用普通审批。
+    /// ID 由会话根据实际执行位置提供，不从工具参数提取。
+    fn permission_card_with_edit_preview(
+        &self,
+        request: PermissionCardRequest,
+        _local_edit_id: Option<String>,
+    ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
+        self.permission_card(request)
     }
 
     /// 带取消信号和整个审批流程超时的审批卡。取消或超时均返回拒绝。

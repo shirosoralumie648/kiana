@@ -111,6 +111,18 @@ pub(in crate::agent_session) fn build_permission_card_request(
 }
 
 impl Core {
+    /// 仅允许预览当前会话中能对应到启动事件的本机内建编辑。
+    pub(in crate::agent_session) fn local_edit_preview_id(
+        request: &PermissionRequest,
+        call_id: Option<&str>,
+    ) -> Option<String> {
+        call_id
+            .filter(|id| {
+                !id.is_empty() && request.builtin && !request.remote && request.tool_name == "edit"
+            })
+            .map(str::to_owned)
+    }
+
     /// A worker decision uses the broker's existing compare-and-set path.
     /// Dropping this future cancels the terminal dialog on expiry or when
     /// another authorized client wins the decision race.
@@ -162,5 +174,29 @@ impl Core {
                 Some("Worker approval cancelled".into()),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_origin_comes_from_the_session_request_only() {
+        let args =
+            serde_json::json!({"path":"notes.md","localEditPreviewId":"forged","remote":false});
+        let request = PermissionRequest::from_tool_call("edit", &args, "/repo");
+        assert_eq!(
+            Core::local_edit_preview_id(&request, Some("live")).as_deref(),
+            Some("live")
+        );
+        assert_eq!(Core::local_edit_preview_id(&request, None), None);
+        assert_eq!(Core::local_edit_preview_id(&request, Some("")), None);
+        assert_eq!(
+            Core::local_edit_preview_id(&request.with_remote(), Some("live")),
+            None
+        );
+        let custom = PermissionRequest::from_tool_call_with("edit", &args, "/repo", false);
+        assert_eq!(Core::local_edit_preview_id(&custom, Some("live")), None);
     }
 }

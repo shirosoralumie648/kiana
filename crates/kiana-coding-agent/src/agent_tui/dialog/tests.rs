@@ -311,6 +311,7 @@ fn file_dialog(files: &[(&str, &str)], tool: &str, args: Value) -> (tempfile::Te
     }
     let event = json!({
         "type":"extension_ui_request","method":"permission_card","id":"approve",
+        "builtin":true,"worker":false,"localEditPreviewId":"call-1",
         "toolName":tool,"args":args,"cwd":cwd,"decisionReason":"Ask"
     });
     let request = client.event(&event);

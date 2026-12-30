@@ -121,9 +121,8 @@ impl Core {
             .await;
             return Some(self.permission_denied_message(request, message).await);
         };
-        // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
-        // 可以拿到完整 args 渲染 diff/命令/域名。`args` 只存在于这个请求里，
-        // 不进入 `PermissionRequested` 事件。
+        // 完整参数与本机预览资格只交给审批卡，不进入 PermissionRequested 事件。
+        let local_edit_id = Self::local_edit_preview_id(request, tool_call.map(|(id, _)| id));
         let (card_request, network_card) = approval_card_request(self, engine, request, reason);
         self.permission_prompt_notification(&request.tool_name)
             .await;
@@ -138,7 +137,7 @@ impl Core {
             tokio::select! {
                 biased;
                 () = permission_prompt_cancelled(signal.as_ref(), &session_signal) => PromptOutcome::Cancelled,
-                choice = ui_context.permission_card(card_request) => PromptOutcome::Choice(choice),
+                choice = ui_context.permission_card_with_edit_preview(card_request, local_edit_id) => PromptOutcome::Choice(choice),
             }
         })
         .await
