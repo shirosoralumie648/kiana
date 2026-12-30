@@ -170,7 +170,7 @@ fn should_warn_token_budget(remaining: Option<u64>, used: u64, turns: u64) -> bo
     if remaining == 0 || used == 0 || turns == 0 {
         return false;
     }
-    let average = used / turns + u64::from(used % turns != 0);
+    let average = used.div_ceil(turns);
     remaining <= average.saturating_mul(2)
 }
 
