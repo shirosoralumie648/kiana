@@ -16,8 +16,8 @@ pub use decision::{
 };
 use record::{begin_run, record, record_after_run};
 pub use reply::{
-    HandoffChange, HandoffReplyUnavailable, ProjectReply, TerminalHandoff, project_handoff_reply,
-    project_reply, terminal_handoff,
+    DeskConfirmation, HandoffChange, HandoffReplyUnavailable, ProjectReply, TerminalHandoff,
+    project_handoff_reply, project_reply, terminal_handoff,
 };
 
 fn project(session: &AgentSession) -> Result<(PathBuf, PathBuf)> {

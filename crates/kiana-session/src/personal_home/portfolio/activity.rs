@@ -53,6 +53,116 @@ pub(super) struct Activity {
     started_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reports: Vec<Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    desk_confirmation: Option<Confirmation>,
+    // Older readers reserved this status without a local confirmation record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_manual: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Confirmation {
+    at_ms: u64,
+    work_uid: String,
+    run_id: String,
+    revision: u64,
+    workspace_revision: String,
+    reason: ConfirmationReason,
+    ticket_digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ConfirmationReason {
+    UserReviewedExclusions,
+}
+
+impl Confirmation {
+    fn valid(&self, t: &Ticket) -> bool {
+        t.state == State::AcceptedManual
+            && t.assignment.is_none()
+            && t.device.is_none()
+            && !t.origin.iter().any(|quote| quote.excerpt.is_some())
+            && self.at_ms > 0
+            && t.updated_at_ms == self.at_ms
+            && self.ticket_digest == crate::subagent::result::sha256_json(&serde_json::json!(t))
+            && t.receipt.as_ref().is_some_and(|r| {
+                r.lifecycle == "submitted"
+                    && r.work_uid == self.work_uid
+                    && r.run_id.as_deref() == Some(self.run_id.as_str())
+                    && r.progress.as_ref().map(|p| p.revision) == Some(self.revision)
+                    && dependencies::exact_revision(t) == Some(self.workspace_revision.as_str())
+            })
+    }
+}
+
+fn local_ticket(state: &Portfolio, id: &str) -> bool {
+    state
+        .consumed_offers
+        .as_ref()
+        .is_some_and(|offers| !offers.contains(id))
+}
+
+pub(super) fn can_review(state: &Portfolio, ticket: &Ticket) -> bool {
+    ticket.state == State::NeedsReview
+        && local_ticket(state, &ticket.id)
+        && state.projects.get(&ticket.project) == Some(&ticket.binding)
+        && ticket.assignment.is_none()
+        && ticket.device.is_none()
+        && !ticket.origin.iter().any(|quote| quote.excerpt.is_some())
+        && state.activity.get(&ticket.id).is_some_and(|activity| {
+            activity.reports.len() < 3
+                && activity.desk_confirmation.is_none()
+                && !activity
+                    .reports
+                    .iter()
+                    .any(|r| r.state == State::AcceptedManual)
+        })
+        && ticket.manual_review(state).is_some()
+        && coverage::for_ticket(state, ticket)
+            .iter()
+            .all(|row| row.omitted_count.is_none())
+}
+
+/// Only the reviewed personal desk action may call this function. The
+/// original project and its submitted receipt remain unchanged.
+pub(super) fn record_confirmation(state: &mut Portfolio, id: &str, reviewed: &str) -> Result<()> {
+    let ticket = state
+        .tickets
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or("找不到工单。")?;
+    if !can_review(state, ticket) || dependencies::review_key(state, ticket) != reviewed {
+        return Err("工单或核对范围有变化，请重新打开详情。".into());
+    }
+    let receipt = ticket.receipt.as_ref().ok_or("缺少工单回执。")?;
+    let mut decision = Confirmation {
+        at_ms: timestamp(),
+        work_uid: receipt.work_uid.clone(),
+        run_id: receipt.run_id.clone().ok_or("缺少执行编号。")?,
+        revision: receipt.progress.as_ref().ok_or("缺少执行进度。")?.revision,
+        workspace_revision: dependencies::exact_revision(ticket)
+            .ok_or("缺少工作区版本。")?
+            .into(),
+        reason: ConfirmationReason::UserReviewedExclusions,
+        ticket_digest: String::new(),
+    };
+    let current = state
+        .tickets
+        .iter_mut()
+        .find(|t| t.id == id)
+        .ok_or("找不到工单。")?;
+    current.state = State::AcceptedManual;
+    current.updated_at_ms = decision.at_ms;
+    decision.ticket_digest = crate::subagent::result::sha256_json(&serde_json::json!(current));
+    state
+        .activity
+        .entry(id.to_owned())
+        .or_default()
+        .desk_confirmation = Some(decision);
+    state.version = state.version.max(plan::SCOPE_VERSION);
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,11 +180,44 @@ fn reportable(state: State) -> bool {
     )
 }
 
+// Called only on a real upgrade from an earlier portfolio. Do not invent
+// a decision, a timestamp or a project verdict for a pre-existing status.
+pub(super) fn mark_legacy_manual(state: &mut Portfolio) {
+    for ticket in state
+        .tickets
+        .iter()
+        .filter(|t| t.state == State::AcceptedManual)
+    {
+        let activity = state.activity.entry(ticket.id.clone()).or_default();
+        activity.legacy_manual = activity.desk_confirmation.is_none();
+    }
+}
+
 pub(super) fn valid(state: &Portfolio) -> bool {
     (state.version >= VERSION || state.activity.is_empty())
+        && state.tickets.iter().all(|t| {
+            t.state != State::AcceptedManual
+                || state.version < plan::SCOPE_VERSION
+                || state.activity.get(&t.id).is_some_and(|activity| {
+                    activity.desk_confirmation.is_some() || activity.legacy_manual
+                })
+        })
         && state.activity.iter().all(|(id, a)| {
-            state.tickets.iter().any(|t| &t.id == id)
-                && a.parent.as_ref().is_none_or(|p| valid_offer(p) && p != id)
+            state.tickets.iter().any(|t| {
+                &t.id == id
+                    && (!a.legacy_manual
+                        || (state.version >= plan::SCOPE_VERSION
+                            && t.state == State::AcceptedManual
+                            && a.desk_confirmation.is_none()))
+                    && a.desk_confirmation.as_ref().is_none_or(|decision| {
+                        state.version >= plan::SCOPE_VERSION
+                            && local_ticket(state, id)
+                            && decision.valid(t)
+                            && a.reports.iter().any(|r| {
+                                r.state == State::AcceptedManual && r.at_ms == decision.at_ms
+                            })
+                    })
+            }) && a.parent.as_ref().is_none_or(|p| valid_offer(p) && p != id)
                 && a.reports.len() <= 3
                 && a.reports.iter().enumerate().all(|(i, r)| {
                     // A follow-up can reset a finished ticket to queued, so an
@@ -120,7 +263,7 @@ pub(super) fn sync(state: &mut Portfolio, previous: Option<&BTreeMap<String, Sta
                 a.reports.push(Report {
                     state: t.state,
                     at_ms: t.updated_at_ms,
-                    read: false,
+                    read: t.state == State::AcceptedManual && a.desk_confirmation.is_some(),
                 });
             }
         }
@@ -152,6 +295,15 @@ pub(crate) fn acknowledge(root: &Path, id: &str, status: &str) -> Result<()> {
 }
 
 impl Ticket {
+    pub(super) fn desk_confirmed(&self, state: &Portfolio) -> bool {
+        self.state == State::AcceptedManual
+            && state
+                .activity
+                .get(&self.id)
+                .and_then(|activity| activity.desk_confirmation.as_ref())
+                .is_some_and(|decision| decision.valid(self))
+    }
+
     // A description of this Run only. It never grants acceptance or releases
     // dependencies. Require an unambiguous worker report and host findings.
     pub(super) fn manual_review(&self, state: &Portfolio) -> Option<&'static str> {
@@ -160,7 +312,7 @@ impl Ticket {
         use crate::work_d0::control::protection::Outcome;
         let r = self.receipt.as_ref()?;
         let p = r.progress.as_ref()?;
-        if self.state != State::NeedsReview
+        if (self.state != State::NeedsReview && !self.desk_confirmed(state))
             || self.outdated
             || self.site_check.is_some()
             || !dependencies::waiting_for(state, self).is_empty()
@@ -172,6 +324,7 @@ impl Ticket {
             || p.execution != Some(WorkExecutionEvidence::Completed)
             || p.worker_status.as_deref() != Some("success")
             || p.escalated
+            || p.blocker.is_some()
             || p.stop_reason.is_some()
             || p.reason_code.is_some()
             || p.checks != Some(AcceptanceStatus::Passed)
@@ -243,7 +396,10 @@ impl Ticket {
             State::NeedsReview => self.manual_review(state).unwrap_or("待核对，尚未确认验收"),
             State::Failed => "派工失败，未交付",
             State::Accepted => "该次版本已通过验收",
-            State::AcceptedManual => "该次版本已人工验收通过",
+            State::AcceptedManual if self.desk_confirmed(state) => {
+                "由你确认收下，项目尚未验收，后续依赖仍需等待"
+            }
+            State::AcceptedManual => "旧的人工收下记录，无法核对项目验收",
             State::Reworked => "已退回返工，未交付",
             State::Cancelled => "已取消，未交付",
         };

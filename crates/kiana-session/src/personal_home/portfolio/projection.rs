@@ -490,6 +490,7 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
             "sourceProjects": sources::aliases(&state, ticket),
             "checks": ticket.acceptance_criteria,
             "coverage":coverage::for_ticket(&state,ticket),
+            "canReviewDelivery":activity::can_review(&state,ticket),
             "opinions":ticket.opinions,
             });
             if !ticket.origin.is_empty() {

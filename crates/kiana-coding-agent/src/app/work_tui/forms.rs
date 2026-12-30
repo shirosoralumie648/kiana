@@ -82,6 +82,7 @@ enum Edit {
     SiteAnswer,
     Dispatch,
     Reissue(String),
+    DeskConfirmation(Box<kiana_session::personal_home::portfolio::DeskConfirmation>),
     Confirm(Box<Action>),
     SourceText(String, String, String),
     UsageFeedback {
@@ -188,6 +189,7 @@ impl Form {
             return Err("该团队已经修改，请按 Esc 退出后重新打开。".into());
         }
         match &self.edit {
+            Edit::DeskConfirmation(_) => Err("请先核对禁止事项。".into()),
             Edit::UsageFeedback { .. } => Err("请先核对反馈。".into()),
             Edit::Flat => self.flat_command(),
             Edit::Confirm(cmd) => Ok(*cmd.clone()),

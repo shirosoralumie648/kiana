@@ -12,6 +12,7 @@ enum Status {
     Pending,
     Reported,
     Manual,
+    UserConfirmed,
     Verified,
     Uncovered,
     Unavailable,
@@ -24,6 +25,7 @@ impl Status {
         match self {
             Self::Reported => "本次检查通过，尚未验收",
             Self::Manual => "请你核对",
+            Self::UserConfirmed => "由你确认",
             Self::Pending => "已有检查，待执行",
             Self::Verified => "已验证",
             Self::Uncovered => "未覆盖",
@@ -155,6 +157,7 @@ fn reason(status: Status, requirement: &str) -> &'static str {
         Status::Failed => "请核对所列条件、文件和本次执行记录。仅凭失败无法确定原因。",
         Status::Reported => "本次执行记录显示该检查通过，项目尚未确认验收。",
         Status::Manual => "这条约定需要人工复核。",
+        Status::UserConfirmed => "只在个人工作台收下，未通过项目验收。",
         Status::Pending => "派工后再查看本次执行的独立验收结果。",
         Status::Verified => "所列条件已通过，证据仅对应本次交付的记录版本。",
     }
@@ -320,7 +323,7 @@ pub(super) fn for_ticket(state: &super::Portfolio, ticket: &Ticket) -> Vec<Row> 
         && super::dependencies::exact_revision(ticket).is_some()
         && receipt.is_some_and(|r| r.lifecycle == "accepted")
         && progress.is_some_and(|p| p.checks == Some(AcceptanceStatus::Passed));
-    compare(
+    let mut rows = compare(
         &ticket.objective,
         &ticket.origin,
         &ticket.acceptance_criteria,
@@ -337,7 +340,23 @@ pub(super) fn for_ticket(state: &super::Portfolio, ticket: &Ticket) -> Vec<Row> 
             leaves,
             findings: progress.map_or(&[], |p| p.prohibitions.as_slice()),
         },
-    )
+    );
+    if ticket.desk_confirmed(state) {
+        for row in rows.iter_mut().filter(|row| row.status == Status::Manual) {
+            row.status = Status::UserConfirmed;
+            row.label = row.status.label();
+            row.reason = reason(row.status, &row.requirement);
+        }
+    }
+    rows
+}
+
+pub(super) fn review_lines(state: &super::Portfolio, ticket: &Ticket) -> String {
+    for_ticket(state, ticket)
+        .into_iter()
+        .map(|row| format!("{} · {}", row.label, row.requirement))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Give PM a count only. This is never an input to grading or routing.

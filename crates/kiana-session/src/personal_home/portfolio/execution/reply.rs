@@ -4,6 +4,8 @@
 use super::*;
 use crate::subagent::{WorkExecutionEvidence, WorkId, WorkResult, WorkTerminal};
 mod changes;
+mod confirmation;
+pub use confirmation::DeskConfirmation;
 mod desk;
 mod protection;
 use crate::work_context::work_branch_rev;

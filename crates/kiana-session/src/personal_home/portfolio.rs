@@ -64,9 +64,10 @@ mod pr_watch;
 mod ticket_watch;
 pub(crate) use execution::decision;
 pub use execution::{
-    HandoffChange, HandoffReplyUnavailable, ProjectQuestion, ProjectReply, TerminalHandoff,
-    answer_decision, answer_decision_with_sources, project_handoff_reply, project_reply, reconcile,
-    review, review_decision, take, take_reviewed, take_reviewed_with_sources, terminal_handoff,
+    DeskConfirmation, HandoffChange, HandoffReplyUnavailable, ProjectQuestion, ProjectReply,
+    TerminalHandoff, answer_decision, answer_decision_with_sources, project_handoff_reply,
+    project_reply, reconcile, review, review_decision, take, take_reviewed,
+    take_reviewed_with_sources, terminal_handoff,
 };
 pub use pr_watch::{PrWatchError, PrWatchNotice, PrWatchRefresh};
 pub(crate) use pr_watch::{
@@ -331,6 +332,7 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
     let _lock = FileLock::acquire_with_timeout(dir.join("portfolio.lock"), Duration::from_secs(5))
         .map_err(error)?;
     let mut state = read(root, &owner.profile_id)?;
+    let previous_version = state.version;
     let previous = state
         .tickets
         .iter()
@@ -366,6 +368,9 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
             .is_some_and(|d| d.user_exclusions.is_some())
     }) {
         state.version = state.version.max(plan::SCOPE_VERSION);
+    }
+    if previous_version < plan::SCOPE_VERSION && state.version >= plan::SCOPE_VERSION {
+        activity::mark_legacy_manual(&mut state);
     }
     activity::sync(&mut state, Some(&previous));
     charter::classify(&mut state)?;

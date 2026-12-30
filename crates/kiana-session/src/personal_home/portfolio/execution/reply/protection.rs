@@ -35,16 +35,7 @@ pub(super) fn failure(
     // PM verification can settle a submission without a control proof.
     // Use only the latest audit for this Work on the visible branch. Never
     // skip a newer mismatching Run to find an older plausible explanation.
-    let data = work_branch_rev(manager).find_map(|entry| {
-        let SessionEntry::Custom(tag) = entry else {
-            return None;
-        };
-        if tag.custom_type != AUDIT {
-            return None;
-        }
-        let data = tag.data.as_ref()?;
-        (data["workUid"] == work.work_uid).then_some(data)
-    })?;
+    let data = latest_audit(manager, work)?;
     if data["source"] != AUDIT
         || data["decidedBy"] != "verifier"
         || data["workId"] != work.work_id.0.to_string()
@@ -69,4 +60,20 @@ fn reason(line: &str) -> Option<String> {
         && !line.chars().any(char::is_control)
         && display_text(line).0 == line)
         .then(|| line.to_owned())
+}
+
+pub(super) fn latest_audit<'a>(
+    manager: &'a SessionManager,
+    work: &WorkHeader,
+) -> Option<&'a serde_json::Value> {
+    work_branch_rev(manager).find_map(|entry| {
+        let SessionEntry::Custom(tag) = entry else {
+            return None;
+        };
+        if tag.custom_type != AUDIT {
+            return None;
+        }
+        let data = tag.data.as_ref()?;
+        (data["workUid"] == work.work_uid).then_some(data)
+    })
 }

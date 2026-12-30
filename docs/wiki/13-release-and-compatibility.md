@@ -73,7 +73,7 @@ Work 账本按 Run 记录执行事实，并独立保存验收结果。记录新�
 
 项目管家收到的 Worker 终态新增 Rust 枚举值 `SubagentStopReason::ApprovalExpired`，穷举匹配需补这一项。Work 账本沿用已有的 `approval_expired` 停止码，工单回执仍以 `permission_denied` 阻止自动重试。项目组合首次写入带审批过期原因（`reasonCode` 为 `approval_expired`）的当前或历史回执时升到 v12。旧回执不补写原因。旧程序无法读取 v12，回退前请恢复升级前的备份。
 
-首次保存带 `userExclusions` 的交付约定时，项目组合升到 v13。该字段逐条对应完整的用户原话，空数组表示没有识别到禁止事项。缺少该字段的旧工单仍按整份 `outOfScope` 验收，旧的审批过期原因和历史回执保留。旧程序不能读取 v13，请在升级前备份项目组合，回退时恢复备份。
+首次保存带 `userExclusions` 的交付约定或个人工作台收下记录 `deskConfirmation` 时，项目组合升到 v13。`deskConfirmation` 关联工单摘要、执行编号和版本，只代表个人收下。旧版本保留的 `accepted_manual` 状态升级时只标 `legacyManual`，不补个人确认或项目证明。`userExclusions` 逐条对应完整的用户原话，空数组表示没有识别到禁止事项。缺少 `userExclusions` 的旧工单仍按整份 `outOfScope` 验收，旧的审批过期原因和历史回执保留。旧程序不能读取 v13，请在升级前备份项目组合，回退时恢复备份。
 
 测试文件组使用 Work 保护基线的 `testsV1` 版本，仅在有对应条款时保存。旧基线按原格式读取，缺失的测试文件组基线不补采。旧程序无法读取新类型，请在升级前备份项目会话，回退时恢复备份。
 

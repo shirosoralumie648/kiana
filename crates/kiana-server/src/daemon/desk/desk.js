@@ -88,6 +88,10 @@ function charterCard(alias, charter, open) {
   box.append(summary, body);
   return box;
 }
+function localTicketLabel(row,state) {
+  if (state === 'accepted_manual') return row.activity?.deskConfirmation ? '由你确认收下' : '旧的人工收下记录';
+  return states[state] || '待核对';
+}
 function ticketState(row) {
   return row.outdated ? 'outdated' :
     row.state === 'queued' && row.waitingFor.length ? 'waiting' : row.state;
@@ -116,7 +120,7 @@ function item(row, open, execution, byId) {
   const summary = node('summary');
   const head = node('div', undefined, 'item-head');
   const state = ticketState(row);
-  head.append(node('span', row.project, 'alias'), node('span', states[state] || '待核对', 'state ' + state));
+  head.append(node('span', row.project, 'alias'), node('span', localTicketLabel(row,state), 'state ' + state));
   const updated = new Date(row.updatedAtMs).toLocaleString('zh-CN', {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   });
@@ -127,7 +131,7 @@ function item(row, open, execution, byId) {
   const progress = receipt?.progress;
   if (row.delivery) add('交付结论 · ' + row.delivery);
   if (row.outdated) {
-    add('原状态 · ' + (states[row.state] || '待核对'));
+    add('原状态 · ' + localTicketLabel(row,row.state));
     add('项目登记或相关章程已变更。请核对新要求后重新委托。');
   }
   if (row.charterRevision) add('委托时章程 · 第 ' + row.charterRevision + ' 版');
@@ -177,7 +181,7 @@ function item(row, open, execution, byId) {
       continue;
     }
     const link = node('button', undefined, 'prerequisite');
-    link.append(node('strong', '查看前置 · ' + source.project + ' · ' + (states[ticketState(source)] || '待核对')),
+    link.append(node('strong', '查看前置 · ' + source.project + ' · ' + localTicketLabel(source,ticketState(source))),
       node('span', source.objective), node('small', id));
     link.onclick = () => showPrerequisite(id);
     body.append(link);
@@ -262,8 +266,9 @@ function portfolio(data, execution) {
   const current = rows.filter(row => !row.outdated);
   const waiting = current.filter(row => ['needs_review','failed'].includes(row.state)).length;
   const done = current.filter(row => row.state === 'accepted').length;
+  const collected = current.filter(row => row.state === 'accepted_manual' && row.activity?.deskConfirmation).length;
   const old = rows.length - current.length;
-  $('#summary').textContent = waiting + ' 项待核对　·　' + done + ' 项已验收' + (old ? '　·　' + old + ' 项已过期' : '');
+  $('#summary').textContent = waiting + ' 项待核对　·　' + done + ' 项已验收' + (collected ? '　·　' + collected + ' 项由你确认收下' : '') + (old ? '　·　' + old + ' 项已过期' : '');
 }
 function connectionLabel(label, ready = false) {
   $('#connection').textContent = label;

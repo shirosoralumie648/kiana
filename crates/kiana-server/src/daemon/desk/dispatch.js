@@ -21,7 +21,7 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
     return status + count + updated;
   };
   let pending = null, busy = false, previous = '', showing = '', focusId = '', latest = '';
-  const labels = {accepted:'已通过验收',needs_review:'需要核对',failed:'派工失败'};
+  const labels = {accepted:'已通过验收',accepted_manual:'人工收下记录',needs_review:'需要核对',failed:'派工失败'};
   const button = (text, perform, primary = false) => {
     const b = node('button',text,primary ? 'dispatch-primary' : '');
     b.type = 'button';
@@ -279,12 +279,19 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
     },true));
     note.focus();
   }
+  function reportLabel(row,state) {
+    return state === 'accepted_manual' && row.activity?.deskConfirmation ? '由你确认收下' : labels[state];
+  }
   function options(row,container,detail) {
     if (detail) container.append(button('项目进展',()=>{close();project(row.id);}));
     if (row.state === 'queued' && !row.waitingFor.length && !row.outdated) {
       container.append(button('核对派工卡',()=>preview(row.id),true));
     }
     if (!labels[row.state]) return;
+    if (row.state === 'accepted_manual') {
+      if (!detail) container.append(button('查看详情',()=>details(row.id)));
+      return;
+    }
     const delivered = row.state === 'accepted';
     if (!detail) container.append(button(delivered ? '查看改动' : row.state === 'failed' ? '查看日志' : '查看原因',()=>details(row.id)));
     if (!row.outdated) container.append(button(row.assignment ? '团队处理' : row.state === 'failed' ? '重试…' : '返工…',()=>follow(row)));
@@ -308,7 +315,7 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
     coverage(row.coverage,row.checks,row.receipt);
     const events = [stamp(row.createdAtMs) + '  已入队'];
     if (row.activity?.startedAtMs) events.push(stamp(row.activity.startedAtMs) + '  项目已接单');
-    for (const r of row.activity?.reports || []) events.push(stamp(r.atMs) + '  ' + labels[r.state]);
+    for (const r of row.activity?.reports || []) events.push(stamp(r.atMs) + '  ' + reportLabel(row,r.state));
     field('时间线',events.join('\n'));
     if (row.waitingFor.length) field('等待前置验收',row.waitingFor.join('\n'));
     const reported = liveProgress(row.toolProgress);
@@ -421,7 +428,7 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       const items = view.messages.map(([q,a],i)=>({at:view.messageTimes[i],el:pair(q,a)}));
       for (const {row,r} of events) {
         const card = node('article',undefined,'job delivery');
-        card.append(node('strong','系统 · ' + row.project + ' · ' + labels[r.state]),node('small',stamp(r.atMs)),node('p',row.objective));
+        card.append(node('strong','系统 · ' + row.project + ' · ' + reportLabel(row,r.state)),node('small',stamp(r.atMs)),node('p',row.objective));
         const controls = node('div',undefined,'actions');
         if (r.state === row.state) options(row,controls,false);
         else controls.append(button('知道了',()=>post({action:'read',id:row.id,state:r.state},()=>{})));
