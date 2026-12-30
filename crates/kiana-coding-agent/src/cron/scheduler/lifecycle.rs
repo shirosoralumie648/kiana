@@ -20,10 +20,13 @@ impl<S: CronStore> CronScheduler<S> {
         let execution = CronExecution::claimed(execution_id, job, slot, self.owner.clone(), now);
         let job = job.clone();
         let start_time = self.now();
+        let shutdown = self.shutdown.clone();
         let execution = self
             .store
             .run_async(move |store| {
-                if !store.start_execution_if_current(&job, &execution)? {
+                if shutdown.as_ref().is_some_and(super::shutdown::requested)
+                    || !store.start_execution_if_current(&job, &execution)?
+                {
                     return Ok(None);
                 }
                 let id = execution.id.clone();

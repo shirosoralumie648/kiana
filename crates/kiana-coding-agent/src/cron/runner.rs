@@ -24,6 +24,8 @@ use super::store::{
     resolve_script_path,
 };
 use super::time::now_secs;
+mod host;
+pub(crate) use host::SchedulerHost;
 mod prompt;
 use prompt::cron_run_prompt_with_job;
 mod script_output;
@@ -535,11 +537,12 @@ pub async fn run_cron_loop<S, F>(
     S: CronStore + 'static,
     F: FnMut(Result<TickReport, CronError>),
 {
+    let scheduler = scheduler.for_loop(shutdown.clone());
     let interval = interval.max(Duration::from_millis(1));
     loop {
         // `changed()` 只在“之后再次变化”时返回；启动时已经是 `true` 的 receiver 不能靠
         // 它退出（否则循环会一直 tick）。
-        if *shutdown.borrow() {
+        if scheduler.stopping() {
             break;
         }
         let report = scheduler.tick(now_secs()).await;
