@@ -1,0 +1,344 @@
+name: temporary-locate515-diagnostic
+on:
+  push:
+    branches: [diag/d30-locate515-155b82e-20261231-0057]
+permissions:
+  contents: read
+jobs:
+  clippy:
+    if: github.event.created && !github.event.deleted && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PRODUCT: "155b82ea7e320a2ad634bb3018e39648f181285c"
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+      TERM: xterm-256color
+      COLORTERM: truecolor
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify a single workflow addition and isolate the exact parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT"
+          test "$(git diff --no-renames --name-status "$PRODUCT" HEAD)" = $'A\t.github/workflows/locate515-diagnostic.yml'
+          git switch --detach "$PRODUCT"
+          test "$(git rev-parse HEAD)" = "$PRODUCT"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+          components: clippy
+      - name: Check support and collect workspace locations
+        id: locate
+        shell: bash
+        run: |
+          python3 -I - 2>/dev/null <<'PY'
+          import collections, datetime, json, os, pathlib, re, subprocess, sys, time, tomllib
+
+          # Only previously observed diagnostic code strings may leave the runner.
+          codes = set("""clippy::arc_with_non_send_sync
+          clippy::await_holding_lock
+          clippy::cloned_ref_to_slice_refs
+          clippy::collapsible_if
+          clippy::disallowed_methods
+          clippy::double_ended_iterator_last
+          clippy::duplicate_mod
+          clippy::explicit_auto_deref
+          clippy::field_reassign_with_default
+          clippy::filter_map_bool_then
+          clippy::filter_next
+          clippy::format_in_format_args
+          clippy::items_after_test_module
+          clippy::iter_cloned_collect
+          clippy::iter_nth
+          clippy::len_zero
+          clippy::let_and_return
+          clippy::manual_contains
+          clippy::module_inception
+          clippy::needless_borrow
+          clippy::needless_borrows_for_generic_args
+          clippy::needless_lifetimes
+          clippy::needless_range_loop
+          clippy::non_octal_unix_permissions
+          clippy::op_ref
+          clippy::print_stdout
+          clippy::ptr_arg
+          clippy::redundant_async_block
+          clippy::redundant_closure
+          clippy::redundant_comparisons
+          clippy::redundant_guards
+          clippy::same_item_push
+          clippy::type_complexity
+          clippy::undocumented_unsafe_blocks
+          clippy::unnecessary_cast
+          clippy::unnecessary_get_then_check
+          clippy::unnecessary_to_owned
+          clippy::unwrap_used
+          clippy::useless_conversion
+          clippy::useless_format
+          clippy::write_with_newline
+          dead_code
+          deprecated
+          unused_imports
+          unused_mut
+          unused_variables""".split())
+          support = "kiana-test-support"
+          root = pathlib.Path.cwd()
+          limit = 24 * 1024**2
+          product = os.environ["PRODUCT"]
+          if not re.fullmatch("[0-9a-f]{40}", product):
+              sys.exit(2)
+          tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-s", "-z", "--", "crates"])
+          files, packages = {}, {}
+          for entry in tracked.split(b"\0"):
+              if not entry.startswith((b"100644 ", b"100755 ")):
+                  continue
+              path = entry.split(b"\t", 1)[1].decode("utf-8", "replace")
+              if len(path) > 240 or not re.fullmatch(r"crates/kiana-[a-z0-9-]+/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.rs", path):
+                  continue
+              if pathlib.Path(path).resolve() == root / path:
+                  files[path] = os.stat(path).st_size
+          for member in tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["members"]:
+              if not re.fullmatch(r"crates/kiana-[a-z0-9-]+", member):
+                  continue
+              manifest = root / member / "Cargo.toml"
+              data = tomllib.loads(manifest.read_text())
+              package = member.split("/")[1]
+              if data["package"]["name"] != package:
+                  continue
+              features = set(data.get("features", {}))
+              features.update(k for k, v in data.get("dependencies", {}).items() if isinstance(v, dict) and v.get("optional"))
+              names = {package, package.replace("-", "_"), "build-script-build"}
+              for kind in ("bin", "example", "bench", "test"):
+                  names.update(t["name"] for t in data.get(kind, []))
+              names.add(data.get("lib", {}).get("name", package.replace("-", "_")))
+              for f in files:
+                  if f.startswith(member + "/"):
+                      names.add(pathlib.Path(f).stem)
+                      if f.endswith("/main.rs"):
+                          names.add(pathlib.Path(f).parent.name)
+              packages[str(manifest)] = (package, names, features)
+
+          def target_key(row, issues):
+              package, names, features = packages.get(row["manifest_path"], ("unknown", set(), set()))
+              target = row["target"]
+              kind, name = target["kind"], target["name"]
+              if len(kind) != 1 or kind[0] not in ("lib", "bin", "test", "bench", "example", "custom-build", "proc-macro"):
+                  kind = ["unknown"]
+              if name not in names or not re.fullmatch("[A-Za-z0-9_-]{1,100}", name):
+                  name = "unknown"
+              if "unknown" in (package, kind[0], name):
+                  issues["unknown_target"] += 1
+              # compiler-message normally omits profile and features. Never infer these from target.kind.
+              test = (row.get("profile") or {}).get("test")
+              fs = row.get("features")
+              if type(test) is not bool:
+                  test = None
+              if fs is not None:
+                  if not isinstance(fs, list) or len(fs) > 100 or not all(
+                      f in features and re.fullmatch("[a-zA-Z0-9_-]{1,80}", f) for f in fs
+                  ):
+                      issues["unknown_features"] += 1
+                      fs = None
+                  else:
+                      fs = tuple(sorted(fs))
+              return (package, kind[0], name, test, fs)
+
+          positions, traces, targets = {}, {}, {}
+          def index(table, value):
+              if value not in table:
+                  if len(table) >= 120000:
+                      raise OverflowError()
+                  table[value] = len(table)
+              return table[value]
+
+          def position(span, issues):
+              if not span:
+                  return None
+              path = span["file_name"].removeprefix(str(root) + "/")
+              if path not in files:
+                  issues["external_or_untracked"] += 1
+                  return None
+              coords = tuple(span[key] for key in ("line_start", "column_start", "line_end", "column_end", "byte_start", "byte_end"))
+              if not all(type(n) is int and 0 <= n <= files[path]+1 for n in coords) or (
+                  not all(coords[:4]) or coords[:2] > coords[2:4] or not coords[4] <= coords[5] <= files[path]
+              ):
+                  issues["invalid_coordinates"] += 1
+                  return None
+              return index(positions, (path, *coords))
+
+          def trace(span, issues):
+              primary = position(span, issues)
+              frames = []
+              while span and span.get("expansion"):
+                  if len(frames) == 16:
+                      issues["expansion_truncated"] += 1
+                      break
+                  exp = span["expansion"]
+                  span = exp.get("span")
+                  frames.append((position(span, issues), position(exp.get("def_site_span"), issues)))
+              # Store the exact compiler span separately from call and definition sites.
+              site = primary if primary is not None else next((call for call, _ in frames if call is not None), None)
+              return site, index(traces, (primary, tuple(frames)))
+
+          def records(stream, issues):
+              block = 4 * 1024**2
+              while line := stream.readline(block):
+                  if not line.endswith(b"\n"):
+                      issues["long_or_partial_line"] += 1
+                      while line and not line.endswith(b"\n"):
+                          line = stream.readline(block)
+                      continue
+                  yield line
+
+          def phase(name, command, tests=False):
+              issues, messages, locations, artifacts = (collections.Counter() for _ in range(4))
+              test_groups = []
+              finished = []
+              start = datetime.datetime.now(datetime.timezone.utc).isoformat()
+              clock = time.monotonic()
+              status = 127
+              try:
+                  with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                      for line in records(proc.stdout, issues):
+                          try:
+                              if tests:
+                                  m = re.match(rb"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out", line)
+                                  if m:
+                                      if len(test_groups) < 3:
+                                          test_groups.append(tuple(map(int, m.groups())))
+                                  continue
+                              row = json.loads(line)
+                              if row["reason"] == "build-finished":
+                                  if len(finished) < 2:
+                                      finished.append(row["success"] is True)
+                                  continue
+                              if row["reason"] == "compiler-artifact" and row.get("manifest_path") in packages:
+                                  artifacts[index(targets, target_key(row, issues))] += 1
+                                  continue
+                              if row["reason"] != "compiler-message":
+                                  continue
+                              msg = row["message"]
+                              level = msg["level"]
+                              if level not in ("warning", "error", "failure-note", "ice"):
+                                  issues["other_level"] += 1
+                                  continue
+                              rule = (msg.get("code") or {}).get("code")
+                              if not rule:
+                                  issues["uncoded"] += 1
+                                  rule = "uncoded"
+                              elif rule not in codes:
+                                  issues["unknown_rule"] += 1
+                                  rule = "unknown"
+                              tid = index(targets, target_key(row, issues))
+                              messages[level, rule, tid] += 1
+                              spans = [s for s in msg["spans"] if s.get("is_primary") is True]
+                              if not spans:
+                                  issues["no_primary"] += 1
+                              if len(spans) > 16:
+                                  issues["primary_truncated"] += 1
+                              for span in spans[:16]:
+                                  site, chain = trace(span, issues)
+                                  if site is None:
+                                      issues["unlocated"] += 1
+                                  key = (level, rule, site, tid, chain)
+                                  if len(locations) >= 100000 and key not in locations:
+                                      issues["locations_truncated"] += 1
+                                  else:
+                                      locations[key] += 1
+                          except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError, OverflowError):
+                              issues["invalid_record"] += 1
+                      status = proc.wait()
+              except OSError:
+                  issues["process_error"] += 1
+              if tests:
+                  if test_groups != [(25, 0, 0, 0), (0, 0, 1, 0)]:
+                      issues["test_count_mismatch"] += 1
+              elif finished != [True]:
+                  issues["build_not_successful"] += 1
+              result = dict(phase=name, start=start, seconds=round(time.monotonic()-clock, 3), cargo_exit=status,
+                            incomplete=bool(status or issues), issues=dict(issues), messages=sum(messages.values()),
+                            tests=test_groups if tests else None, finished=finished,
+                            distinct_sites=len({k[:3] for k in locations if k[2] is not None}))
+              print("diag515", json.dumps(result), flush=True)
+              return dict(result, counts=[[*k, n] for k,n in messages.items()],
+                          locations=[[*k, n] for k,n in locations.items()], artifacts=list(artifacts.items()))
+
+          def save(phases):
+              # Recheck every variable string at the serialization boundary.
+              for path, *coords in positions:
+                  if path not in files or not all(type(v) is int for v in coords):
+                      raise ValueError()
+              for package, kind, name, test, features in targets:
+                  if package == "unknown":
+                      if name != "unknown" or features:
+                          raise ValueError()
+                  else:
+                      _, names, allowed = packages[str(root / "crates" / package / "Cargo.toml")]
+                      if name not in names and name != "unknown":
+                          raise ValueError()
+                      if features and not set(features) <= allowed:
+                          raise ValueError()
+                  if kind not in ("lib", "bin", "test", "bench", "example", "custom-build", "proc-macro", "unknown"):
+                      raise ValueError()
+              for phase in phases:
+                  for row in phase["counts"] + phase["locations"]:
+                      if row[0] not in ("warning", "error", "failure-note", "ice") or row[1] not in codes | {"unknown", "uncoded"}:
+                          raise ValueError()
+              report = dict(product=product, phases=phases, positions=list(positions), targets=list(targets), traces=list(traces),
+                            fields=dict(positions="path line_start column_start line_end column_end byte_start byte_end",
+                                        targets="crate kind name profile_test features",
+                                        traces="primary_position frames_of_call_and_definition_positions",
+                                        counts="level rule target n", artifacts="target n",
+                                        locations="level rule primary_or_call_position target trace n",
+                                        tests="passed failed ignored filtered"))
+              raw = json.dumps(report, separators=(",",":"), allow_nan=False).encode("ascii")
+              if len(raw) > limit or b".." in raw or b"://" in raw or b"\\" in raw or b'"/' in raw:
+                  raise ValueError()
+              folder = pathlib.Path("diag515")
+              folder.mkdir(mode=0o700)
+              with (folder/"locations.json").open("xb") as f:
+                  f.write(raw)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  print("validated=true", file=f)
+
+          def main():
+              prefix = ["cargo", "clippy", "--locked"]
+              suffix = ["--no-deps", "--message-format=json", "--", "-D", "warnings"]
+              phases = [
+                  phase("support", prefix + ["-p", support, "--all-targets"] + suffix),
+                  phase("support_tests", ["cargo", "test", "--locked", "-p", support], True),
+                  phase("workspace", prefix + ["--workspace", "--all-targets", "--keep-going"] + suffix),
+              ]
+              rc = next((p["cargo_exit"] for p in phases if p["cargo_exit"]), 0)
+              try:
+                  save(phases)
+              except Exception:
+                  print("report rejected")
+                  return rc or 2
+              return rc or (2 if any(p["incomplete"] for p in phases) else 0)
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except Exception:
+                  sys.exit(2)
+          PY
+      - name: Upload only validated location metadata
+        if: ${{ !cancelled() && steps.locate.outputs.validated == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: locations515
+          path: diag515/locations.json
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: false
