@@ -173,6 +173,13 @@ impl Ticket {
             State::Reworked => "已退回返工，未交付",
             State::Cancelled => "已取消，未交付",
         };
+        if matches!(self.state, State::Failed | State::NeedsReview)
+            && receipt.is_some_and(Receipt::approval_expired)
+            && let Some(label) =
+                kiana_pm_core::reasons::label(kiana_pm_core::reasons::APPROVAL_EXPIRED)
+        {
+            return format!("{verdict} · {label}");
+        }
         let reason = receipt
             .and_then(|r| r.progress.as_ref())
             .and_then(|p| p.stop_reason);
@@ -186,7 +193,7 @@ impl Ticket {
                     Stop::TimeCapped => "达到时间上限",
                     Stop::LoopCapped => "重复调用工具",
                     Stop::ModelLengthCapped => "模型输出被截断",
-                    Stop::PermissionDenied => "权限不足",
+                    Stop::PermissionDenied | Stop::ApprovalExpired => "权限不足",
                     Stop::Error => "工具或模型出错",
                 };
                 format!("{verdict} · 执行停止原因为{why}")

@@ -18,13 +18,13 @@ impl SubagentRuntime {
     /// Approval callbacks can finish a worker before dispatch returns. Record
     /// the same typed blocker here and on direct policy denial so the first
     /// terminal event always carries the PM's stop condition.
-    pub(super) fn fail_approval(&self, error: String) {
+    pub(super) fn fail_approval(&self, error: String, stop: Stop) {
         if self.options.pm_assignment {
             self.try_set_terminal(
                 SubagentTerminalState::failed(format!(
                     "{error}. Return the blocker to the PM. Do not retry or rephrase a denied operation."
                 ))
-                .with_stop_reason(crate::subagent::SubagentStopReason::PermissionDenied),
+                .with_stop_reason(stop),
             );
         } else {
             self.fail(error);

@@ -87,7 +87,8 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROJECTS: usize = 64;
 const MAX_TICKETS: usize = 256;
 const EXECUTION_EVIDENCE_VERSION: u32 = 11;
-const VERSION: u32 = EXECUTION_EVIDENCE_VERSION;
+const APPROVAL_EXPIRY_VERSION: u32 = 12;
+const VERSION: u32 = APPROVAL_EXPIRY_VERSION;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -345,6 +346,15 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
                 .any(|old| old.receipt.has_execution_evidence())
     }) {
         state.version = state.version.max(EXECUTION_EVIDENCE_VERSION);
+    }
+    if state.tickets.iter().any(|ticket| {
+        ticket
+            .receipt
+            .iter()
+            .chain(ticket.receipt_history.iter().map(|old| &old.receipt))
+            .any(Receipt::approval_expired)
+    }) {
+        state.version = state.version.max(APPROVAL_EXPIRY_VERSION);
     }
     activity::sync(&mut state, Some(&previous));
     charter::classify(&mut state)?;

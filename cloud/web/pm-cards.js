@@ -564,6 +564,8 @@ function ticket(task,opened) {
   const time=new Date(task.updatedAt).toLocaleString(document.documentElement.lang,{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
   summary.append(top,node('p',task.objective,'objective'),node('span',time+' · '+rights(task),'stamp'));
   const detail=node('div',undefined,'detail');
+  if(task.state==='needs_review'&&task.reasonCode==='approval_expired')
+    detail.append(fact(pmText('审批过期，未及时处理','Approval expired before anyone responded.')));
   if(task.attention&&(!task.plan||attention[task.attention]))detail.append(node('p',attention[task.attention]||'请核对设备和权限。'));
   const canSetTime=canEditTime(task);
   if(canSetTime&&(task.attention==='choose_time'||task.time))detail.append(timeChoice(task));

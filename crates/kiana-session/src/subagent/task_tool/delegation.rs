@@ -414,7 +414,7 @@ impl Assignment {
         let retained_isolation = outcome.result.isolation.clone();
         let denied = matches!(
             &outcome.result.terminal,
-            WorkTerminal::Failed { stop_reason: Some(reason), .. } if reason == "permission_denied"
+            WorkTerminal::Failed { stop_reason: Some(reason), .. } if matches!(reason.as_str(), "permission_denied" | "approval_expired")
         );
         let (mut report, reply) = foreground_task_outcome(
             session,

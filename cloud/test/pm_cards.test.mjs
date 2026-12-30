@@ -761,3 +761,18 @@ test('unverifiable time zone blocks dispatch and permits correcting time',()=>{
   const all=[];const visit=e=>{all.push(e.textContent);for(const child of e.children)visit(child);};visit(briefs);
   assert.ok(all.some(t=>t.includes('无法在此浏览器核对')));assert.equal(all.some(t=>t.includes('Not/A_Real_Zone')),false);
 });
+
+test('approval expiry remains distinct from a generic failure on mobile and desktop',()=>{
+  const {context,briefs}=sandbox(snapshot({
+    state:'needs_review',attention:'needs_review',reasonCode:'approval_expired',
+    reason:'审批过期，未及时处理',
+  }));
+  for(const matches of [false,true]){
+    context.mobile={matches};
+    vm.runInContext('renderCards()',context);
+    assert.ok(briefs.querySelectorAll('div').some(el=>el.textContent==='审批过期，未及时处理'));
+  }
+  context.view=snapshot({state:'needs_review',attention:'needs_review'});
+  vm.runInContext('renderCards()',context);
+  assert.ok(!briefs.querySelectorAll('div').some(el=>el.textContent.includes('审批过期')));
+});

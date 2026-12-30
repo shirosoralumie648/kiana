@@ -73,3 +73,28 @@ pub(super) fn record_after_run(
         Ok(status)
     })
 }
+
+pub(super) fn failure_reason(session: &AgentSession, work: &WorkHeader) -> Option<&'static str> {
+    let run = work.tip_run()?;
+    let r = run.terminal_result()?;
+    match &r.terminal {
+        crate::subagent::WorkTerminal::TimedOut { .. } => Some(kiana_pm_core::reasons::TIMEOUT),
+        crate::subagent::WorkTerminal::Failed { error, stop_reason } => {
+            if r.work_id == work.work_id
+                && r.run_id.as_ref() == Some(&run.run_id)
+                && crate::approval_broker::run_stopped_by_expiry(
+                    stop_reason.as_deref(),
+                    &work.work_uid,
+                    work.work_id.0,
+                    &run.run_id.0,
+                    || session.session_manager().get_branch(None),
+                )
+            {
+                Some(kiana_pm_core::reasons::APPROVAL_EXPIRED)
+            } else {
+                classify_failure(error, stop_reason.as_deref())
+            }
+        }
+        _ => None,
+    }
+}

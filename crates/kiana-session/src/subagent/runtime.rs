@@ -65,6 +65,7 @@ use super::isolation::{
 use super::permissions::{
     SubagentApprovalMode, SubagentPermissionContext, SubagentPermissionDecision,
 };
+use super::result::SubagentStopReason as Stop;
 use super::result::{
     ReceiptAccumulator, ReceiptStatus, SubagentStreamChunk, SubagentTerminal,
     SubagentTerminalState, SubagentUsage, TerminalCell, UsageAccumulator,
@@ -1263,7 +1264,7 @@ impl SubagentRuntime {
         if self.options.pm_assignment
             && let Err(error @ SubagentError::PermissionDenied { .. }) = &result
         {
-            self.fail_approval(error.to_string());
+            self.fail_approval(error.to_string(), Stop::PermissionDenied);
         }
         call.after(&args, result.as_ref().map_err(ToString::to_string))
             .await;
@@ -1334,7 +1335,7 @@ impl SubagentRuntime {
                     &request,
                     args,
                     (prompt, reason, policy_approval),
-                    |error| self.fail_approval(error),
+                    |error, stop| self.fail_approval(error, stop),
                 )
                 .await?,
             ),
@@ -1344,7 +1345,7 @@ impl SubagentRuntime {
         if let Some(approved) = &approved_execution
             && let Err(error) = approved.record_dispatch(call)
         {
-            self.fail_approval(error.clone());
+            self.fail_approval(error.clone(), Stop::PermissionDenied);
             return Err(call.permission_denied(error));
         }
 
@@ -1604,7 +1605,7 @@ impl SubagentToolCall<'_> {
         request: &PermissionRequest,
         args: &JsonValue,
         (prompt, reason, policy_approval): (String, String, bool),
-        on_failure: impl Fn(String),
+        on_failure: impl Fn(String, Stop),
     ) -> Result<ApprovedToolExecution, SubagentError> {
         let broker = approval.broker.as_ref().ok_or_else(|| {
             self.permission_denied(format!(
@@ -1664,12 +1665,12 @@ impl SubagentToolCall<'_> {
                     let message = format!(
                         "approval binding mismatch for `{tool_name}`; a new approval is required"
                     );
-                    on_failure(message.clone());
+                    on_failure(message.clone(), Stop::PermissionDenied);
                     return Err(self.permission_denied(message));
                 }
                 if let SubagentPermissionDecision::Deny { reason } = permissions.evaluate(request) {
                     let message = format!("approval re-evaluation denied `{tool_name}`: {reason}");
-                    on_failure(message.clone());
+                    on_failure(message.clone(), Stop::PermissionDenied);
                     return Err(self.permission_denied(message));
                 }
                 (approval_id, digest)
@@ -1677,16 +1678,17 @@ impl SubagentToolCall<'_> {
             ApprovalOutcome::Denied { reason, decided_by } => {
                 permissions.record_user_rejection(decided_by.as_deref(), &reason, request);
                 let message = format!("approval denied for `{tool_name}`: {reason}");
-                on_failure(message.clone());
+                on_failure(message.clone(), Stop::PermissionDenied);
                 return Err(self.permission_denied(message));
             }
             ApprovalOutcome::Expired => {
                 let message = format!("approval expired for `{tool_name}`");
-                on_failure(message.clone());
+                on_failure(message.clone(), Stop::ApprovalExpired);
                 return Err(self.permission_denied(message));
             }
             ApprovalOutcome::Unavailable { reason } => {
-                on_failure(format!("approval unavailable for `{tool_name}`: {reason}"));
+                let message = format!("approval unavailable for `{tool_name}`: {reason}");
+                on_failure(message, Stop::PermissionDenied);
                 return Err(self.permission_denied(format!("approval unavailable: {reason}")));
             }
         };
