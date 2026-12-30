@@ -300,7 +300,7 @@
           {
             "id": "project",
             "title": "打开项目",
-            "description": "选择信任的本机项目，然后在右侧面板试试示例任务。\n[打开文件夹](command:workbench.action.files.openFolder)",
+            "description": "只打开你信任的项目。Git 不可用时，可用“打开文件夹”选择本地项目。\n[打开文件夹](command:workbench.action.files.openFolder)\n[最近项目](command:workbench.action.openRecent)\n[克隆仓库](command:git.clone)",
             "media": {
               "markdown": "media/getting-started.md"
             }
