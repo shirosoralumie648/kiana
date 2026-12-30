@@ -235,15 +235,9 @@ impl Ui {
     }
 
     pub(super) async fn poll_sessions(&mut self) -> bool {
-        if !self
-            .sessions
-            .listing
-            .as_ref()
-            .is_some_and(|job| job.is_finished())
-        {
+        let Some(job) = self.sessions.listing.take_if(|job| job.is_finished()) else {
             return false;
-        }
-        let job = self.sessions.listing.take().unwrap();
+        };
         match job
             .await
             .unwrap_or_else(|_| Err("读取会话列表失败。".into()))

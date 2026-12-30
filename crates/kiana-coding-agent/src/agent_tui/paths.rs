@@ -193,8 +193,8 @@ impl Ui {
             state.searched = 0;
             state.since = Some(Instant::now());
         }
-        if state.pending.as_ref().is_some_and(|job| job.is_finished())
-            && let Ok(result) = state.pending.take().unwrap().await
+        if let Some(job) = state.pending.take_if(|job| job.is_finished())
+            && let Ok(result) = job.await
         {
             let same_index = state
                 .index

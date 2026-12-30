@@ -60,8 +60,12 @@ pub fn lookup(path: &str, value: &Value) -> Option<&'static DeprecatedKey> {
 impl DeprecatedKey {
     pub(super) fn input_schema(&self) -> FieldSchema {
         let mut segments = self.path.split('.');
-        let mut schema = SettingsInput::field_schema(segments.next().unwrap())
-            .expect("schema for deprecated setting");
+        let mut schema = SettingsInput::field_schema(
+            segments
+                .next()
+                .expect("split yields a first segment even for an empty path"),
+        )
+        .expect("schema for deprecated setting");
         for segment in segments {
             schema = schema
                 .fields

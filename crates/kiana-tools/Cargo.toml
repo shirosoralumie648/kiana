@@ -68,3 +68,6 @@ name = "suite_files"
 
 [[test]]
 name = "suite_shell"
+
+[lints]
+workspace = true

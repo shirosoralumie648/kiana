@@ -65,3 +65,6 @@ name = "suite_rpc"
 
 [[test]]
 name = "suite_server"
+
+[lints]
+workspace = true

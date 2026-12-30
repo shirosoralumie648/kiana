@@ -528,11 +528,8 @@ pub(super) async fn run(client: PmClient) -> Result<(), CloudError> {
             }
             draw = true;
         }
-        if job
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-        {
-            let result = job.take().unwrap().await.map_err(|_| "PM 请求中断。")?;
+        if let Some(finished) = job.take_if(|job| job.is_finished()) {
+            let result = finished.await.map_err(|_| "PM 请求中断。")?;
             let (refresh_now, redraw) =
                 result::apply_result(&mut ui, result, busy, &mut submitted_notice);
             draw |= redraw;

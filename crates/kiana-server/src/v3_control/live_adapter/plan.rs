@@ -88,7 +88,10 @@ impl LiveWork {
             .unwrap_or_default();
         let mut identity = json!([self.uid, revision, objective, plan.disposition]);
         if let Some(steps) = &plan.steps {
-            identity.as_array_mut().unwrap().push(json!(steps));
+            identity
+                .as_array_mut()
+                .expect("the plan identity is an array literal")
+                .push(json!(steps));
         }
         let state = match plan.disposition {
             PlanDisposition::Approved => PlanNodeState::Ready,

@@ -48,6 +48,7 @@ fn open_preview(root: &Path, relative: &str) -> Option<std::fs::File> {
         if fd < 0 {
             return None;
         }
+        // SAFETY: openat returned a new descriptor and this File takes sole ownership.
         directory = unsafe { std::fs::File::from_raw_fd(fd) };
     }
     Some(directory)
