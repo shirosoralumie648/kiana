@@ -72,6 +72,25 @@ pub struct ConfirmedDispatch {
     pub follow_up_duplicate: bool,
 }
 
+/// Identity belongs to the immutable desk draft. Rebuild the card and its
+/// project binding on every review, keeping edits local to each review.
+pub(crate) struct ProposalItems {
+    objective: opinions::Item,
+    checks: Vec<opinions::Item>,
+}
+
+impl ProposalItems {
+    pub(crate) fn new(request: &plan::Proposal) -> Self {
+        Self {
+            objective: opinions::Item {
+                id: uuid::Uuid::new_v4().to_string(),
+                text: request.objective.clone(),
+            },
+            checks: opinions::items(&request.acceptance_criteria),
+        }
+    }
+}
+
 impl DispatchCard {
     pub fn project(&self) -> &str {
         &self.project
@@ -159,12 +178,32 @@ impl DispatchCard {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn proposal(
         root: &Path,
         request: &plan::Proposal,
         key: &str,
         view: &DeskView,
     ) -> Result<Self> {
+        Self::review_proposal(root, request, key, view, &ProposalItems::new(request))
+    }
+
+    pub(crate) fn review_proposal(
+        root: &Path,
+        request: &plan::Proposal,
+        key: &str,
+        view: &DeskView,
+        items: &ProposalItems,
+    ) -> Result<Self> {
+        if !opinions::valid(
+            Some(&items.objective),
+            &request.objective,
+            &items.checks,
+            &[],
+            &request.acceptance_criteria,
+        ) {
+            return Err(STALE.into());
+        }
         check_proposal(root, &request.project, &request.after, view)?;
         let state = projection::snapshot(root)?;
         let mut card = Self {
@@ -173,15 +212,12 @@ impl DispatchCard {
             parallel_coverage: vec![],
             project: request.project.clone(),
             objective: request.objective.clone(),
-            objective_item: opinions::Item {
-                id: uuid::Uuid::new_v4().to_string(),
-                text: request.objective.clone(),
-            },
+            objective_item: items.objective.clone(),
             origin: request.origin.clone(),
             delivery: Some(request.delivery.clone()),
             parallel: request.parallel.clone(),
             checks: request.acceptance_criteria.clone(),
-            check_items: opinions::items(&request.acceptance_criteria),
+            check_items: items.checks.clone(),
             opinions: Vec::new(),
             after: request.after.clone(),
             draft: Some(key.into()),

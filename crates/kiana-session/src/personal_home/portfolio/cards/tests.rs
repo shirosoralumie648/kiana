@@ -125,6 +125,59 @@ fn reorder_without_comments_keeps_identifiers_when_reloaded() {
 }
 
 #[test]
+fn desk_recheck_preserves_only_the_same_drafts_item_identities() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "gallery").unwrap();
+    let mut view = DeskView {
+        scope: projection::desk_scope(root, "gallery"),
+        facts: false,
+        topic: None,
+        review: false,
+    };
+    let mut proposal = plan::Proposal::parse(
+        json!({
+            "project": "gallery", "objective": "修复相册", "deliverable": "修复补丁",
+            "out_of_scope": [], "acceptanceCriteria": ["file:README.md exists", "file:a exists"]
+        }),
+        "gallery",
+    )
+    .unwrap();
+    let items = ProposalItems::new(&proposal);
+    let mut original =
+        DispatchCard::review_proposal(root, &proposal, "draft", &view, &items).unwrap();
+    let fresh = DispatchCard::review_proposal(root, &proposal, "draft", &view, &items).unwrap();
+    assert_eq!(json!(original), json!(fresh));
+    let replacement = DispatchCard::review_proposal(
+        root,
+        &proposal,
+        "new",
+        &view,
+        &ProposalItems::new(&proposal),
+    )
+    .unwrap();
+    assert_ne!(fresh.objective_item.id, replacement.objective_item.id);
+    for (old, new) in fresh.check_items.iter().zip(&replacement.check_items) {
+        assert_ne!(old.id, new.id);
+    }
+    let first = original.check_items[0].id.clone();
+    original.move_check(&first, None).unwrap();
+    assert_ne!(json!(original), json!(fresh));
+    proposal.request.acceptance_criteria.swap(0, 1);
+    assert!(DispatchCard::review_proposal(root, &proposal, "draft", &view, &items).is_err());
+    proposal.request.acceptance_criteria.swap(0, 1);
+    view.review = true;
+    assert!(DispatchCard::review_proposal(root, &proposal, "draft", &view, &items).is_err());
+    view.review = false;
+    unlink(root, project.path(), "gallery").unwrap();
+    let other = tempfile::tempdir().unwrap();
+    link(root, other.path(), "gallery").unwrap();
+    assert!(DispatchCard::review_proposal(root, &proposal, "draft", &view, &items).is_err());
+    assert!(projection::snapshot(root).unwrap().tickets.is_empty());
+}
+
+#[test]
 fn reviewed_proposal_freezes_user_edits_with_the_ticket() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
