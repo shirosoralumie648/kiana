@@ -462,6 +462,7 @@ function candidateQuery() {
   return { query: match[2], start: before.length - match[2].length - 1, end: before.length };
 }
 function hideCandidates() {
+  if (candidateRange && !candidateTimer) post('cancelCandidates', { seq: candidateSeq });
   candidateSeq += 1;
   if (candidateTimer) clearTimeout(candidateTimer);
   candidateTimer = 0;
@@ -475,22 +476,16 @@ function hideCandidates() {
   }
 }
 function scheduleCandidates() {
-  if (current.mode !== 'agent') {
-    hideCandidates();
-    return;
-  }
+  hideCandidates();
+  if (current.mode !== 'agent') return;
   const range = candidateQuery();
-  if (!range) {
-    hideCandidates();
-    return;
-  }
+  if (!range) return;
   candidateRange = range;
-  candidateSeq += 1;
   const seq = candidateSeq;
-  if (candidateTimer) clearTimeout(candidateTimer);
+  const { mode, conversationId, queueRevision } = current;
   candidateTimer = setTimeout(() => {
     candidateTimer = 0;
-    post('candidates', { seq, query: range.query });
+    post('candidates', { seq, query: range.query, mode, conversationId, queueRevision });
   }, 50);
 }
 function renderCandidates() {
@@ -960,6 +955,7 @@ function update(s) {
     dismissedCurrent.clear();
     hideCandidates();
   }
+  if (candidateRange && (!s.ready || s.queueRevision !== current.queueRevision)) hideCandidates();
   current = s;
   if (Array.isArray(s.conversations)) conversations = s.conversations;
   if (Array.isArray(s.conversationTabs)) renderTabs(s.conversationTabs);
@@ -1062,6 +1058,11 @@ $('prompt').oninput = () => {
 };
 $('prompt').onkeydown = (e) => {
   if (e.isComposing || e.keyCode === 229) return;
+  if (candidateRange && e.key === 'Escape') {
+    e.preventDefault();
+    hideCandidates();
+    return;
+  }
   if (candidateItems.length) {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -1076,11 +1077,6 @@ $('prompt').onkeydown = (e) => {
     if (e.key === 'Enter' || e.key === 'Tab') {
       e.preventDefault();
       pickCandidate(candidateIndex);
-      return;
-    }
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      hideCandidates();
       return;
     }
   }
@@ -1191,6 +1187,7 @@ window.addEventListener('keydown', (event) => {
 });
 // A retained webview may resume before the extension can post its first refresh.
 document.addEventListener('visibilitychange', () => {
+  if (document.hidden && candidateRange) hideCandidates();
   if (document.hidden && current.mode === 'work' && current.workEpoch)
     update({
       ...current,
@@ -1279,9 +1276,10 @@ window.addEventListener('message', ({ data }) => {
     paintNotice();
     $('prompt').focus();
   }
-  if (data.action === 'candidates' && data.seq === candidateSeq) {
+  if (data.action === 'candidates' && candidateRange && data.seq === candidateSeq) {
     candidateItems = Array.isArray(data.items) ? data.items : [];
-    candidateIndex = candidateItems.length ? 0 : -1;
+    // 同一次查询只在列表末尾追加结果，新的输入已在 scheduleCandidates 清空选择。
+    if (!candidateItems[candidateIndex]) candidateIndex = candidateItems.length ? 0 : -1;
     renderCandidates();
   }
   if (data.action === 'recordStep') recordView.receive(data);

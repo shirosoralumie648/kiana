@@ -235,6 +235,7 @@ let warningCalls = 0;
 let infoCalls = 0;
 let findFilesCalls = 0;
 let workspaceFolderHandlers = [];
+let fileCreated;
 let modelsCalls = 0;
 let modelsFailures = 0;
 
@@ -289,7 +290,10 @@ const vscode = partial({
       return { dispose() {} };
     },
     createFileSystemWatcher: () => ({
-      onDidCreate: () => ({ dispose() {} }),
+      onDidCreate: (handler) => {
+        fileCreated = handler;
+        return { dispose() {} };
+      },
       onDidDelete: () => ({ dispose() {} }),
       dispose() {},
     }),
@@ -560,7 +564,7 @@ async function open(t, options = {}) {
     receive: (message) =>
       project.safe(() =>
         project.receive(
-          ['queue', 'queueEdit', 'queueResume'].includes(message.action)
+          ['queue', 'queueEdit', 'queueResume', 'candidates'].includes(message.action)
             ? {
                 mode: state.mode,
                 conversationId: state.conversationId,
@@ -1065,6 +1069,115 @@ test('@ candidates list project files and the active file', async (t) => {
   assert.ok(message.items.some((item) => item.kind === 'current' && item.token === '@note.txt'));
   activeEditor = undefined;
   assert.equal(host.promptCalls.length, 0);
+});
+
+test('@ publishes the current file, then files, before slower sources finish', async (t) => {
+  const { project, posted, receive, root, state } = await open(t);
+  activeEditor = { document: { uri: uri(join(root, 'note.txt')), fileName: join(root, 'note.txt') } };
+  await project.safe(() => project.refresh());
+  await waitFor(() => state().activeFile === 'note.txt', 'The active file was not tracked');
+  const files = Promise.withResolvers();
+  const symbols = Promise.withResolvers();
+  workspaceFiles = files.promise;
+  workspaceSymbols = symbols.promise;
+  const replies = () => posted.filter((m) => m.action === 'candidates' && m.seq === 31);
+  const pending = receive({ action: 'candidates', seq: 31, query: '' });
+  assert.deepEqual(replies()[0]?.items, [
+    { kind: 'current', label: 'note.txt', path: 'note.txt', token: '@note.txt' },
+  ]);
+  files.resolve([uri(join(root, 'src/app.ts')), uri(join(root, '..', 'outside.txt'))]);
+  await waitFor(() => replies().length === 2, 'File candidates waited for the symbol service');
+  const firstFiles = replies()[1].items;
+  assert.deepEqual(
+    firstFiles.map((item) => item.token),
+    ['@note.txt', '@src/app.ts', '@src/'],
+  );
+  symbols.resolve([{ name: 'app', location: { uri: uri(join(root, 'src/app.ts')) } }]);
+  await pending;
+  const result = replies().at(-1).items;
+  assert.deepEqual(result.slice(0, firstFiles.length), firstFiles);
+  assert.deepEqual(
+    result.map((item) => item.kind),
+    ['current', 'file', 'folder', 'symbol', 'diff'],
+  );
+
+  const cachedSymbols = Promise.withResolvers();
+  workspaceSymbols = cachedSymbols.promise;
+  const cached = receive({ action: 'candidates', seq: 32, query: 'app' });
+  await waitFor(
+    () =>
+      posted.some((m) => m.action === 'candidates' && m.seq === 32 && m.items[0]?.token === '@src/app.ts'),
+    'Cached files waited for symbols',
+  );
+  fileCreated(uri(join(root, 'unrelated.txt')));
+  assert.equal(project.candidateCache, undefined);
+  cachedSymbols.resolve([{ name: 'app', location: { uri: uri(join(root, 'src/app.ts')) } }]);
+  await cached;
+  assert.ok(
+    posted
+      .filter((m) => m.action === 'candidates' && m.seq === 32)
+      .at(-1)
+      .items.some((item) => item.kind === 'symbol'),
+  );
+  assert.equal(findFilesCalls, 1);
+});
+
+test('@ does not publish or cache a superseded, cancelled or invalidated scan', async (t) => {
+  const { posted, receive, root, project, panel } = await open(t);
+  const query = (seq) => receive({ action: 'candidates', seq, query: '' });
+  const stale = Promise.withResolvers();
+  workspaceFiles = stale.promise;
+  const first = query(41);
+  workspaceFiles = [uri(join(root, 'new.txt'))];
+  await query(42);
+  stale.resolve([uri(join(root, 'stale.txt'))]);
+  await first;
+  await query(43);
+  assert.ok(
+    posted.some((m) => m.action === 'candidates' && m.seq === 43 && m.items[0]?.token === '@new.txt'),
+  );
+
+  const invalidate = () => workspaceFolderHandlers.forEach((handler) => handler());
+  const abandon = async (seq, change) => {
+    invalidate();
+    const files = Promise.withResolvers();
+    workspaceFiles = files.promise;
+    const calls = findFilesCalls;
+    const pending = query(seq);
+    assert.equal(findFilesCalls, calls + 1);
+    await change();
+    files.resolve([uri(join(root, 'stale.txt'))]);
+    await pending;
+    assert.equal(project.candidateCache, undefined);
+  };
+  await abandon(44, () => receive({ action: 'cancelCandidates', seq: 44 }));
+  await abandon(45, invalidate);
+  await abandon(46, () => project.webviewReady());
+  await abandon(47, () => project.visible(false));
+  await abandon(48, () => {
+    panel.selectionRevision = 1;
+  });
+  const replies = posted.filter((m) => m.action === 'candidates');
+  assert.ok(replies.every((m) => [42, 43].includes(m.seq)));
+});
+
+test('@ skips untrusted workspaces, stale sessions and Work', async (t) => {
+  const { receive, posted, panel } = await open(t);
+  const query = { action: 'candidates', seq: 51, query: '' };
+  panel.view.visible = false;
+  await receive(query);
+  panel.view.visible = true;
+  vscode.workspace.isTrusted = false;
+  try {
+    await receive(query);
+  } finally {
+    vscode.workspace.isTrusted = true;
+  }
+  await receive({ ...query, conversationId: 'previous' });
+  await receive({ action: 'mode', value: 'work' });
+  await receive(query);
+  assert.equal(findFilesCalls, 0);
+  assert.ok(!posted.some((m) => m.action === 'candidates'));
 });
 
 test('@ candidates search the whole workspace and cache the file list', async (t) => {

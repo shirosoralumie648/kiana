@@ -152,6 +152,60 @@ test(
       assert.equal(await page.locator('#candidates').isHidden(), true);
     });
 
+    await t.test('more @ results preserve the selected file until Enter', async () => {
+      await fresh({ conversationId: 'session', queueRevision: 'revision' });
+      const input = page.locator('#prompt');
+      await input.fill('@');
+      await page.waitForFunction(() => window.outgoing.some((m) => m.action === 'candidates'));
+      const request = await lastOutgoing('candidates');
+      assert.equal(request.mode, 'agent');
+      assert.equal(request.conversationId, 'session');
+      assert.equal(request.queueRevision, 'revision');
+      const reply = (items) =>
+        page.evaluate((data) => window.postMessage(data, '*'), {
+          action: 'candidates',
+          scope: 'one',
+          seq: request.seq,
+          items,
+        });
+      const files = ['a.txt', 'b.txt'].map((path) => ({
+        kind: 'file',
+        label: path,
+        path,
+        token: '@' + path,
+      }));
+      await reply(files);
+      const rows = page.locator('#candidates .candidate');
+      await rows.nth(1).waitFor();
+      await page.keyboard.press('ArrowDown');
+      await reply([...files, { kind: 'symbol', label: 'later', token: '@src.ts:3' }]);
+      await rows.nth(2).waitFor();
+      assert.equal(await rows.nth(1).getAttribute('aria-selected'), 'true');
+      await page.keyboard.press('Enter');
+      assert.match(await page.locator('#tags .tag').innerText(), /@b\.txt/);
+      assert.equal((await lastOutgoing('cancelCandidates')).seq, request.seq);
+      assert.equal(await page.locator('#candidates').isHidden(), true);
+    });
+
+    await t.test('Escape cancels @ while the first results are still pending', async () => {
+      await fresh();
+      await page.locator('#prompt').fill('@abc');
+      await page.waitForFunction(() => window.outgoing.some((m) => m.action === 'candidates'));
+      const { seq } = await lastOutgoing('candidates');
+      await page.keyboard.press('Escape');
+      assert.equal((await lastOutgoing('cancelCandidates')).seq, seq);
+      await page.evaluate(
+        (seq) =>
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              data: { action: 'candidates', scope: 'one', seq, items: [{ kind: 'file', label: 'abc' }] },
+            }),
+          ),
+        seq,
+      );
+      assert.equal(await page.locator('#candidates').isHidden(), true);
+    });
+
     await t.test('an IME composing Enter does not pick a candidate', async () => {
       await fresh({});
       const input = page.locator('#prompt');
