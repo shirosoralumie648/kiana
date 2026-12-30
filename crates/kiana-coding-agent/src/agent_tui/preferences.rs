@@ -39,6 +39,7 @@ impl Ui {
         let (key, value) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
         let value = value.trim();
         match key {
+            "background.followUp" => self.background_setting(value)?,
             "telemetry.product" => self
                 .feed
                 .note(false, crate::product::settings(&manager, args)?),
@@ -73,6 +74,14 @@ impl Ui {
     }
 
     fn preference_rows(&self) -> Vec<Choice> {
+        let mut rows = self.common_preferences();
+        if self.direct_agent() && self.session.background_task_manager().is_some() {
+            rows.push(self.background_choice());
+        }
+        rows
+    }
+
+    fn common_preferences(&self) -> Vec<Choice> {
         let settings = self.session.settings_manager();
         let ui = settings.get_settings().ui.unwrap_or_default();
         let model = self.session.model();
@@ -254,6 +263,14 @@ impl Ui {
         forward: bool,
         enter: bool,
     ) -> Result<(), String> {
+        if id == "background.followUp" {
+            let on = if enter {
+                !self.background.enabled()
+            } else {
+                forward
+            };
+            return self.background_setting(if on { "on" } else { "off" });
+        }
         if id == "bash.followUp" {
             self.bash.follow_up = !self.bash.follow_up;
             self.notice = if self.bash.follow_up {

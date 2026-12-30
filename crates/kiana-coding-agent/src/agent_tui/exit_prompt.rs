@@ -28,6 +28,7 @@ fn hint(locale: Locale) -> &'static str {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Prompt {
     pub(super) choice: usize,
+    closeout: bool,
 }
 
 impl Ui {
@@ -95,7 +96,21 @@ impl Ui {
 
     pub(super) fn request_exit(&mut self) {
         if self.persistent_session().is_some() && self.exit_unfinished() {
-            self.exit_prompt = Some(Prompt { choice: 0 });
+            self.exit_prompt = Some(Prompt {
+                choice: 0,
+                closeout: false,
+            });
+        } else if !self.exit_unfinished()
+            && self.direct_agent()
+            && !self.session.is_read_only()
+            && !self.background.paid.is_empty()
+            && self.background.paid != self.background.confirmed
+        {
+            self.background.decision = self.background.paid.clone();
+            self.exit_prompt = Some(Prompt {
+                choice: 1,
+                closeout: true,
+            });
         } else {
             self.exit = Some(Exit::Quit);
         }
@@ -117,7 +132,11 @@ impl Ui {
         } else if let Some(index) = ["1", "2", "3"].iter().position(|k| key == *k) {
             choice = index;
         } else if matches_key(key, "enter") {
+            let closeout = prompt.closeout;
             self.exit_prompt = None;
+            if closeout {
+                return Box::pin(self.decide_closeout(choice)).await;
+            }
             return self.exit_prompt_choose(rpc, choice).await;
         }
         if let Some(prompt) = self.exit_prompt.as_mut() {
@@ -163,13 +182,29 @@ impl Ui {
     pub(super) fn exit_prompt_frame(&mut self, cols: usize, rows: usize) -> String {
         let t = self.theme;
         let choice = self.exit_prompt.map_or(0, |prompt| prompt.choice);
-        let mut lines = vec![t.ink(Peach, question(self.locale)), String::new()];
-        for (index, label) in labels(self.locale).iter().enumerate() {
+        let closeout = self.exit_prompt.is_some_and(|p| p.closeout);
+        let (title, choices, help) = if closeout {
+            let title = match self.locale {
+                Locale::Chinese => "后台任务可能继续收费，要怎么办？",
+                Locale::English => {
+                    "Background tasks may keep incurring charges. What should happen?"
+                }
+            };
+            (title, self.closeout_labels(), self.closeout_hint())
+        } else {
+            (
+                question(self.locale),
+                labels(self.locale),
+                hint(self.locale),
+            )
+        };
+        let mut lines = vec![t.ink(Peach, title), String::new()];
+        for (index, label) in choices.iter().enumerate() {
             let mark = if index == choice { "▸" } else { " " };
             lines.push(format!("{mark} {}. {label}", index + 1));
         }
         lines.push(String::new());
-        lines.push(t.ink(Hint, hint(self.locale)));
+        lines.push(t.ink(Hint, help));
         for index in 0..CHOICES {
             self.hits.row(
                 0,
