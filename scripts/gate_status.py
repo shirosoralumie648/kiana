@@ -10,12 +10,16 @@
 """
 
 import argparse
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from time import monotonic
 import urllib.error
 import urllib.request
 
@@ -50,7 +54,7 @@ def slug(root=devloop.ROOT):
     return f"{found[1]}/{found[2]}" if found else None
 
 
-def api(path, method="GET", data=None, raw=False):
+def api(path, method="GET", data=None, raw=False, *, timeout=None):
     """Return parsed JSON (or text), or None when GitHub cannot be read."""
     repo = slug()
     if not repo:
@@ -61,7 +65,7 @@ def api(path, method="GET", data=None, raw=False):
         words = ["gh", "api", path, "-X", method] + (["--input", "-"] if body else [])
         try:
             done = subprocess.run(words, input=body, capture_output=True, encoding="utf-8", errors="replace",
-                                  timeout=30, check=False)
+                                  timeout=timeout or 30, check=False)
             if not done.returncode:
                 return done.stdout if raw else json.loads(done.stdout or "null")
             if os.environ.get("GITHUB_ACTIONS"):
@@ -75,11 +79,76 @@ def api(path, method="GET", data=None, raw=False):
     request = urllib.request.Request(f"https://api.github.com/{path}", method=method, headers=headers,
                                      data=body.encode() if body else None)
     try:
-        with urllib.request.urlopen(request, timeout=20) as reply:
+        with urllib.request.urlopen(request, timeout=timeout or 20) as reply:
             text = reply.read().decode("utf-8", errors="replace")
             return text if raw else json.loads(text or "null")
-    except (OSError, ValueError):
+    except (OSError, ValueError, HTTPException):
         return None
+
+
+def conflict_count(next_sha, head_sha, root=devloop.ROOT, *, deadline=None):
+    """Use a throwaway object store. Never fetch missing objects or touch the shared index."""
+    if not all(re.fullmatch("[0-9a-f]{40}", sha or "") for sha in (next_sha, head_sha)):
+        return None
+    if deadline is None:
+        deadline = monotonic() + 5
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+            def git(*args, cwd=temp, check=True):
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=remaining, check=check)
+
+            if git("rev-parse", "--is-shallow-repository", cwd=root).stdout.strip() != b"false":
+                return None
+            objects = git("rev-parse", "--path-format=absolute", "--git-path", "objects", cwd=root)
+            env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.fsdecode(objects.stdout.strip())
+            # Git 2.34 lacks merge-tree --write-tree. Populate only the index, not a full checkout.
+            git("init", "--template=", "-q")
+            git("update-ref", "HEAD", next_sha)
+            git("read-tree", "HEAD")
+            result = git("-c", "user.name=gate", "-c", "user.email=gate@localhost",
+                         "merge", "--no-commit", "--no-ff", head_sha, check=False)
+            if result.returncode == 0:
+                return 0
+            if result.returncode == 1:
+                names = git("diff", "--cached", "--name-only", "--diff-filter=U", "-z").stdout
+                return names.count(b"\0") or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def batch_status(now=None):
+    """Advisory only. Use GitHub SHAs so concurrent fetches cannot mix local branch tips."""
+    pulls = api(f"pulls?state=open&base={devloop.DEV}&sort=created&direction=asc&per_page=100", timeout=4)
+    if not isinstance(pulls, list) or len(pulls) >= 100:
+        return "批次：未知（无法确认完整的 PR 列表）。"
+    batches = [pr for pr in pulls if pr["head"]["ref"].startswith("batch/")]
+    if not batches:
+        return "批次：暂无。"
+    tip = api(f"git/ref/heads/{devloop.NEXT}", timeout=4) or {}
+    next_sha = tip.get("object", {}).get("sha")
+    now = now or datetime.now(timezone.utc)
+    oldest = min(datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00")) for pr in batches)
+    age = now - oldest
+    yellow = age > timedelta(days=2)
+    details = []
+    deadline = monotonic() + 5
+    for pr in batches:
+        count = None
+        if monotonic() < deadline:
+            count = conflict_count(next_sha, pr["head"]["sha"], deadline=deadline)
+        if count is not None and count > 10:
+            yellow = True
+        files = f"{count} 个文件" if count is not None else "未知"
+        details.append(f"#{pr['number']} 冲突 {files}")
+    duration = f"{age.days} 天 {age.seconds // 3600} 小时" if age >= timedelta() else "未知"
+    return f"批次{'（黄灯）' if yellow else ''}：最早已开 {duration}，与 {devloop.NEXT} " + "，".join(details) + "。"
 
 
 def failed_tests(log):
@@ -377,6 +446,11 @@ def main():
         print("\n".join(describe(state["jobs"])))
         print(f"谁在修：{(issue and claim(issue)) or '还没有人写'}" + (f"（#{issue['number']}）" if issue else ""))
         print(f"修复 {repair[0]} 已推，正在等结果。" if repair else "先修它，再加新功能。")
+    if not args.json:
+        try:
+            print(batch_status())
+        except Exception:  # Advisory failures must not change the gate exit code.
+            print("批次：未知（无法获取批次信息）。")
     return {"绿": 0, "红": 1}.get(state["state"], 2)
 
 
