@@ -120,7 +120,7 @@ impl WorkControl {
 
     pub(crate) fn manual_review(&self) -> Option<&ManualReviewProof> {
         let proof = self.acceptance.proof.as_ref()?;
-        let review = proof.manual_review.as_ref()?;
+        let review = proof.manual_review.as_deref()?;
         (review.schema_version == 1
             && self.manual_review_authorized()
             && review.intent_revision == self.intent_revision

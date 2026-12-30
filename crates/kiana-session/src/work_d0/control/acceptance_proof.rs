@@ -25,7 +25,7 @@ pub struct WorkAcceptanceProof {
     pub(crate) prohibitions: Vec<super::protection::Finding>,
     pub(crate) decided_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) manual_review: Option<super::manual_acceptance::ManualReviewProof>,
+    pub(crate) manual_review: Option<Box<super::manual_acceptance::ManualReviewProof>>,
 }
 
 impl WorkControl {
