@@ -1,0 +1,148 @@
+name: temporary-scope515-diagnostic
+on:
+  push:
+    branches: [diag/d30-scope515-62dee5f1-ee2da691d3832d1e]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.event.created && !github.event.deleted && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      PRODUCT: "62dee5f192eaba5a6c32bd8194bfe56438742264"
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify sole parent and added workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT"
+          test "$(git diff --no-renames --name-status "$PRODUCT" HEAD)" = $'A\t.github/workflows/scope515-diagnostic.yml'
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Install exact official Rust release
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.1 --profile minimal --component clippy --no-self-update >/dev/null 2>&1
+          rustc +1.99.1 -V | grep -E '^rustc 1\.99\.1 '
+          cargo +1.99.1 clippy -V | grep -E '^clippy [0-9.]+ '
+      - name: Observe two configurations in isolation
+        id: observe
+        shell: bash
+        run: |
+          python3 -I - 2>/dev/null <<'PY'
+          import collections, json, os, pathlib, subprocess, tempfile
+          Path = pathlib.Path
+          stage = "setup"
+          expected = {}
+          cases = {}
+          def write_fixture(root, kind, name, path, lines):
+              source = []
+              for line in lines:
+                  if not line.startswith("@"):
+                      source.append(line)
+                      continue
+                  label = line[1:]
+                  assert label not in cases
+                  cases[label] = label.endswith(("_body", "_closure"))
+                  for rule, method in (("unwrap_used", "unwrap()"), ("expect_used", 'expect("probe")')):
+                      source.append('let _ = std::env::var_os("PROBE").' + method + ';')
+                      expected[kind, name, path, len(source), "clippy::" + rule] = (label, rule)
+              (root / path).parent.mkdir(exist_ok=True)
+              (root / path).write_text("\n".join(source) + "\n")
+
+          def measure(root, mode):
+              global stage
+              stage = mode + "_setup"
+              config = root / mode
+              config.mkdir()
+              (config / "clippy.toml").write_text(
+                  "" if mode == "default" else "allow-unwrap-in-tests = true\nallow-expect-in-tests = true\n")
+              env = dict(os.environ, CLIPPY_CONF_DIR=str(config), CARGO_TARGET_DIR=str(config / "target"),
+                         CARGO_HOME=str(config / "cargo"), CARGO_INCREMENTAL="0")
+              stage = mode + "_cargo"
+              proc = subprocess.run(["cargo", "+1.99.1", "clippy", "--offline", "--all-targets",
+                                     "--keep-going", "--message-format=json", "--",
+                                     "-Dclippy::unwrap_used", "-Dclippy::expect_used"],
+                                    cwd=root, env=env, capture_output=True, timeout=60)
+              assert proc.returncode == 101
+              stage = mode + "_warnings"
+              for line in proc.stderr.splitlines():
+                  if b"warning:" in line.lower():
+                      assert line.startswith(b"warning: build failed, waiting for other jobs to finish")
+              stage = mode + "_json"
+              rows = [json.loads(line) for line in proc.stdout.splitlines()]
+              assert rows[-1]["reason"] == "build-finished" and rows[-1]["success"] is False
+              stage = mode + "_diagnostics"
+              seen = collections.Counter()
+              completed = set()
+              for row in rows[:-1]:
+                  target = row["target"]
+                  kind, = target["kind"]
+                  name = target["name"]
+                  if row["reason"] == "compiler-artifact":
+                      if row["profile"]["test"] or kind == "example":
+                          completed.add((kind, name))
+                      continue
+                  assert row["reason"] == "compiler-message"
+                  message = row["message"]
+                  assert message["level"] == "error"
+                  span, = [s for s in message["spans"] if s["is_primary"]]
+                  assert span["line_start"] == span["line_end"]
+                  path = span["file_name"].removeprefix(str(root) + "/")
+                  key = kind, name, path, span["line_end"], message["code"]["code"]
+                  seen[expected[key]] += 1
+                  completed.add((kind, name))
+              stage = mode + "_coverage"
+              assert {("lib","scope515"), ("test","probe"), ("example","prod")} <= completed
+              assert all(n == 1 for n in seen.values())
+              return seen
+
+          def experiment(root):
+              (root / "Cargo.toml").write_text('[package]\nname="scope515"\nversion="0.1.0"\nedition="2024"\n')
+              write_fixture(root, "lib", "scope515", "src/lib.rs", [
+                  "#[cfg(test)] fn top_helper() {", "@top_helper", "}",
+                  "#[test] fn direct() {", "fn nested() {", "@unit_nested", "}",
+                  "let f = || {", "@unit_closure", "};", "top_helper(); nested(); f();", "@unit_body", "}",
+                  "#[cfg(test)] mod tests {", "fn helper() {", "@module_helper", "}",
+                  "#[test] fn inside() {", "helper();", "@module_body", "}", "}"])
+              write_fixture(root, "test", "probe", "tests/probe.rs", [
+                  "fn helper() {", "@integration_helper", "}",
+                  "#[test] fn direct() {", "fn nested() {", "@integration_nested", "}",
+                  "let f = || {", "@integration_closure", "};", "helper(); nested(); f();", "@integration_body", "}"])
+              write_fixture(root, "example", "prod", "examples/prod.rs", ["fn main() {", "@production", "}"])
+              global stage
+              baseline = measure(root, "default")
+              switches = measure(root, "enabled")
+              stage = "compare"
+              assert len(cases) == 11 and len(expected) == 22
+              assert baseline == collections.Counter(expected.values())
+              assert switches <= baseline
+              wanted = collections.Counter(pair for pair in expected.values() if not cases[pair[0]])
+              assert sum(wanted.values()) == 12
+              return dict(observation_complete=True, switches_sufficient=switches == wanted,
+                          counts={case: {rule: [baseline[case,rule], switches[case,rule]]
+                                        for rule in ("unwrap_used","expect_used")} for case in cases})
+
+          try:
+              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+                  result = experiment(Path(tmp))
+          except Exception:
+              result = dict(observation_complete=False, switches_sufficient=None, incomplete_stage=stage)
+          print(json.dumps(result, sort_keys=True))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("complete=" + json.dumps(result["observation_complete"]), file=out)
+              print("sufficient=" + json.dumps(result["switches_sufficient"]), file=out)
+          PY
+      - name: Require complete observation
+        if: steps.observe.outputs.complete != 'true'
+        run: exit 1
+      - name: Require precise test-only scope
+        if: steps.observe.outputs.complete == 'true' && steps.observe.outputs.sufficient != 'true'
+        run: exit 1
