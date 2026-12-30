@@ -245,11 +245,7 @@ impl Events {
                 tool.declined = true;
             }
             reply["value"] = json!("Reject");
-            if let Some(reason) = result["reason"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(reason) = result["reason"].as_str().filter(|s| !s.trim().is_empty()) {
                 reply["reason"] = json!(reason);
             }
             return Some(reply);

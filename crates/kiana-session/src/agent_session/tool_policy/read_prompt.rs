@@ -188,9 +188,7 @@ pub(super) fn mentioned_in_user_input(core: &Core, request: &PermissionRequest) 
 }
 
 fn user_reject(reason: Option<String>) -> PromptResolution {
-    let reason = reason
-        .map(|reason| reason.trim().to_owned())
-        .filter(|reason| !reason.is_empty());
+    let reason = reason.filter(|reason| !reason.trim().is_empty());
     let message = match reason.as_deref() {
         Some(reason) => format!("Permission denied by the user: {reason}"),
         None => "Permission denied by the user.".to_string(),
@@ -344,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn reject_with_reason_keeps_trimmed_reason() {
+    fn reject_with_reason_keeps_original_spacing() {
         let resolution = classify_outcome(
             PromptOutcome::Choice(Some(PermissionCardChoice::Reject {
                 reason: Some(" 改用回收站 ".to_string()),
@@ -358,11 +356,11 @@ mod tests {
                 decision,
             } => {
                 assert_eq!(source, "user-reject");
-                assert_eq!(message, "Permission denied by the user: 改用回收站");
+                assert_eq!(message, "Permission denied by the user:  改用回收站 ");
                 assert_eq!(
                     decision,
                     ApprovalDecision::Reject {
-                        reason: Some("改用回收站".to_string())
+                        reason: Some(" 改用回收站 ".to_string())
                     }
                 );
             }

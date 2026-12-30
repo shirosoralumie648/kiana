@@ -65,7 +65,8 @@ impl Dialog {
             } else {
                 reason
             };
-            questions.push(json!({"header":"需要你的许可","question":reason,"options":options}));
+            let purpose = approval::command_purpose(method, source, locale);
+            questions.push(json!({"header":"需要你的许可","question":reason,"options":options,"purpose":purpose}));
         }
         if questions.is_empty() {
             return None;

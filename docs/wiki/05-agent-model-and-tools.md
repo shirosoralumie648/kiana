@@ -89,6 +89,10 @@ Chat Completions 的非空 `delta.refusal` 通过独立的文本块流式展示�
 
 内置工具由 `AgentSession::build_runtime` 相关构造路径准备，主要逻辑见 `crates/kiana-session/src/agent_session/builtin_tools.rs`。会话工具注册、激活名单和模型可见工具表在 `agent_session/tool_registry.rs` 管理。工具成功时返回给模型的 `content`，以及给 UI/调用方消费的 `details` 和可选 `structured_content`，用途不同，不应随意互换。
 
+会话内置 `bash` 可用 `purpose` 一句话说明为何需要这条命令，勿填密钥等私密内容。原生终端审批卡标注“用途（模型或扩展填写）”。说明取自最终参数，最多显示 160 个字符并按行宽裁剪。空间足够时放在正文顶部，空间不足时放到末尾，可翻页查看。实际命令、目录、风险、授权范围和默认选项仍按原有策略显示。用途本身不会触发审批或授予权限。终端仍要求当前调用与审批参数匹配，无法匹配时不批准。
+
+工具审批拒绝理由仅在全空白时视为未填写，非空原文保留首尾空白回传模型。拒绝沙箱重跑时，工具失败结果另附用户填写的说明。取消和界面不可用不作为用户反馈。此处只扩展会话工具参数，未改变协议、SDK 和会话存盘格式（#400）。
+
 模型可见工具的参数说明必须完整：每个 `properties` 参数（包括嵌套对象属性与数组 `items`）都要有非空 `description`，写清填什么、何时填、默认值和多个参数之间的关系。`crates/kiana-session/tests/agent_session_dynamic_tools.rs` 会递归检查默认会话可见的全部工具参数，`web_search`、`web_fetch`、`internal_docs`、`git_status`、`git_diff` 与 `ide_diagnostics` 也有对应检查。`task` 家族的 schema 按当前角色和宿主能力生成：普通 Agent 不暴露 `work_id`、`final_submission`、`sub_pm` 等 Work 专用参数，没有后台任务管理器时不暴露 `run_in_background`，Project PM 的 `acceptance_criteria` 仍为必填。`background_task` / `cancel_background_task` 只在会话有后台任务管理器时注册为默认工具，绑定父会话 id，子代理工具池排除它们；前台 `bash` 到达超时后转后台的 promotion 也走同一个管理器，结果带 `promotedFromTimeout` 与已有输出尾部。`get_tool_definition`、`get_all_tools`、请求投影和工具装载都在同一份动态 schema 上应用这些裁剪。
 
 系统提示词 `<tools>` 段与发给模型的工具清单由同一份 `declared_tools` 生成：没有 `prompt_snippet` 的已声明工具也以 `- <name>` 列出，不再追加“In addition to the tools above…”占位句；隐藏工具仍不列出，规则也只引用已声明工具。`ide_diagnostics` 只在诊断启用且 IDE 已连接时注册；IDE 连接或断开后，非流式会话会重建扩展，使工具表随连接状态更新。

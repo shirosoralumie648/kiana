@@ -160,6 +160,20 @@ fn network_decision_is_bound_to_the_complete_live_call() {
 }
 
 #[test]
+fn rejected_command_preserves_nonblank_feedback_only() {
+    for (reason, expected) in [("  夜间再试\n  ", Some("  夜间再试\n  ")), ("  ", None)] {
+        let mut events = running();
+        let request = shell(&mut events, "pwd");
+        events.event(&request);
+        let reply = events
+            .answer(&json!({"id":"r","result":{"decision":"decline","reason":reason}}))
+            .unwrap();
+        assert_eq!(reply["value"], "Reject");
+        assert_eq!(reply["reason"].as_str(), expected);
+    }
+}
+
+#[test]
 fn network_approval_rejection_uses_only_its_bound_decision() {
     for reason in [None, Some("不要联网")] {
         let mut events = running();

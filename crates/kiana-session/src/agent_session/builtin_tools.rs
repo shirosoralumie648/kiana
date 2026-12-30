@@ -400,11 +400,7 @@ impl Core {
             self.queue_default_tool(&notebook_edit.name);
         }
         if let Some(bash) = definitions.get_mut("bash") {
-            bash.execute = Arc::new(SessionBashExecute {
-                core: lock(&self.self_ref).clone(),
-                policy: self.execution_policy(),
-                inner: Arc::clone(&bash.execute),
-            });
+            self.configure_session_bash(bash);
         }
         for mut definition in self
             .plan_session_tool_definitions(&planning)
