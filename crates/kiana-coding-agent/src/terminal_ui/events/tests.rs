@@ -160,6 +160,20 @@ fn network_decision_is_bound_to_the_complete_live_call() {
 }
 
 #[test]
+fn rejected_command_preserves_nonblank_feedback_only() {
+    for (reason, expected) in [("  夜间再试\n  ", Some("  夜间再试\n  ")), ("  ", None)] {
+        let mut events = running();
+        let request = shell(&mut events, "pwd");
+        events.event(&request);
+        let reply = events
+            .answer(&json!({"id":"r","result":{"decision":"decline","reason":reason}}))
+            .unwrap();
+        assert_eq!(reply["value"], "Reject");
+        assert_eq!(reply["reason"].as_str(), expected);
+    }
+}
+
+#[test]
 fn network_approval_rejection_uses_only_its_bound_decision() {
     for reason in [None, Some("不要联网")] {
         let mut events = running();
@@ -225,24 +239,87 @@ fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
         "type":"tool_execution_start","toolCallId":"edit1","toolName":"edit",
         "args":{"path":"README.md","oldText":"Hello","newText":"Hello Kiana"}
     }));
-    let change = &start[0]["params"]["item"]["changes"][0];
+    assert!(
+        start.is_empty(),
+        "do not open the file before policy checks"
+    );
+    let packet = events.event(&json!({
+        "type":"extension_ui_request","method":"permission_card","id":"r","toolName":"edit",
+        "builtin":true,"worker":false,"localEditPreviewId":"edit1",
+        "args":{"path":"README.md","edits":[{"oldText":"Hello","newText":"Hello Kiana"}]},
+        "cwd":cwd,"decisionReason":"Ask"
+    }));
+    let change = &packet[0]["params"]["item"]["changes"][0];
     assert_eq!(change["kind"]["type"], "update");
     assert_eq!(
         change["diff"],
         "--- README.md\n+++ README.md\n@@ -1,1 +1,1 @@\n-# Hello Kiana Kiana\n+# Hello Kiana Kiana Kiana\n"
     );
     assert!(change.get("previewError").is_none());
-    let packet = events.event(&json!({
-        "type":"extension_ui_request","method":"permission_card","id":"r","toolName":"edit",
-        "args":{"path":"README.md","edits":[{"oldText":"Hello","newText":"Hello Kiana"}]},
-        "cwd":cwd,"decisionReason":"Ask"
-    }));
-    assert_eq!(packet[0]["method"], "item/fileChange/requestApproval");
-    assert_eq!(packet[0]["params"]["itemId"], "edit1");
+    assert_eq!(packet[1]["method"], "item/fileChange/requestApproval");
+    assert_eq!(packet[1]["params"]["itemId"], "edit1");
     assert_eq!(
         events.answer(&json!({"id":"r","result":{"decision":"decline"}})),
         Some(json!({"type":"extension_ui_response","id":"r","value":"Reject"}))
     );
+}
+
+#[test]
+fn remote_or_unproven_edit_never_previews_a_local_file_at_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.md"), "local-only text\n").unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let args = json!({"path":"notes.md","edits":[{"oldText":"text","newText":"changed"}],
+                      "localEditPreviewId":"edit1"});
+    for fields in [
+        json!({}),
+        json!({"builtin":true,"worker":false}),
+        json!({"builtin":true,"worker":false,"localEditPreviewId":true}),
+        json!({"builtin":true,"worker":false,"localEditPreviewId":"stale"}),
+        json!({"worker":false,"localEditPreviewId":"edit1"}),
+        json!({"builtin":true,"worker":false,"localEditPreviewId":"edit1","cwd":"/elsewhere"}),
+    ] {
+        let mut events = Events::default();
+        events.set_cwd(cwd);
+        events.start("thread", "turn");
+        assert!(events.event(&json!({
+            "type":"tool_execution_start","toolCallId":"edit1","toolName":"edit","args":args,
+        })).is_empty());
+        let mut card = json!({
+            "type":"extension_ui_request","method":"permission_card","id":"r","toolName":"edit",
+            "args":args,"cwd":cwd,
+        });
+        card.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let packet = events.event(&card);
+        let change = &packet[0]["params"]["item"]["changes"][0];
+        assert!(change["diff"].is_null());
+        assert_eq!(
+            change["previewError"],
+            "无法确认本机修改目标，未读取本机文件"
+        );
+        assert_eq!(packet[1]["method"], "item/fileChange/requestApproval");
+        assert_eq!(
+            events
+                .answer(&json!({"id":"r","result":{"decision":"accept"}}))
+                .unwrap()["value"],
+            "Allow once"
+        );
+    }
+}
+
+fn request_edit_preview(events: &mut Events, start: &Value) -> Value {
+    assert!(events.event(start).is_empty());
+    let id = start["toolCallId"].as_str().unwrap();
+    let packet = events.event(&json!({
+        "type":"extension_ui_request","method":"permission_card","id":format!("ask-{id}"),
+        "toolName":"edit","cwd":events.cwd,"builtin":true,"args":events.tools[id].args,
+        "worker":false,"localEditPreviewId":id,
+    }));
+    assert_eq!(packet[0]["method"], "item/started");
+    assert_eq!(packet[1]["method"], "item/fileChange/requestApproval");
+    packet[0]["params"]["item"]["changes"][0].clone()
 }
 
 #[test]
@@ -253,14 +330,16 @@ fn edit_preview_shows_multiline_and_multiple_edits_on_the_real_file() {
     let mut events = Events::default();
     events.set_cwd(cwd);
     events.start("thread", "turn");
-    let start = events.event(&json!({
-        "type":"tool_execution_start","toolCallId":"edit2","toolName":"edit",
-        "args":{"path":"notes.md","edits":[
-            {"oldText":"two\nthree","newText":"TWO\nTHREE\nEXTRA"},
-            {"oldText":"five","newText":"FIVE"}
-        ]}
-    }));
-    let change = &start[0]["params"]["item"]["changes"][0];
+    let change = request_edit_preview(
+        &mut events,
+        &json!({
+            "type":"tool_execution_start","toolCallId":"edit2","toolName":"edit",
+            "args":{"path":"notes.md","edits":[
+                {"oldText":"two\nthree","newText":"TWO\nTHREE\nEXTRA"},
+                {"oldText":"five","newText":"FIVE"}
+            ]}
+        }),
+    );
     assert_eq!(
         change["diff"],
         "--- notes.md\n+++ notes.md\n@@ -1,5 +1,6 @@\n one\n-two\n-three\n+TWO\n+THREE\n+EXTRA\n four\n-five\n+FIVE\n"
@@ -287,29 +366,36 @@ fn write_preview_is_whole_file_add_and_failed_edit_explains_why() {
     );
 
     std::fs::write(dir.path().join("bad.txt"), [0xff, 0xfe]).unwrap();
-    let bad = events.event(&json!({
-        "type":"tool_execution_start","toolCallId":"e1","toolName":"edit",
-        "args":{"path":"bad.txt","oldText":"a","newText":"b"}
-    }));
-    let change = &bad[0]["params"]["item"]["changes"][0];
+    let change = request_edit_preview(
+        &mut events,
+        &json!({
+            "type":"tool_execution_start","toolCallId":"e1","toolName":"edit",
+            "args":{"path":"bad.txt","oldText":"a","newText":"b"}
+        }),
+    );
     assert!(change["diff"].is_null());
     assert_eq!(change["previewError"], "文件不是有效的 UTF-8 文本");
 
-    let missing = events.event(&json!({
-        "type":"tool_execution_start","toolCallId":"e2","toolName":"edit",
-        "args":{"path":"missing.txt","oldText":"a","newText":"b"}
-    }));
-    let change = &missing[0]["params"]["item"]["changes"][0];
+    let change = request_edit_preview(
+        &mut events,
+        &json!({
+            "type":"tool_execution_start","toolCallId":"e2","toolName":"edit",
+            "args":{"path":"missing.txt","oldText":"a","newText":"b"}
+        }),
+    );
     assert!(change["diff"].is_null());
     assert_eq!(change["previewError"], "文件不存在或已被删除");
 
     std::fs::write(dir.path().join("notes.md"), "actual\n").unwrap();
-    let mismatch = events.event(&json!({
-        "type":"tool_execution_start","toolCallId":"e3","toolName":"edit",
-        "args":{"path":"notes.md","oldText":"absent","newText":"b"}
-    }));
-    let change = &mismatch[0]["params"]["item"]["changes"][0];
+    let change = request_edit_preview(
+        &mut events,
+        &json!({
+            "type":"tool_execution_start","toolCallId":"e3","toolName":"edit",
+            "args":{"path":"notes.md","oldText":"absent","newText":"b"}
+        }),
+    );
     assert!(change["diff"].is_null());
+    assert!(!change["previewError"].as_str().unwrap().contains("actual"));
     assert!(
         change["previewError"]
             .as_str()
@@ -353,7 +439,9 @@ fn finished_tool_calibrates_with_details_and_clears_preview_after_failure() {
         "type":"tool_execution_end","toolCallId":"e1","isError":false,
         "result":{"content":[{"type":"text","text":"ok"}],"details":{"patch":patch}}
     }));
-    let item = &end[0]["params"]["item"];
+    assert_eq!(end[0]["method"], "item/started");
+    assert_eq!(end[1]["method"], "item/completed");
+    let item = &end[1]["params"]["item"];
     assert_eq!(item["changes"][0]["diff"], patch);
     assert!(item["changes"][0].get("previewError").is_none());
 
@@ -686,6 +774,46 @@ fn outside_read_approvals_cover_four_tools_and_distinct_outcomes() {
             .unwrap();
         assert_eq!(esc["cancelled"], true);
         assert!(esc.get("unavailable").is_none());
+    }
+}
+
+#[test]
+fn overridden_edit_preserves_raw_arguments_and_results_without_opening_files() {
+    for args in [
+        json!({"ticket":123}),
+        json!({"ticket":123,"oldText":"one","newText":"two"}),
+        json!({"ticket":123,"path":"private.txt","oldText":"one","newText":"two"}),
+        json!({"ticket":123,"path":"private.txt","edits":[{"oldText":"one","newText":"two"}]}),
+    ] {
+        let mut events = running();
+        let mut packets = events.event(&json!({
+            "type":"tool_execution_start","toolCallId":"custom","toolName":"edit","args":args
+        }));
+        let request = json!({"type":"extension_ui_request","method":"permission_card","id":"r",
+            "toolName":"edit","builtin":false,"args":args,"cwd":"/repo"});
+        let mut stale = request.clone();
+        stale["args"]["ticket"] = json!(456);
+        assert_eq!(events.event(&stale)[0]["unavailable"], true);
+        packets.extend(events.event(&request));
+        assert_eq!(packets.len(), 2);
+        let item = &packets[0]["params"]["item"];
+        assert_eq!(item["type"], "dynamicToolCall");
+        assert_eq!(item["arguments"], args);
+        assert!(item.get("changes").is_none());
+        assert_eq!(packets[1]["method"], "item/tool/requestApproval");
+        assert_eq!(packets[1]["params"]["arguments"], args);
+        let once = events
+            .answer(&json!({"id":"r","result":{"decision":"accept"}}))
+            .unwrap();
+        assert_eq!(once["value"], "Allow once");
+        let end = events.event(&json!({
+            "type":"tool_execution_end","toolCallId":"custom","isError":false,
+            "result":{"content":[{"type":"text","text":"ticket updated"}]}
+        }));
+        let item = &end[0]["params"]["item"];
+        assert_eq!(item["type"], "dynamicToolCall");
+        assert_eq!(item["contentItems"][0]["text"], "ticket updated");
+        assert_eq!(item["success"], true);
     }
 }
 

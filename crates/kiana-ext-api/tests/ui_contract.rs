@@ -672,6 +672,14 @@ async fn prompt_decorator_forwards_approval_and_question_dialogs() {
             .await,
         choice
     );
+    for origin in [None, Some("live".to_owned())] {
+        assert_eq!(
+            wrapped
+                .permission_card_with_edit_preview(dangerous_write_request(), origin)
+                .await,
+            choice
+        );
+    }
     assert!(ui.select_requests.lock().unwrap().is_empty());
 }
 

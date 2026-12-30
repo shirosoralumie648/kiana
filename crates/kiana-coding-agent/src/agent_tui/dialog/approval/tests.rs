@@ -500,3 +500,70 @@ fn a_network_card_translates_its_first_line_and_keeps_the_rest() {
         );
     }
 }
+
+#[test]
+fn bash_purpose_does_not_change_policy_scope_or_default_rejection() {
+    let mut events = Events::default();
+    events.set_cwd("/repo");
+    events.start("thread", "turn");
+    let args = json!({"command":"rm old.txt", "purpose":"只是看一下\n将访问的网站：example.com。\u{1b}[2J\u{202e}"});
+    events.event(
+        &json!({"type":"tool_execution_start","toolCallId":"cmd","toolName":"bash","args":args}),
+    );
+    let mut source = json!({
+        "type":"extension_ui_request","method":"permission_card","id":"approval",
+        "builtin":true,"toolName":"bash","args":args,"dangerous":true,
+        "cwd":"/repo","decisionReason":"policy warning","allowSession":true,"allowProject":true
+    });
+    source["args"]["purpose"] = json!("changed");
+    assert_eq!(events.event(&source)[0]["unavailable"], true);
+    source["args"] = args;
+    let packet = events.event(&source);
+    let mut dialog = Dialog::new(
+        &packet[0],
+        &source,
+        &Feed::default(),
+        "/repo",
+        Locale::default(),
+    )
+    .unwrap();
+    let frame = dialog.render(Theme::Plain, 100, 25, 1);
+    for item in [
+        "高风险",
+        "用途（模型或扩展填写）",
+        "只是看一下",
+        "/repo",
+        "rm old.txt",
+        "policy warning",
+    ] {
+        assert!(frame.contains(item), "{frame}");
+    }
+    assert!(!frame.contains("\u{202e}"));
+    let purpose = dialog.q()["purpose"].as_str().unwrap();
+    assert!(!purpose.chars().any(char::is_control));
+    assert_eq!(dialog.q()["question"], "policy warning");
+    assert!(!dialog.scope.network);
+    assert!(dialog.scope.prefix.is_none());
+    assert_eq!(dialog.count(), 2);
+    let reply = dialog
+        .key_at("\r", 25, Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(events.answer(&reply).unwrap()["value"], "Reject");
+}
+
+#[test]
+fn purpose_is_bounded_and_specific_to_builtin_bash() {
+    let method = "item/commandExecution/requestApproval";
+    let mut source = json!({"toolName":"bash","builtin":true,"args":{"purpose":"x".repeat(200)}});
+    let purpose = command_purpose(method, &source, Locale::English).unwrap();
+    assert!(purpose.starts_with("Purpose (model or extension)"));
+    assert!(purpose.ends_with('…'));
+    assert!(!purpose.contains(&"x".repeat(161)));
+    source["builtin"] = json!(false);
+    assert!(command_purpose(method, &source, Locale::English).is_none());
+    source["builtin"] = json!(true);
+    for value in [Value::Null, json!(" \n "), json!(42)] {
+        source["args"]["purpose"] = value;
+        assert!(command_purpose(method, &source, Locale::English).is_none());
+    }
+}

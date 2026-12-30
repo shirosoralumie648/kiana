@@ -256,7 +256,7 @@ impl SandboxSnapshot {
         permissions: &SubagentPermissionContext,
         confinement: Option<WorkspaceConfinement>,
         remapped: bool,
-    ) -> ToolPool {
+    ) -> (ToolPool, Arc<ExecutionPolicy>, Arc<ReadStateRegistry>) {
         let (execution, sandbox) = self.bind(parent, permissions.mode(), remapped);
         let cwd = parent.cwd.to_string_lossy();
         let state = Arc::new(ReadStateRegistry::new());
@@ -277,7 +277,7 @@ impl SandboxSnapshot {
                 !permissions.read_path_denied(&request)
             })
         };
-        ToolPool::new(pool.all().into_iter().map(|mut tool| {
+        let tools = ToolPool::new(pool.all().into_iter().map(|mut tool| {
             if parent.custom_tools.contains(&tool.name) {
                 return tool;
             }
@@ -363,8 +363,65 @@ impl SandboxSnapshot {
             } else {
                 tool
             }
-        }))
+        }));
+        (tools, execution, state)
     }
+}
+
+/// Shared workers inherit the parent's tool instances but have their own read scope.
+/// Rebound workers must use the same registry and policy as their rebuilt edit tool.
+#[derive(Clone)]
+pub(super) struct WorkerEditCheck {
+    pub(super) policy: Arc<ExecutionPolicy>,
+    pub(super) registry: Arc<ReadStateRegistry>,
+    pub(super) scope_id: String,
+    pub(super) allow_read: PathFilter,
+}
+
+pub(super) fn bind_tools(
+    parent: &SubagentParentContext,
+    pool: ToolPool,
+    permissions: &SubagentPermissionContext,
+    confinement: Option<WorkspaceConfinement>,
+    remapped: bool,
+    scope_id: &str,
+) -> (ToolPool, Option<WorkerEditCheck>) {
+    let Some(snapshot) = &parent.sandbox_snapshot else {
+        return (pool, None);
+    };
+    let mode = permissions.mode();
+    let (pool, policy, registry) =
+        if remapped || mode == PermissionMode::ReadOnly || mode != parent.permission_mode {
+            snapshot.rebuild_tools(parent, pool, permissions, confinement.clone(), remapped)
+        } else {
+            let Some(options) = &snapshot.tools.edit else {
+                return (pool, None);
+            };
+            let (Some(policy), Some(state)) = (&options.execution_policy, &options.read_state)
+            else {
+                return (pool, None);
+            };
+            (pool, policy.clone(), state.clone())
+        };
+    let permissions = permissions.snapshot();
+    let cwd = parent.cwd.clone();
+    let allow_read: PathFilter = Arc::new(move |path| {
+        let mut request = PermissionRequest::from_tool_call("read", &Value::Null, &cwd);
+        request.paths.push(path.to_owned());
+        confinement
+            .as_ref()
+            .is_none_or(|bound| bound.contains(path))
+            && !permissions.read_path_denied(&request)
+    });
+    (
+        pool,
+        Some(WorkerEditCheck {
+            policy,
+            registry,
+            scope_id: scope_id.to_owned(),
+            allow_read,
+        }),
+    )
 }
 
 fn apply_output_budget(tool: AgentTool, budget: Option<&OutputBudgetOptions>) -> AgentTool {
