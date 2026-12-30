@@ -369,6 +369,12 @@ jobs:
           if (( integration_status != 0 )); then exit "$integration_status"; fi
           python3 -B scripts/release_ci.py metrics artifacts/gates/kiana-v1
           python3 -B scripts/check_quiet_skips.py artifacts/gates/kiana-v1/evidence/CI/nextest.xml
+      - name: Summarize failed workspace tests
+        if: ${{ !cancelled() && (steps.workspace_lib.outcome == 'failure' || steps.workspace.outcome == 'failure') }}
+        run: |
+          set -o pipefail
+          python3 -B scripts/verify_failures.py | tee -a "$GITHUB_STEP_SUMMARY" ||
+            echo "::warning::Could not summarize nextest failures"
       - name: Collect pending protocol snapshots after a protocol test failure
         if: ${{ !cancelled() && steps.workspace.outcome == 'failure' }}
         env:
