@@ -20,6 +20,9 @@ use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_core::text::strip_bom;
 use serde_json::Value;
 
+mod inactive;
+pub use inactive::inactive_settings_check;
+
 use super::{CONFIG_AUDIT_CHECK, CONFIG_WATCH_CHECK, Check, one_line};
 
 /// 单个配置文件的探测结果。

@@ -102,7 +102,7 @@ fn json_matches_cli() {
     assert_eq!(report["ok"], true);
     assert_eq!(
         keys(&report["config"]),
-        ["fingerprint", "layers", "watch", "audit"]
+        ["fingerprint", "layers", "watch", "audit", "inactive"]
     );
     let checks = report["checks"].as_array().unwrap();
     assert_eq!(checks.len(), 14);
@@ -223,4 +223,31 @@ fn corrupt_golden_fixture_fails_the_offline_check() {
     assert_eq!(check["name"], "work_protocol_fixture");
     assert_eq!(check["status"], "fail");
     assert_eq!(check["detail"], "invalid protocol JSON fixture");
+}
+
+#[test]
+fn config_inactive_check_lists_dead_settings_in_json() {
+    let workspace = Workspace::new();
+    fs::write(
+        workspace.agent.join("settings.json"),
+        r#"{"theme":"dark","statusLine":{"type":"items"},"notifications":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let output = workspace.run(&["doctor", "--json", "--offline"]);
+    code(&output, 0);
+    let report = json_output(&output);
+    let inactive = &report["config"]["inactive"];
+    assert_eq!(inactive["status"], "warn");
+    let detail = inactive["detail"].as_str().unwrap();
+    assert!(detail.contains("statusLine.type (global)"), "{detail}");
+    assert!(
+        detail.contains("notifications.enabled (global)"),
+        "{detail}"
+    );
+    let hint = inactive["hint"].as_str().unwrap();
+    assert!(hint.contains("确认后再手动修改"), "{hint}");
+    assert!(
+        hint.contains("`notifications.enabled` 请改用 `ui.notify`"),
+        "{hint}"
+    );
 }

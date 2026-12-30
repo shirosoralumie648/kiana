@@ -357,3 +357,74 @@ fn package_prettier_ignores_links_and_pipes() {
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     assert_eq!(probe(), None);
 }
+
+#[test]
+fn inactive_settings_check_is_ok_without_dead_settings() {
+    let check = inactive_settings_check(&ConfigLayerView::empty());
+    assert_eq!(check.name, CONFIG_INACTIVE_CHECK);
+    assert_eq!(check.status, CheckStatus::Ok);
+    assert_eq!(check.detail, "所检查的配置层中未发现已知无作用的设置");
+    assert!(check.hint.is_none());
+}
+
+#[test]
+fn inactive_settings_check_lists_dead_settings_with_sources_and_replacements() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let cwd = root.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(cwd.join(".kiana")).unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        r#"{"statusLine":{"type":"items"},"notifications":{"enabled":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join(".kiana").join("settings.json"),
+        r#"{"diff":{"wordLevel":true}}"#,
+    )
+    .unwrap();
+
+    let layers = collect_config_layers_with_policy(&agent_dir, &cwd, Default::default());
+    let ignored = collect_config_layers_with_policy(
+        &agent_dir,
+        &cwd,
+        SettingsLoadPolicy {
+            skip_user_project_local: true,
+            read_only: true,
+        },
+    );
+    assert!(
+        ignored
+            .inactive_settings()
+            .iter()
+            .all(|(source, _)| !matches!(
+                source,
+                ConfigLayerSource::User | ConfigLayerSource::Project | ConfigLayerSource::Local
+            ))
+    );
+    let check = inactive_settings_check(&layers);
+    assert_eq!(check.name, CONFIG_INACTIVE_CHECK);
+    assert_eq!(check.status, CheckStatus::Warn);
+    assert!(
+        check.detail.contains("statusLine.type (global)"),
+        "{}",
+        check.detail
+    );
+    assert!(
+        check.detail.contains("notifications.enabled (global)"),
+        "{}",
+        check.detail
+    );
+    assert!(
+        check.detail.contains("diff.wordLevel (project)"),
+        "{}",
+        check.detail
+    );
+    let hint = check.hint.as_deref().unwrap();
+    assert!(hint.contains("确认后再手动修改"), "{hint}");
+    assert!(
+        hint.contains("`notifications.enabled` 请改用 `ui.notify`"),
+        "{hint}"
+    );
+}

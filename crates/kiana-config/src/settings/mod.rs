@@ -102,6 +102,7 @@ pub mod profiles;
 pub mod sandbox;
 pub mod schema;
 mod shell;
+pub mod status;
 pub mod storage;
 pub mod strict;
 pub mod tools;

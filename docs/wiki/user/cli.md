@@ -548,6 +548,7 @@ kiana doctor --bundle-preview [--bundle <path>]
 - 默认运行只读环境体检：检查版本/平台、终端能力、`settings.json` / `models.json` / `models.d` / `auth.json`、会话目录、磁盘余量、沙箱后端、最近崩溃记录、滚动日志与配置审计日志。`models.json` 语法或字段错误会报告坏文件与行列。全部为 OK 或 WARN 时退出 `0`，出现 FAIL 时退出 `1`；加上 `--strict` 时任何 WARN 或 FAIL 均退出 `1`。
 - `kiana doctor --env` 在 stdout 输出按变量名排序的 `NAME CLASS ORIGIN VALUE` 表，凭据值脱敏为 `***`，未设置且无常量默认值的项显示为 `-`，退出 `0`。
 - `kiana doctor --cloud-capabilities` 输出当前配置的云服务能力 JSON。离线、未配置或旧版服务没有能力清单时，输出不可用提示，退出 `0`。
+- `config.inactive` 按来源列出本次读取的配置层中已知没有作用的键和可用的替代键，不打印值，也不修改文件。命中时显示 `WARN`，`--strict` 退出码为 `1`。JSON 报告见 `config.inactive`。
 - `kiana doctor --offline` 跳过网络检查。
 - `kiana doctor --json` 输出紧凑 JSON（顶层 `ok`、`checks`、`config`），报告中主目录路径前缀替换为 `~`。
 - **`kiana doctor --bundle-preview`**：全程离线采集并向 stdout 输出 JSON，列出拟写入 ZIP 的文件清单与脱敏统计，不写磁盘，退出 `0`。
@@ -840,6 +841,10 @@ kiana config [-l] [--approve|--no-approve]   # 已弃用，请改用 kiana packa
 | `schema` | 导出确定性的 Settings JSON Schema（`--pretty` 格式化、`--out <path>` 写入文件） |
 | `backups` | 按 JSONL 列出指定作用域（`user`/`project`/`local`）的历史备份版本与 SHA-256 |
 | `rollback` | 将指定作用域回滚到最近或 `--to <version>` 备份；检测到并发编辑时需 `--force` |
+
+`set` 成功后，如写入的键目前没有作用，标准错误会逐项提示，并在有替代键时指出替代键。`--json` 同时返回 `warnings` 数组，每项包含 `code`（`inactive-setting`）、`key` 和 `replacement`（没有替代键时为 `null`）。警告只列键名，不含设置值。
+
+脚本使用 `set --json` 时，未触发这类提示的响应保持原样。触发提示时，`value` 仍返回布尔值、数字和设置表限定的枚举值（如 `statusLine.type` 的 `items`）。自由文本（包括命令、代理地址和标题模板）、数组以及整组对象改为返回 `null`，避免回显敏感内容。原值仍保存在指定作用域。
 
 示例：
 
