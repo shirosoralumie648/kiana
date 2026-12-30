@@ -17,6 +17,23 @@ from http.server import BaseHTTPRequestHandler
 import test_work_team_tui as work
 
 
+def current_turn(messages):
+    """Return the human prompt and its tool results, excluding earlier turns."""
+    # Agent reminders also use role=user (plan_reminder.rs::is_synthetic_note).
+    notes = ("<system-reminder>", "<plan-reminder", "<plan-state ", "<pm-home", "<skill-directory-update")
+    results = []
+    for message in reversed(messages):
+        if message["role"] == "tool":
+            results.append(message)
+        elif message["role"] == "user":
+            prompt = message["content"]
+            if not isinstance(prompt, str):
+                prompt = "".join(block.get("text", "") for block in prompt)
+            if not prompt.lstrip().startswith(notes):
+                return prompt, results[::-1]
+    raise AssertionError("Missing user prompt in terminal request")
+
+
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -58,8 +75,8 @@ class Model(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def tool(self, name, args):
-        self.chunk({"tool_calls": [dict(index=0, id="test-tool", type="function",
+    def tool(self, name, args, *, call_id="test-tool"):
+        self.chunk({"tool_calls": [dict(index=0, id=call_id, type="function",
                                          function=dict(name=name, arguments=json.dumps(args))) ]}, "tool_calls")
 
     def chunk(self, delta, finish=None):

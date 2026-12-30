@@ -52,7 +52,7 @@ class Restore(Mouse):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
         answer = self.approve("1", "已收到工具结果")
         self.assertEqual(self.path.read_text(), "APPROVAL_SENTINEL", self.requests[-1]["messages"][-1])
-        if "Esc 停止" in answer:
+        if "描述任务" not in answer.split("已收到工具结果", 1)[-1]:
             self.expect("描述任务")
         self.assertEqual(len(self.requests), 3)
 
@@ -95,7 +95,9 @@ class Restore(Mouse):
 
     def test_tree_selection_survives_exit_and_resume_command(self):
         self.edit()
-        self.send("DISCARDED_BY_TREE", "确认完成")
+        view = self.send("DISCARDED_BY_TREE", "确认完成")
+        if "描述任务" not in view.split("确认完成", 1)[-1]:
+            self.expect("描述任务")
         self.send("/tree DISCARDED_BY_TREE", "当前分支")
         self.key("\r", "已切换分支")
         self.key("\x03", "描述任务")
@@ -165,46 +167,27 @@ class RewindFlowModel(agent.Model):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["content-length"])))
         self.server.requests.append(request)
-        messages = request["messages"]
-        last_user = max(i for i, message in enumerate(messages) if message["role"] == "user")
-        prompt = messages[last_user]["content"]
-        if not isinstance(prompt, str):
-            prompt = "".join(block.get("text", "") for block in prompt)
-        tool_done = any(message["role"] == "tool" for message in messages[last_user + 1 :])
+        prompt, results = agent.current_turn(request["messages"])
+        step = prompt.removeprefix("WRITE_")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         try:
-            if tool_done and prompt == "WRITE_AND_HOLD":
+            if prompt == "CHECK_LS" and not results:
+                self.tool("bash", {"command": "ls"})
+            elif prompt.startswith("WRITE_") and not results:
+                self.tool("read", {"path": "price.py"}, call_id="read-" + step)
+            elif prompt.startswith("WRITE_") and len(results) == 1:
+                content = f"total = {step if step.isdigit() else '1'}\n"
+                if step == "CONFLICT":
+                    content += "unchanged = 0\nfee = 1\n"
+                self.tool("write", {"path": "price.py", "content": content}, call_id="edit-" + step)
+            elif prompt == "WRITE_AND_HOLD":
                 self.chunk({"content": "文件已改，正在等待"})
                 self.server.release.wait(timeout=20)
                 self.chunk({"content": "可以结束"}, "stop")
-            elif tool_done or prompt == "READ_CONVERSATION":
-                self.chunk({"content": "操作完成"}, "stop")
-            elif prompt == "CHECK_LS":
-                self.tool("bash", {"command": "ls"})
-            elif prompt == "WRITE_CONFLICT":
-                self.tool("write", {"path": "price.py", "content": "total = 1\nunchanged = 0\nfee = 1\n"})
             elif prompt.startswith("WRITE_"):
-                step = prompt.removeprefix("WRITE_")
-                self.chunk(
-                    {
-                        "tool_calls": [
-                            dict(
-                                index=0,
-                                id="edit-" + step,
-                                type="function",
-                                function=dict(
-                                    name="write",
-                                    arguments=json.dumps(
-                                        dict(path="price.py", content=f"total = {step if step.isdigit() else '1'}\n")
-                                    ),
-                                ),
-                            )
-                        ]
-                    },
-                    "tool_calls",
-                )
+                self.chunk({"content": "操作完成 " + step}, "stop")
             else:
                 self.chunk({"content": "操作完成"}, "stop")
             self.wfile.write(b"data: [DONE]\n\n")
@@ -242,9 +225,14 @@ class RewindFlow(Mouse):
         super().launch_agent()
 
     def write_price(self, step, answer="操作完成"):
-        self.send("WRITE_" + step, "price.py")
-        view = self.approve("1", answer)
-        if answer == "操作完成" and "Esc 停止" in view:
+        prompt = "WRITE_" + step
+        card = self.send(prompt, "请求修改文件")
+        self.assertIn("price.py", card)
+        label = answer + " " + step if answer == "操作完成" else answer
+        view = self.approve("1", label)
+        _, results = agent.current_turn(self.requests[-1]["messages"])
+        self.assertEqual([result["tool_call_id"] for result in results], ["read-" + step, "edit-" + step])
+        if answer == "操作完成" and "描述任务" not in view.split(label, 1)[-1]:
             self.expect("描述任务")
 
     def reopen(self):
@@ -253,7 +241,7 @@ class RewindFlow(Mouse):
 
     def test_undo_reuses_snapshot_from_earlier_read_only_command(self):
         self.send("CHECK_LS", "请求运行命令")
-        if "Esc 停止" in self.approve("1", "操作完成"):
+        if "描述任务" not in self.approve("1", "操作完成").split("操作完成", 1)[-1]:
             self.expect("描述任务")
         self.write_price("1")
         self.assertEqual(self.price.read_text(), "total = 1\n")

@@ -44,7 +44,8 @@ class Faults(agent.Model):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if messages[-1]["role"] == "tool":
+        _, results = agent.current_turn(messages)
+        if results:
             self.chunk({"content": f"处理完毕{self.server.index}"}, "stop")
         else:
             self.server.index += 1
@@ -371,7 +372,8 @@ class NetworkApprovals(mouse.Mouse):
         self.key("4", "填写拒绝理由")
         view = self.key("先不要访问\r", "处理完毕3")
         self.idle_after(view, "处理完毕3")
-        self.assertIn("先不要访问", str(self.requests[-1]["messages"][-1]))
+        _, results = agent.current_turn(self.requests[-1]["messages"])
+        self.assertIn("先不要访问", results[-1]["content"])
         self.assertEqual(len(self.invocations()), 2)
 
         # A refusal must not remember the site; project approval must persist.
