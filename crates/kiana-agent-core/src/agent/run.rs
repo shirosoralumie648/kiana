@@ -12,7 +12,7 @@ use crate::agent_loop::LOOP_STOP_REASON;
 use crate::types::{AgentEvent, AgentMessage};
 
 /// Reconcile terminal metadata decided after the provider's MessageEnd event.
-pub(super) fn sync_terminal_metadata(messages: &mut [AgentMessage], turn_end: &AgentMessage) {
+pub fn sync_terminal_metadata(messages: &mut [AgentMessage], turn_end: &AgentMessage) {
     let Some(assistant) = turn_end.as_assistant() else {
         return;
     };
@@ -34,6 +34,20 @@ pub(super) fn sync_terminal_metadata(messages: &mut [AgentMessage], turn_end: &A
             .raw_stop_reason
             .clone_from(&assistant.raw_stop_reason);
         stored.error_message.clone_from(&assistant.error_message);
+        // record_loop_diagnostic appends one item after MessageEnd. Earlier
+        // diagnostics may have been edited or removed by an extension.
+        if assistant.raw_stop_reason.as_deref() == Some(LOOP_STOP_REASON)
+            && let Some(stop) = assistant
+                .diagnostics
+                .as_ref()
+                .and_then(|items| items.last())
+            && stop.kind == "kiana_loop_stop"
+        {
+            let diagnostics = stored.diagnostics.get_or_insert_with(Vec::new);
+            if !diagnostics.contains(stop) {
+                diagnostics.push(stop.clone());
+            }
+        }
     }
 }
 

@@ -152,6 +152,7 @@ use listener::ListenerEntry;
 pub use listener::{AgentListener, AgentPersistenceListener, Subscription};
 use pending_queue::PendingMessageQueue;
 pub use pending_queue::{PendingMessageId, PendingMessageKind};
+pub use run::sync_terminal_metadata;
 
 // TS: `export type { QueueMode } from "./types.ts";`
 pub use crate::types::QueueMode;
