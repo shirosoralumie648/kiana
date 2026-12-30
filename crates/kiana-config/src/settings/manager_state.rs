@@ -25,9 +25,10 @@ use super::strict;
 use super::versioning::{CURRENT_SETTINGS_VERSION, ensure_supported_version, settings_version};
 
 /// 内存迁移后的原始对象与类型化视图，以及读取时的内容供版本化写回使用。
+/// 全局、项目和合并视图各持有一份大设置，装配管理器时只移动指针。
 pub(super) struct ScopeSnapshot {
     pub(super) raw: Value,
-    pub(super) typed: Settings,
+    pub(super) typed: Box<Settings>,
     pub(super) original_bytes: Option<Arc<[u8]>>,
     pub(super) version: u64,
 }
@@ -36,7 +37,7 @@ impl Default for ScopeSnapshot {
     fn default() -> Self {
         Self {
             raw: Value::Object(serde_json::Map::new()),
-            typed: Settings::default(),
+            typed: Box::default(),
             original_bytes: None,
             version: 0,
         }
@@ -67,7 +68,7 @@ impl ScopeSnapshot {
 
     pub(super) fn with_edited_settings<'a>(
         &self,
-        typed: Settings,
+        typed: Box<Settings>,
         fields: impl IntoIterator<Item = &'a str>,
     ) -> Self {
         let mut raw = self
@@ -111,7 +112,7 @@ pub(super) struct ManagerState {
     pub(super) profile_selector: Option<ProfileSelector>,
     pub(super) active_profile: Option<(String, ConfigLayerSource)>,
     pub(super) legacy_overrides: bool,
-    pub(super) settings: OnceLock<Settings>,
+    pub(super) settings: OnceLock<Box<Settings>>,
     pub(super) project_trusted: bool,
     pub(super) pending_project_trust: Option<Arc<()>>,
     /// 本次编辑修改的全局顶层字段（JS `Set` 顺序）。
@@ -155,7 +156,7 @@ impl ManagerState {
                 status_line.command = None;
                 status_line.extra.insert("command".to_owned(), Value::Null);
             }
-            settings
+            Box::new(settings)
         })
     }
 

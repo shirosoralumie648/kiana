@@ -50,9 +50,13 @@ pub fn json_text<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<
 }
 
 /// 在 current_thread runtime + `LocalSet` 上运行测试体（扩展派发要求同线程）。
-pub async fn run<F: std::future::Future>(future: F) -> F::Output {
-    let local = tokio::task::LocalSet::new();
-    local.run_until(future).await
+pub fn run<F: std::future::Future>(future: F) -> impl std::future::Future<Output = F::Output> {
+    // 在构造外层 future 前装箱，否则它自身仍然内联保存整个测试体。
+    let future = Box::pin(future);
+    async move {
+        let local = tokio::task::LocalSet::new();
+        local.run_until(future).await
+    }
 }
 
 /// `getMessageText`。
@@ -500,7 +504,13 @@ pub fn event_type_name(event: &AgentSessionEvent) -> &'static str {
 }
 
 /// `createHarness`。
-pub async fn create_harness(options: HarnessOptions) -> Harness {
+pub fn create_harness(
+    options: HarnessOptions,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Harness>>> {
+    Box::pin(build_harness(options))
+}
+
+async fn build_harness(options: HarnessOptions) -> Harness {
     let engine = Rc::new(JsEngine::new().expect("js engine"));
     {
         // Prelude evaluation shares CPU with the parallel test suite.

@@ -63,11 +63,7 @@ pub fn install_engine() -> TestEngine {
     TestEngine { _engine: engine }
 }
 
-/// 在 current_thread runtime + `LocalSet` 上运行测试体（扩展派发要求同线程）。
-pub async fn run<F: std::future::Future>(future: F) -> F::Output {
-    let local = tokio::task::LocalSet::new();
-    local.run_until(future).await
-}
+pub use crate::common::run;
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex

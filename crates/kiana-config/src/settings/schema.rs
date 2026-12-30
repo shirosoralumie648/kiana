@@ -318,9 +318,7 @@ macro_rules! settings_object {
             pub fn from_map(mut raw: IndexMap<String, Value>) -> Self {
                 let mut parsed = Self::default();
                 $(
-                    if let Some(raw_value) = raw.shift_remove($key) {
-                        settings_object!(@parse_field parsed, $field, $ty, $key, raw_value $(, $schema $(; $parse)?)?);
-                    }
+                    settings_object!(@parse_field parsed, $field, $key, raw $(, $schema $(; $parse)?)?);
                 )*
                 // 剩下的是未知键，保持它们在输入中的相对顺序。
                 parsed.extra.extend(raw);
@@ -385,20 +383,15 @@ macro_rules! settings_object {
             }
         }
     };
-    (@parse_field $parsed:ident, $field:ident, $ty:ty, $key:literal, $value:ident, $schema:expr; $parse:path) => {
-        $parsed.$field = $parse($value);
-    };
-    (@parse_field $parsed:ident, $field:ident, $ty:ty, $key:literal, $value:ident $(, $schema:expr)?) => {
-        if $value.is_null() {
-            $parsed.extra.insert($key.to_string(), $value);
-        } else {
-            match serde_json::from_value::<$ty>($value.clone()) {
-                Ok(value) => $parsed.$field = Some(value),
-                Err(_) => {
-                    $parsed.extra.insert($key.to_string(), $value);
-                }
-            }
+    (@parse_field $parsed:ident, $field:ident, $key:literal, $raw:ident, $schema:expr; $parse:path) => {
+        if let Some(value) = $raw.shift_remove($key) {
+            $parsed.$field = $parse(value);
         }
+    };
+    (@parse_field $parsed:ident, $field:ident, $key:literal, $raw:ident $(, $schema:expr)?) => {
+        $crate::settings::raw_values::parse_field(
+            &mut $raw, $key, &mut $parsed.$field, &mut $parsed.extra,
+        );
     };
     (@field_schema $ty:ty) => {
         <$ty as FieldTypeSchema>::schema()

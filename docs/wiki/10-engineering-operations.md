@@ -352,6 +352,10 @@ OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由
 | 公共模型目录 | `python3 -B scripts/catalog_refresh/tool.py verify`、目录生成对照和离线发布契约，见 [模型目录更新与发布](13-release-and-compatibility.md#公共模型目录的更新与发布) |
 | 发布/安装/升级 | 安装器脚本测试、发行物扫描、SBOM/校验和验证、跨平台 CI |
 
+### 会话启动的栈预算
+
+`kiana-session` 的 `suite_agent` 里，`creates_session_and_reads_settings_on_one_mib_stack` 在 1 MiB 栈上创建会话，从会话读回合并后的主题设置（#1176）。公用测试入口在进入 `LocalSet` 前把测试任务放到堆上，夹具创建任务也放在堆上。跑 `suite_agent`、`suite_rules`、`suite_work` 时保留默认测试线程栈。
+
 ### 检查整套测试后的终端进程
 
 Linux 上可用下面的命令跑整套 Rust 测试并检查 Kiana 进程残留。

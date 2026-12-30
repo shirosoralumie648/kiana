@@ -84,13 +84,14 @@ impl Core {
         }
     }
 
-    pub(super) async fn new(
+    // 在构造端分配共享对象，避免每个 await 调用者都为完整 Core 预留返回空间。
+    pub(super) async fn create_shared(
         config: AgentSessionConfig,
         effective_env: Option<Arc<EffectiveEnv>>,
         warn_prebuilt_runtime: bool,
         remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
         background_probe: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Arc<Self>, String> {
         let startup_started = std::time::Instant::now();
         let AgentSessionConfig {
             agent,
@@ -388,7 +389,7 @@ impl Core {
         startup.phase("session");
         startup.finish();
         let root_instructions = resource_loader.get_instructions();
-        Ok(Core {
+        Ok(Arc::new(Core {
             provenance_sink: Mutex::default(),
             orchestration: Mutex::default(),
             agent,
@@ -591,7 +592,7 @@ impl Core {
             allow_degraded_scope: std::sync::atomic::AtomicBool::new(false),
             persistence_error: Mutex::new(None),
             background_model: OnceLock::new(),
-        })
+        }))
     }
 
     /// 记录一次会话持久化失败（保留第一个错误，与 TS 的“异常立即中断”一致）。

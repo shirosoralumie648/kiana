@@ -165,11 +165,9 @@ impl SideSession {
             continuity_disabled: true,
             telemetry: None,
         };
-        let core = Arc::new(
-            Core::new(config, None, false, None, false)
-                .await
-                .map_err(SideSessionError::Create)?,
-        );
+        let core = Box::pin(Core::create_shared(config, None, false, None, false))
+            .await
+            .map_err(SideSessionError::Create)?;
         let resource_loader_id = core
             .resource_loader_id
             .expect("side session registers a resource loader");
