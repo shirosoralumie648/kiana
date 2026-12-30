@@ -21,6 +21,7 @@ async fn only_direct_home_typing_can_add_a_reminder() {
                 "今天是谁提醒我开会的",
                 "添加待办功能在哪里",
                 "添加待办 怎么用",
+                "提醒我一下刚才聊的内容",
             ] {
                 ui.edit_chat(query);
                 assert!(!ui.submit_typed_agenda(query, None).unwrap());
@@ -51,6 +52,9 @@ async fn only_direct_home_typing_can_add_a_reminder() {
             assert_eq!(ui.draft().text, input);
             assert_eq!(ui.session.desk_agenda(&owner).unwrap()["version"], 0);
             ui.key("\r").await.unwrap();
+            let frame = ui.render(100, 24, false);
+            assert!(frame.contains("开会"));
+            ui.finish_usage_review_paint((100, 24), true);
             ui.key(" ").await.unwrap();
             ui.key("\r").await.unwrap();
             let Page::Document(_, receipt) = &ui.page else {
@@ -61,6 +65,38 @@ async fn only_direct_home_typing_can_add_a_reminder() {
             assert_eq!(saved["items"][0]["text"], "开会");
             assert_eq!(saved["items"][0]["reminder"]["status"], "pending");
             assert!(ui.pending.is_none());
+            ui.session.dispose();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn saving_needs_a_full_active_agenda_preview_at_this_size() {
+    let dir = tempfile::tempdir().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut ui = desk_ui(dir.path()).await;
+            let owner = ui.reminders.owner.clone().unwrap();
+            let input = "明天九点提醒我核对所有会议记录和待办后再寄出合同";
+            ui.edit_chat(input);
+            ui.key("\r").await.unwrap();
+            ui.key(" ").await.unwrap();
+            assert!(ui.key("\r").await.is_err());
+            let narrow = ui.render(31, 7, false);
+            ui.finish_usage_review_paint((31, 7), true);
+            assert!(narrow.contains("放大窗口"));
+            assert!(ui.key("\r").await.is_err());
+            let wide = ui.render(100, 24, false);
+            assert!(wide.contains("核对所有会议记录和待办后再寄出合同"));
+            ui.finish_usage_review_paint((100, 24), false);
+            assert!(ui.key("\r").await.is_err());
+            let shown = ui.render(100, 24, false);
+            assert!(shown.contains("09:00"));
+            ui.finish_usage_review_paint((100, 24), true);
+            ui.usage_review_check_size((31, 7));
+            assert!(ui.key("\r").await.is_err());
+            assert_eq!(ui.draft().text, input);
+            assert_eq!(ui.session.desk_agenda(&owner).unwrap()["version"], 0);
             ui.session.dispose();
         })
         .await;

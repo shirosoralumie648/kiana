@@ -84,7 +84,7 @@ enum Edit {
     DispatchEdit,
     Reissue(String),
     Confirm(Box<Action>),
-    Agenda(Box<kiana_session::personal_home::AgendaPreview>),
+    Agenda(Box<agenda::Confirmation>),
     SourceText(String, String, String),
     UsageFeedback {
         ticket: String,
@@ -480,15 +480,8 @@ impl Form {
     }
 
     fn submit(&self, ui: &mut Ui) -> Result<()> {
-        if let Edit::Agenda(preview) = &self.edit {
-            ui.form = None;
-            if self.get(0) == "yes" {
-                let input = ui.draft().text.trim().to_owned();
-                if !ui.submit_typed_agenda(&input, Some(preview))? {
-                    return Err("草稿或工作台已变化，请重新核对。".into());
-                }
-            }
-            return Ok(());
+        if let Edit::Agenda(confirmation) = &self.edit {
+            return confirmation.submit(ui, self.get(0) == "yes");
         }
         if matches!(self.edit, Edit::DispatchEdit) {
             return self.submit_dispatch_edit(ui);

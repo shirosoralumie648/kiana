@@ -120,8 +120,26 @@ fn parse(input: &str) -> Result<Option<Request<'_>>, AgendaInputError> {
         let Some((when, text)) = input.split_once("提醒我") else {
             return Ok(None);
         };
-        if when.is_empty() && title(text).is_ok() {
-            return Err(Clarify);
+        if when.is_empty() {
+            let topic = text.trim_start().trim_start_matches("一下").trim_start();
+            if [
+                "刚才",
+                "刚刚",
+                "上次",
+                "之前",
+                "前面",
+                "上一轮",
+                "我们聊",
+                "我们说",
+            ]
+            .iter()
+            .any(|&prefix| topic.starts_with(prefix))
+            {
+                return Ok(None);
+            }
+            if title(text).is_ok() {
+                return Err(Clarify);
+            }
         }
         let Some(day) = ["今天", "明天"].into_iter().find(|&s| when.starts_with(s)) else {
             return Ok(None);
