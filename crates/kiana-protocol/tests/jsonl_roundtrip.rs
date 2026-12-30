@@ -9,8 +9,8 @@ use tokio::io::AsyncReadExt;
 #[tokio::test]
 async fn jsonl_reader_roundtrip() {
     let values = [
-        parse(r#"{"text":"你好\nworld"}"#).unwrap(),
-        parse(r#"{"n":2.0}"#).unwrap(),
+        parse(r#"{"text":"你好\nworld"}"#).expect("the escaped newline fixture must be valid JSON"),
+        parse(r#"{"n":2.0}"#).expect("the decimal fixture must be valid JSON"),
     ];
     let stream = format!(
         "{}\r\n\n{}",
@@ -25,20 +25,26 @@ async fn jsonl_reader_roundtrip() {
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[1], "");
     lines.extend(reader.finish());
-    assert_eq!(parse(&lines[0]).unwrap(), values[0]);
-    assert_eq!(parse(&lines[2]).unwrap(), values[1]);
+    assert_eq!(
+        parse(&lines[0]).expect("the first assembled line must decode as text JSON"),
+        values[0]
+    );
+    assert_eq!(
+        parse(&lines[2]).expect("the final buffered number object must decode"),
+        values[1]
+    );
     assert!(reader.finish().is_empty());
 
     let mut pumped = Vec::new();
     pump_jsonl(&mut stream.as_bytes(), &mut |line| pumped.push(line))
         .await
-        .unwrap();
+        .expect("the JSONL pump must consume the round-trip stream");
     assert_eq!(pumped, lines);
 
     let mut attached = Vec::new();
     attach_jsonl_line_reader(&mut stream.as_bytes(), &mut |line| attached.push(line))
         .await
-        .unwrap();
+        .expect("the attached reader must consume the same stream");
     assert_eq!(attached, lines);
 }
 
@@ -165,7 +171,7 @@ async fn pump_returns_invalid_data_for_an_overlong_default_frame() {
     let mut lines = Vec::new();
     let error = pump_jsonl(&mut stream, &mut |line| lines.push(line))
         .await
-        .unwrap_err();
+        .expect_err("the default pump must reject an overlong frame");
 
     assert_eq!(lines, ["before"]);
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -188,7 +194,7 @@ async fn configured_pump_limit_can_exceed_the_default() {
         lengths.push(line.len())
     })
     .await
-    .unwrap();
+    .expect("an explicit larger limit must admit the large frame");
     assert_eq!(lengths, [frame_bytes]);
 }
 
@@ -199,7 +205,7 @@ async fn pump_applies_the_negotiated_frame_limit() {
         ..InitializeRequest::default()
     }
     .negotiate(ProtocolCapabilities::default())
-    .unwrap();
+    .expect("initialization must accept a five-byte line limit");
     let mut lines = Vec::new();
     let error = pump_jsonl_with_limit(
         &mut b"12345\r\n123456\nafter\n".as_slice(),
@@ -207,7 +213,7 @@ async fn pump_applies_the_negotiated_frame_limit() {
         &mut |line| lines.push(line),
     )
     .await
-    .unwrap_err();
+    .expect_err("the negotiated five-byte limit must reject six bytes");
 
     assert_eq!(lines, ["12345"]);
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -219,6 +225,6 @@ async fn pump_applies_the_negotiated_frame_limit() {
     lines.clear();
     pump_jsonl_with_limit(&mut b"123456".as_slice(), 6, &mut |line| lines.push(line))
         .await
-        .unwrap();
+        .expect("a six-byte final line must fit the exact limit at EOF");
     assert_eq!(lines, ["123456"]);
 }

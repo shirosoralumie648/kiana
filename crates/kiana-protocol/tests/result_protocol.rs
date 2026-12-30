@@ -146,7 +146,8 @@ fn failed_result_appends_structured_metadata() {
         &expected_keys,
     );
     assert_eq!(
-        serde_json::from_value::<ResultObject>(value).unwrap(),
+        serde_json::from_value::<ResultObject>(value)
+            .expect("serde must decode authentication failure metadata"),
         result
     );
     assert_eq!(result.ci_exit_code(), Some(CiExitCode::AuthError));
@@ -173,7 +174,10 @@ fn optional_metadata_defaults_when_absent_or_null_and_validates_values() {
         assert!(value.get(key).is_none());
         value[key] = Value::Null;
     }
-    assert_eq!(ResultObject::from_json_value(&value).unwrap(), result);
+    assert_eq!(
+        ResultObject::from_json_value(&value).expect("optional result metadata may be null"),
+        result
+    );
 
     for (key, invalid) in [
         ("error_code", json!("secret-should-not-appear-in-error")),
@@ -186,7 +190,7 @@ fn optional_metadata_defaults_when_absent_or_null_and_validates_values() {
     ] {
         value[key] = invalid;
         let error = ResultObject::from_json_value(&value)
-            .unwrap_err()
+            .expect_err("invalid optional result metadata must be rejected")
             .to_string();
         assert!(error.contains(key));
         assert!(!error.contains("secret-should-not-appear-in-error"));
@@ -199,9 +203,14 @@ fn result_accepts_top_level_structured_output_arrays_on_success() {
     let mut result = success();
     for array in [json!([]), json!([{"message": "检查"}, [1, true], null])] {
         result.structured_output = Some(array.clone());
-        let value = parse(&result.to_json_line()).unwrap();
+        let value = parse(&result.to_json_line())
+            .expect("an array in structured_output must serialize as JSON");
         assert_eq!(value["structured_output"], array);
-        assert_eq!(ResultObject::from_json_value(&value).unwrap(), result);
+        assert_eq!(
+            ResultObject::from_json_value(&value)
+                .expect("the result decoder must preserve structured arrays"),
+            result
+        );
     }
 
     result.subtype = ResultSubtype::ErrorDuringExecution;
@@ -226,10 +235,18 @@ fn ci_exit_codes_and_legacy_terminal_mapping() {
 
     for (code, status) in CiExitCode::ALL.into_iter().zip([0, 2, 3, 4, 5, 130]) {
         assert_eq!(code.as_i32(), i32::from(status));
-        assert_eq!(CiExitCode::try_from(status).unwrap(), code);
-        let value = serde_json::to_value(code).unwrap();
+        assert_eq!(
+            CiExitCode::try_from(status)
+                .expect("each documented status must map to a CI exit code"),
+            code
+        );
+        let value = serde_json::to_value(code).expect("CI exit codes must serialize as statuses");
         assert_eq!(value, status);
-        assert_eq!(serde_json::from_value::<CiExitCode>(value).unwrap(), code);
+        assert_eq!(
+            serde_json::from_value::<CiExitCode>(value)
+                .expect("serde must decode each numeric CI status"),
+            code
+        );
     }
     for unknown in [1, 6, 129, 255] {
         assert!(CiExitCode::try_from(unknown).is_err());
@@ -294,7 +311,7 @@ fn stop_reason_all_eleven_variants_and_null() {
     assert!(result.to_json_value()["stop_reason"].is_null());
     assert_eq!(
         ResultObject::from_json_value(&result.to_json_value())
-            .unwrap()
+            .expect("a null stop reason must decode as absent")
             .stop_reason,
         None
     );
@@ -318,14 +335,16 @@ fn stop_reason_all_eleven_variants_and_null() {
         } else {
             ResultSubtype::Success
         };
-        let value = parse(&result.to_json_line()).unwrap();
+        let value = parse(&result.to_json_line())
+            .expect("each stop reason must produce a valid result line");
         assert_eq!(reason.as_str(), wire_name);
         assert_eq!(ProtocolStopReason::parse(wire_name), Some(reason));
         assert_eq!(value["stop_reason"], wire_name);
         assert_eq!(value["subtype"], expected_subtype.as_str());
         assert_eq!(value["is_error"], reason == Pending);
         assert_eq!(result.is_error(), reason == Pending);
-        let decoded = ResultObject::from_json_value(&value).unwrap();
+        let decoded = ResultObject::from_json_value(&value)
+            .expect("the result decoder must accept every known stop reason");
         assert_eq!(decoded.stop_reason, Some(reason));
         assert_eq!(decoded.subtype, expected_subtype);
     }
@@ -333,7 +352,7 @@ fn stop_reason_all_eleven_variants_and_null() {
     pending_success["stop_reason"] = "pending".into();
     assert_eq!(
         ResultObject::from_json_value(&pending_success)
-            .unwrap()
+            .expect("a pending success must decode before subtype normalization is checked")
             .subtype,
         ResultSubtype::ErrorDuringExecution
     );
@@ -355,14 +374,16 @@ fn result_key_order_denials_and_number_normalization() {
         reason: "no".into(),
         target: String::new(),
     });
-    result.structured_output = Some(parse(r#"{"value":1}"#).unwrap());
+    result.structured_output =
+        Some(parse(r#"{"value":1}"#).expect("structured output fixture must be a JSON object"));
     result.budget = Some(ResultBudget {
         kind: BudgetKind::Turn,
         limit: f64::INFINITY,
         used: f64::NAN,
     });
 
-    let value = parse(&result.to_json_line()).unwrap();
+    let value =
+        parse(&result.to_json_line()).expect("nonfinite costs must normalize to valid result JSON");
     assert_eq!(
         keys(&value["permission_denials"][0]),
         ["tool_name", "reason", "target"]
@@ -375,12 +396,14 @@ fn result_key_order_denials_and_number_normalization() {
     );
     assert_eq!(value["structured_output"]["value"], 1);
     assert!(value.get("budget").is_none());
-    let decoded = ResultObject::from_json_value(&value).unwrap();
+    let decoded = ResultObject::from_json_value(&value)
+        .expect("normalized usage and permission denials must decode");
     assert_eq!(decoded.permission_denials, result.permission_denials);
     assert_eq!(decoded.usage.input, 9_007_199_254_740_992);
 
     result.subtype = ResultSubtype::ErrorBudget;
-    let value = parse(&result.to_json_line()).unwrap();
+    let value = parse(&result.to_json_line())
+        .expect("a budget error with nonfinite limits must encode as valid JSON");
     assert!(value["structured_output"].is_null());
     assert_eq!(value["budget"]["limit"].as_u64(), Some(0));
     assert_eq!(value["budget"]["used"].as_u64(), Some(0));
@@ -397,10 +420,13 @@ fn result_rejects_invalid_wire_fields() {
     assert!(ResultObject::from_json_value(&value).is_err());
 
     let mut value = success().to_json_value();
-    value.as_object_mut().unwrap().shift_remove("usage");
+    value
+        .as_object_mut()
+        .expect("the success result must be an object before removing usage")
+        .shift_remove("usage");
     assert_eq!(
         ResultObject::from_json_value(&value)
-            .unwrap_err()
+            .expect_err("a result without usage must be rejected")
             .to_string(),
         "Invalid field 'usage': expected an object, got missing field"
     );
@@ -408,7 +434,8 @@ fn result_rejects_invalid_wire_fields() {
 
 #[test]
 fn result_diagnostics_report_nested_paths_and_expected_types() {
-    let mut value = parse(include_str!("golden/result_budget.jsonl")).unwrap();
+    let mut value = parse(include_str!("golden/result_budget.jsonl"))
+        .expect("the budget golden must parse before field mutation");
     let cases = [
         (
             "/is_error",
@@ -432,14 +459,16 @@ fn result_diagnostics_report_nested_paths_and_expected_types() {
         ),
     ];
     for (path, invalid, expected) in cases {
-        let previous = std::mem::replace(value.pointer_mut(path).unwrap(), invalid);
+        let previous = std::mem::replace(value.pointer_mut(path).expect("golden field"), invalid);
         assert_eq!(
             ResultObject::from_json_value(&value)
-                .unwrap_err()
+                .expect_err("a result field with the wrong wire type must be rejected")
                 .to_string(),
             expected
         );
-        *value.pointer_mut(path).unwrap() = previous;
+        *value
+            .pointer_mut(path)
+            .expect("the mutated field must remain addressable for restoration") = previous;
     }
 }
 
@@ -461,7 +490,11 @@ fn refusal_content_blocks_round_trip_without_affecting_legacy_results() {
     let value = result.to_json_value();
     assert_eq!(value["content_blocks"][0]["kind"], "text");
     assert_eq!(value["content_blocks"][1]["kind"], "refusal");
-    assert_eq!(ResultObject::from_json_value(&value).unwrap(), result);
+    assert_eq!(
+        ResultObject::from_json_value(&value)
+            .expect("text and refusal blocks must decode in the same result"),
+        result
+    );
     let mut invalid = value;
     invalid["content_blocks"][1]["kind"] = "unknown".into();
     assert!(ResultObject::from_json_value(&invalid).is_err());

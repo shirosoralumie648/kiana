@@ -187,14 +187,14 @@ fn handshake_and_cancellation_events_carry_session_context_and_request_id() {
         serde_json::from_str::<StreamEvent>(
             r#"{"type":"control_cancel_request","requestId":"req_0","queryId":"q"}"#
         )
-        .unwrap(),
+        .expect("cancellation events must accept requestId and queryId"),
         canonical
     );
     assert_eq!(
         serde_json::from_str::<StreamEvent>(
             r#"{"type":"control_cancel_request","request_id":"req_0","requestId":"ignored","queryId":"q"}"#
         )
-        .unwrap(),
+        .expect("cancellation events may carry both canonical and aliased request IDs"),
         canonical
     );
 }
