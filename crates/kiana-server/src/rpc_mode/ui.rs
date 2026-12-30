@@ -302,12 +302,20 @@ impl ExtensionUiContext for RpcUiContext {
         self.permission_card_with_options(request, None)
     }
 
+    fn permission_card_with_edit_preview(
+        &self,
+        request: PermissionCardRequest,
+        local_edit_id: Option<String>,
+    ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
+        self.permission_dialog(request, None, local_edit_id)
+    }
+
     fn permission_card_with_options(
         &self,
         request: PermissionCardRequest,
         opts: Option<ExtensionUIDialogOptions>,
     ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
-        self.permission_dialog(request, opts)
+        self.permission_dialog(request, opts, None)
     }
 
     fn plan_approval(
@@ -664,12 +672,21 @@ mod tests {
         let ui = RpcUiContext::new(
             Arc::new(|req| {
                 assert_eq!(req.method.as_str(), "select");
+                let packet = json!(req);
+                assert!(packet.get("localEditPreviewId").is_none());
+                assert!(!kiana_json::stringify(&packet).contains("private-edit-id"));
                 true
             }),
             Default::default(),
             None,
         );
         let mut prompt = ui.permission_card(card());
+        assert!(futures::poll!(&mut prompt).is_pending());
+        drop(prompt);
+        let mut edit = card();
+        edit.tool_name = "edit".into();
+        edit.args = json!({"path":"notes.md"});
+        let mut prompt = ui.permission_card_with_edit_preview(edit, Some("private-edit-id".into()));
         assert!(futures::poll!(&mut prompt).is_pending());
         drop(prompt);
         let request = AskUserRequest {

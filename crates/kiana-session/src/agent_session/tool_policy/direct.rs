@@ -95,7 +95,10 @@ impl Core {
             let refusal = self.space_no_engine_refusal(&request);
             return self.record_private_after(&request, refusal, true);
         };
-        self.refusal_for_recorded(&engine, &request, hook_allowed, None, None)
-            .await
+        // ctx.tools[i] shares the session registry. create*Tool has its own cwd and read state.
+        let refusal = self
+            .refusal_for_target(&engine, &request, hook_allowed, None, None, !scoped)
+            .await;
+        self.record_private_after(&request, refusal, true)
     }
 }

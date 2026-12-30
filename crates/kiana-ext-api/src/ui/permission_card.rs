@@ -8,6 +8,21 @@ use super::{
 };
 use crate::LocalBoxFuture;
 
+/// `args` 里第一个存在的字符串字段。
+pub(super) fn display_arg<'a>(args: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| args.get(*key).and_then(serde_json::Value::as_str))
+}
+
+pub(super) fn truncate_display(value: &str, limit: usize) -> String {
+    if value.chars().count() <= limit {
+        return value.to_string();
+    }
+    let mut truncated = value.chars().take(limit).collect::<String>();
+    truncated.push('…');
+    truncated
+}
+
 impl PermissionCardRequest {
     /// Present this card through a UI's selection and input dialogs.
     /// Hosts with an optional native card can retain the standard fallback.
