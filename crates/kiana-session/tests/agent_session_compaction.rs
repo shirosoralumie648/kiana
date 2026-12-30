@@ -906,92 +906,47 @@ async fn notifies_extensions_when_auto_compaction_fails() {
     .await;
 }
 
-/// TS: "compacts and resumes after a length stop below the desired output limit"
+/// A provider may stop well below the advertised output limit (#416).
 #[tokio::test]
-async fn compacts_and_resumes_after_a_length_stop_below_the_desired_output_limit() {
+async fn a_short_length_response_keeps_its_text_and_context() {
     run(async {
         let harness = create_harness(HarnessOptions {
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
                 id: "faux-1".to_string(),
-                context_window: Some(1000),
+                context_window: Some(1_000_000),
                 max_tokens: Some(100),
                 ..Default::default()
             }]),
-            settings: Some(settings_from_json(json!({
-                "compaction": { "keepRecentTokens": 1, "reserveTokens": 0 }
-            }))),
-            extension_factories: vec![factory(|kiana| {
-                let _ = kiana.on(
-                    ExtensionEventKind::SessionBeforeCompact,
-                    standard(|event, _ctx| {
-                        Box::pin(async move {
-                            let ExtensionEvent::Session(SessionEvent::BeforeCompact(before)) =
-                                event
-                            else {
-                                return Ok(None);
-                            };
-                            Ok(Some(ExtensionEventResult::SessionBeforeCompact(
-                                SessionBeforeCompactResult {
-                                    cancel: None,
-                                    compaction: Some(CompactionResult {
-                                        summary: "overflow compacted".to_string(),
-                                        first_kept_entry_id: before
-                                            .preparation
-                                            .first_kept_entry_id
-                                            .clone(),
-                                        tokens_before: before.preparation.tokens_before,
-                                        estimated_tokens_after: None,
-                                        usage: None,
-                                        details: Some(json!({})),
-                                    }),
-                                },
-                            )))
-                        })
-                    }),
-                );
-            })],
             ..Default::default()
         })
         .await;
-        harness.set_responses(vec![
-            FauxResponseStep::Message(faux_assistant_message(
-                "partial response",
-                FauxAssistantMessageOptions {
-                    stop_reason: Some(StopReason::Length),
-                    ..Default::default()
-                },
-            )),
-            faux_text_response("completed response"),
-        ]);
+        harness.set_responses(vec![FauxResponseStep::Message(faux_assistant_message(
+            "partial response",
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Length),
+                ..Default::default()
+            },
+        ))]);
 
         harness
             .session
-            .prompt("x".repeat(5000), PromptOptions::default())
+            .prompt("hello".to_string(), PromptOptions::default())
             .await
             .unwrap();
-
-        assert_eq!(harness.faux.state().call_count(), 2);
-        match harness
-            .events_of_type("compaction_end")
-            .into_iter()
-            .next_back()
-            .expect("compaction_end")
-        {
-            AgentSessionEvent::CompactionEnd {
-                reason,
-                aborted,
-                will_retry,
-                ..
-            } => {
-                assert_eq!(reason, CompactionReason::Overflow);
-                assert!(!aborted);
-                assert!(will_retry);
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
+        assert_eq!(harness.faux.state().call_count(), 1);
+        assert!(harness.events_of_type("compaction_start").is_empty());
+        assert!(compaction_entries(&harness).is_empty());
         assert_eq!(
             last_assistant_text(&harness).as_deref(),
-            Some("completed response")
+            Some("partial response")
+        );
+        assert!(
+            harness
+                .session_manager()
+                .build_session_projection()
+                .messages
+                .iter()
+                .any(|message| get_message_text(message) == "partial response")
         );
         harness.cleanup();
     })
@@ -1308,9 +1263,9 @@ async fn does_not_compact_when_a_length_stop_reaches_the_desired_output_limit() 
     .await;
 }
 
-/// TS: "stops after one compact-and-retry when a second response is also truncated"
+/// Repeated overflow permits only one compact-and-retry.
 #[tokio::test]
-async fn stops_after_one_compact_and_retry_when_a_second_response_is_also_truncated() {
+async fn stops_after_one_compact_and_retry_when_overflow_repeats() {
     run(async {
         let harness = create_harness(HarnessOptions {
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
@@ -1359,7 +1314,8 @@ async fn stops_after_one_compact_and_retry_when_a_second_response_is_also_trunca
             FauxResponseStep::Message(faux_assistant_message(
                 "x".repeat(64),
                 FauxAssistantMessageOptions {
-                    stop_reason: Some(StopReason::Length),
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("exceeds the context window".to_string()),
                     timestamp: Some(now_ms() + 10_000),
                     ..Default::default()
                 },
@@ -1367,7 +1323,8 @@ async fn stops_after_one_compact_and_retry_when_a_second_response_is_also_trunca
             FauxResponseStep::Message(faux_assistant_message(
                 "y".repeat(64),
                 FauxAssistantMessageOptions {
-                    stop_reason: Some(StopReason::Length),
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("exceeds the context window".to_string()),
                     timestamp: Some(now_ms() + 10_000),
                     ..Default::default()
                 },
@@ -1388,7 +1345,7 @@ async fn stops_after_one_compact_and_retry_when_a_second_response_is_also_trunca
         assert_eq!(overflow_starts, 1);
         assert_eq!(
             compaction_end_error(&harness).as_deref(),
-            Some("Truncated response recovery failed after one compact-and-retry attempt.")
+            Some("Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.")
         );
         harness.cleanup();
     })

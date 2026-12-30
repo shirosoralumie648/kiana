@@ -346,6 +346,12 @@ async fn json_error_exit_codes_and_length() {
     mount(
         &server,
         vec![
+            completion(
+                json!({"role":"assistant","content":"partial"}),
+                "length",
+                10,
+                2,
+            ),
             text_reply("complete"),
             completion(
                 json!({"role":"assistant","content":"partial"}),
@@ -358,6 +364,11 @@ async fn json_error_exit_codes_and_length() {
         ],
     )
     .await;
+
+    let text = project.run(&["-p", "hello"]).await;
+    assert_exit(&text, 1);
+    assert_eq!(text.stdout, b"partial\n");
+    assert_eq!(stderr(&text).matches("Response was truncated").count(), 1);
 
     for (format, code, subtype, reason) in [
         ("json", 0, "success", "stop"),
@@ -380,6 +391,10 @@ async fn json_error_exit_codes_and_length() {
             "{}",
             stderr(&output)
         );
+        if reason == "length" {
+            assert_eq!(result["result"], "partial");
+            assert_eq!(stderr(&output).matches("Response was truncated").count(), 1);
+        }
         if reason == "error" {
             assert_eq!(result["result"], "");
         }

@@ -10,10 +10,12 @@ export async function focusWorkTicket(
   current: () => WorkTicketTarget | undefined,
   taskId: string,
   focusView: () => unknown,
+  verify: () => Promise<boolean> = async () => true,
 ) {
   const scope = target.scope;
   await focusView();
-  if (current() !== target || target.scope !== scope) return false;
+  if (current() !== target || !(await verify()) || current() !== target || target.scope !== scope)
+    return false;
   target.focusWorkTicket(taskId);
   return true;
 }

@@ -7,6 +7,22 @@ pub(super) struct Retry {
     pub(super) ready: bool,
 }
 
+impl Retry {
+    // A truncated answer ends the turn as failed to pause queued work. There is
+    // nothing to fix in authentication, and empty Enter must not replay the prompt.
+    fn settle(&mut self, turn: &Value, explicit_retry: bool) -> bool {
+        let request_failed = turn["status"] == "failed"
+            && !turn["error"]["message"]
+                .as_str()
+                .is_some_and(crate::terminal_ui::events::is_output_limit);
+        self.ready = self.request.is_some() && (request_failed || explicit_retry);
+        if !self.ready && !explicit_retry {
+            self.request = None;
+        }
+        request_failed
+    }
+}
+
 pub(super) struct SteerDraft {
     pub(super) text: String,
     pub(super) images: Vec<Value>,
@@ -174,12 +190,42 @@ impl Ui {
     }
 
     pub(super) async fn send(&mut self, rpc: &mut Rpc, text: &str) -> Result<(), String> {
+        self.send_prompt(rpc, text, false).await
+    }
+
+    fn allow_text_continuation(&self, id: &str, text: &str) {
+        if self.local_project
+            && !self.work
+            && !self.session.is_work_session()
+            && self.session.active_work().is_none()
+            && !self.session.on_pm_home()
+            && !self.session.goal_state().is_live()
+            && self.session.structured_output_schema().is_none()
+            && self
+                .session
+                .model()
+                .is_some_and(|model| !kiana_session_core::virtual_models::is_virtual_model(&model))
+        {
+            let settings = self.session.settings_manager();
+            let retry = settings.get_retry_settings();
+            if retry.enabled && retry.max_retries >= 1.0 {
+                self.session
+                    .agent()
+                    .allow_text_continuation(id, text, move || {
+                        let retry = settings.get_retry_settings();
+                        retry.enabled && retry.max_retries >= 1.0
+                    });
+            }
+        }
+    }
+
+    fn check_prompt(&self, text: &str) -> Result<Option<bool>, String> {
         self.ensure_writable()?;
         if self.bash.running.is_some() {
             return Err("命令仍在运行，请等它结束或按 Esc 停止。".into());
         }
         if text.trim().is_empty() && self.images.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // The session resolves registered extension commands before model
         // preflight. A local command takes text only. Keep queued images for
@@ -202,6 +248,18 @@ impl Ui {
         if self.reclaim_paths && (files::has_inline_mention(text) || self.images.is_empty()) {
             return Err("取回的消息曾引用路径图片，请移除 @ 路径并重新附图后发送。".into());
         }
+        Ok(Some(extension))
+    }
+
+    pub(super) async fn send_prompt(
+        &mut self,
+        rpc: &mut Rpc,
+        text: &str,
+        from_composer: bool,
+    ) -> Result<(), String> {
+        let Some(extension) = self.check_prompt(text)? else {
+            return Ok(());
+        };
         let busy = self.events.active();
         let id = Uuid::new_v4().to_string();
         let direct_images = if extension { &[][..] } else { &self.images };
@@ -235,6 +293,8 @@ impl Ui {
         let mut request = json!({"type":"prompt","id":id,"message":message,"images":images});
         if busy {
             request["streamingBehavior"] = json!("steer");
+        } else if from_composer && images.is_empty() && !text.trim_start().starts_with('/') {
+            self.allow_text_continuation(&id, &message);
         }
         rpc.send(&request).await.map_err(|e| e.to_string())?;
         self.idle.touch(Instant::now());
@@ -394,16 +454,7 @@ impl Ui {
                 }
                 self.feed.update(method, &msg["params"]);
                 if method == "turn/completed" {
-                    self.finish_turn(&msg["params"]["turn"]["status"]);
-                }
-                if method == "turn/completed"
-                    && msg["params"]["turn"]["status"] == "failed"
-                    && let Some(label) = self.environment_source()
-                {
-                    self.feed.note(
-                        true,
-                        format!("{label}。请检查环境配置，或用 /model 切换渠道。"),
-                    );
+                    self.finish_turn(&msg["params"]["turn"]);
                 }
             }
         }
@@ -413,15 +464,19 @@ impl Ui {
         Ok(())
     }
 
-    fn finish_turn(&mut self, status: &Value) {
-        let keep_for_retry = self.after_abort == Some(AfterAbort::Retry);
-        self.retry.ready =
-            self.retry.request.is_some() && (status.as_str() == Some("failed") || keep_for_retry);
+    fn finish_turn(&mut self, turn: &Value) {
+        let request_failed = self
+            .retry
+            .settle(turn, self.after_abort == Some(AfterAbort::Retry));
         if self.retry.ready {
             self.feed
                 .note(false, "空输入按 Enter 重试   ↑ 取回刚才的消息");
-        } else if !keep_for_retry {
-            self.retry.request = None;
+        }
+        if request_failed && let Some(label) = self.environment_source() {
+            self.feed.note(
+                true,
+                format!("{label}。请检查环境配置，或用 /model 切换渠道。"),
+            );
         }
     }
 

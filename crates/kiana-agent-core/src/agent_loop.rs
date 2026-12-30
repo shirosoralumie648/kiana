@@ -597,6 +597,8 @@ fn resolve_stream_fn(stream_fn: Option<StreamFn>) -> Result<StreamFn, AgentLoopE
     }
 }
 
+mod continuation;
+pub use continuation::TEXT_CONTINUATION;
 mod request;
 mod run_control;
 mod run_turns;
@@ -1125,7 +1127,7 @@ async fn fail_tool_calls_from_truncated_message(
         let finalized = FinalizedToolCallOutcome {
             tool_call: tool_call.clone(),
             result: create_error_tool_result(format!(
-                "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+                "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete, shorter arguments. For a large file, write the first part, then use separate edits to append the remaining parts without overwriting earlier content.",
                 tool_call.name
             )),
             is_error: true,

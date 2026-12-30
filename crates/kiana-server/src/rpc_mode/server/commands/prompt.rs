@@ -74,7 +74,12 @@ impl RpcServer {
                     ));
                 })),
             };
-            if let Err(error) = session.prompt(message, options).await
+            let prompt = session.prompt(message, options);
+            let result = match (session.agent(), id.as_ref().and_then(Value::as_str)) {
+                (Some(agent), Some(request_id)) => agent.with_prompt_id(request_id, prompt).await,
+                _ => prompt.await,
+            };
+            if let Err(error) = result
                 && !preflight_succeeded.load(Ordering::SeqCst)
             {
                 server.output(&error_response(

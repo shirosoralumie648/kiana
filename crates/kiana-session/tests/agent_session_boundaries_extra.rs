@@ -1,7 +1,7 @@
 //! `test/suite/agent-session-boundaries.test.ts` 中剩余验收用例的 Rust 移植。
 //!
 //! 覆盖：边界替换/输入的阈值压缩保持、pre-settlement follow-up、system-only 草稿、
-//! post-edit usage、长度恢复（截断工具、重置、独立 follow-up、失败不重试）、
+//! post-edit usage、截断工具与溢出恢复（重置、独立 follow-up、失败不重试）、
 //! 非可重试错误的 retry 记账、recoverable replacement 省略、显式 overflow 恢复、
 //! follow-up 与错误重试的先后、耗尽重试标记 final。
 
@@ -744,16 +744,30 @@ async fn keeps_truncated_tool_attempts_in_context() {
 
         assert!(!executed.load(Ordering::SeqCst));
         assert_eq!(harness.faux.state().call_count(), 2);
-        assert!(requests.lock().unwrap()[0].contains("may be truncated"));
+        let request = &requests.lock().unwrap()[0];
+        assert!(request.contains("may be truncated"));
+        assert!(request.contains("shorter arguments"));
+        assert!(request.contains("write the first part"));
+        assert!(request.contains("append the remaining parts"));
         assert!(context_edits(&harness).is_empty());
         harness.cleanup();
     })
     .await;
 }
 
-/// TS: "resets length recovery after a successful intermediate assistant turn"
+// 失败尝试通常会延迟写入。订阅 turn_end 确保先落盘，再验证恢复只省略对应条目。
+fn persist_before_recovery() -> kiana_ext_api::types::ExtensionFactory {
+    factory(|kiana| {
+        let _unsubscribe = kiana.on(
+            ExtensionEventKind::TurnEnd,
+            standard(|_, _| Box::pin(async { Ok(None) })),
+        );
+    })
+}
+
+/// A successful intermediate turn resets overflow recovery.
 #[tokio::test]
-async fn resets_length_recovery_after_successful_intermediate_turn() {
+async fn resets_overflow_recovery_after_successful_intermediate_turn() {
     run(async {
         let harness = create_harness(HarnessOptions {
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
@@ -766,7 +780,10 @@ async fn resets_length_recovery_after_successful_intermediate_turn() {
                 "compaction": { "keepRecentTokens": 1, "reserveTokens": 0 }
             }))),
             tools: Some(vec![noop_tool()]),
-            extension_factories: vec![compaction_factory("recovered input")],
+            extension_factories: vec![
+                persist_before_recovery(),
+                compaction_factory("recovered input"),
+            ],
             ..Default::default()
         })
         .await;
@@ -774,7 +791,8 @@ async fn resets_length_recovery_after_successful_intermediate_turn() {
             FauxResponseStep::Message(faux_assistant_message(
                 "first partial",
                 FauxAssistantMessageOptions {
-                    stop_reason: Some(StopReason::Length),
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("exceeds the context window".to_string()),
                     ..Default::default()
                 },
             )),
@@ -788,7 +806,8 @@ async fn resets_length_recovery_after_successful_intermediate_turn() {
             FauxResponseStep::Message(faux_assistant_message(
                 "second partial",
                 FauxAssistantMessageOptions {
-                    stop_reason: Some(StopReason::Length),
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("exceeds the context window".to_string()),
                     timestamp: Some(now_ms() + 1_000),
                     ..Default::default()
                 },
@@ -812,7 +831,7 @@ async fn resets_length_recovery_after_successful_intermediate_turn() {
             .into_iter()
             .map(|edit| edit.target_id)
             .collect();
-        let length_ids: Vec<String> = harness
+        let overflow_ids: Vec<String> = harness
             .session_manager()
             .get_entries()
             .into_iter()
@@ -822,7 +841,7 @@ async fn resets_length_recovery_after_successful_intermediate_turn() {
                         && matches!(
                             &message.message,
                             AgentMessage::Standard(Message::Assistant(assistant))
-                                if assistant.stop_reason == StopReason::Length
+                                if assistant.stop_reason == StopReason::Error
                         ) =>
                 {
                     Some(entry.id().to_string())
@@ -830,8 +849,8 @@ async fn resets_length_recovery_after_successful_intermediate_turn() {
                 _ => None,
             })
             .collect();
-        assert_eq!(length_ids.len(), 2);
-        for id in &length_ids {
+        assert_eq!(overflow_ids.len(), 2);
+        for id in &overflow_ids {
             assert!(omitted.contains(id), "missing omission for {id}");
         }
         assert_eq!(harness.faux.state().call_count(), 3);
@@ -840,9 +859,9 @@ async fn resets_length_recovery_after_successful_intermediate_turn() {
     .await;
 }
 
-/// TS: "gives a distinct queued follow-up its own length-recovery budget"
+/// A distinct queued follow-up gets its own overflow recovery budget.
 #[tokio::test]
-async fn gives_distinct_queued_follow_up_its_own_length_recovery_budget() {
+async fn gives_distinct_queued_follow_up_its_own_overflow_recovery_budget() {
     run(async {
         let queued = Arc::new(AtomicBool::new(false));
         let harness = create_harness(HarnessOptions {
@@ -856,6 +875,7 @@ async fn gives_distinct_queued_follow_up_its_own_length_recovery_budget() {
                 "compaction": { "keepRecentTokens": 1, "reserveTokens": 0 }
             }))),
             extension_factories: vec![
+                persist_before_recovery(),
                 compaction_factory("recovered input"),
                 factory(move |kiana| {
                     let queued = Arc::clone(&queued);
@@ -897,7 +917,8 @@ async fn gives_distinct_queued_follow_up_its_own_length_recovery_budget() {
             FauxResponseStep::Message(faux_assistant_message(
                 "first partial",
                 FauxAssistantMessageOptions {
-                    stop_reason: Some(StopReason::Length),
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("exceeds the context window".to_string()),
                     ..Default::default()
                 },
             )),
@@ -905,7 +926,8 @@ async fn gives_distinct_queued_follow_up_its_own_length_recovery_budget() {
             FauxResponseStep::Message(faux_assistant_message(
                 "follow-up partial",
                 FauxAssistantMessageOptions {
-                    stop_reason: Some(StopReason::Length),
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("exceeds the context window".to_string()),
                     timestamp: Some(now_ms() + 1_000),
                     ..Default::default()
                 },
@@ -925,7 +947,7 @@ async fn gives_distinct_queued_follow_up_its_own_length_recovery_budget() {
             .await
             .unwrap();
 
-        let length_ids: Vec<String> = harness
+        let overflow_ids: Vec<String> = harness
             .session_manager()
             .get_entries()
             .into_iter()
@@ -935,7 +957,7 @@ async fn gives_distinct_queued_follow_up_its_own_length_recovery_budget() {
                         && matches!(
                             &message.message,
                             AgentMessage::Standard(Message::Assistant(assistant))
-                                if assistant.stop_reason == StopReason::Length
+                                if assistant.stop_reason == StopReason::Error
                         ) =>
                 {
                     Some(entry.id().to_string())
@@ -947,8 +969,8 @@ async fn gives_distinct_queued_follow_up_its_own_length_recovery_budget() {
             .into_iter()
             .map(|edit| edit.target_id)
             .collect();
-        assert_eq!(length_ids.len(), 2);
-        for id in &length_ids {
+        assert_eq!(overflow_ids.len(), 2);
+        for id in &overflow_ids {
             assert!(omitted.contains(id), "missing omission for {id}");
         }
         assert_eq!(harness.faux.state().call_count(), 4);
@@ -1035,8 +1057,9 @@ async fn omits_recoverable_projected_replacement_by_source_entry_id() {
         })
         .await;
         harness.append_session_message(user_msg(&"x".repeat(5_000)));
-        let partial =
-            assistant_with_usage("original partial", StopReason::Length, 0, 0, now_ms() - 1);
+        let mut partial =
+            assistant_with_usage("original partial", StopReason::Error, 0, 0, now_ms() - 1);
+        partial.error_message = Some("exceeds the context window".to_string());
         let partial_id =
             harness.append_session_message(AgentMessage::Standard(Message::Assistant(partial)));
         harness
@@ -1334,6 +1357,7 @@ async fn keeps_omissions_and_does_not_retry_when_recovery_compaction_fails() {
                 "compaction": { "keepRecentTokens": 1, "reserveTokens": 0 },
                 "retry": { "enabled": false, "maxRetries": 0, "baseDelayMs": 1 }
             }))),
+            extension_factories: vec![persist_before_recovery()],
             ..Default::default()
         })
         .await;
@@ -1341,7 +1365,8 @@ async fn keeps_omissions_and_does_not_retry_when_recovery_compaction_fails() {
             FauxResponseStep::Message(faux_assistant_message(
                 "partial response",
                 FauxAssistantMessageOptions {
-                    stop_reason: Some(StopReason::Length),
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("exceeds the context window".to_string()),
                     ..Default::default()
                 },
             )),

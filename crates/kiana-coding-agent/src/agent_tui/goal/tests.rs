@@ -72,6 +72,43 @@ async fn open_goal_session(root: &Path) -> AgentSession {
 }
 
 #[test]
+fn both_output_limits_pause_the_goal_before_environment_diagnosis() {
+    let mut state = State::default();
+    for reason in [
+        crate::terminal_ui::events::OUTPUT_LIMIT_WARNING,
+        "模型拒答，输出达到长度上限",
+    ] {
+        state.note_turn(&json!({"status":"failed","error":{"message":reason}}));
+        assert!(state.output_limited());
+    }
+    state.note_turn(&json!({"status":"failed","error":{"message":"configuration error"}}));
+    assert!(!state.output_limited());
+    state.note_turn(&json!({"status":"interrupted"}));
+    assert!(!state.output_limited());
+}
+
+#[test]
+fn paused_turn_settles_cost_once_before_resume_checks_the_remaining_budget() {
+    let mut state = SessionGoalState::new("目标", 100);
+    state.max_cost_usd = 1.0;
+    state.set_cost_baseline(10.0);
+    state.add_aux_cost(0.1);
+    state.record_spent(10.8);
+    assert!((state.spent_usd - 0.9).abs() < 1e-9);
+    assert!(state.budget_exhausted_before_round(101).is_none());
+    settle_paused_turn(&mut state, 11.0);
+    assert_eq!(state.status, GoalStatus::Paused);
+    assert!((state.spent_usd - 1.1).abs() < 1e-9);
+    state.status = GoalStatus::Active;
+    assert_eq!(
+        state.budget_exhausted_before_round(102),
+        Some(GoalStopReason::Cost)
+    );
+    settle_paused_turn(&mut state, 11.0);
+    assert!((state.spent_usd - 1.1).abs() < 1e-9);
+}
+
+#[test]
 fn parse_goal_command_reads_subcommands() {
     assert_eq!(parse_goal_command(""), GoalCommand::Status);
     assert_eq!(parse_goal_command("  status "), GoalCommand::Status);

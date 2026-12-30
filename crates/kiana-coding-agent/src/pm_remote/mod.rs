@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::{io::IsTerminal, time::Duration};
 use uuid::Uuid;
 
+pub(crate) mod ide;
 mod planner_hint;
 mod screen;
 mod time_view;
@@ -58,6 +59,9 @@ pub(crate) async fn dispatch(args: &[String], blocked: bool, output: &Output) ->
     } else {
         location()
     };
+    if explicit && tail == ["--ide-target"] {
+        return Some(ide::inspect(destination, output).await);
+    }
     if !explicit && matches!(destination.as_deref(), Ok("local")) {
         return None;
     }
@@ -236,6 +240,7 @@ async fn run(
     let wait =
         args.iter().any(|s| s == "--wait") || matches!(words.first(), Some(&"-p" | &"--print"));
     let client = PmClient::connect(origin).await?;
+    ide::check_remote(&client)?;
     if words == ["--web"] && origin == "cloud" {
         output.write_line_stdout(&format!("{}/pm", client.origin()));
         return Ok(());

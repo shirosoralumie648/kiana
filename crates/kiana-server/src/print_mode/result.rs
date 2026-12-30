@@ -501,9 +501,7 @@ pub(super) fn standard_assistant_exit_code(
                 }
             }
             if assistant.stop_reason == StopReason::Length {
-                errors.write_line(
-                    "Response was truncated: the model reached its output token limit.",
-                );
+                errors.write_line(super::OUTPUT_LIMIT_WARNING);
                 return 1;
             }
             // 本地预算 cap 是异常终止（不是模型自然结束）；文本仍照常写出，但退出码

@@ -51,7 +51,7 @@ impl Core {
             Err(error) => Some(error),
         };
         let settings = self.compaction_settings(Some(model));
-        if !settings.enabled {
+        if !settings.enabled || self.agent.is_continuing_text() {
             // The token breakdown is only needed to explain an actual rejection.
             let error = match input_error {
                 Some(error) => error.into(),
