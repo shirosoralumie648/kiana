@@ -19,11 +19,24 @@ impl Core {
         &self,
         scope: &crate::work_context::ScopedProjection,
     ) -> AgentContext {
+        self.request_copy(scope, false)
+    }
+
+    fn request_copy(
+        &self,
+        scope: &crate::work_context::ScopedProjection,
+        for_dispatch: bool,
+    ) -> AgentContext {
         let mut context = AgentContext {
             messages: scope.messages.clone(),
             tools: Some(self.agent.tools()),
         };
         self.restrict_pm_request(&mut context);
+        // Virtual routing can compact and call prepare again in the same
+        // turn, without going through prepare_prompt_and_tool_loadout.
+        if for_dispatch {
+            self.restore_compacted_prompt(&mut context);
+        }
         declare_scoped_tools(&mut context, scope);
         context
     }
@@ -253,7 +266,7 @@ impl Core {
             async move {
                 // Apply Work ownership and desk turn selection before routing or extensions.
                 let (projection, scoped) = self.scoped_request_projection();
-                let canonical_context = self.scoped_request_copy(&scoped);
+                let canonical_context = self.request_copy(&scoped, true);
                 let previous = match &previous {
                     Some(previous) => {
                         previous(

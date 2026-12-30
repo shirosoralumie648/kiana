@@ -6,6 +6,8 @@ use kiana_resources::system_prompt::{self as prompts, CacheTier, LayeredSystemPr
 use super::plan_tools::plan_prompt;
 use super::*;
 
+pub(super) mod prefix;
+
 impl Core {
     // -- 工具注册表 ---------------------------------------------------------
 
@@ -512,27 +514,14 @@ impl Core {
             }
         }
         let current = self.compile_main_system_prompt(&options)?;
-        if self.prompt_snapshot_frozen()
-            && messages.iter().any(|message| message.role() == "system")
-        {
+        let has_prefix = prefix::has_prefix(messages);
+        if self.prompt_snapshot_frozen() && has_prefix {
             self.apply_frozen_prompt_snapshot(&options, &current);
             return None;
         }
-        let llm = convert_to_llm(messages);
-        let previous = get_current_system_message(&llm)
-            .and_then(|message| message.sections)
-            .unwrap_or_default();
-        let sections = diff_system_prompt_sections(&previous, &current.sections);
+        let message = prefix::prompt_message(&current, has_prefix.then_some(messages));
         self.save_prompt_snapshot(&options, &current);
-        let sections = sections?;
-        Some(SystemMessage {
-            role: SystemRole::System,
-            content: SystemContent::Text(String::new()),
-            sections: Some(sections),
-            tools_added: None,
-            tools_removed: None,
-            timestamp: now_ms(),
-        })
+        message
     }
 
     pub(super) fn normalize_build_options(
