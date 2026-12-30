@@ -195,8 +195,8 @@ export class Project {
   private modelChoices: { provider: string; id: string; label: string }[] = [];
   private modelChoicesSource: { host: Host; version: number } | undefined;
   private candidateCache: { at: number; paths: string[] } | undefined;
-  private candidateRequest = 0;
-  private candidateCancel: vscode.CancellationTokenSource | undefined;
+  private candidateFilesRevision = 0;
+  private candidateRequest: { seq: number; source: vscode.CancellationTokenSource } | undefined;
   private pendingSelection: ComposerTag | undefined;
   private notifiedInterruption: string | undefined;
   // Handed to the Host, which has not started the turn yet.
@@ -258,6 +258,10 @@ export class Project {
     this.store = parseStore(this.context.workspaceState.get(this.storeKey));
     this.environmentStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 19);
     this.environmentStatus.command = 'kiana.projectEnvironment';
+    const invalidateFiles = () => {
+      this.candidateCache = undefined;
+      this.candidateFilesRevision++;
+    };
     this.disposables.push(
       this.environmentStatus,
       vscode.window.onDidChangeActiveTextEditor(() => {
@@ -267,18 +271,15 @@ export class Project {
         }
       }),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
-        this.candidateCache = undefined;
+        invalidateFiles();
+        this.cancelCandidates();
       }),
     );
     const watcher = vscode.workspace.createFileSystemWatcher('**/*');
     this.disposables.push(
       watcher,
-      watcher.onDidCreate(() => {
-        this.candidateCache = undefined;
-      }),
-      watcher.onDidDelete(() => {
-        this.candidateCache = undefined;
-      }),
+      watcher.onDidCreate(invalidateFiles),
+      watcher.onDidDelete(invalidateFiles),
     );
   }
   get pendingCount() {
@@ -318,6 +319,7 @@ export class Project {
     if (!this.selected) this.environmentStatus?.hide();
     else this.updateEnvironmentStatus();
     if (visible && this.host?.ready) this.schedule();
+    if (!visible) this.cancelCandidates();
   }
 
   async safe(action: () => unknown) {
@@ -875,6 +877,7 @@ export class Project {
 
   /** Webview 重新加载后要求下一次渲染带上完整历史列表。 */
   webviewReady() {
+    this.cancelCandidates();
     this.panel.readyView = this.view;
     this.postedConversationsKey = '';
     this.render();
@@ -1460,7 +1463,10 @@ export class Project {
   }
 
   private changeMode(mode: 'agent' | 'work') {
-    if (mode !== this.mode) this.modeRevision++;
+    if (mode !== this.mode) {
+      this.cancelCandidates();
+      this.modeRevision++;
+    }
     this.mode = mode;
   }
 
@@ -1825,11 +1831,19 @@ export class Project {
     this.view?.show?.(true);
   }
 
-  private async candidateFiles(token: vscode.CancellationToken): Promise<string[]> {
+  private cancelCandidates() {
+    const request = this.candidateRequest;
+    this.candidateRequest = undefined;
+    request?.source.cancel();
+    request?.source.dispose();
+  }
+
+  private async candidateFiles(token: vscode.CancellationToken, live: () => boolean): Promise<string[]> {
     if (this.candidateCache && Date.now() - this.candidateCache.at < 30_000)
       return this.candidateCache.paths;
+    const revision = this.candidateFilesRevision;
     const uris = await vscode.workspace.findFiles('**/*', undefined, undefined, token);
-    if (token.isCancellationRequested) return [];
+    if (!live() || revision !== this.candidateFilesRevision) return [];
     const paths: string[] = [];
     if (Array.isArray(uris)) {
       for (const uri of uris) {
@@ -1895,16 +1909,30 @@ export class Project {
   }
 
   private async candidates(m: Record<string, unknown>): Promise<void> {
-    if (this.mode !== 'agent') return;
+    const view = this.view;
+    const host = this.host;
+    if (!view || !host || !vscode.workspace.isTrusted || !this.currentQueue(m)) return;
     const seq = typeof m.seq === 'number' ? m.seq : 0;
     const query = isText(m.query) ? m.query.trim().toLowerCase() : '';
-    const request = ++this.candidateRequest;
-    this.candidateCancel?.cancel();
-    this.candidateCancel?.dispose();
+    this.cancelCandidates();
     const cancel = new vscode.CancellationTokenSource();
-    this.candidateCancel = cancel;
-    const live = () => request === this.candidateRequest && !cancel.token.isCancellationRequested;
+    this.candidateRequest = { seq, source: cancel };
+    const live = () =>
+      this.candidateRequest?.source === cancel &&
+      !cancel.token.isCancellationRequested &&
+      vscode.workspace.isTrusted &&
+      this.view === view &&
+      view.visible !== false &&
+      this.host === host &&
+      this.currentQueue(m);
     const items: CandidateItem[] = [];
+    // 同一序号只追加候选，已发送的前缀和选中位置保持不变。
+    let published = -1;
+    const publish = (final = false) => {
+      if (!live() || items.length === published || (!final && !items.length)) return;
+      published = items.length;
+      void view.webview.postMessage({ action: 'candidates', scope: this.scope, seq, items: items.slice() });
+    };
     const limits: Record<string, number> = {
       current: 1,
       file: 30,
@@ -1930,7 +1958,8 @@ export class Project {
           path: this.activeFile,
         });
       if (!live()) return;
-      const paths = await this.candidateFiles(cancel.token);
+      publish();
+      const paths = await this.candidateFiles(cancel.token, live);
       if (!live()) return;
       const scored = paths
         .filter((path) => path.toLowerCase().includes(query))
@@ -1953,6 +1982,7 @@ export class Project {
       // 搜索不可用时少给候选，不影响输入。
     }
     if (!live()) return;
+    publish();
     try {
       const symbols = await vscode.commands.executeCommand<unknown>(
         'vscode.executeWorkspaceSymbolProvider',
@@ -2009,10 +2039,9 @@ export class Project {
       // 诊断不可用。
     }
     if (!live()) return;
+    publish();
     try {
-      const status = await this.host?.project<{ changelists?: { files?: { path?: string }[] }[] }>(
-        'git/status',
-      );
+      const status = await host.project<{ changelists?: { files?: { path?: string }[] }[] }>('git/status');
       if (!live()) return;
       const files = (status?.changelists ?? []).flatMap((list) => list.files ?? []);
       for (const file of files.slice(0, 20)) {
@@ -2023,6 +2052,7 @@ export class Project {
     } catch {
       // 改动列表不可用。
     }
+    if (!live()) return;
     for (const message of this.messages
       .filter((row) => row.role === 'user')
       .slice(-20)
@@ -2030,8 +2060,7 @@ export class Project {
       if (query && !message.text.toLowerCase().includes(query)) continue;
       add({ kind: 'history', label: message.text.slice(0, 80), text: message.text });
     }
-    if (!live()) return;
-    void this.view?.webview.postMessage({ action: 'candidates', scope: this.scope, seq, items });
+    publish(true);
   }
 
   private async decide(card: Approval, allow: boolean) {
@@ -3052,6 +3081,9 @@ export class Project {
         return;
       case 'candidates':
         return this.candidates(m);
+      case 'cancelCandidates':
+        if (m.seq === this.candidateRequest?.seq) this.cancelCandidates();
+        return;
       case 'sessionModel':
         if (isText(m.provider) && isText(m.id)) await this.switchSessionModel(m.provider, m.id);
         return;
@@ -3448,8 +3480,7 @@ export class Project {
     if (this.rereadTimer) clearTimeout(this.rereadTimer);
     if (this.paint) clearTimeout(this.paint);
     if (this.planningPoll) clearTimeout(this.planningPoll);
-    this.candidateCancel?.cancel();
-    this.candidateCancel?.dispose();
+    this.cancelCandidates();
     this.work?.dispose();
     this.editor?.dispose();
     this.outputTerminal.dispose();
