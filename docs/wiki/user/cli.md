@@ -683,6 +683,12 @@ kiana skill lint [路径…]
 
 没有问题时输出 `已检查 N 个技能，没有发现问题。` 并退出 `0`；发现问题时逐条列出类别、技能名、相对路径和说明并退出 `1`；未知子命令、未知选项或显式路径不存在时退出 `2`。安装和更新技能包时也会自动列出同样的问题。详见 [Skills 与扩展](skills-and-extensions.md#技能体检kiana-skill-lint)。
 
+### `kiana protocol assistants`
+
+查看 Codex CLI、Claude Code、Gemini CLI 的同名文件候选。命令只检查 `PATH` 中的绝对目录，跳过当前工作目录及其子目录。Codex 和 Claude 的 ACP 适配器单独列出。Unix 要求普通文件带执行位，Windows 检查 `.exe`、`.cmd` 和 `.bat`。未发现只表示在检查范围内没有找到匹配项。
+
+清单只显示固定名称和检查结果。Kiana 不启动这些程序，不读取第三方配置或凭据，也不会授予权限。版本、登录状态和 ACP 兼容性均未核实，用量未知。当前还不能向这些候选派活。
+
 ### `kiana protocol migrate`
 
 ```text

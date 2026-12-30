@@ -126,3 +126,74 @@ fn is_executable(path: &Path) -> bool {
     }
     metadata.is_file()
 }
+
+/// 只读当前目录的普通文件，不解析共享配置路径、插件或脚本。
+pub(super) fn package_prettier_config(root: &Path) -> Option<&'static str> {
+    use std::io::Read;
+
+    use super::MAX_CONFIG_BYTES;
+    use crate::confined_fs::WorkspaceRoot;
+
+    let name = Path::new("package.json");
+    let metadata = fs::symlink_metadata(root.join(name)).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
+        return None;
+    }
+    // 即使检查后文件被替换或增长，也只用受限句柄读取有上限的字节。
+    let workspace = WorkspaceRoot::open(root).ok()?;
+    let (_, file) = workspace.open_file(name).ok()?;
+    let mut text = String::new();
+    let size = file
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if size as u64 > MAX_CONFIG_BYTES {
+        return None;
+    }
+    let package = kiana_json::parse(text.trim_start_matches('\u{feff}')).ok()?;
+    package
+        .get("prettier")?
+        .is_object()
+        .then_some("package.json")
+}
+
+/// 只报告本地入口和配置文件的存在，不执行配置或探测工具版本。
+pub(super) fn prettier_check(cwd: &Path) -> Option<Check> {
+    let root = cwd.canonicalize().ok()?;
+    let command = if cfg!(windows) {
+        "node_modules/.bin/prettier.cmd"
+    } else {
+        "node_modules/.bin/prettier"
+    };
+    // npm 在 Unix 上通常放置指向同一项目内 Prettier 的符号链接。
+    let executable = root.join(command).canonicalize().ok()?;
+    if !executable.starts_with(&root) || !is_executable(&executable) {
+        return None;
+    }
+    let config = [
+        ".prettierrc",
+        ".prettierrc.json",
+        ".prettierrc.yaml",
+        ".prettierrc.yml",
+        ".prettierrc.toml",
+        ".prettierrc.js",
+        ".prettierrc.cjs",
+        ".prettierrc.mjs",
+        "prettier.config.js",
+        "prettier.config.cjs",
+        "prettier.config.mjs",
+    ]
+    .into_iter()
+    .find(|name| {
+        root.join(name)
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(&root) && path.is_file())
+    })
+    .or_else(|| package_prettier_config(&root))?;
+    Some(Check::ok(
+        "formatter.prettier",
+        format!(
+            "发现 {config} 和项目内的 Prettier。建议先在沙箱中用 ./{command} --check ./文件路径 检查一个改过的文件。未运行命令，未启用自动格式化。"
+        ),
+    ))
+}
