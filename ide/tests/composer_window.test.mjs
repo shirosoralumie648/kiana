@@ -433,6 +433,57 @@ test(
       assert.equal(await page.locator('#prompt').inputValue(), 'queued one');
     });
 
+    await t.test('queue buttons follow the current subscription and late edits stay in Agent', async () => {
+      const queue = [{ id: 17, text: 'edit this' }];
+      const unsent = { id: 44, text: 'old draft' };
+      const agent = { unsent, conversationId: 's1', queueRevision: 'r1', queue, queuePaused: 'paused' };
+      await fresh(agent);
+      const input = page.locator('#prompt');
+      await page.waitForFunction(() => document.querySelector('#prompt').value === 'old draft');
+      await input.fill('agent draft');
+      await show({ ...agent, queueRevision: 'r2' });
+      await page.waitForFunction(() => document.querySelector('#queue').dataset.sig.includes('r2'));
+      await page.locator('#queue').getByText('编辑', { exact: true }).click();
+      await page.locator('#queue').getByText('继续排队', { exact: true }).click();
+      for (const action of ['queueEdit', 'queueResume']) {
+        const request = await lastOutgoing(action);
+        assert.equal(request.scope, 'one');
+        assert.equal(request.mode, 'agent');
+        assert.equal(request.conversationId, 's1');
+        assert.equal(request.queueRevision, 'r2');
+        assert.equal(request.id, 17);
+      }
+      await show({ mode: 'work', conversationId: 's1', queueRevision: 'r3' });
+      await page.waitForFunction(
+        () => document.querySelector('#work').getAttribute('aria-pressed') === 'true',
+      );
+      await input.fill('work draft');
+      await page.evaluate(() =>
+        window.postMessage(
+          {
+            action: 'queueEdit',
+            id: 45,
+            mode: 'agent',
+            scope: 'one',
+            conversationId: 's1',
+            queueRevision: 'r2',
+            text: 'edit this',
+            tags: [{ id: 'old-tag', kind: 'file', label: 'source.txt', path: 'source.txt' }],
+          },
+          '*',
+        ),
+      );
+      await show({ mode: 'work', conversationId: 's1', queueRevision: 'r3', location: 'cloud' });
+      await page.waitForFunction(() => document.querySelector('#connection').textContent === '云端管家');
+      assert.equal(await input.inputValue(), 'work draft');
+      assert.equal(await page.locator('#tags .tag').count(), 0);
+      await show({ unsent, conversationId: 's1', queueRevision: 'r4' });
+      await page.waitForFunction(
+        () => document.querySelector('#prompt').value === 'edit this\n\nagent draft',
+      );
+      assert.match(await page.locator('#tags').innerText(), /source.txt/);
+    });
+
     await t.test('queueEdit keeps the draft tags and clears the history cursor', async () => {
       await fresh({});
       const input = page.locator('#prompt');

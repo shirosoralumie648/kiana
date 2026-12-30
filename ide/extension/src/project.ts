@@ -180,6 +180,7 @@ export class Project {
   private queueSeq = 0;
   private queuePaused = new Map<string, string>();
   private queueAdvancing = false;
+  private readonly editingQueues = new Set<string>();
   private sentHistory = new Map<string, string[]>();
   private composerNotices = new Map<string, string>();
   private modelChoices: { provider: string; id: string; label: string }[] = [];
@@ -1519,26 +1520,57 @@ export class Project {
     if (!this.busy && !this.submitting) void this.advanceQueue();
   }
 
+  private currentQueue(m: Record<string, unknown>) {
+    return (
+      this.webviewIsReady() &&
+      this.mode === 'agent' &&
+      m.mode === 'agent' &&
+      !this.switching &&
+      !this.sessionUncertain &&
+      this.host?.ready &&
+      !!this.snapshot &&
+      m.conversationId === this.snapshot.session_id &&
+      m.queueRevision === this.queueRevision()
+    );
+  }
+
   private async queueEdit(id: number) {
-    if (!this.webviewIsReady()) return;
+    const view = this.view;
     const key = this.queueKey();
-    const list = this.queues.get(key) ?? [];
-    const item = list.find((entry) => entry.id === id);
-    if (!item) return;
-    const delivered = await this.view?.webview.postMessage({
-      action: 'queueEdit',
-      scope: this.scope,
-      text: item.text,
-      tags: item.tags ?? [],
-    });
-    if (delivered === false) return;
-    if (this.queues.get(key) !== list) return;
-    const index = list.findIndex((entry) => entry.id === id);
-    if (index < 0) return;
-    list.splice(index, 1);
-    if (!list.length) this.queues.delete(key);
-    this.composerNotice = '';
-    this.render();
+    const list = this.queues.get(key);
+    const item = list?.find((entry) => entry.id === id);
+    if (!view || !list || !item || this.editingQueues.has(key)) return;
+    const revision = this.queueRevision();
+    this.editingQueues.add(key);
+    try {
+      const delivered = await view.webview.postMessage({
+        action: 'queueEdit',
+        scope: this.scope,
+        mode: 'agent',
+        conversationId: key,
+        queueRevision: revision,
+        id: ++this.unsentCount,
+        text: item.text,
+        tags: item.tags ?? [],
+      });
+      if (delivered === false || this.panel.view !== view) return;
+      if (this.queues.get(key) !== list) return;
+      const index = list.indexOf(item);
+      if (index < 0) return;
+      list.splice(index, 1);
+      if (!list.length) this.queues.delete(key);
+      if (this.queueKey() === key && this.queueRevision() === revision) this.composerNotice = '';
+    } finally {
+      this.editingQueues.delete(key);
+      const current = this.selected && this.queueKey() === key && this.queueRevision() === revision;
+      if (this.queues.get(key)?.length && !this.queuePaused.has(key)) {
+        if (this.queues.get(key)?.includes(item))
+          this.queuePaused.set(key, '编辑器未收到排队消息，请重新编辑或继续排队。');
+        else if (!current) this.queuePaused.set(key, '编辑期间切换了对话或入口，请核对后继续排队。');
+      }
+      this.render();
+      if (current) void this.advanceQueue();
+    }
   }
 
   private queueDelete(id: number) {
@@ -1587,7 +1619,7 @@ export class Project {
     if (this.queueAdvancing || this.disposed || this.mode !== 'agent' || !this.host?.ready) return;
     const key = this.queueKey();
     const list = this.queues.get(key);
-    if (!list?.length || this.queuePaused.has(key)) return;
+    if (!list?.length || this.queuePaused.has(key) || this.editingQueues.has(key)) return;
     if (this.busy || this.submitting) return;
     if (this.destinationChanged(list[0].destination, this.queueDestination())) {
       this.pauseQueue('对话、模型或计划模式已改变。请取回消息，核对后再发送。');
@@ -2921,7 +2953,7 @@ export class Project {
         this.enqueue(m.text, parseTags(m.tags));
         return;
       case 'queueEdit':
-        if (typeof m.id === 'number') this.queueEdit(m.id);
+        if (this.currentQueue(m) && typeof m.id === 'number') await this.queueEdit(m.id);
         return;
       case 'queueDelete':
         if (typeof m.id === 'number') this.queueDelete(m.id);
@@ -2930,7 +2962,12 @@ export class Project {
         if (typeof m.id === 'number' && (m.delta === -1 || m.delta === 1)) this.queueMove(m.id, m.delta);
         return;
       case 'queueResume':
-        this.queueResume();
+        if (
+          this.currentQueue(m) &&
+          m.id === this.queues.get(this.queueKey())?.[0]?.id &&
+          !this.editingQueues.has(this.queueKey())
+        )
+          this.queueResume();
         return;
       case 'candidates':
         return this.candidates(m);

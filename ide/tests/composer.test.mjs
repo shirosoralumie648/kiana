@@ -560,11 +560,12 @@ async function open(t, options = {}) {
     receive: (message) =>
       project.safe(() =>
         project.receive(
-          message.action === 'queue'
+          ['queue', 'queueEdit', 'queueResume'].includes(message.action)
             ? {
                 mode: state.mode,
                 conversationId: state.conversationId,
                 queueRevision: state.queueRevision,
+                ...(message.action === 'queueResume' ? { id: state.queue[0]?.id } : {}),
                 ...message,
               }
             : message,
@@ -1161,6 +1162,110 @@ test('queued messages can be reordered, deleted and edited', async (t) => {
   const message = posted.filter((m) => m.action === 'queueEdit').at(-1);
   assert.equal(message.text, 'Two');
   assert.deepEqual(message.tags, []);
+});
+
+test('late edit and resume actions cannot take a paused Agent item across a mode switch', async (t) => {
+  const { host, state, posted, send, receive, project } = await open(t);
+  await send('First');
+  await waitFor(() => state().busy, 'The turn never started');
+  await receive({ action: 'queue', text: 'One' });
+  host.turn = undefined;
+  host.emit('run.failed', { error: { code: 'provider_error' } });
+  await waitFor(() => state().queuePaused && !state().busy, 'The queue was not paused');
+  const old = {
+    mode: 'agent',
+    id: state().queue[0].id,
+    conversationId: state().conversationId,
+    queueRevision: state().queueRevision,
+  };
+  await receive({ action: 'mode', value: 'work' });
+  await project.receive({ ...old, action: 'queueEdit' });
+  await project.receive({ ...old, action: 'queueResume' });
+  await receive({ action: 'mode', value: 'agent' });
+  await project.receive({ ...old, action: 'queueEdit' });
+  await project.receive({ ...old, action: 'queueResume' });
+  const wrongSession = { ...old, queueRevision: state().queueRevision, conversationId: 'other' };
+  await project.receive({ ...wrongSession, action: 'queueEdit' });
+  await project.receive({ ...wrongSession, action: 'queueResume' });
+  assert.equal(
+    posted.some((message) => message.action === 'queueEdit'),
+    false,
+  );
+  assert.equal(state().queue[0].id, old.id);
+  assert.ok(state().queuePaused);
+  assert.equal(host.promptCalls.length, 1);
+  await receive({ action: 'queueEdit', id: old.id });
+  const edit = posted.findLast((message) => message.action === 'queueEdit');
+  assert.equal(edit.text, 'One');
+  assert.equal(edit.conversationId, old.conversationId);
+  assert.equal(edit.queueRevision, state().queueRevision);
+  assert.equal(state().queue.length, 0);
+});
+
+test('an edit in transit cannot also be sent and failed delivery leaves it paused', async (t) => {
+  const { host, state, send, receive, panel } = await open(t);
+  await send('First');
+  await waitFor(() => state().busy, 'The turn never started');
+  await receive({ action: 'queue', text: 'Keep' });
+  const id = state().queue[0].id;
+  const post = panel.view.webview.postMessage;
+  let release;
+  const blocked = new Promise((resolve) => {
+    release = resolve;
+  });
+  panel.view.webview.postMessage = (m) => (m.action === 'queueEdit' ? blocked : post(m));
+  const editing = receive({ action: 'queueEdit', id });
+  try {
+    host.turn = undefined;
+    host.emit('run.settled', {});
+    await waitFor(() => !state().busy, 'The turn did not settle');
+    assert.equal(host.promptCalls.length, 1);
+    assert.equal(state().queue[0].id, id);
+  } finally {
+    release(false);
+    panel.view.webview.postMessage = post;
+  }
+  await editing;
+  assert.ok(state().queuePaused);
+  assert.equal(state().queue[0].id, id);
+  await receive({ action: 'queueResume' });
+  await waitFor(() => host.promptCalls.length === 2, 'Resume did not send the retained item');
+  assert.equal(host.promptCalls[1].text, 'Keep');
+});
+
+test('switching modes during a delivered edit pauses the remaining queue for review', async (t) => {
+  const { host, state, send, receive, panel } = await open(t);
+  await send('First');
+  await waitFor(() => state().busy, 'The turn never started');
+  await receive({ action: 'queue', text: 'Keep' });
+  await receive({ action: 'queue', text: 'Next' });
+  const id = state().queue[0].id;
+  const post = panel.view.webview.postMessage;
+  let release;
+  const blocked = new Promise((resolve) => {
+    release = resolve;
+  });
+  panel.view.webview.postMessage = (m) => (m.action === 'queueEdit' ? blocked : post(m));
+  const editing = receive({ action: 'queueEdit', id });
+  try {
+    await receive({ action: 'mode', value: 'work' });
+    await receive({ action: 'mode', value: 'agent' });
+    host.turn = undefined;
+    host.emit('run.settled', {});
+    await waitFor(() => !state().busy, 'The turn did not settle');
+    assert.equal(host.promptCalls.length, 1);
+    assert.equal(state().queue[0].id, id);
+  } finally {
+    release(true);
+    panel.view.webview.postMessage = post;
+  }
+  await editing;
+  assert.ok(state().queuePaused);
+  assert.equal(state().queue.length, 1);
+  assert.notEqual(state().queue[0].id, id);
+  await receive({ action: 'queueResume' });
+  await waitFor(() => host.promptCalls.length === 2, 'Resume did not send the retained item');
+  assert.equal(host.promptCalls[1].text, 'Next');
 });
 
 test('queueEdit keeps the queued item when the webview is not ready', async (t) => {
