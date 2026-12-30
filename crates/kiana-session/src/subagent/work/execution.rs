@@ -59,7 +59,7 @@ impl WorkExecutionEvidence {
         match self {
             Self::TokenBudget { limit, used, step } if limit > 0 && used >= limit && step > 0 => {
                 Some(format!(
-                    "用到了 token 上限，停在第 {step} 步。助手本次已用 {used} token，独立上限 {limit} token。"
+                    "用到了 token 上限，停在第 {step} 步。本次计入助手独立额度 {used} token，上限 {limit} token。"
                 ))
             }
             _ => None,

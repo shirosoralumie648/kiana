@@ -143,7 +143,7 @@ pub(super) fn loop_guard_and_turn_reminder(
                     messages.push(AgentMessage::Standard(Message::User(UserMessage {
                         role: UserRole::User,
                         content: UserContent::Text(
-                            "Token budget is running low. Wrap up now: explain what you have done and what remains unverified. Do not call more tools unless essential. The limit will not be increased automatically.".to_string(),
+                            token_limit_reminder(&runtime.options).to_string(),
                         ),
                         timestamp: now_ms(),
                     })));
@@ -159,6 +159,21 @@ pub(super) fn loop_guard_and_turn_reminder(
         },
     );
     (loop_guard, prepare_next_turn)
+}
+
+fn token_limit_reminder(options: &crate::subagent::SubagentRuntimeOptions) -> &'static str {
+    if options.pm_assignment
+        && options.acceptance_criteria.iter().any(|criterion| {
+            matches!(
+                crate::acceptance::criterion_target(criterion),
+                Some((crate::acceptance::AcceptanceFamily::TestsPassed, _, _))
+            )
+        })
+    {
+        "Token budget is running low. Reserve time and tokens for a short final reply. If they fit, run only pending, already authorized tests_passed checks first. Never repeat completed checks for the current revision. Report changes and anything unverified. No automatic budget increase."
+    } else {
+        "Token budget is running low. Wrap up now: explain what you have done and what remains unverified. Do not call more tools unless essential. The limit will not be increased automatically."
+    }
 }
 
 // Estimate only from observed usage, never change the hard cap. A sudden large
@@ -318,6 +333,26 @@ mod tests {
         assert!(!should_warn_token_budget(None, 12_000, 3));
         assert!(!should_warn_token_budget(Some(0), 12_000, 3));
         assert!(!should_warn_token_budget(Some(100), 0, 0));
+    }
+
+    #[test]
+    fn only_work_with_a_test_contract_gets_the_verification_reminder() {
+        let mut options = SubagentRuntimeOptions {
+            acceptance_criteria: vec!["tests_passed:pytest -q".into()],
+            ..Default::default()
+        };
+        let ordinary = token_limit_reminder(&options);
+        assert!(ordinary.contains("Do not call more tools unless essential"));
+        options.pm_assignment = true;
+        let work = token_limit_reminder(&options);
+        assert!(work.contains("already authorized tests_passed"));
+        assert!(work.contains("Never repeat completed checks"));
+        assert!(work.contains("anything unverified"));
+        assert!(!work.contains("pytest"));
+        for criterion in ["file:a exists", "tests_passed:", "some tests_passed:pytest"] {
+            options.acceptance_criteria = vec![criterion.into()];
+            assert_eq!(token_limit_reminder(&options), ordinary);
+        }
     }
 
     fn runtime_with_inbox(inbox: Arc<FollowUpInbox>) -> Arc<SubagentRuntime> {

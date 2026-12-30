@@ -74,6 +74,36 @@ fn independent_budget_freezes_started_turns_and_cached_tokens_at_the_winning_sto
 }
 
 #[test]
+fn the_independent_limit_counts_cache_but_not_provider_only_extras() {
+    let runtime = limited();
+    assert!(!runtime.record_turn());
+    assert!(!runtime.record_usage(&Usage {
+        input: 2,
+        output: 1,
+        cache_read: 4,
+        cache_write: 2,
+        total_tokens: 14,
+        ..Default::default()
+    }));
+    assert_eq!(runtime.budget().remaining(), Some(1));
+    assert!(!runtime.record_turn());
+    assert!(runtime.record_usage(&Usage {
+        output: 1,
+        total_tokens: 1,
+        ..Default::default()
+    }));
+    assert_eq!(runtime.usage_snapshot().total_tokens, 15);
+    assert_eq!(
+        runtime.token_budget_stop(),
+        Some(WorkExecutionEvidence::TokenBudget {
+            limit: 10,
+            used: 10,
+            step: 2
+        })
+    );
+}
+
+#[test]
 fn late_usage_does_not_claim_a_shared_cap_or_cancellation() {
     for terminal in [
         SubagentTerminalState::failed("shared budget")

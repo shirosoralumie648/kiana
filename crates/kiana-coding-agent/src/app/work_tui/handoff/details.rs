@@ -64,7 +64,7 @@ pub(super) fn technical(t: &Value, extra: Option<&Extra>, open: bool) -> Vec<Str
     push_field(&mut lines, "执行状态", &progress["execution"]["status"]);
     push_field(&mut lines, "执行者终态", &progress["workerStatus"]);
     push_field(&mut lines, "规划用量（token）", &progress["leadTokens"]);
-    push_field(&mut lines, "助手用量（token）", &progress["workerTokens"]);
+    push_field(&mut lines, "助手总用量（token）", &progress["workerTokens"]);
     push_field(&mut lines, "停止原因", &progress["stopReason"]);
     push_field(&mut lines, "阻塞原因", &progress["blocker"]);
     push_field(&mut lines, "已升级", &progress["escalated"]);

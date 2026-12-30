@@ -336,7 +336,7 @@ fn token_stop_leads_with_the_real_model_step_without_hiding_a_rejected_delivery(
     row["receipt"]["lifecycle"] = json!("rejected");
     let p = &mut row["receipt"]["progress"];
     p["toolCalls"] = json!(9);
-    p["workerTokens"] = json!(16857);
+    p["workerTokens"] = json!(17000);
     p["leadTokens"] = json!(1919);
     p["workerStatus"] = json!("failed");
     p["stopReason"] = json!("token_capped");
@@ -347,7 +347,8 @@ fn token_stop_leads_with_the_real_model_step_without_hiding_a_rejected_delivery(
     extra.first_protection_failure = Some("受保护文件 test_inventory.py 被修改。".into());
     let screen = card(&row, Some(&extra), true);
     assert!(screen.starts_with("结论\n用到了 token 上限，停在第 4 步。"));
-    assert!(screen.contains("已用 16857 token，独立上限 14081 token"));
+    assert!(screen.contains("计入助手独立额度 16857 token，上限 14081 token"));
+    assert!(screen.contains("助手总用量（token）：17000"));
     assert!(screen.contains("规划用量（token）：1919"));
     assert!(!screen.contains("第 9 步"));
     assert!(screen.contains("没做成：受保护文件 test_inventory.py 被修改。"));
@@ -375,6 +376,7 @@ fn a_stop_code_alone_never_identifies_the_budget_pool_or_the_model_step() {
         let line = text::conclusion(&row, None);
         assert!(line.starts_with("用到了 token 上限，助手已停止。"));
         assert!(!line.contains("第 ") && !line.contains("独立上限"));
+        assert!(!line.contains("独立额度"));
     }
     row["receipt"]["progress"]["stopReason"] = json!("model_length_capped");
     assert!(!text::conclusion(&row, None).contains("token 上限"));
