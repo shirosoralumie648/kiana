@@ -2,6 +2,23 @@
 
 use super::*;
 use kiana_config::auth::account_bindings::{AccountBindingsStore, SessionAccountBinding};
+use kiana_session_core::messages::convert_to_llm;
+
+/// The SDK owns this request snapshot. Move standard payloads through the three
+/// conversions (revision, post-transform attestation and dispatch). Custom
+/// messages still use the session converter's role and omission rules.
+pub(super) fn convert_owned_messages(messages: Vec<AgentMessage>) -> Vec<Message> {
+    let mut converted = Vec::with_capacity(messages.len());
+    for message in messages {
+        match message {
+            AgentMessage::Standard(message) => converted.push(message),
+            custom @ AgentMessage::Custom(_) => {
+                converted.extend(convert_to_llm(std::slice::from_ref(&custom)));
+            }
+        }
+    }
+    converted
+}
 
 pub(super) struct AccountSessionCheck<'a> {
     pub binding: Option<&'a SessionAccountBinding>,
@@ -161,5 +178,89 @@ impl SessionStream {
                 Ok(model_runtime.stream_simple(&model, context.as_context(), request_options))
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::work_context::wire_digest;
+    use kiana_ai::types::{
+        AssistantContentBlock, AssistantMessage, ImageContent, SystemContent, SystemMessage,
+        ToolCall, ToolResultMessage, UserMessage,
+    };
+    use kiana_session_core::messages::create_compaction_summary_message;
+
+    #[test]
+    fn owned_conversion_moves_tool_payloads_and_preserves_the_request() {
+        let id = String::from("read-160");
+        let original_id = id.as_ptr();
+        let image = UserContentBlock::Image(ImageContent {
+            kind_image: Default::default(),
+            data: "aGVsbG8=".into(),
+            mime_type: "image/png".into(),
+        });
+        let messages = vec![
+            AgentMessage::Standard(Message::System(SystemMessage {
+                role: Default::default(),
+                content: SystemContent::Text("instructions".into()),
+                sections: None,
+                tools_added: None,
+                tools_removed: None,
+                timestamp: 1,
+            })),
+            create_compaction_summary_message("earlier steps", 12.0, "2025-01-01T00:00:00Z")
+                .to_agent_message(),
+            AgentMessage::Custom(Default::default()),
+            AgentMessage::Standard(Message::User(UserMessage {
+                role: Default::default(),
+                content: UserContent::Text("read a file".into()),
+                timestamp: 2,
+            })),
+            AgentMessage::Standard(Message::Assistant(AssistantMessage {
+                content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                    id: id.clone(),
+                    name: "read".into(),
+                    ..Default::default()
+                })],
+                ..Default::default()
+            })),
+            AgentMessage::Standard(Message::ToolResult(ToolResultMessage {
+                role: Default::default(),
+                tool_call_id: id,
+                tool_name: "read".into(),
+                content: vec![image.clone(), image],
+                details: Some(Value::Null),
+                usage: None,
+                nested_calls: None,
+                is_error: false,
+                timestamp: 4,
+                duration_ms: Some(0.5),
+            })),
+        ];
+        let expected = convert_to_llm(&messages);
+        let actual = convert_owned_messages(messages);
+        assert_eq!(actual.len(), 5);
+        assert_eq!(actual, expected);
+        assert_eq!(wire_digest(&actual), wire_digest(&expected));
+        let Some(Message::ToolResult(result)) = actual.last() else {
+            panic!("expected the final tool result");
+        };
+        assert_eq!(result.tool_call_id.as_ptr(), original_id);
+        let blocked = |items: Vec<Message>| {
+            items
+                .into_iter()
+                .map(filter_blocked_images)
+                .collect::<Vec<_>>()
+        };
+        let filtered = blocked(actual);
+        assert_eq!(filtered, blocked(expected));
+        let Some(Message::ToolResult(result)) = filtered.last() else {
+            panic!("image blocking must retain the tool result");
+        };
+        assert!(
+            matches!(result.content.as_slice(), [UserContentBlock::Text(text)]
+            if text.text == "Image reading is disabled.")
+        );
     }
 }
