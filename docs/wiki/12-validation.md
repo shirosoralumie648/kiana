@@ -799,3 +799,7 @@ cargo run --locked --offline -p kiana-session-core --example switch_cost -- --co
 - 未覆盖的面以及从测试不能推导的结论。
 
 通道的接入测试不能证明模型语义正确。模拟 WebSocket 通过不能证明真实模型请求已接通。一个 Linux sandbox 后端通过不能证明 macOS/Windows 等效。
+
+## 已知三条路径的独立读取对照
+
+[#708 试验协议](../../evals/read-batching.md)提供 Agent CLI 事件采集和人工核对后的配对计分。按回复保留读取路径，交叉核对工具结果和读取顺序，冷热缓存分开，计入失败费用。真实模型、账单、Work 入口和中途修改或拒绝注入均未验证，默认提示保持原样。
