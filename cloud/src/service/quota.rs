@@ -34,16 +34,11 @@ struct Ceilings {
     monthly: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum CeilingUpdate {
+    #[default]
     Missing,
     Present(Option<u64>),
-}
-
-impl Default for CeilingUpdate {
-    fn default() -> Self {
-        Self::Missing
-    }
 }
 
 impl CeilingUpdate {

@@ -2,7 +2,7 @@
 use super::{
     locale::Locale,
     mouse::Hits,
-    style::{Blue, Hint, Ink, Peach, Rule, Strong, Theme, fill, permission_badge, right_start},
+    style::{Hint, Ink, Peach, Rule, Strong, Theme, fill, permission_badge, right_start},
 };
 use kiana_tui::text::visible_width;
 

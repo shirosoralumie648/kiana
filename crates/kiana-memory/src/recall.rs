@@ -318,8 +318,7 @@ impl RecallSession {
             query,
             selector,
             config,
-            system_time_millis(now),
-            paths,
+            (system_time_millis(now), paths),
         )
         .await
     }
@@ -338,8 +337,7 @@ impl RecallSession {
             query,
             selector,
             config,
-            crate::service::now_millis(),
-            None,
+            (crate::service::now_millis(), None),
         )
         .await
     }
@@ -351,9 +349,9 @@ impl RecallSession {
         query: &str,
         selector: Option<&dyn MemorySelector>,
         config: &RecallConfig,
-        now_ms: u64,
-        paths: Option<&crate::config::ScopePaths>,
+        scope: (u64, Option<&crate::config::ScopePaths>),
     ) -> MemoryResult<RecallReport> {
+        let (now_ms, paths) = scope;
         let workspace = self.workspace.clone();
         let fingerprint = paths
             .filter(|_| workspace.is_none())

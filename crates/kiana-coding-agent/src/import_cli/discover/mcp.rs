@@ -9,7 +9,7 @@ use crate::import_cli::secrets::{
     collect_secret_values, dedupe_keys, field_is_secret, is_command_value, sanitize_message,
     value_looks_secret,
 };
-use crate::import_cli::types::{Action, Entry, Item, Scope, Status, Tool};
+use crate::import_cli::types::{Action, Entry, Item, ItemSpec, Scope, Status, Tool};
 use crate::import_cli::util::{canonical_digest, parse_json_no_raw, path_string};
 
 use super::{DiscoverContext, note_source};
@@ -87,9 +87,15 @@ pub fn read_mcp_servers_file(
         );
         return;
     };
-    match root_map.get("mcpServers") {
-        Some(servers) => add_servers_value(ctx, tool, scope, source, &target, servers, out, &label),
-        None => {}
+    if let Some(servers) = root_map.get("mcpServers") {
+        let location = McpLocation {
+            ctx,
+            tool,
+            scope,
+            source,
+            target: &target,
+        };
+        add_servers_value(&location, servers, out, &label);
     }
     for key in root_map.keys() {
         if key == "mcpServers" {
@@ -98,43 +104,60 @@ pub fn read_mcp_servers_file(
         let item = Item::new(
             format!("{}:mcp:{}:{}:{}", tool.as_str(), scope.as_str(), label, key),
             tool,
-            "mcp",
-            scope,
-            &path_string(source),
-            &path_string(&target),
-            Status::CannotImport,
-            &format!("不支持的 MCP 配置键：{key}"),
+            ItemSpec {
+                kind: "mcp",
+                scope,
+                source: &path_string(source),
+                target: &path_string(&target),
+                status: Status::CannotImport,
+                reason: &format!("不支持的 MCP 配置键：{key}"),
+            },
         );
         out.push(Entry::new(item, Action::None));
     }
 }
 
+/// MCP 配置文件所在的位置以及它属于哪个工具和范围。
+#[derive(Clone, Copy)]
+pub struct McpLocation<'a> {
+    pub ctx: &'a DiscoverContext,
+    pub tool: Tool,
+    pub scope: Scope,
+    pub source: &'a Path,
+    pub target: &'a Path,
+}
+
 pub fn add_servers_value(
-    ctx: &DiscoverContext,
-    tool: Tool,
-    scope: Scope,
-    source: &Path,
-    target: &Path,
+    location: &McpLocation<'_>,
     servers: &Value,
     out: &mut Vec<Entry>,
     label: &str,
 ) {
+    let McpLocation {
+        tool,
+        scope,
+        source,
+        target,
+        ..
+    } = *location;
     let Some(servers_map) = servers.as_object() else {
         let item = Item::new(
             format!("{}:mcp:{}:{}", tool.as_str(), scope.as_str(), label),
             tool,
-            "mcp",
-            scope,
-            &path_string(source),
-            &path_string(target),
-            Status::CannotImport,
-            "mcpServers 必须是对象",
+            ItemSpec {
+                kind: "mcp",
+                scope,
+                source: &path_string(source),
+                target: &path_string(target),
+                status: Status::CannotImport,
+                reason: "mcpServers 必须是对象",
+            },
         );
         out.push(Entry::new(item, Action::None));
         return;
     };
     for (name, raw) in servers_map {
-        add_mcp_entry(ctx, tool, scope, source, target, name, raw, out);
+        add_mcp_entry(location, name, raw, out);
     }
 }
 
@@ -153,12 +176,14 @@ fn push_file_error(
     let item = Item::new(
         format!("{}:mcp:{}:{}", tool.as_str(), scope.as_str(), label),
         tool,
-        "mcp",
-        scope,
-        &path_string(source),
-        &path_string(target),
-        Status::CannotImport,
-        reason,
+        ItemSpec {
+            kind: "mcp",
+            scope,
+            source: &path_string(source),
+            target: &path_string(target),
+            status: Status::CannotImport,
+            reason,
+        },
     );
     out.push(Entry::new(item, Action::None));
 }
@@ -321,11 +346,11 @@ fn sanitize_mcp_fields(raw: &Value, raw_map: &Map<String, Value>) -> SanitizedMc
                 sanitized.insert(key.clone(), value.clone());
             }
             other => {
-                if let Some(text) = value.as_str() {
-                    if field_is_secret(other, text) {
-                        secret_keys.push(other.to_string());
-                        continue;
-                    }
+                if let Some(text) = value.as_str()
+                    && field_is_secret(other, text)
+                {
+                    secret_keys.push(other.to_string());
+                    continue;
                 }
                 unknown_keys.push(other.to_string());
             }
@@ -374,16 +399,14 @@ fn mcp_reason(fields: &SanitizedMcp) -> String {
     parts.join("；")
 }
 
-pub fn add_mcp_entry(
-    ctx: &DiscoverContext,
-    tool: Tool,
-    scope: Scope,
-    source: &Path,
-    target: &Path,
-    name: &str,
-    raw: &Value,
-    out: &mut Vec<Entry>,
-) {
+pub fn add_mcp_entry(location: &McpLocation<'_>, name: &str, raw: &Value, out: &mut Vec<Entry>) {
+    let McpLocation {
+        ctx,
+        tool,
+        scope,
+        source,
+        target,
+    } = *location;
     let item_id = format!("{}:mcp:{}:{}", tool.as_str(), scope.as_str(), name);
     let source_str = path_string(source);
     let target_str = path_string(target);
@@ -391,12 +414,14 @@ pub fn add_mcp_entry(
         let item = Item::new(
             item_id,
             tool,
-            "mcp",
-            scope,
-            &source_str,
-            &target_str,
-            Status::CannotImport,
-            "MCP 服务器配置必须是对象",
+            ItemSpec {
+                kind: "mcp",
+                scope,
+                source: &source_str,
+                target: &target_str,
+                status: Status::CannotImport,
+                reason: "MCP 服务器配置必须是对象",
+            },
         );
         out.push(Entry::new(item, Action::None));
         return;
@@ -405,12 +430,14 @@ pub fn add_mcp_entry(
     let mut item = Item::new(
         item_id,
         tool,
-        "mcp",
-        scope,
-        &source_str,
-        &target_str,
-        Status::Usable,
-        "可直接导入",
+        ItemSpec {
+            kind: "mcp",
+            scope,
+            source: &source_str,
+            target: &target_str,
+            status: Status::Usable,
+            reason: "可直接导入",
+        },
     );
     item.secret_keys = fields.secret_keys.clone();
 

@@ -130,6 +130,10 @@ impl Core {
                 .as_ref()
                 .is_some_and(|note| note.key == candidate.key)
             {
+                state.last_skill_reminder = candidate
+                    .skill_reminder
+                    .clone()
+                    .or_else(|| state.last_skill_reminder.clone());
                 state.pending_note = None;
                 state.eligible_note = None;
                 state.revision = candidate.snapshot.revision;

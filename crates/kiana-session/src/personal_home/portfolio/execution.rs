@@ -517,11 +517,16 @@ pub async fn reconcile(session: &AgentSession, id: &str) -> Result<String> {
         .into_iter()
         .find(|t| t.id == id && t.binding == target)
         .ok_or("No such handoff in this project.")?;
-    if !matches!(ticket.state, State::Running | State::NeedsReview) {
-        return Err("Only running or unresolved handoffs can be reconciled.".into());
-    }
     if ticket.outdated {
         return Err("The project or a prerequisite changed. Review the original Work and issue a new handoff.".into());
+    }
+    // A worker can publish acceptance just before releasing the project lease.
+    // Reopening after release confirms the same accepted handoff without a new run.
+    if ticket.state == State::Accepted {
+        return Ok(format!("Handoff {id} · accepted"));
+    }
+    if !matches!(ticket.state, State::Running | State::NeedsReview) {
+        return Err("Only running or unresolved handoffs can be reconciled.".into());
     }
     let (state, latest) = match &ticket.receipt {
         None => (State::NeedsReview, None),
@@ -586,14 +591,11 @@ pub async fn reconcile(session: &AgentSession, id: &str) -> Result<String> {
         current.updated_at_ms = timestamp();
         Ok(())
     })?;
-    Ok(format!(
-        "Handoff {id} · {}",
-        if state == State::Accepted {
-            "accepted"
-        } else {
-            "needs_review"
-        }
-    ))
+    let result = match state {
+        State::Accepted => "accepted",
+        _ => "needs_review",
+    };
+    Ok(format!("Handoff {id} · {result}"))
 }
 
 #[cfg(test)]

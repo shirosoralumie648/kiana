@@ -24,7 +24,7 @@ pub(in crate::builtins::mcp) struct ReadCapture {
 
 #[derive(Debug)]
 pub(super) enum CaptureOutcome {
-    Recorded(ReadReceipt),
+    Recorded(Box<ReadReceipt>),
     NotRecorded(&'static str),
 }
 
@@ -36,7 +36,7 @@ pub(in crate::builtins::mcp) struct ReadResultNote {
 
 #[derive(Debug)]
 pub(super) enum ReadStatus {
-    Recorded(ReadReceipt),
+    Recorded(Box<ReadReceipt>),
     NotRecorded {
         object_id: Option<Value>,
         reason: &'static str,
@@ -46,8 +46,8 @@ pub(super) enum ReadStatus {
 /// 写前准备结果。
 pub(in crate::builtins::mcp) enum WritePreparation {
     Skip(Value),
-    Proceed { args: Value, call: WriteCall },
-    Refused(AgentToolResult<Value>),
+    Proceed { args: Value, call: Box<WriteCall> },
+    Refused(Box<AgentToolResult<Value>>),
 }
 
 /// 一次写调用的合同上下文（对象、注入版本、原读取信息）。
@@ -204,7 +204,7 @@ impl WriteGuard {
         map.insert(revision_argument.to_owned(), receipt.revision.clone());
         WritePreparation::Proceed {
             args,
-            call: WriteCall {
+            call: Box::new(WriteCall {
                 contract: contract.clone(),
                 object_id: Some(object_id),
                 object_key: mapped_object_key,
@@ -212,7 +212,7 @@ impl WriteGuard {
                 model_revision,
                 receipt_revision: Some(receipt.revision.clone()),
                 receipt_read_at_ms: Some(receipt.read_at_ms),
-            },
+            }),
         }
     }
 
@@ -246,7 +246,7 @@ impl WriteGuard {
         let receipt = key.as_ref().and_then(|key| self.receipts.lookup(key));
         WritePreparation::Proceed {
             args,
-            call: WriteCall {
+            call: Box::new(WriteCall {
                 contract: contract.clone(),
                 object_id,
                 object_key,
@@ -254,7 +254,7 @@ impl WriteGuard {
                 model_revision,
                 receipt_revision: receipt.as_ref().map(|receipt| receipt.revision.clone()),
                 receipt_read_at_ms: receipt.as_ref().map(|receipt| receipt.read_at_ms),
-            },
+            }),
         }
     }
 
@@ -286,14 +286,14 @@ impl WriteGuard {
         guard["metrics"] = json!(self.receipts.metrics());
         details["writeGuard"] = guard;
         let message = refusal_message(contract, reason, object_id, receipt);
-        WritePreparation::Refused(AgentToolResult {
+        WritePreparation::Refused(Box::new(AgentToolResult {
             content: vec![text_block(message)],
             details,
             structured_content: None,
             usage: None,
             is_error: Some(true),
             terminate: None,
-        })
+        }))
     }
 
     /// 读取成功后捕获回执。返回捕获结果，等结果校验通过后再提交。
@@ -363,7 +363,7 @@ impl WriteGuard {
                 contract: contract.clone(),
                 object_id: Some(object_id),
                 key,
-                outcome: CaptureOutcome::Recorded(receipt),
+                outcome: CaptureOutcome::Recorded(Box::new(receipt)),
             });
         }
         captures
@@ -379,7 +379,7 @@ impl WriteGuard {
             match capture.outcome {
                 CaptureOutcome::Recorded(receipt) => {
                     if let Some(key) = capture.key {
-                        self.receipts.record(key, receipt.clone());
+                        self.receipts.record(key, (*receipt).clone());
                     }
                     notes.push(ReadResultNote {
                         contract: capture.contract,

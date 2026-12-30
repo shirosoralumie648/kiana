@@ -1218,7 +1218,9 @@ impl Core {
             let read_state = Arc::clone(&self.read_state);
             let snapshots = read_snapshots.clone();
             let scoped = include_ids.is_some();
-            let validated_snapshots = tokio::task::spawn_blocking(move || read_state.restore_snapshots(snapshots, scoped)).await.unwrap_or_default();
+            let validated_snapshots = tokio::task::spawn_blocking(move || read_state.restore_snapshots(snapshots, scoped))
+                .await
+                .map_err(|error| AgentSessionError::other(format!("recovery snapshot restore failed: {error}")))?;
             let attachment = build_recovery_attachment(
                 &RecoveryInput {
                     files: validated_snapshots,

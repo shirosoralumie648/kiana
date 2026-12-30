@@ -1615,13 +1615,11 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
 
 /// 进程 stdin 的文件描述符（`process.stdin.fd`；Unix 上恒为 0）。
 const STDIN_FD: i32 = 0;
-/// 读取线程检查暂停标志的轮询粒度（`poll(2)`/`WaitForSingleObject` 的超时）。
-const STDIN_POLL_MS: u64 = 50;
 
 /// 等待 `fd` 可读（最多 `timeout`）。返回 `false` 表示超时或 `poll` 被中断。
 ///
 /// 只用 `poll(2)` 等待而**不**读取，让读取线程能在暂停时把输入留在内核缓冲区。
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn wait_stdin_readable(fd: i32, timeout: Duration) -> bool {
     let mut descriptor = libc::pollfd {
         fd,
@@ -1645,10 +1643,10 @@ fn wait_stdin_readable_forever(fd: i32) -> bool {
     unsafe { libc::poll(&mut descriptor, 1, -1) > 0 }
 }
 
-/// Windows 仍按 `STDIN_POLL_MS` 有界等待，保留暂停检查粒度。
+/// Windows 每 50 毫秒检查一次暂停标志。
 #[cfg(not(unix))]
 fn wait_stdin_readable_forever(fd: i32) -> bool {
-    wait_stdin_readable(fd, Duration::from_millis(STDIN_POLL_MS))
+    wait_stdin_readable(fd, Duration::from_millis(50))
 }
 
 /// 从 `fd` 读取一块字节（`process.stdin` 的 `read`）。`std::io::stdin()` 带内部缓冲

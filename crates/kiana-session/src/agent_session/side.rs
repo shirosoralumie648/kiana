@@ -97,8 +97,10 @@ impl SideSession {
         // so it can silently leave a real terminal side prompt without a request.
         let stream_fn = lock(&main.core.subagent_original_stream_function).clone();
 
-        let mut settings = Settings::default();
-        settings.disable_all_hooks = Some(true);
+        let settings = Settings {
+            disable_all_hooks: Some(true),
+            ..Default::default()
+        };
         let settings_manager = SettingsManager::in_memory(settings);
 
         let mut session_manager = SessionManager::in_memory(&cwd, None, None)?;
@@ -140,9 +142,9 @@ impl SideSession {
             settings_manager,
             cwd,
             scoped_models,
-            resource_loader: Arc::new(SideResourceLoader {
+            resource_loader: crate::share_resource_loader(Box::new(SideResourceLoader {
                 inner: resource_loader,
-            }),
+            })),
             custom_tools: Vec::new(),
             model_runtime,
             account_bound: false,

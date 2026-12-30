@@ -3080,6 +3080,7 @@ async fn process_websocket_stream(
     let _receipt =
         match send_websocket_model_frame(&mut socket, &request_body, options.base.signal.as_ref())
             .await
+            .map_err(|error| *error)
         {
             Ok(receipt) => receipt,
             Err(error) => {

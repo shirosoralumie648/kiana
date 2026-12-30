@@ -128,6 +128,12 @@ Chat Completions 的非空 `delta.refusal` 通过独立的文本块流式展示�
 - 对受支持 provider 的账号目录发现，以及单独刷新的签名公共模型资料。
 - 用户凭据、进程内临时凭据和可选 OAuth 流程。
 
+OpenAI Responses 服务端搜索无法执行 `webSearchMaxUses` 次数预算；请求指定该预算时在发送前返回错误。本地搜索优先且服务端搜索关闭时不受此限制（#276，最后核对 2026-12-29）。
+
+OpenAI Responses 的 Changes 模式在显式 `webSearch=true` 时，将服务端搜索作为 `additional_tools` 放在输入开头，顶层不附加工具。没有快照的首请求只适合单次调用；多轮低层调用方须在首请求之前创建 `WebSearchReplay` 并在每次请求带回，包括撤销时。适配器核对此前请求的消息前缀；缺少事实的已有助手历史、撤销或中途加入本地搜索时返回错误，避免改写历史或同时开放两种搜索。这个运行时快照由调用方持有，不会自动写入会话，跨重启恢复、会话权限和搜索费用仍未完成（#276）。
+
+需要多轮回放的 Rust 调用方使用新增的 `stream_simple_with_web_search_replay` 入口；原有 `StreamOptions` 和 `stream_simple` 签名不变。这个运行时快照不改变会话文件或三个进程 SDK 的协议。
+
 `kiana-ai` 的 Anthropic Messages 与 OpenAI Responses 适配器在 `StreamOptions.extra` 的 `webSearch` 为 `true`、模型 provider 为官方 `anthropic` 或 `openai`、且上下文里没有本地 `web_search` 工具时，在请求工具列表末尾追加服务端搜索工具：Anthropic 为 `web_search_20250305`（`max_uses` 取 `webSearchMaxUses` 或默认 8），OpenAI Responses 为 `web_search`。会话在 `build_request_options` 中按 `web.search` 是否配置本地搜索引擎凭据决定是否注入 `webSearch` 和 `webSearchMaxUses`。响应里的 `server_tool_use`、`web_search_tool_result`、`web_search_call` 与引用注解保存为 `AssistantContentBlock` 的新变体，搜索次数记入 `Usage.web_search_requests`；历史回放把 Anthropic 的搜索块和 OpenAI 的搜索调用带回请求。Claude 返回 `pause_turn` 时适配器自动把本轮已产生的助手内容追加到请求上下文继续请求，最多 8 次，遇到本地工具调用则先以 `StopReason::ToolUse` 返回，跨轮累加 usage。费用计算仍只按 token 计，不含搜索次数费用。
 
 Provider 注册和模型配置合成由 `ModelRuntime` 管理。显式允许联网的 `refresh` 会在校验凭据后查询账号目录。原生终端和 CLI 在解析首选模型前调用 `discover_configured_models`，同步查询只读快照。账号列表取代渠道的参考名单。已知模型缺少的字段可用签名资料和内置资料补全，用户可额外定义私有模型或覆盖指定字段。详见[账号目录与模型详情](user/models-and-providers.md#账号目录与模型详情)。
@@ -194,6 +200,7 @@ IDE 设置保存默认模型时，Host 让仍无实际模型的已打开会话�
 - 不能关闭思考的型号（`off` 映射为 `null`）在界面和选择器中最低档显示为「最少思考」，请求发送最低支持的思考强度；不会发送 `thinking: {type:"disabled"}` 或省略思考参数。`claude-opus-5-5`、`claude-opus-5-6` 选最低档时发送 adaptive thinking 和 `output_config.effort` 的最低值，mid-convo effort 标记使用同一个值。
 - 自定义 Claude 型号找不到时，按同族最新已知型号构造请求并沿用其规则，警告写明基座型号（例如按 `claude-opus-5-5` 的规则处理）；其他 provider 的自定义型号警告文案不变。
 - Agent 循环产生的提醒（预算、循环保护、跨参数失败、编辑后验证等）写入会话历史后保留，后续请求只在前一次消息序列后追加，不改写已有前缀；旧提醒不会被删除或替换。
+- 首次请求已有计划时先建立请求范围，再开始计数；范围变化时仍重新计数。
 - 计划提醒按末尾追加：连续多轮或多次工具调用没有更新时最多中途提醒一次，准备结束时若仍有未完成步骤最多再提醒一次。明确取消或搁置后保留计划但不催旧步骤；明确继续后恢复提醒，已完成步骤不再催办。支持部分中英文明确操作句、当前计划的追问和补充条件；不能识别所有自由表述，归属不清时不强制追加收尾轮，通知里提供“继续原计划”入口。计划模式下后置说明明确旧步骤仅作参考；先前执行说明仍保留在消息前缀，系统提示词不变。会话重开和 Work checkpoint 从授权的原始分支恢复提醒归属，其他 Work 的步骤不用于本轮通知。
 - Anthropic 请求收到 400 `invalid_request_error` 且消息指出 thinking/signature/block_binding/prefix mismatch 无效时，剥掉历史中的 thinking 块后重试一次并记录诊断；第二次仍失败才把错误交给用户。压缩前缀与对话撤销/恢复后也会显式剥离或校验边界处的 thinking/signature：压缩截断的前缀整体剥离，撤销/恢复后请求投影命中截断处最后一条 assistant 消息时剥离其思考块和签名，不依赖 400 兜底。
 

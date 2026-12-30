@@ -56,17 +56,14 @@ fn parse_slide(
         .find(|relationship| relationship.rel_type.ends_with("/slideLayout"))
     {
         let target = rels::resolve_target(slide_part, &layout.target);
-        if let Some(layout_bytes) = entries.get(&target) {
-            if let Ok(layout_root) = xml::parse(layout_bytes) {
-                if let Some(name) = layout_root
-                    .first_named("cSld")
-                    .and_then(|common| common.attr("name"))
-                {
-                    if !name.is_empty() {
-                        out.push_str(&format!("布局: {name}\n"));
-                    }
-                }
-            }
+        if let Some(layout_bytes) = entries.get(&target)
+            && let Ok(layout_root) = xml::parse(layout_bytes)
+            && let Some(name) = layout_root
+                .first_named("cSld")
+                .and_then(|common| common.attr("name"))
+            && !name.is_empty()
+        {
+            out.push_str(&format!("布局: {name}\n"));
         }
     }
     if let Some(tree) = xml::find_descendant(&root, "spTree") {

@@ -60,6 +60,7 @@ async fn preferences_and_management_context_are_scoped_on_the_provider_wire() {
             assert!(requests[0].contains("AGENT_ONLY_TURN_72389"));
             assert!(requests[3].contains("FOCUSED_ONLY_TURN_19172"));
             assert!(requests[3].contains("PRIVATE_PROJECT_INSTRUCTIONS"));
+            assert!(requests[3].contains(&cwd));
             assert!(!requests[3].contains("report-style="));
             assert!(!requests.iter().any(|request| request.contains(&id)));
             for i in [1, 2, 4] {

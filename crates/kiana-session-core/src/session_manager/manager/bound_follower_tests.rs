@@ -28,7 +28,7 @@ fn changed_model_is_rejected_before_writer_release() {
     assert_eq!(manager.poll_bound_takeover_request().unwrap(), Some(false));
     assert!(!manager.is_read_only());
     assert!(request.rejected().unwrap());
-    assert!(SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None).is_err());
+    assert!(SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None, false).is_err());
     request.finish(Duration::from_secs(1)).unwrap();
 }
 
@@ -52,7 +52,8 @@ fn matching_request_releases_unique_writer() {
     let mut request = BoundRequest::publish(Path::new(&path), &manager.bound_selection()).unwrap();
     assert_eq!(manager.poll_bound_takeover_request().unwrap(), Some(true));
     assert!(manager.is_read_only());
-    let new_writer = SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None).unwrap();
+    let new_writer =
+        SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None, false).unwrap();
     request.finish(Duration::from_secs(1)).unwrap();
     drop(new_writer);
 }
@@ -83,7 +84,7 @@ fn model_change_during_wait_does_not_release_original_writer() {
         .expect_err("changed model must reject takeover");
     assert!(error.to_string().contains("writer rejected"), "{error}");
     assert!(!manager.is_read_only());
-    assert!(SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None).is_err());
+    assert!(SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None, false).is_err());
 }
 
 #[test]
@@ -151,7 +152,7 @@ fn cancellation_after_acquiring_lease_does_not_commit_reader() {
         "{error}"
     );
     assert!(reader.is_read_only());
-    assert!(SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None).is_ok());
+    assert!(SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None, false).is_ok());
 }
 
 #[test]
@@ -165,9 +166,31 @@ fn dropping_prepared_lease_does_not_commit_reader() {
         .unwrap()
         .wait(Duration::ZERO, None)
         .unwrap();
+    assert!(matches!(
+        SessionWriterLease::acquire(Path::new(&path)),
+        Err(SessionWriterLeaseError::Busy { .. })
+    ));
     drop(prepared);
     assert!(reader.is_read_only());
-    assert!(SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None).is_ok());
+    assert!(SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None, false).is_ok());
+}
+
+#[test]
+fn changed_reader_identity_after_prepare_releases_unshared_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut writer, path) = writer(&dir);
+    let mut reader = SessionManager::open_read_only(&path, None, None).unwrap();
+    writer.release_writer_lease();
+    let prepared = reader
+        .plan_bound_takeover()
+        .unwrap()
+        .wait(Duration::ZERO, None)
+        .unwrap();
+    assert!(SessionWriterLease::acquire(Path::new(&path)).is_err());
+    reader.session_id.push_str("-changed");
+    assert!(reader.commit_bound_takeover(prepared).is_err());
+    assert!(reader.is_read_only());
+    assert!(SessionWriterLease::try_acquire_fresh(Path::new(&path)).is_ok());
 }
 
 #[test]
@@ -185,6 +208,6 @@ fn external_file_change_is_rejected_without_releasing_writer() {
     assert!(manager.poll_bound_takeover_request().is_err());
     assert!(!manager.is_read_only());
     assert!(request.rejected().unwrap());
-    assert!(SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None).is_err());
+    assert!(SessionWriterLease::acquire_fresh_for_session(Path::new(&path), None, false).is_err());
     request.finish(Duration::from_secs(1)).unwrap();
 }

@@ -41,11 +41,13 @@ use snapshot_index::{baseline_snapshot_index, run_git_env};
 /// 直接声明的系统调用（不依赖 `libc` crate，避免改动 workspace 依赖与 `Cargo.lock`）。
 #[cfg(unix)]
 mod sys {
+    #[cfg(target_os = "linux")]
     use std::ffi::{c_char, c_int, c_ulong, c_void};
 
     unsafe extern "C" {
         pub fn geteuid() -> u32;
         /// `int ioctl(int fd, unsigned long request, ...);`
+        #[cfg(target_os = "linux")]
         pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
         #[cfg(target_os = "linux")]
         pub fn mount(
@@ -579,9 +581,9 @@ fn create_cow_clone(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (root, state_dir, id, options);
-        return Err(IsolationError::UnsupportedPlatform {
+        Err(IsolationError::UnsupportedPlatform {
             mode: IsolationMode::CowClone,
-        });
+        })
     }
     #[cfg(target_os = "linux")]
     {
@@ -810,16 +812,11 @@ fn clone_file(src: &Path, dst: &Path, metadata: &std::fs::Metadata) -> Result<()
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn copy_permissions(src: &Path, dst: &Path) -> Result<(), IsolationError> {
     use std::os::unix::fs::PermissionsExt;
     let permissions = std::fs::metadata(src)?.permissions();
     std::fs::set_permissions(dst, std::fs::Permissions::from_mode(permissions.mode()))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn copy_permissions(_src: &Path, _dst: &Path) -> Result<(), IsolationError> {
     Ok(())
 }
 

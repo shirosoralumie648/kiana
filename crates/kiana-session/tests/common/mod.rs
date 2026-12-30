@@ -421,6 +421,46 @@ impl Harness {
             .collect()
     }
 
+    /// Numeric-only timeline: (kind, window, stop, input, cache_read, cache_write, output).
+    /// kind: 1 = assistant response, 2 = threshold, 3 = overflow, 4 = manual.
+    pub fn compaction_diagnostics(&self) -> Vec<(u8, u64, u8, u64, u64, u64, u64)> {
+        use kiana_ext_api::events::CompactionReason;
+        lock(&self.events)
+            .iter()
+            .filter_map(|event| match event {
+                AgentSessionEvent::MessageEnd {
+                    message: AgentMessage::Standard(Message::Assistant(message)),
+                } => Some((
+                    1,
+                    self.models
+                        .iter()
+                        .find(|model| model.id == message.model)
+                        .and_then(|model| model.context_window)
+                        .unwrap_or(0),
+                    message.stop_reason as u8,
+                    message.usage.input,
+                    message.usage.cache_read,
+                    message.usage.cache_write,
+                    message.usage.output,
+                )),
+                AgentSessionEvent::CompactionStart { reason } => Some((
+                    match reason {
+                        CompactionReason::Threshold => 2,
+                        CompactionReason::Overflow => 3,
+                        CompactionReason::Manual => 4,
+                    },
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn cleanup(&self) {
         self.session.dispose();
     }

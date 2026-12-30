@@ -163,25 +163,48 @@ fn estimate_system_tool_tokens(message: &SystemMessage) -> u64 {
     total
 }
 
+fn answer_room_budget(
+    estimated_input_tokens: u64,
+    context_window: u64,
+    model_max_tokens: Option<u64>,
+) -> (u64, u64, u64) {
+    let reserve = if context_window == 0 {
+        0
+    } else {
+        ANSWER_ROOM_SAFETY_TOKENS
+    };
+    let available = context_window
+        .saturating_sub(estimated_input_tokens)
+        .saturating_sub(reserve);
+    (
+        reserve,
+        available,
+        minimum_answer_tokens(context_window, model_max_tokens),
+    )
+}
+
+/// Check the answer budget using the input token estimate from request precheck.
+pub fn answer_room_fits(
+    estimated_input_tokens: u64,
+    context_window: u64,
+    model_max_tokens: Option<u64>,
+) -> bool {
+    let (_, available, minimum) =
+        answer_room_budget(estimated_input_tokens, context_window, model_max_tokens);
+    available >= minimum
+}
+
 /// 估算当前上下文还能留多少回答空间。
 ///
-/// `transcript` 必须是已归一化的上下文（system prompt 与工具声明在首条 system 消息里）；
-/// 会话层的 `transcript_for_context` 已保证这一点。窗口为 0 表示未知，此时 `fits()` 恒为
-/// true，不触发压缩或拒绝。
+/// 窗口为 0 表示未知，此时 `fits()` 恒为 true，不触发压缩或拒绝。
 pub fn estimate_answer_room(
     transcript: &TranscriptContext,
     context_window: u64,
     model_max_tokens: Option<u64>,
 ) -> AnswerRoomEstimate {
     let estimated_input_tokens = estimate_context_tokens(transcript).tokens;
-    let safety_reserve_tokens = if context_window == 0 {
-        0
-    } else {
-        ANSWER_ROOM_SAFETY_TOKENS
-    };
-    let available_answer_tokens = context_window
-        .saturating_sub(estimated_input_tokens)
-        .saturating_sub(safety_reserve_tokens);
+    let (safety_reserve_tokens, available_answer_tokens, minimum_answer_tokens) =
+        answer_room_budget(estimated_input_tokens, context_window, model_max_tokens);
     let (system_prompt_tokens, tool_definition_tokens) = estimate_prompt_components(transcript);
     let history_tokens = estimated_input_tokens
         .saturating_sub(system_prompt_tokens)
@@ -191,7 +214,7 @@ pub fn estimate_answer_room(
         estimated_input_tokens,
         safety_reserve_tokens,
         available_answer_tokens,
-        minimum_answer_tokens: minimum_answer_tokens(context_window, model_max_tokens),
+        minimum_answer_tokens,
         system_prompt_tokens,
         tool_definition_tokens,
         history_tokens,
@@ -218,6 +241,18 @@ mod tests {
             messages: vec![user_message(user)],
             tools,
         })
+    }
+
+    #[test]
+    fn prechecked_input_uses_the_same_answer_room_boundary() {
+        let input = transcript("system", None, "request");
+        let estimated = estimate_context_tokens(&input).tokens;
+        for window in [0, 1, 4_096 + estimated + 64, 16_384] {
+            for max_tokens in [None, Some(0), Some(64), Some(65)] {
+                let room = estimate_answer_room(&input, window, max_tokens);
+                assert_eq!(answer_room_fits(estimated, window, max_tokens), room.fits());
+            }
+        }
     }
 
     #[test]

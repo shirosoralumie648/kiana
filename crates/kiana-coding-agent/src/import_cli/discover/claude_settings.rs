@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::import_cli::secrets::{
     dedupe_keys, field_is_secret, json_has_secret, text_has_secret, value_looks_secret,
 };
-use crate::import_cli::types::{Action, Entry, Item, Scope, Status, Tool};
+use crate::import_cli::types::{Action, Entry, Item, ItemSpec, Scope, Status, Tool};
 use crate::import_cli::util::{
     canonical_digest, join_key_path, parse_json_no_raw, path_string, read_text, sha256_text,
     short_hash,
@@ -156,12 +156,14 @@ fn process_model(
     let mut item = Item::new(
         id,
         Tool::Claude,
-        "commonSetting",
-        scope,
-        &path_string(source),
-        &path_string(target),
-        Status::Usable,
-        "映射为默认模型 defaultModel",
+        ItemSpec {
+            kind: "commonSetting",
+            scope,
+            source: &path_string(source),
+            target: &path_string(target),
+            status: Status::Usable,
+            reason: "映射为默认模型 defaultModel",
+        },
     );
     if text_has_secret(model) {
         item.status = Status::NeedsChanges.as_str().to_string();
@@ -233,12 +235,14 @@ fn process_env(
             let item = Item::new(
                 format!("claude:commonSetting:{}:{id_key}", scope.as_str()),
                 Tool::Claude,
-                "commonSetting",
-                scope,
-                &path_string(source),
-                &path_string(target),
-                Status::NeedsChanges,
-                &format!("环境变量 {key} 的值疑似密钥，未导入"),
+                ItemSpec {
+                    kind: "commonSetting",
+                    scope,
+                    source: &path_string(source),
+                    target: &path_string(target),
+                    status: Status::NeedsChanges,
+                    reason: &format!("环境变量 {key} 的值疑似密钥，未导入"),
+                },
             );
             let mut entry = Entry::new(item, Action::None);
             entry.item.secret_keys = dedupe_keys(vec![key.clone()]);
@@ -249,12 +253,14 @@ fn process_env(
         let item = Item::new(
             format!("claude:commonSetting:{}:{id_key}", scope.as_str()),
             Tool::Claude,
-            "commonSetting",
-            scope,
-            &path_string(source),
-            &path_string(target),
-            Status::Usable,
-            "导入为环境变量",
+            ItemSpec {
+                kind: "commonSetting",
+                scope,
+                source: &path_string(source),
+                target: &path_string(target),
+                status: Status::Usable,
+                reason: "导入为环境变量",
+            },
         );
         let digest = sha256_text(text);
         let mut entry = Entry::new(
@@ -400,12 +406,14 @@ fn add_hook(
     let mut item = Item::new(
         id,
         Tool::Claude,
-        "hook",
-        scope,
-        &path_string(source),
-        &path_string(target),
-        Status::NeedsChanges,
-        "hook 暂存待确认，不会自动启用",
+        ItemSpec {
+            kind: "hook",
+            scope,
+            source: &path_string(source),
+            target: &path_string(target),
+            status: Status::NeedsChanges,
+            reason: "hook 暂存待确认，不会自动启用",
+        },
     );
     item.requires_review = true;
     if json_has_secret(handler) {

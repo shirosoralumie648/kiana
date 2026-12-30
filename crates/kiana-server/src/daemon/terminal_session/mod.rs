@@ -237,10 +237,10 @@ fn cleanup_stale(path: &Path) -> bool {
     if lock.try_lock().is_err() || !matches!(probe(path), Probe::Dead) {
         return false;
     }
-    if let Err(error) = fs::remove_file(path) {
-        if error.kind() != io::ErrorKind::NotFound {
-            crate::logging::stderr_line(format_args!("清理残留套接字失败：{error}"));
-        }
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        crate::logging::stderr_line(format_args!("清理残留套接字失败：{error}"));
     }
     if let Err(error) = fs::remove_file(path.with_extension("json"))
         && error.kind() != io::ErrorKind::NotFound

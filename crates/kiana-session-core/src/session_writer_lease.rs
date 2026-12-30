@@ -80,6 +80,11 @@ pub struct SessionWriterLease {
 }
 
 impl SessionWriterLease {
+    /// 获取新的独占租约；不等待或请求旧写者让出，也不共享进程内租约。
+    pub fn try_acquire_fresh(session_file: &Path) -> Result<Self, SessionWriterLeaseError> {
+        Self::acquire_fresh_for_session(session_file, None, false)
+    }
+
     /// 获取（或加入）某个会话文件的 lease。
     pub fn acquire(session_file: &Path) -> Result<Self, SessionWriterLeaseError> {
         Self::acquire_for_session(session_file, None)
@@ -176,7 +181,7 @@ impl SessionWriterLease {
         let deadline = Instant::now() + timeout;
         loop {
             // 接手必须等旧持有者（即使在同一进程）真正释放，不能共享它手里的 lease。
-            match Self::acquire_fresh_for_session(session_file, session_id) {
+            match Self::acquire_fresh_for_session(session_file, session_id, true) {
                 Ok(lease) => {
                     clear_takeover_if_owned(&key, &request);
                     return Ok(lease);
@@ -196,8 +201,9 @@ impl SessionWriterLease {
     pub(crate) fn acquire_fresh_for_session(
         session_file: &Path,
         session_id: Option<&str>,
+        shareable: bool,
     ) -> Result<Self, SessionWriterLeaseError> {
-        Self::acquire_fresh_inner(session_file, session_id, true)
+        Self::acquire_fresh_inner(session_file, session_id, shareable)
     }
 
     fn acquire_fresh_inner(
@@ -245,6 +251,7 @@ impl SessionWriterLease {
         Self::acquire_fresh_inner(path, None, false)
     }
 
+    /// 初始化完成后允许既有的进程内克隆共享写锁。
     pub(crate) fn enable_sharing(&self) {
         self.inner
             .shareable
@@ -490,7 +497,22 @@ mod tests {
         let isolation = lease.isolate_if_unique().expect("unique again");
         isolation.commit();
         drop(lease);
-        assert!(SessionWriterLease::acquire_fresh_for_session(&path, None).is_ok());
+        assert!(SessionWriterLease::acquire_fresh_for_session(&path, None, true).is_ok());
+    }
+
+    #[test]
+    fn fresh_lease_is_not_shared_until_initialization_finishes() {
+        let directory =
+            std::env::temp_dir().join(format!("kiana-lease-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("session.jsonl");
+        let lease = SessionWriterLease::try_acquire_fresh(&path).unwrap();
+        assert!(matches!(
+            SessionWriterLease::acquire(&path),
+            Err(SessionWriterLeaseError::Busy { .. })
+        ));
+        lease.enable_sharing();
+        assert!(SessionWriterLease::acquire(&path).is_ok());
     }
 
     #[test]

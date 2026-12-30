@@ -29,7 +29,7 @@ pub(super) fn normalize_tool_call_id(id: &str) -> String {
 pub(super) fn normalize_anthropic_history(
     messages: &mut [Message],
     model: &Model,
-) -> Result<(), AiError> {
+) -> Result<(), Box<AiError>> {
     let mut mapping = HashMap::<String, String>::new();
     let mut turn = 0usize;
     for message in messages {
@@ -43,13 +43,13 @@ pub(super) fn normalize_anthropic_history(
                 for block in &assistant.content {
                     if let AssistantContentBlock::ToolCall(call) = block {
                         if !originals.insert(call.id.clone()) {
-                            return Err(AiError::new(
+                            return Err(Box::new(AiError::new(
                                 AiErrorKind::Request,
                                 format!(
                                     "Ambiguous tool call IDs in assistant turn {turn}: duplicate source ID {:?}",
                                     call.id
                                 ),
-                            ));
+                            )));
                         }
                         if same_model
                             || (!call.id.is_empty() && normalize_tool_call_id(&call.id) == call.id)

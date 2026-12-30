@@ -496,9 +496,21 @@ class Desk(unittest.TestCase):
         self.key("\x1b[200~add-tests-only\x1b[201~\r", "修改要求")
         self.assertEqual(self.tickets(), [original])
         self.assertEqual(len(self.requests), before)
+        deadline = time.monotonic() + 45
         self.press("\r")
         self.expect("已通过验收", 45)
+        # The original ticket's identical report can still be on screen. Wait
+        # for the rework ticket itself and its receipt, while draining the PTY
+        # so an unconsumed repaint cannot block the worker's completion.
         rows = self.tickets()
+        while time.monotonic() < deadline and self.proc.poll() is None:
+            children = [ticket for ticket in rows if ticket["id"] != original["id"]]
+            if (len(children) == 1 and children[0]["state"] == "accepted"
+                    and len(children[0]["activity"]["reports"]) == 1):
+                break
+            drain_pty(self.master, lambda: self.proc.poll() is not None,
+                      min(deadline, time.monotonic() + .2))
+            rows = self.tickets()
         self.assertEqual(len(rows), 2)
         parent = next(ticket for ticket in rows if ticket["id"] == original["id"])
         child = next(ticket for ticket in rows if ticket["id"] != original["id"])

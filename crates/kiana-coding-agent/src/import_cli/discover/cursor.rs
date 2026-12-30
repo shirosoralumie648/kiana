@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::import_cli::types::{Action, Entry, Item, Scope, Status, Tool};
+use crate::import_cli::types::{Action, Entry, Item, ItemSpec, Scope, Status, Tool};
 use crate::import_cli::util::{appdata_dir, path_string, read_text, yaml_quote};
 
 use kiana_core::frontmatter::parse_frontmatter;
@@ -268,12 +268,14 @@ fn add_mdc_rule(ctx: &DiscoverContext, source: &Path, stem: &str, out: &mut Vec<
         let item = Item::new(
             format!("cursor:rule:project:{stem}"),
             Tool::Cursor,
-            "rule",
-            Scope::Project,
-            &path_string(source),
-            &path_string(&target),
-            Status::NeedsChanges,
-            "alwaysApply: true 与 globs 同时存在，无法确定生效方式",
+            ItemSpec {
+                kind: "rule",
+                scope: Scope::Project,
+                source: &path_string(source),
+                target: &path_string(&target),
+                status: Status::NeedsChanges,
+                reason: "alwaysApply: true 与 globs 同时存在，无法确定生效方式",
+            },
         );
         out.push(Entry::new(item, Action::None));
         return;
@@ -282,12 +284,14 @@ fn add_mdc_rule(ctx: &DiscoverContext, source: &Path, stem: &str, out: &mut Vec<
         let item = Item::new(
             format!("cursor:rule:project:{stem}"),
             Tool::Cursor,
-            "rule",
-            Scope::Project,
-            &path_string(source),
-            &path_string(&target),
-            Status::NeedsChanges,
-            "Cursor 手动规则（alwaysApply: false 且没有 globs）无法自动生效",
+            ItemSpec {
+                kind: "rule",
+                scope: Scope::Project,
+                source: &path_string(source),
+                target: &path_string(&target),
+                status: Status::NeedsChanges,
+                reason: "Cursor 手动规则（alwaysApply: false 且没有 globs）无法自动生效",
+            },
         );
         out.push(Entry::new(item, Action::None));
         return;

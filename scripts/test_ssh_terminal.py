@@ -228,7 +228,23 @@ class SshAuto(SshCase):
 
     def expect_startup(self):
         if self.reopening:
-            self.expect("上次的任务还在进行")
+            # The reconnect prompt is a plain line, before synchronized TUI paints.
+            deadline = time.monotonic() + 12
+            data = bytearray()
+            while time.monotonic() < deadline and self.proc.poll() is None:
+                if select.select([self.master], [], [], 0.1)[0]:
+                    try:
+                        part = os.read(self.master, 65536)
+                    except OSError:
+                        break
+                    if not part:
+                        break
+                    self.output += part
+                    data.extend(part)
+                    if "按 Enter 接上" in data.decode(errors="replace"):
+                        break
+            self.assertIn("上次的任务还在进行", data.decode(errors="replace"))
+            self.assertIn("按 Enter 接上", data.decode(errors="replace"))
             self.press("\r")
         self.expect("Kiana Agent")
 
@@ -252,7 +268,11 @@ class SshAuto(SshCase):
         self.reopening = True
         self.transport()
         self.reopening = False
-        self.expect("AGENT_LAST")
+        # The reconnect's first complete paint may already contain the reply;
+        # expect_startup consumed that paint while waiting for Kiana Agent.
+        if "AGENT_LAST" not in "".join(self.rows().values()):
+            self.expect("AGENT_LAST")
+        self.assertIn("AGENT_LAST", "".join(self.rows().values()))
         self.assertIn("AGENT_FIRST", "".join(self.rows().values()))
         self.assertEqual(len(self.requests), 1)
         self.wait_status("done")

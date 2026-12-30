@@ -169,14 +169,14 @@ fn verify_main_part(
             format.main_part()
         )));
     }
-    if let Some(content_type) = rels::content_type_for(entries, format.main_part()) {
-        if !content_type.contains(format.content_type_marker()) {
-            return Err(OfficeReadError::MissingPart(format!(
-                "{} 的 Content-Type 不是 {}",
-                format.main_part(),
-                format.name()
-            )));
-        }
+    if let Some(content_type) = rels::content_type_for(entries, format.main_part())
+        && !content_type.contains(format.content_type_marker())
+    {
+        return Err(OfficeReadError::MissingPart(format!(
+            "{} 的 Content-Type 不是 {}",
+            format.main_part(),
+            format.name()
+        )));
     }
     Ok(())
 }

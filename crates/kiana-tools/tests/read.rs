@@ -81,6 +81,21 @@ async fn read_matches_the_reference_goldens() {
 
         let result =
             result.unwrap_or_else(|error| panic!("{name}: unexpected error {}", error.message));
+        // These byte sequences are invalid UTF-8 but valid BOM-less UTF-16LE CJK.
+        // The read tool's auto-detection intentionally supports this encoding (#430).
+        let utf16_text = match bytes.as_slice() {
+            [0xf0, 0x80, 0x80, 0x80] => Some("胰肀"),
+            [0xf5, 0x80, 0x80, 0x80] => Some("胵肀"),
+            _ => None,
+        };
+        if let Some(text) = utf16_text {
+            assert_eq!(result.is_error, None, "{name}");
+            let expected = format!("{text}\n\n[Encoding: UTF-16LE，按 UTF-8 显示]");
+            assert_eq!(text_output(&result), expected, "{name}");
+            assert_eq!(result.structured_content, Some(json!(expected)), "{name}");
+            assert_eq!(result.details, JsonValue::Null, "{name}");
+            continue;
+        }
         if name.starts_with("invalid-") {
             assert_eq!(result.is_error, Some(true), "{name}");
             assert_eq!(result.structured_content, Some(JsonValue::Null), "{name}");

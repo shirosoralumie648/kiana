@@ -554,7 +554,13 @@ fn interactive_and_serve_default_to_checkpoints_and_work_receipts() {
     let output = ops_support::run(&mut pty);
     code(&output, 0);
     let continuity = w.agent.join("continuity");
-    for dir in ["executions", "background", "work", "acceptance"] {
+    for dir in [
+        "executions",
+        "checkpoints",
+        "background",
+        "work",
+        "acceptance",
+    ] {
         assert!(!continuity.join(dir).exists());
     }
 }
@@ -614,6 +620,18 @@ fn second_window_gets_chinese_handoff_error_without_path_or_english_busy() {
         assert!(!stderr.contains(path_arg), "{args:?}: {stderr}");
         assert!(!stderr.contains(&cwd_arg), "{args:?}: {stderr}");
     }
+}
+
+#[test]
+fn occupied_legacy_session_is_not_migrated_by_another_window() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("legacy-busy.jsonl");
+    let original = session_for_cwd(&path, "legacy-busy", DATE, 1, &w.cwd);
+    let _lease = SessionWriterLease::acquire(&path).unwrap();
+    let output = w.run(&["--session", path.to_str().unwrap()]);
+    code(&output, 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("正在另一个窗口使用"));
+    assert_eq!(fs::read(path).unwrap(), original);
 }
 
 // A local command needs a selected model at startup, but /cost never calls it.
@@ -748,7 +766,7 @@ fn legacy_resume_terminal_selects_and_migrates_the_listed_session() {
     let path = w.project_sessions().join("legacy-selector.jsonl");
     let original = session_for_cwd(&path, "legacy-selector", DATE, 3, &w.cwd);
     let (mut master_fd, mut slave_fd) = (-1, -1);
-    let size = libc::winsize {
+    let mut size = libc::winsize {
         ws_row: 36,
         ws_col: 120,
         ws_xpixel: 0,
@@ -761,7 +779,7 @@ fn legacy_resume_terminal_selects_and_migrates_the_listed_session() {
                 &mut slave_fd,
                 std::ptr::null_mut(),
                 std::ptr::null(),
-                &size,
+                &raw mut size,
             )
         },
         0

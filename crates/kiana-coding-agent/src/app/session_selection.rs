@@ -313,13 +313,10 @@ pub(super) fn default_session(
                     error.get_ref().and_then(|cause| cause.downcast_ref::<SessionWriterLeaseError>()),
                     Some(SessionWriterLeaseError::Busy { .. })
                 );
-                let handoff = matches!(parsed.pm_handoff, Some(
-                    crate::cli::args::Handoff::Take { .. } | crate::cli::args::Handoff::Reconcile { .. }
-                ));
-                CliExit::new(if busy && handoff {
-                    crate::work_cli::auto::WORK_HOME_BUSY
-                } else {
-                    1
+                CliExit::new(match (busy, parsed.pm_handoff.as_ref()) {
+                    (true, Some(crate::cli::args::Handoff::Take { .. })) => crate::work_cli::auto::WORK_HOME_BUSY,
+                    (true, Some(crate::cli::args::Handoff::Reconcile { .. })) => crate::work_cli::auto::RECONCILE_BUSY,
+                    _ => 1,
                 })
             });
     }

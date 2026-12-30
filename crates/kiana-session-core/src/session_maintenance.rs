@@ -612,13 +612,13 @@ fn check_trash_run(root: &Path, run: &Path) -> Result<(), MaintenanceError> {
 }
 
 fn create_private_dir(path: &Path) -> Result<(), MaintenanceError> {
-    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        at(path, DirBuilder::new().mode(0o700).create(path))
     }
-    at(path, builder.create(path))
+    #[cfg(not(unix))]
+    at(path, DirBuilder::new().create(path))
 }
 
 fn checked_session_parent(root: &Path, relative: &Path) -> Result<PathBuf, MaintenanceError> {

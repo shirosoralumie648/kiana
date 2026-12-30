@@ -112,8 +112,10 @@ class SessionGrants(mouse.Mouse):
         self.server.command = "cargo test --help"
         self.send("再次测试", "请求运行命令")
         view = self.key("\x1b", "本轮已停止")
+        self.assertIn("This turn has stopped at step 1", view)
         if "描述任务" not in view:
             self.expect("描述任务")
+        self.assertEqual(len(self.requests), 7)
         self.quit()
 
     def test_dangerous_command_defaults_to_reject_without_prefix(self):
@@ -121,6 +123,7 @@ class SessionGrants(mouse.Mouse):
         view = self.send("检查", "高风险")
         self.assertNotIn("本会话允许同类命令", view)
         view = self.confirm("本轮已停止")
+        self.assertIn("This turn has stopped at step 1", view)
         if "描述任务" not in view:
             self.expect("描述任务")
         self.assertEqual(len(self.requests), 1)
@@ -171,8 +174,10 @@ class ApprovalHistory(mouse.Mouse):
         self.assertNotIn("高风险", view)
         self.assertNotIn("命令可能有危险", view)
         view = self.key("\x1b", "本轮已停止")
+        self.assertIn("This turn has stopped at step 1", view)
         if "描述任务" not in view:
             self.expect("描述任务")
+        self.assertEqual(len(self.requests), 3)
         self.quit()
 
 
@@ -236,7 +241,9 @@ class Blocks(BlocksTerminal):
         self.key("c", "已复制当前内容")
         payload = base64.b64encode("开头的可见内容\n最后一行".encode())
         self.assertIn(b"\x1b]52;c;" + payload + b"\x07", self.output)
-        self.key("\x1b", "描述任务")
+        # End leaves transcript focus with a complete escape sequence, so
+        # the following Ctrl+D cannot be combined with a standalone Escape.
+        self.key("\x1b[F", "描述任务")
         self.quit()
 
     def test_scroll_is_anchored_until_end(self):

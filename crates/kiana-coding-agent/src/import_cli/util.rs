@@ -27,10 +27,6 @@ pub fn canonical_digest(value: &Value) -> String {
     sha256_text(&kiana_json::stringify(&sorted))
 }
 
-pub fn value_digest(value: &Value) -> String {
-    canonical_digest(value)
-}
-
 pub fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }

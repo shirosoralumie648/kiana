@@ -270,9 +270,12 @@ pub(super) fn get_shell_env(
 /// 调用点可以在任何阶段无条件调用。Unix 先对进程组 `-pid` 发 `SIGKILL`，失败再回退为只杀 `pid`；
 /// Windows 把 `taskkill /F /T /PID` 启动为独立进程、不等待结果。两种实现都是
 /// “发信号/启动命令后立即返回”，不会等待目标真正退出。
-#[expect(
-    clippy::disallowed_methods,
-    reason = "非 Unix 平台用 taskkill 结束进程树，需保留参数与忽略失败语义"
+#[cfg_attr(
+    windows,
+    expect(
+        clippy::disallowed_methods,
+        reason = "非 Unix 平台用 taskkill 结束进程树，需保留参数与忽略失败语义"
+    )
 )]
 pub(in crate::remote::env::node) fn kill_process_tree(pid: Option<u32>) {
     let Some(pid) = pid

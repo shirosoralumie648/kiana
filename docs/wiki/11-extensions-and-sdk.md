@@ -21,6 +21,8 @@ Kiana 有几种不同的外部接口。它们解决不同问题，版本也分�
 
 `stream-json` headless 协议和 `protocol/manifest.json` 描述的本机 IDE Work 协议是两套契约。扩展事件也不是这两种线上协议之一。修改时先找到真正的生产者和消费者，再决定需要更新哪个版本、schema 和适配器。
 
+扩展嵌套工具的更新队列满时，已接收的更新先于回调释放执行；超出队列容量的更新可丢弃。
+
 ## 扩展从声明到执行
 
 扩展在 `before_agent_start` 中用 `sendMessage` 发送 `triggerTurn: false` 的说明时，除显式指定 `deliverAs: nextTurn` 的消息外，说明在首次请求前写入会话，随历史进入请求一次。写入失败时通过 `send_message` 报错并停止本轮请求。用户补充和触发新一轮的消息仍须等待交接（#1178、#1101）。

@@ -76,8 +76,15 @@ async fn success_text_reports_the_path_relative_to_the_project_root() {
     .expect("write nested");
     assert_eq!(
         text_output(&result),
-        "Successfully wrote to nested/dir/file.txt"
+        format!(
+            "Successfully wrote to {}",
+            std::path::Path::new("nested")
+                .join("dir")
+                .join("file.txt")
+                .display()
+        )
     );
+    assert_eq!(fs::read_to_string(&nested).expect("read nested"), "nested");
 }
 
 #[tokio::test]

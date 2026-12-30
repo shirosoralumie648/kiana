@@ -4,7 +4,7 @@
 //! 新测试先用这里现成的助手，不要另写一份；同一种夹具在仓库里只留一份。
 //!
 //! - [`temp`]：临时用户目录和项目（[`TempProject`](temp::TempProject)）。
-//! - [`env`]：进程级环境变量守卫（[`EnvGuard`](env::EnvGuard)、[`lock`](env::lock)）。
+//! - [`env`](mod@env)：进程级环境变量守卫（[`EnvGuard`](env::EnvGuard)、[`lock`](env::lock)）。
 //! - `model`：按脚本回话、断流、限流的假模型（faux 薄封装 + 走真实 HTTP/重试路径的 `ScriptedProvider`，需 `model` feature）。
 //! - [`terminal`]：只记字节流的假终端与可见行提取（#528 的屏幕观察接口也留在这里）。
 //! - [`clock`]：暂停/推进 tokio 虚拟时间的薄封装。

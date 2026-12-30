@@ -8,6 +8,23 @@ use super::{
     is_shell_tool,
 };
 
+/// 一次工具执行写入证据记录的结果摘要。
+pub(super) struct ExecutionOutcome {
+    output: String,
+    status: ReceiptStatus,
+    failure_stage: Option<crate::subagent::result::FailureStage>,
+}
+
+impl ExecutionOutcome {
+    pub(super) fn new(output: String, status: ReceiptStatus) -> Self {
+        Self {
+            output,
+            status,
+            failure_stage: None,
+        }
+    }
+}
+
 impl SubagentRuntime {
     /// 已累积的 receipts。
     pub fn receipts(&self) -> Vec<crate::subagent::result::ToolReceipt> {
@@ -56,9 +73,7 @@ impl SubagentRuntime {
         builtin: bool,
         call: &SubagentToolCall<'_>,
         args: &JsonValue,
-        output: String,
-        status: ReceiptStatus,
-        failure_stage: Option<crate::subagent::result::FailureStage>,
+        outcome: ExecutionOutcome,
         signing: Option<(
             &crate::receipt::ReceiptSigner,
             &crate::receipt::ReceiptContext,
@@ -69,6 +84,11 @@ impl SubagentRuntime {
         if !builtin || !is_shell_tool(call.name) {
             return;
         }
+        let ExecutionOutcome {
+            output,
+            status,
+            failure_stage,
+        } = outcome;
         let mut executions = self
             .executions
             .lock()

@@ -4,7 +4,7 @@
 //! 纯文本事实。敏感字段（模型 `base_url`/`headers`、代理 endpoint/账号、
 //! 环境变量值、shell 前缀）不进入这里。
 
-use chrono::{Local, Offset};
+use chrono::Local;
 use kiana_core::shell::get_shell_config;
 use kiana_sandbox::{NetworkPolicy, SandboxReadScope, SandboxSummary};
 

@@ -171,20 +171,20 @@ pub(super) async fn run_foreground_or_promote(
         }
     };
     enum ForegroundOutcome {
-        Done(Result<AgentToolResult<JsonValue>, AgentToolError>),
+        Done(Box<Result<AgentToolResult<JsonValue>, AgentToolError>>),
         Cancelled,
         TimedOut,
     }
     let outcome = tokio::select! {
         biased;
         // 前台窗口内完成：原样返回，不建后台记录、不发通知。
-        result = &mut inner_future => ForegroundOutcome::Done(result),
+        result = &mut inner_future => ForegroundOutcome::Done(Box::new(result)),
         // 父 turn 取消：通知内层清理并返回它的 aborted 结果（不转后台）。
         _ = cancelled => ForegroundOutcome::Cancelled,
         _ = timeout_ready => ForegroundOutcome::TimedOut,
     };
     match outcome {
-        ForegroundOutcome::Done(result) => return result,
+        ForegroundOutcome::Done(result) => return *result,
         ForegroundOutcome::Cancelled => {
             inner_cancel.cancel();
             return inner_future.await;
@@ -234,7 +234,7 @@ fn promotion_progress(
 /// 内层清理，绝不留下无主进程。
 #[allow(clippy::too_many_arguments)]
 async fn promote_after_timeout(
-    mut inner_future: BoxFuture<'static, Result<AgentToolResult<JsonValue>, AgentToolError>>,
+    inner_future: BoxFuture<'static, Result<AgentToolResult<JsonValue>, AgentToolError>>,
     inner_cancel: CancellationToken,
     manager: Arc<BackgroundTaskManager>,
     parent_session_id: String,
@@ -339,16 +339,16 @@ async fn run_promoted_bash(
         attach_output(&mut guard, output.clone());
     }
     enum PromotedOutcome {
-        Done(Result<AgentToolResult<JsonValue>, AgentToolError>),
+        Done(Box<Result<AgentToolResult<JsonValue>, AgentToolError>>),
         Cancelled,
     }
     let outcome = tokio::select! {
         biased;
-        result = &mut inner_future => PromotedOutcome::Done(result),
+        result = &mut inner_future => PromotedOutcome::Done(Box::new(result)),
         _ = context.cancel.cancelled() => PromotedOutcome::Cancelled,
     };
     let result = match outcome {
-        PromotedOutcome::Done(result) => result,
+        PromotedOutcome::Done(result) => *result,
         PromotedOutcome::Cancelled => {
             inner_cancel.cancel();
             inner_future.await

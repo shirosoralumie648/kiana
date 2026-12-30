@@ -354,6 +354,15 @@ impl Dialog {
         self.guard.draft_preview = text.replace('\n', " ");
     }
 
+    /// 有草稿横幅时给横幅留位置，其余情况按卡片内容分配行数。
+    pub(super) fn card_rows(&self, rows: usize) -> usize {
+        if self.guard.banner || (self.action.is_some() && self.preview.is_none()) {
+            rows.min(12)
+        } else {
+            rows
+        }
+    }
+
     pub(super) fn render_too_small(
         &mut self,
         t: Theme,

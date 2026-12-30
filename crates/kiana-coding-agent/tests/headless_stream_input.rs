@@ -1,5 +1,6 @@
 //! 真实 CLI 与本地 OpenAI-compatible 模型服务的无头契约测试。
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -196,6 +197,8 @@ struct Stream {
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
     seen: Vec<Value>,
+    buffered: VecDeque<Vec<u8>>,
+    partial: Vec<u8>,
 }
 
 impl Stream {
@@ -213,6 +216,8 @@ impl Stream {
             input,
             output,
             seen: Vec::new(),
+            buffered: VecDeque::new(),
+            partial: Vec::new(),
         }
     }
 
@@ -231,24 +236,30 @@ impl Stream {
 
     async fn receive(&mut self, kind: &str) -> Value {
         tokio::time::timeout(WAIT, async {
-            let mut line = String::new();
             loop {
-                line.clear();
-                if self.output.read_line(&mut line).await.unwrap() == 0 {
-                    let mut error = String::new();
-                    self.child
-                        .stderr
-                        .take()
-                        .unwrap()
-                        .read_to_string(&mut error)
-                        .await
-                        .unwrap();
-                    panic!(
-                        "kiana closed stdout waiting for {kind}: {error}; seen={:?}",
-                        self.seen
-                    );
-                }
-                let frame: Value = serde_json::from_str(&line).unwrap();
+                let line = if let Some(line) = self.buffered.pop_front() {
+                    line
+                } else {
+                    let mut line = std::mem::take(&mut self.partial);
+                    let read = self.output.read_until(b'\n', &mut line).await.unwrap();
+                    if read != 0 || !line.is_empty() {
+                        line
+                    } else {
+                        let mut error = String::new();
+                        self.child
+                            .stderr
+                            .take()
+                            .unwrap()
+                            .read_to_string(&mut error)
+                            .await
+                            .unwrap();
+                        panic!(
+                            "kiana closed stdout waiting for {kind}: {error}; seen={:?}",
+                            self.seen
+                        );
+                    }
+                };
+                let frame: Value = serde_json::from_slice(&line).unwrap();
                 self.seen.push(frame.clone());
                 if frame["type"] == kind {
                     return frame;
@@ -262,7 +273,8 @@ impl Stream {
     async fn finish(mut self) -> Output {
         drop(self.input.take());
         tokio::time::timeout(WAIT, async {
-            let mut stdout = Vec::new();
+            let mut stdout: Vec<u8> = self.buffered.drain(..).flatten().collect();
+            stdout.extend_from_slice(&self.partial);
             // 并发排空事件流，防止管道写满后子进程等不到退出。
             let (output, drained) = tokio::join!(
                 self.child.wait_with_output(),
@@ -275,6 +287,30 @@ impl Stream {
         })
         .await
         .expect("kiana did not exit")
+    }
+
+    async fn wait_for_requests(&mut self, server: &MockServer, count: usize) {
+        tokio::time::timeout(WAIT, async {
+            let mut output_closed = false;
+            while requests(server).await.len() < count {
+                tokio::select! {
+                    read = self.output.read_until(b'\n', &mut self.partial), if !output_closed => {
+                        let read = read.unwrap();
+                        if read == 0 {
+                            output_closed = true;
+                        }
+                        if read == 0 || self.partial.last() == Some(&b'\n') {
+                            if !self.partial.is_empty() {
+                                self.buffered.push_back(std::mem::take(&mut self.partial));
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("mock provider did not receive the request");
     }
 }
 
@@ -379,7 +415,7 @@ async fn stream_input_interrupt_end_eof() {
         mount(&server, vec![held, text_reply("next answer")]).await;
         let mut stream = Stream::start(&project, &[]);
         stream.send(user("first")).await;
-        wait_for_requests(&server, 1).await;
+        stream.wait_for_requests(&server, 1).await;
         if subtype == "eof" {
             let output = stream.finish().await;
             assert_exit(&output, 0);

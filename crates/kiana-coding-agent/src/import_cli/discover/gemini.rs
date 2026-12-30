@@ -6,12 +6,12 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::import_cli::secrets::text_has_secret;
-use crate::import_cli::types::{Action, Entry, Item, Scope, Status, Tool};
+use crate::import_cli::types::{Action, Entry, Item, ItemSpec, Scope, Status, Tool};
 use crate::import_cli::util::{canonical_digest, path_string, read_text, sha256_text, short_hash};
 
 use super::assets::{add_cannot_import, add_global_instruction, add_text_entry, scan_skills_root};
 use super::gemini_commands::scan_commands;
-use super::mcp::add_mcp_entry;
+use super::mcp::{McpLocation, add_mcp_entry};
 use super::{DiscoverContext, note_source};
 
 pub fn scan(ctx: &DiscoverContext, out: &mut Vec<Entry>, sources: &mut Vec<String>) {
@@ -184,12 +184,14 @@ fn scan_settings(
                 let item = Item::new(
                     format!("gemini:commonSetting:{}:contextFileName", scope.as_str()),
                     Tool::Gemini,
-                    "commonSetting",
-                    scope,
-                    &path_string(source),
-                    &path_string(&target),
-                    Status::NeedsChanges,
-                    "contextFileName 暂不支持自动映射，请手动确认项目指令文件",
+                    ItemSpec {
+                        kind: "commonSetting",
+                        scope,
+                        source: &path_string(source),
+                        target: &path_string(&target),
+                        status: Status::NeedsChanges,
+                        reason: "contextFileName 暂不支持自动映射，请手动确认项目指令文件",
+                    },
                 );
                 out.push(Entry::new(item, Action::None));
             }
@@ -236,18 +238,31 @@ fn scan_mcp_servers(
             let item = Item::new(
                 format!("gemini:mcp:{}:{name}", scope.as_str()),
                 Tool::Gemini,
-                "mcp",
-                scope,
-                &path_string(source),
-                &path_string(target),
-                Status::CannotImport,
-                &format!("不支持的 MCP transport：{kind}"),
+                ItemSpec {
+                    kind: "mcp",
+                    scope,
+                    source: &path_string(source),
+                    target: &path_string(target),
+                    status: Status::CannotImport,
+                    reason: &format!("不支持的 MCP transport：{kind}"),
+                },
             );
             out.push(Entry::new(item, Action::None));
             continue;
         }
         let mapped = map_gemini_server(raw);
-        add_mcp_entry(ctx, Tool::Gemini, scope, source, target, name, &mapped, out);
+        add_mcp_entry(
+            &McpLocation {
+                ctx,
+                tool: Tool::Gemini,
+                scope,
+                source,
+                target,
+            },
+            name,
+            &mapped,
+            out,
+        );
     }
 }
 
@@ -311,12 +326,14 @@ fn add_model(
         let mut item = Item::new(
             item_id,
             Tool::Gemini,
-            "commonSetting",
-            scope,
-            &path_string(source),
-            &path_string(target),
-            Status::NeedsChanges,
-            "model 包含疑似密钥，未导入",
+            ItemSpec {
+                kind: "commonSetting",
+                scope,
+                source: &path_string(source),
+                target: &path_string(target),
+                status: Status::NeedsChanges,
+                reason: "model 包含疑似密钥，未导入",
+            },
         );
         item.importable = false;
         item.secret_keys = vec!["model".to_string()];
@@ -326,12 +343,14 @@ fn add_model(
     let item = Item::new(
         item_id,
         Tool::Gemini,
-        "commonSetting",
-        scope,
-        &path_string(source),
-        &path_string(target),
-        Status::Usable,
-        "映射为默认模型 defaultModel",
+        ItemSpec {
+            kind: "commonSetting",
+            scope,
+            source: &path_string(source),
+            target: &path_string(target),
+            status: Status::Usable,
+            reason: "映射为默认模型 defaultModel",
+        },
     );
     let digest = sha256_text(model);
     let mut entry = Entry::new(
@@ -396,12 +415,14 @@ fn add_include_dirs(
             let mut entry_item = Item::new(
                 item_id,
                 Tool::Gemini,
-                "permissionDir",
-                scope,
-                &path_string(source),
-                &path_string(target),
-                Status::NeedsChanges,
-                "目录路径包含疑似密钥，未导入",
+                ItemSpec {
+                    kind: "permissionDir",
+                    scope,
+                    source: &path_string(source),
+                    target: &path_string(target),
+                    status: Status::NeedsChanges,
+                    reason: "目录路径包含疑似密钥，未导入",
+                },
             );
             entry_item.importable = false;
             entry_item.secret_keys = vec!["content".to_string()];
@@ -411,12 +432,14 @@ fn add_include_dirs(
         let item = Item::new(
             item_id,
             Tool::Gemini,
-            "permissionDir",
-            scope,
-            &path_string(source),
-            &path_string(target),
-            Status::Usable,
-            "导入为额外可写目录 additionalDirectories",
+            ItemSpec {
+                kind: "permissionDir",
+                scope,
+                source: &path_string(source),
+                target: &path_string(target),
+                status: Status::Usable,
+                reason: "导入为额外可写目录 additionalDirectories",
+            },
         );
         let digest = sha256_text(dir);
         let mut entry = Entry::new(

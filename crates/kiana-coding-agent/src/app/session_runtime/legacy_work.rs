@@ -9,7 +9,10 @@ pub(super) fn prepare_continuity(
     settings: &SettingsManager,
     manager: &SessionManager,
 ) -> Option<ContinuityOptions> {
-    let continuity_default = if captures.parsed.ephemeral || captures.parsed.remote.is_some() {
+    let continuity_default = if captures.parsed.ephemeral
+        || captures.parsed.no_session
+        || captures.parsed.remote.is_some()
+    {
         None
     } else {
         default_interactive_continuity(

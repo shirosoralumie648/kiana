@@ -100,6 +100,8 @@
 
 ## 上下文压缩与工具输出存档
 
+短会话的压缩回退预算不计系统消息，避免因系统提示词过长而误报会话太小；请求窗口和实际用量仍按各自的估算与记录计算。
+
 会话层在每轮结束时检查模型窗口和当前压缩边界。达到配置的触发线时，`kiana-session::agent_session::compaction` 使用 `kiana-session-core::compaction` 生成摘要并保留最近消息。发送前的窗口预检发现输入将超限时，会先按同一作用域运行压缩，再用新的投影重建请求。若关闭自动压缩或重建后仍然超限，预检返回窗口错误。发送前还会用同一套估算和 4096 token 输出安全余量计算剩余回答空间：低于最低值（窗口的八分之一，最高 4096 token；模型自身 `max_tokens` 更小时以模型为准）时同样先按作用域压缩。压缩后仍不足或自动压缩关闭时不发送只能输出极少 token 的请求，而是返回包含窗口、输入、系统提示词、工具说明、历史消息、安全余量、剩余空间、最低值和差额的说明，并建议减少启用的工具（精简模式）、换更大窗口的模型或新开会话；系统提示词与工具说明合计超过窗口一半时优先提示精简工具。实现入口为 [`answer_room.rs`](../../crates/kiana-session-core/src/compaction/answer_room.rs) 和 [`request.rs`](../../crates/kiana-session/src/agent_session/request.rs)。工具调用链中的未完成调用不会被轮末压缩切开。
 
 压缩参数由 `compaction.enabled`、`compaction.trigger`、`reserveTokens`、`keepRecentTokens` 和精确的 provider/model 覆盖共同决定。已知窗口时，默认在 80% 触发，最高为 90%，隐式近期保留量为窗口的四分之一且最多 20,000 token。近期消息选择和 Work checkpoint 都按当前可见作用域计算。压缩触发检查复用请求构造时已解析的作用域投影，不在同一轮重复解析。本地估算分别计量字符宽度与图片，并在有可用的上游 usage 时校准。请求前缀摘要按消息前缀增量缓存，只序列化新增消息，与整份重算逐字节一致。压缩会在会话里留下边界和摘要记录，UI 通过 `/compact`、`/autocompact` 和 `/context` 显示状态，细节见[会话、分支与恢复](user/sessions.md#上下文压缩)。

@@ -170,6 +170,9 @@ impl SessionManager {
         } else {
             self.selected_snapshot = None;
             self.selected_digest = None;
+            if let Some(lease) = &self.writer_lease {
+                lease.enable_sharing();
+            }
         }
         result
     }

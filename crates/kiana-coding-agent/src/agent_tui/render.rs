@@ -351,20 +351,20 @@ impl Ui {
         } else {
             Mint
         };
-        menu::compose_accented(
-            t,
+        menu::compose_accented(menu::AccentedCompose {
+            theme: t,
             editor,
             prompt,
-            localized.as_deref().unwrap_or(placeholder),
-            w,
-            if rows < 15 && (!self.queue.is_empty() || self.stash.is_some()) {
+            placeholder: localized.as_deref().unwrap_or(placeholder),
+            width: w,
+            height: if rows < 15 && (!self.queue.is_empty() || self.stash.is_some()) {
                 (rows / 4).max(1)
             } else {
                 rows.saturating_sub(6).clamp(1, rows.max(1) / 3 + 1)
             },
-            rows > 25 && self.picker.is_none(),
+            padded: rows > 25 && self.picker.is_none(),
             accent,
-        )
+        })
     }
 
     fn context_rows(&self, w: usize, rows: usize, room: usize) -> (Vec<String>, Hits<Target>) {

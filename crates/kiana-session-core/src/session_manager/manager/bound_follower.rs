@@ -95,20 +95,9 @@ impl BoundTakeoverPlan {
             match SessionWriterLease::acquire_fresh_for_session(
                 Path::new(&path),
                 Some(&self.session_id),
+                false,
             ) {
                 Ok(lease) => {
-                    if cancel.is_some_and(CancellationToken::is_cancelled) {
-                        drop(lease);
-                        request
-                            .finish(Duration::from_millis(250))
-                            .map_err(|error| SessionManagerError::SessionFileConflict {
-                                path: path.clone(),
-                                reason: format!("bound takeover cancellation uncertain: {error}"),
-                            })?;
-                        return Err(SessionManagerError::SessionFileConflict {
-                            path, reason: "bound takeover cancelled after lease acquisition; writer ownership may have changed".into(),
-                        });
-                    }
                     after_acquired.take().expect("single acquisition")();
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
                         drop(lease);

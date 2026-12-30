@@ -99,18 +99,18 @@ pub fn apply_entries(
             }
         }
     }
-    if !staged_ids.is_empty() {
-        if let Err(error) = save_pending_hooks(agent_dir, pending) {
-            pending.hooks.truncate(pending_before);
-            had_failure = true;
-            for row in results.iter_mut() {
-                if staged_ids.contains(&row.id) {
-                    row.outcome = "failed".to_string();
-                    row.reason = format!("保存待确认 hooks 失败：{error}");
-                }
+    if !staged_ids.is_empty()
+        && let Err(error) = save_pending_hooks(agent_dir, pending)
+    {
+        pending.hooks.truncate(pending_before);
+        had_failure = true;
+        for row in results.iter_mut() {
+            if staged_ids.contains(&row.id) {
+                row.outcome = "failed".to_string();
+                row.reason = format!("保存待确认 hooks 失败：{error}");
             }
-            batch_items.retain(|item| !staged_ids.contains(&item.item_id));
         }
+        batch_items.retain(|item| !staged_ids.contains(&item.item_id));
     }
     let final_import_id = if batch_items.is_empty() {
         String::new()
@@ -329,10 +329,10 @@ fn apply_mcp(
 ) -> Result<StepOutcome, String> {
     let target = Path::new(&entry.item.target);
     let created_file = !path_exists(target);
-    if let Some(servers) = read_mcp_servers_map(target)? {
-        if servers.contains_key(name) {
-            return Err("目标已存在同名 MCP 服务器且配置不同，不会覆盖".to_string());
-        }
+    if let Some(servers) = read_mcp_servers_map(target)?
+        && servers.contains_key(name)
+    {
+        return Err("目标已存在同名 MCP 服务器且配置不同，不会覆盖".to_string());
     }
     let validated = validate_mcp_server_config(name, config)
         .map_err(|error| format!("MCP 配置无法映射：{error}"))?;

@@ -139,8 +139,7 @@ fn build_layered(
             "{}\n\n{}",
             templates::TRUTH_AND_COCKPIT,
             templates::SAFETY_AND_BOUNDARIES
-        )
-        .into(),
+        ),
     );
     insert_tool_sections(&mut sections, &options, &declared_tools);
     if include_docs {

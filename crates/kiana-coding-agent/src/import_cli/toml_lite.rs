@@ -452,12 +452,11 @@ impl Parser {
         if let Ok(number) = token.parse::<i64>() {
             return Ok(Value::Number(Number::from(number)));
         }
-        if token.contains('.') || token.contains('e') || token.contains('E') {
-            if let Ok(number) = token.parse::<f64>() {
-                if let Some(number) = Number::from_f64(number) {
-                    return Ok(Value::Number(number));
-                }
-            }
+        if (token.contains('.') || token.contains('e') || token.contains('E'))
+            && let Ok(number) = token.parse::<f64>()
+            && let Some(number) = Number::from_f64(number)
+        {
+            return Ok(Value::Number(number));
         }
         Err(TomlError::new(self.line, "无法解析的 TOML 值"))
     }

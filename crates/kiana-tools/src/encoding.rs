@@ -38,10 +38,6 @@ impl DetectedEncoding {
         self.encoding.name()
     }
 
-    pub(crate) fn is_utf8(self) -> bool {
-        self.encoding == UTF_8
-    }
-
     /// Hint appended to read output so the model knows the file is not UTF-8.
     pub(crate) fn read_note(self) -> Option<String> {
         if self.encoding == UTF_8 {
@@ -157,10 +153,10 @@ pub(crate) fn detect(
     let has_nul = bytes.contains(&0);
 
     // 2. BOM-less UTF-16: explicit UTF-16 hint, then NUL-pattern heuristic.
-    if let Some(encoding) = hint.filter(|encoding| *encoding == UTF_16LE || *encoding == UTF_16BE) {
-        if let Some(detected) = detect_utf16_hint(bytes, encoding) {
-            return Ok(detected);
-        }
+    if let Some(encoding) = hint.filter(|encoding| *encoding == UTF_16LE || *encoding == UTF_16BE)
+        && let Some(detected) = detect_utf16_hint(bytes, encoding)
+    {
+        return Ok(detected);
     }
     // A BOM-less UTF-16 CJK file can look like LE ASCII + NULs (or even valid UTF-8
     // with embedded NUL, for example `一一\n`). Check the CJK interpretation before the
@@ -178,17 +174,16 @@ pub(crate) fn detect(
     }
 
     // 4. Explicit non-UTF-8 hint, if it decodes plausibly.
-    if let Some(encoding) = hint.filter(|encoding| *encoding != UTF_8) {
-        if let Some(text) = strict_decode(bytes, encoding) {
-            if looks_like_text(&text) {
-                return Ok(DetectedEncoding {
-                    encoding,
-                    bom: &[],
-                    source: EncodingSource::Hint,
-                    confident: true,
-                });
-            }
-        }
+    if let Some(encoding) = hint.filter(|encoding| *encoding != UTF_8)
+        && let Some(text) = strict_decode(bytes, encoding)
+        && looks_like_text(&text)
+    {
+        return Ok(DetectedEncoding {
+            encoding,
+            bom: &[],
+            source: EncodingSource::Hint,
+            confident: true,
+        });
     }
 
     // 5. BOM-less UTF-16 with CJK content, and GBK/GB18030 guesses. These can be
@@ -197,7 +192,7 @@ pub(crate) fn detect(
     let gbk = detect_gbk(bytes);
 
     match (utf16, gbk) {
-        (Some((utf16_detected, utf16_cjk, _)), Some((gbk_detected, gbk_cjk, gbk_ascii))) => {
+        (Some((utf16_detected, utf16_cjk, _)), Some((_, gbk_cjk, gbk_ascii))) => {
             // UTF-16LE "中文" bytes also decode as GBK to a mix of ASCII and one CJK
             // character. Prefer UTF-16 only in that clear case; otherwise refuse to guess.
             if utf16_cjk >= 2 && gbk_cjk < utf16_cjk && gbk_ascii > 0 {
@@ -228,7 +223,7 @@ pub(crate) fn utf8() -> DetectedEncoding {
 }
 
 fn detect_utf16_hint(bytes: &[u8], encoding: &'static Encoding) -> Option<DetectedEncoding> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let text = strict_decode(bytes, encoding)?;
@@ -244,7 +239,7 @@ fn detect_utf16_hint(bytes: &[u8], encoding: &'static Encoding) -> Option<Detect
 }
 
 fn detect_utf16_nul_pattern(bytes: &[u8]) -> Option<DetectedEncoding> {
-    if bytes.len() < 2 || bytes.len() % 2 != 0 {
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
         return None;
     }
     let pairs = bytes.len() / 2;
@@ -288,7 +283,7 @@ fn detect_utf16_nul_pattern(bytes: &[u8]) -> Option<DetectedEncoding> {
 }
 
 fn detect_utf16_cjk(bytes: &[u8]) -> Option<(DetectedEncoding, usize, usize)> {
-    if bytes.len() < 4 || bytes.len() % 2 != 0 {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut found = None;
@@ -592,6 +587,20 @@ mod tests {
                 detected.encoding,
                 if little_endian { UTF_16LE } else { UTF_16BE }
             );
+            assert!(detected.bom.is_empty());
+            assert_eq!(encode_with_bom(&decoded, detected).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_goldens_round_trip_as_bomless_utf16le() {
+        for (bytes, text) in [
+            ([0xf0, 0x80, 0x80, 0x80], "胰肀"),
+            ([0xf5, 0x80, 0x80, 0x80], "胵肀"),
+        ] {
+            let (decoded, detected) = decode(&bytes, None).unwrap();
+            assert_eq!(&*decoded, text);
+            assert_eq!(detected.encoding, UTF_16LE);
             assert!(detected.bom.is_empty());
             assert_eq!(encode_with_bom(&decoded, detected).unwrap(), bytes);
         }

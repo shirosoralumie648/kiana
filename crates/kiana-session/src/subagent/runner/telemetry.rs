@@ -119,10 +119,12 @@ impl TelemetrySubscription {
         inner.subscription.unsubscribe();
         let state = &inner.state;
         state.telemetry.interrupt_open_spans().await;
-        if let Some(turn) = lock(&state.turn_span).take() {
+        let turn = lock(&state.turn_span).take();
+        if let Some(turn) = turn {
             turn.finish_interrupted().await;
         }
-        if let Some(span) = lock(&state.agent_run_span).take() {
+        let span = lock(&state.agent_run_span).take();
+        if let Some(span) = span {
             span.finish_interrupted().await;
         }
         state.telemetry.end_agent_run();

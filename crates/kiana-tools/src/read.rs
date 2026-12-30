@@ -1645,16 +1645,16 @@ async fn record_pdf_failure(
     let outcomes = failure.pages.clone();
     let message = failure.message.clone();
     let result = tokio::task::spawn_blocking(move || {
-        pdf_records::record_failure(
-            &session_file,
-            &session_id,
-            &file,
-            &version,
+        pdf_records::record_failure(pdf_records::FailureRecord {
+            session_file: &session_file,
+            session_id: &session_id,
+            file: &file,
+            version: &version,
             settings,
             total,
-            &outcomes,
-            &message,
-        )
+            outcomes: &outcomes,
+            message: &message,
+        })
     })
     .await;
     match result {

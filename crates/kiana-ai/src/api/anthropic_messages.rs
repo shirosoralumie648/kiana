@@ -3663,7 +3663,7 @@ fn build_params(
         .unwrap_or_default();
     // 工具调用 ID 先按 Anthropic 的字符集与长度限制归一化（复刻 TS 正则的 UTF-16 语义）。
     let mut transformed_messages = transform_messages_with(&context.0.messages, model, None);
-    normalize_anthropic_history(&mut transformed_messages, model)?;
+    normalize_anthropic_history(&mut transformed_messages, model).map_err(|error| *error)?;
     let conversation_messages = if initial_system_message.is_some() {
         transformed_messages
             .get(1..)

@@ -6,34 +6,38 @@ use super::{
     CompactionError, SummaryRequest, WindowHistory, build_summarization_context, estimate_request,
 };
 
+pub(super) struct OverflowWindow {
+    pub(super) prefix_reused: bool,
+    pub(super) sent_estimate: u64,
+    pub(super) overhead: u64,
+    pub(super) available: u64,
+    pub(super) end: usize,
+}
+
 pub(super) fn retry_after_context_overflow(
     error: CompactionError,
-    prefix_reused: bool,
     request: &mut SummaryRequest<'_>,
-    sent_estimate: u64,
-    overhead: u64,
-    available: u64,
+    window: OverflowWindow,
     history: &WindowHistory<'_>,
     cursor: &mut usize,
-    end: usize,
     payload_limit: &mut u64,
     retries: &mut usize,
 ) -> Result<(), CompactionError> {
-    if prefix_reused {
+    if window.prefix_reused {
         // A provider overflow may come from the prefix's fixed cost. Retry this
         // history window without the reusable prefix before shrinking its groups.
         request.prefix = None;
         return Ok(());
     }
-    let sent = sent_estimate.saturating_sub(overhead);
+    let sent = window.sent_estimate.saturating_sub(window.overhead);
     let next = sent / 2;
-    if next >= available || next < 2 {
+    if next >= window.available || next < 2 {
         return Err(error);
     }
     if *retries > 0
         && let Some(drop) = retry_head_start(
-            &history.messages[*cursor..end],
-            &history.costs[*cursor..end],
+            &history.messages[*cursor..window.end],
+            &history.costs[*cursor..window.end],
         )
     {
         *cursor += drop;

@@ -7,7 +7,7 @@ use kiana_policy::{PermissionMode, RuleDecision, RuleDisposition, RuleSeverity, 
 use serde_json::Value;
 
 use crate::import_cli::secrets::text_has_secret;
-use crate::import_cli::types::{Action, Entry, Item, Scope, Status, Tool};
+use crate::import_cli::types::{Action, Entry, Item, ItemSpec, Scope, Status, Tool};
 use crate::import_cli::util::{
     canonical_digest, path_string, sha256_text, short_hash, truncate_reason,
 };
@@ -150,12 +150,14 @@ fn process_rule_entry(
         let mut item = Item::new(
             id,
             Tool::Claude,
-            "permissionRule",
-            scope,
-            &source_str,
-            &item_target,
-            Status::NeedsChanges,
-            "权限规则包含疑似密钥，未导入",
+            ItemSpec {
+                kind: "permissionRule",
+                scope,
+                source: &source_str,
+                target: &item_target,
+                status: Status::NeedsChanges,
+                reason: "权限规则包含疑似密钥，未导入",
+            },
         );
         item.importable = false;
         item.secret_keys = vec!["content".to_string()];
@@ -166,12 +168,14 @@ fn process_rule_entry(
     let mut item = Item::new(
         id,
         Tool::Claude,
-        "permissionRule",
-        scope,
-        &source_str,
-        &item_target,
-        status,
-        &reason,
+        ItemSpec {
+            kind: "permissionRule",
+            scope,
+            source: &source_str,
+            target: &item_target,
+            status,
+            reason: &reason,
+        },
     );
     item.importable = status != Status::CannotImport;
     if status == Status::CannotImport {
@@ -233,12 +237,14 @@ fn process_mode(
     let item = Item::new(
         format!("claude:permissionMode:{}:{key}", scope.as_str()),
         Tool::Claude,
-        "permissionMode",
-        scope,
-        &path_string(source),
-        &path_string(target),
-        Status::Usable,
-        &format!("映射为权限模式 {}", mode.as_str()),
+        ItemSpec {
+            kind: "permissionMode",
+            scope,
+            source: &path_string(source),
+            target: &path_string(target),
+            status: Status::Usable,
+            reason: &format!("映射为权限模式 {}", mode.as_str()),
+        },
     );
     let digest = sha256_text(raw);
     let mut entry = Entry::new(
@@ -298,12 +304,14 @@ fn process_dirs(
                 short_hash(dir)
             ),
             Tool::Claude,
-            "permissionDir",
-            scope,
-            &path_string(source),
-            &path_string(target),
-            Status::Usable,
-            "导入为额外可写目录 additionalDirectories",
+            ItemSpec {
+                kind: "permissionDir",
+                scope,
+                source: &path_string(source),
+                target: &path_string(target),
+                status: Status::Usable,
+                reason: "导入为额外可写目录 additionalDirectories",
+            },
         );
         if text_has_secret(dir) {
             let mut item = item;
@@ -372,12 +380,14 @@ fn process_disable_bypass(
             scope.as_str()
         ),
         Tool::Claude,
-        "permissionMode",
-        scope,
-        &path_string(source),
-        &path_string(target),
-        Status::Usable,
-        "导入为禁止跳过权限检查设置",
+        ItemSpec {
+            kind: "permissionMode",
+            scope,
+            source: &path_string(source),
+            target: &path_string(target),
+            status: Status::Usable,
+            reason: "导入为禁止跳过权限检查设置",
+        },
     );
     let digest = canonical_digest(&Value::Bool(flag));
     let mut entry = Entry::new(

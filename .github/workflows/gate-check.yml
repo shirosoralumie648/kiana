@@ -345,6 +345,7 @@ jobs:
       - name: Workspace integration tests (all 29 crates)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.compile.outcome == 'success' && steps.test_programs.outcome == 'success' && (steps.workspace_lib.outcome == 'success' || steps.workspace_lib.outcome == 'failure') }}
         id: workspace
+        # Collect integration diagnostics after a unit failure without clearing that failure.
         run: |
           set -o pipefail
           unset NO_COLOR
@@ -672,11 +673,13 @@ jobs:
         if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         run: |
           npm ci --prefix cloud --ignore-scripts --no-fund --no-audit
-          export KIANA_TEST_BIN="$KIANA_BIN" KIANA_CHROME="$(command -v google-chrome)"
+          export KIANA_TEST_BIN="$KIANA_BIN"
+          KIANA_CHROME="$(command -v google-chrome)"
+          export KIANA_CHROME
           export KIANA_PLAYWRIGHT="$GITHUB_WORKSPACE/cloud/node_modules/playwright/index.mjs"
           test -f "$KIANA_PLAYWRIGHT" && test -x "$KIANA_CHROME"
           # Two of them need files that this repository does not hold. check_tests_wired.py says why.
-          ls scripts/test_*.mjs | grep -vE 'test_(agent_catalog|personal_desk_cloud)\.mjs' \
+          printf '%s\n' scripts/test_*.mjs | grep -vE 'test_(agent_catalog|personal_desk_cloud)\.mjs' \
             | xargs node --test --test-concurrency=2
       - name: Build and test the TypeScript SDK
         id: ts-sdk

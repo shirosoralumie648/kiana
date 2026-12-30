@@ -233,7 +233,10 @@ pub fn stale_cache_estimate(
     context_tokens: u64,
     input_price_per_million: f64,
 ) -> Option<StaleCacheEstimate> {
-    if context_tokens < STALE_CACHE_MIN_CONTEXT_TOKENS || !(idle_ms >= ttl_ms) {
+    let expired = idle_ms
+        .partial_cmp(&ttl_ms)
+        .is_some_and(std::cmp::Ordering::is_ge);
+    if context_tokens < STALE_CACHE_MIN_CONTEXT_TOKENS || !expired {
         return None;
     }
     Some(StaleCacheEstimate {

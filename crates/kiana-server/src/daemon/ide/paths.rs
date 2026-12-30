@@ -1,5 +1,6 @@
 //! Resolves filesystem requests within a workspace and rejects Git metadata paths.
 
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};

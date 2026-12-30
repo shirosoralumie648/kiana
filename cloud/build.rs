@@ -15,6 +15,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "构建脚本把生成的模型目录查表写进 cargo 的 OUT_DIR，不是用户数据"
+)]
 fn main() {
     let dir = PathBuf::from("../crates/kiana-ai/data");
     println!("cargo:rerun-if-changed={}", dir.display());

@@ -9,6 +9,11 @@ use crate::terminal_ui::{
 };
 use kiana_tui::text::visible_width;
 
+type ApprovalAction = (
+    Option<(String, String, String)>,
+    Option<Vec<diff_preview::FileChange>>,
+);
+
 pub(super) struct Dialog {
     pub(super) id: Value,
     action: Option<(String, String, String)>,
@@ -149,10 +154,7 @@ impl Dialog {
         feed: &Feed,
         cwd: &str,
         locale: Locale,
-    ) -> Option<(
-        Option<(String, String, String)>,
-        Option<Vec<diff_preview::FileChange>>,
-    )> {
+    ) -> Option<ApprovalAction> {
         if method == "item/fileChange/requestApproval" {
             let changes = feed.diff(&p["itemId"])?;
             return Some((
@@ -237,9 +239,6 @@ impl Dialog {
         } else {
             self.checked.push(self.selected)
         }
-    }
-    pub(super) fn key(&mut self, key: &str, rows: usize) -> Option<Value> {
-        self.key_at(key, rows, Instant::now())
     }
     /// 当前会话的工具审批卡（Esc 直接拒绝）；Worker 派工审批不算。
     pub(super) fn is_approval(&self) -> bool {
@@ -488,14 +487,16 @@ impl Dialog {
         mut context: Vec<String>,
     ) -> String {
         let total_rows = rows;
-        // 给草稿提示留空间，同时保留至少八行给卡片。
-        let top = if self.guard.banner {
+        let card_top = total_rows - self.card_rows(total_rows);
+        // Give the draft banner room while retaining at least eight card rows.
+        let banner_top = if self.guard.banner {
             total_rows
                 .saturating_sub(12)
                 .max(total_rows.saturating_sub(8).min(2))
         } else {
             0
         };
+        let top = card_top.max(banner_top);
         let rows = total_rows - top;
         self.visible =
             cols >= 24 && total_rows >= 9 && rows >= if self.guard.banner { 8 } else { 9 };

@@ -8,7 +8,7 @@ pub(super) async fn send_websocket_model_frame(
     socket: &mut WsSocket,
     body: &Value,
     signal: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<Option<crate::http::DispatchReceipt>, AiError> {
+) -> Result<Option<crate::http::DispatchReceipt>, Box<AiError>> {
     use futures::Sink;
     use std::{future::poll_fn, pin::Pin};
 
@@ -41,9 +41,9 @@ pub(super) async fn send_websocket_model_frame(
     match signal {
         Some(signal) => tokio::select! {
             biased;
-            _ = signal.cancelled() => Err(AiError::aborted("Request was aborted")),
-            sent = send => sent,
+            _ = signal.cancelled() => Err(Box::new(AiError::aborted("Request was aborted"))),
+            sent = send => sent.map_err(Box::new),
         },
-        None => send.await,
+        None => send.await.map_err(Box::new),
     }
 }

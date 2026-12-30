@@ -7,14 +7,14 @@ use serde_json::{Map, Value};
 
 use crate::import_cli::secrets::text_has_secret;
 use crate::import_cli::toml_lite::parse_toml;
-use crate::import_cli::types::{Action, Entry, Item, Scope, Status, Tool};
+use crate::import_cli::types::{Action, Entry, Item, ItemSpec, Scope, Status, Tool};
 use crate::import_cli::util::{path_string, read_text, sha256_text};
 
 use super::assets::{
-    add_already_supported, add_cannot_import, add_global_instruction, scan_prompts_dir,
-    scan_skills_root,
+    SupportedEntry, add_already_supported, add_cannot_import, add_global_instruction,
+    scan_prompts_dir, scan_skills_root,
 };
-use super::mcp::add_mcp_entry;
+use super::mcp::{McpLocation, add_mcp_entry};
 use super::{DiscoverContext, note_source};
 
 pub fn scan(ctx: &DiscoverContext, out: &mut Vec<Entry>, sources: &mut Vec<String>) {
@@ -74,27 +74,29 @@ pub fn scan(ctx: &DiscoverContext, out: &mut Vec<Entry>, sources: &mut Vec<Strin
     if ctx.scope.includes(Scope::Project) {
         let agents = ctx.cwd.join("AGENTS.md");
         add_already_supported(
-            ctx,
-            Tool::Codex,
-            "instruction",
-            Scope::Project,
-            &agents,
-            &agents,
-            "AGENTS.md",
-            "Kiana 已原生读取项目 AGENTS.md",
+            SupportedEntry {
+                tool: Tool::Codex,
+                kind: "instruction",
+                scope: Scope::Project,
+                source: &agents,
+                target: &agents,
+                id_key: "AGENTS.md",
+                reason: "Kiana 已原生读取项目 AGENTS.md",
+            },
             out,
             sources,
         );
         let override_md = ctx.cwd.join("AGENTS.override.md");
         add_already_supported(
-            ctx,
-            Tool::Codex,
-            "instruction",
-            Scope::Project,
-            &override_md,
-            &override_md,
-            "AGENTS.override.md",
-            "Kiana 已原生读取项目 AGENTS.override.md",
+            SupportedEntry {
+                tool: Tool::Codex,
+                kind: "instruction",
+                scope: Scope::Project,
+                source: &override_md,
+                target: &override_md,
+                id_key: "AGENTS.override.md",
+                reason: "Kiana 已原生读取项目 AGENTS.override.md",
+            },
             out,
             sources,
         );
@@ -221,12 +223,14 @@ fn add_model(
         let mut item = Item::new(
             item_id,
             Tool::Codex,
-            "commonSetting",
-            Scope::Global,
-            &path_string(source),
-            &path_string(target),
-            Status::NeedsChanges,
-            "model 包含疑似密钥，未导入",
+            ItemSpec {
+                kind: "commonSetting",
+                scope: Scope::Global,
+                source: &path_string(source),
+                target: &path_string(target),
+                status: Status::NeedsChanges,
+                reason: "model 包含疑似密钥，未导入",
+            },
         );
         item.importable = false;
         item.secret_keys = vec!["model".to_string()];
@@ -236,12 +240,14 @@ fn add_model(
     let item = Item::new(
         item_id,
         Tool::Codex,
-        "commonSetting",
-        Scope::Global,
-        &path_string(source),
-        &path_string(target),
-        Status::Usable,
-        "映射为默认模型 defaultModel",
+        ItemSpec {
+            kind: "commonSetting",
+            scope: Scope::Global,
+            source: &path_string(source),
+            target: &path_string(target),
+            status: Status::Usable,
+            reason: "映射为默认模型 defaultModel",
+        },
     );
     let digest = sha256_text(model);
     let mut entry = Entry::new(
@@ -276,11 +282,13 @@ fn scan_mcp_servers(ctx: &DiscoverContext, source: &Path, value: &Value, out: &m
     for (name, raw) in sorted {
         let mapped = map_codex_server(raw);
         add_mcp_entry(
-            ctx,
-            Tool::Codex,
-            Scope::Global,
-            source,
-            &target,
+            &McpLocation {
+                ctx,
+                tool: Tool::Codex,
+                scope: Scope::Global,
+                source,
+                target: &target,
+            },
             name,
             &mapped,
             out,

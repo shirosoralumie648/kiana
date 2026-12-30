@@ -579,9 +579,9 @@ async fn unverifiable_acceptance_is_allowed_for_non_pm_delegation() {
             tool_call_message(
                 "task",
                 json!({
-                    "description": "missing artifact",
+                    "description": "subjective report",
                     "prompt": "report done",
-                    "acceptance_criteria": ["file:does-not-exist.txt exists"],
+                    "acceptance_criteria": ["The report is helpful"],
                 }),
             ),
             text_message("child claims success"),
@@ -601,6 +601,51 @@ async fn unverifiable_acceptance_is_allowed_for_non_pm_delegation() {
         assert_eq!(details["status"], "success", "{details}");
         assert_eq!(details["acceptance"]["policy"], "allow_unverified");
         assert_eq!(details["acceptance"]["report"]["status"], "unverified");
+        assert_eq!(
+            details["acceptance"]["report"]["leaves"][0]["checked"],
+            false
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_acceptance_is_rejected_for_non_pm_delegation() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".to_string()]),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "missing artifact",
+                    "prompt": "report done",
+                    "acceptance_criteria": ["file:does-not-exist.txt exists"],
+                }),
+            ),
+            text_message("child claims success"),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        let result = get_tool_result(&harness, "task");
+        assert!(result.is_error, "failed acceptance must fail: {result:?}");
+        let details = result.details.expect("details");
+        assert_eq!(details["status"], "failed", "{details}");
+        assert_eq!(details["acceptance"]["policy"], "allow_unverified");
+        assert_eq!(details["acceptance"]["report"]["status"], "failed");
+        assert_eq!(
+            details["acceptance"]["report"]["leaves"][0]["checked"],
+            true
+        );
+        assert_eq!(details["acceptance"]["report"]["leaves"][0]["holds"], false);
         harness.cleanup();
     })
     .await;

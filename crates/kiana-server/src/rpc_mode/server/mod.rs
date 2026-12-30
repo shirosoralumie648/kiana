@@ -90,6 +90,7 @@ pub struct RpcServer {
     /// 信号处理器只注册一次。
     signals_registered: AtomicBool,
     /// 让信号监听任务退出（清理时与 `sigaction` 还原一起触发）。
+    #[cfg(unix)]
     signals_stop: CancellationToken,
     /// `process.off` 的等价物：还原注册前的 `sigaction` 并取消监听任务。
     ///
@@ -181,6 +182,7 @@ impl RpcServer {
             force_exit_code: AtomicI32::new(NO_FORCE_EXIT),
             input_stop: CancellationToken::new(),
             signals_registered: AtomicBool::new(false),
+            #[cfg(unix)]
             signals_stop: CancellationToken::new(),
             signal_cleanups: Mutex::new(Vec::new()),
             signal_tasks: Mutex::new(Vec::new()),

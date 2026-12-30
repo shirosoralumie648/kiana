@@ -858,17 +858,15 @@ pub(in crate::service) async fn filter_claim(
     desk: &str,
     current: &Desk,
     at: u64,
-    trusted: bool,
-    sid: &str,
-    claim_id: &str,
+    claim: (bool, &str, &str),
 ) -> Api<Option<Value>> {
-    let table = if trusted {
+    let table = if claim.0 {
         Table::Device
     } else {
         Table::Legacy
     };
     Ok(
-        filter_inflight(db, env, desk, current, at, Some((table, sid, claim_id)))
+        filter_inflight(db, env, desk, current, at, Some((table, claim.1, claim.2)))
             .await?
             .into_iter()
             .next()

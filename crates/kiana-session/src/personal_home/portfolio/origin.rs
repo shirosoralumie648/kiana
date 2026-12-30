@@ -223,8 +223,7 @@ fn trim_span(text: &str, start: usize, end: usize) -> (usize, usize) {
 fn segments(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = 0;
-    let mut iter = text.char_indices().peekable();
-    while let Some((index, ch)) = iter.next() {
+    for (index, ch) in text.char_indices() {
         let end = index + ch.len_utf8();
         if EXCERPT_PUNCTUATION.contains(&ch) {
             push_bounded(text, start, end, &mut out);

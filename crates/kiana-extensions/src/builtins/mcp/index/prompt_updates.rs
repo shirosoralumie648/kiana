@@ -465,11 +465,11 @@ fn combine_updates(
             } else {
                 String::new()
             };
-            if !status.is_empty() {
-                if let UserContent::Text(text) = &mut message.content {
-                    text.push_str("\n\n");
-                    text.push_str(&status);
-                }
+            if !status.is_empty()
+                && let UserContent::Text(text) = &mut message.content
+            {
+                text.push_str("\n\n");
+                text.push_str(&status);
             }
             Some(message)
         }

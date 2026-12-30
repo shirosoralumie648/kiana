@@ -366,8 +366,7 @@ impl Core {
                 effective_config.diagnostics(),
             );
         }
-        // Hooks：逐层注册以保留 local > project > user 的来源优先级。初始化失败只记
-        // 诊断，不阻断会话启动。
+        // Hooks 逐层保留 local > project > user 的来源优先级，初始化失败只记诊断。
         let event_listeners = Arc::new(Mutex::new(Vec::new()));
         let hook_audit = Arc::new(SessionHookAudit::new());
         let (hook_runner, hook_diagnostics) = build_hook_runner(
@@ -386,8 +385,7 @@ impl Core {
         };
         startup.phase("hooks");
         let resource_loader_id = session_thread::register_loader(&resource_loader);
-        startup.phase("session");
-        startup.finish();
+        startup.finish_session();
         let root_instructions = resource_loader.get_instructions();
         Ok(Arc::new(Core {
             provenance_sink: Mutex::default(),

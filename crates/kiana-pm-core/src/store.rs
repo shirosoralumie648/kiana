@@ -97,7 +97,7 @@ pub async fn apply_advised_for(
     proposal: Option<Proposal>,
     default_model: Option<&str>,
 ) -> Result<(Desk, Vec<Outbound>), Error> {
-    let mut desk = backend.load().await.map_err(|_| Error::Unavailable)?;
+    let desk = backend.load().await.map_err(|_| Error::Unavailable)?;
     let model = desk.effective_model(default_model);
     apply_advised_loaded(backend, desk, devices, request, now, proposal, model).await
 }

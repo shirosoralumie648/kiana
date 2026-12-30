@@ -226,16 +226,16 @@ impl Ui {
         if self.page.chat() {
             let blank = Editor::default();
             let e = self.drafts.get(&self.draft_key()).unwrap_or(&blank);
-            return Some(menu::compose_accented(
-                t,
-                e,
-                "›",
-                &self.placeholder(w),
-                w,
-                cap,
-                rows >= 18,
-                permission_badge(self.session.permission_mode()).1,
-            ));
+            return Some(menu::compose_accented(menu::AccentedCompose {
+                theme: t,
+                editor: e,
+                prompt: "›",
+                placeholder: &self.placeholder(w),
+                width: w,
+                height: cap,
+                padded: rows >= 18,
+                accent: permission_badge(self.session.permission_mode()).1,
+            }));
         }
         None
     }

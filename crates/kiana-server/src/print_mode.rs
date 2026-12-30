@@ -136,8 +136,8 @@ use self::result::{
     is_loop_guard_stop_message, is_retained_failure, panel_result, standard_assistant_exit_code,
 };
 pub use guidance::{
-    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error, terminal_prompt_error,
-    terminal_prompt_error_for_runtime,
+    MODELS_CONFIG_UNAVAILABLE_HELP, NO_MODELS_HELP, models_config_error,
+    models_config_error_for_runtime, terminal_prompt_error, terminal_prompt_error_for_runtime,
 };
 /// print 模式的输出模式（TS：`mode: "text" | "json"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -666,7 +666,8 @@ impl PrintSession for AgentSessionPrintSession {
     }
 
     fn model_runtime_error(&self) -> Option<String> {
-        self.0.model_runtime().get_error()
+        models_config_error_for_runtime(self.0.model_runtime())
+            .or_else(|| self.0.model_runtime().get_error())
     }
 
     fn model_selection_hint(&self) -> Option<String> {
@@ -1371,10 +1372,14 @@ impl PrintRun {
     }
 
     pub(crate) async fn finish(self, exit: Result<i32, String>) -> i32 {
-        let exit_code = exit.unwrap_or_else(|message| {
-            self.errors.write_line(&message);
-            1
-        });
+        let recorded_signal = self.shared.signal_exit_code.load(Ordering::SeqCst);
+        let exit_code = match recorded_signal {
+            0 => exit.unwrap_or_else(|message| {
+                self.errors.write_line(&message);
+                1
+            }),
+            signal_exit_code => signal_exit_code,
+        };
         // 移除信号处理器后释放会话。信号路径不刷新 stdout。
         for cleanup in self.signal_cleanups {
             cleanup();

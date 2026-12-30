@@ -8,6 +8,7 @@ use super::*;
 mod background;
 mod bundled_tools;
 mod environment_prompt;
+mod environment_scope;
 mod prompt;
 pub(super) mod prompt_snapshot;
 
@@ -65,13 +66,6 @@ impl Core {
         } else {
             sections.shift_remove("git_status");
         }
-    }
-
-    pub(super) fn update_environment_section(&self, sections: &mut IndexMap<String, String>) {
-        sections.insert(
-            "environment".into(),
-            environment_prompt::environment_prompt_section(self),
-        );
     }
 
     pub(super) fn update_project_environment_section(

@@ -146,7 +146,9 @@ impl Repository {
     pub(super) fn begin_journal(&self) -> Result<Journal, String> {
         self.check()?;
         let parent = self.file.with_extension("trials");
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let mut builder = builder;
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

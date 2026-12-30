@@ -365,7 +365,7 @@ impl DeskClient {
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let resolved = {
             let mut chat = self.conversation.borrow_mut();
-            review.resolve(&self.session, exec, &mut *chat, choice)?
+            review.resolve(&self.session, exec, &mut chat, choice)?
         };
         Ok(match resolved {
             Resolved::Message(message) => message,
@@ -465,7 +465,7 @@ impl Desk {
                 };
                 let resolved = {
                     let mut chat = self.conversation.borrow_mut();
-                    review.resolve(&self.session, exec, &mut *chat, choice)
+                    review.resolve(&self.session, exec, &mut chat, choice)
                 };
                 match resolved {
                     Ok(Resolved::Message(message)) => {

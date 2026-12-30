@@ -90,12 +90,15 @@ pub(super) fn child(root: &Path, component: &str) -> io::Result<PathBuf> {
         return Err(invalid());
     }
     let path = root.join(component);
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     if let Err(e) = builder.create(&path)
         && e.kind() != io::ErrorKind::AlreadyExists
     {

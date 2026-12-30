@@ -190,7 +190,7 @@ impl WriteGuard {
                     return failed("revision_unchanged", Some(tool_call_id));
                 }
                 RefreshOutcome::Refreshed {
-                    receipt,
+                    receipt: Box::new(receipt),
                     latency_ms,
                     read_tool: host_tool,
                     tool_call_id,
@@ -207,7 +207,7 @@ impl WriteGuard {
         matched: String,
         result: &CallToolResult,
         write_call_id: &str,
-        receipt: ReadReceipt,
+        receipt: Box<ReadReceipt>,
         latency_ms: u64,
         read_tool: String,
         read_call_id: String,
@@ -344,7 +344,7 @@ impl WriteGuard {
 
 enum RefreshOutcome {
     Refreshed {
-        receipt: ReadReceipt,
+        receipt: Box<ReadReceipt>,
         latency_ms: u64,
         read_tool: String,
         tool_call_id: String,

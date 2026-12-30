@@ -332,7 +332,7 @@ enum RgEvent {
     /// （TS 仍会 `matchCount++`，只是不把匹配放进列表）。
     Match(Option<RgMatch>),
     /// `type === "begin"`：ripgrep 开始搜索某个文件。
-    Begin(Option<String>),
+    Begin,
     /// `type === "summary"`：真实 ripgrep 在流末尾发出的事件。
     Summary,
     /// 其它事件、空白行或无法解析的 JSON。
@@ -351,16 +351,7 @@ fn parse_event(line: &str) -> RgEvent {
     };
     match event.get("type").and_then(JsonValue::as_str) {
         Some("summary") => return RgEvent::Summary,
-        Some("begin") => {
-            let path = event
-                .get("data")
-                .and_then(|data| data.get("path"))
-                .and_then(|path| path.get("text"))
-                .and_then(JsonValue::as_str)
-                .filter(|path| !path.is_empty())
-                .map(str::to_string);
-            return RgEvent::Begin(path);
-        }
+        Some("begin") => return RgEvent::Begin,
         Some("match") => {}
         _ => return RgEvent::Other,
     }

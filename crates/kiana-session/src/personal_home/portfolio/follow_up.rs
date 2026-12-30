@@ -33,10 +33,10 @@ pub(super) struct Watcher {
 impl Watcher {
     pub(super) async fn stop(mut self) {
         self.stop.cancel();
-        if let Some(task) = self.task.take() {
-            if let Err(error) = task.await {
-                kiana_core::tracing::warn!(target: "kiana::portfolio", "follow-up watcher task failed: {error}");
-            }
+        if let Some(task) = self.task.take()
+            && let Err(error) = task.await
+        {
+            kiana_core::tracing::warn!(target: "kiana::portfolio", "follow-up watcher task failed: {error}");
         }
         if let Some(scan) = self
             .scan

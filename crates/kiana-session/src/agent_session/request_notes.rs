@@ -23,11 +23,28 @@ fn user_note(text: String, timestamp: i64) -> AgentMessage {
     }))
 }
 
+struct NotesUpdate<'a> {
+    scope: &'a ScopedProjection,
+    owner: String,
+    messages: &'a mut Vec<AgentMessage>,
+    home: Option<String>,
+    plan: Option<String>,
+    extra: Option<String>,
+    before_input: bool,
+}
+
 impl Notes {
-    fn reanchor(&mut self, scope: &ScopedProjection, owner: &str, end: usize, home: Option<&str>) {
+    fn reanchor(
+        &mut self,
+        scope: &ScopedProjection,
+        owner: &str,
+        message_count: usize,
+        home: Option<&str>,
+    ) {
+        // A truncated or forked timeline must not see notes from a later turn.
         if self.owner != owner
             || !scope.included_entry_ids.starts_with(&self.ids)
-            || self.history.iter().any(|(at, _)| *at > end)
+            || self.history.iter().any(|(at, _)| *at > message_count)
             || (self.snapshot.is_some() && home.is_none())
         {
             *self = Self {
@@ -37,18 +54,22 @@ impl Notes {
         }
     }
 
-    fn update(
-        &mut self,
-        scope: &ScopedProjection,
-        owner: String,
-        messages: &mut Vec<AgentMessage>,
-        home: Option<String>,
-        plan: Option<String>,
-        extra: Option<String>,
-        before_input: bool,
-    ) {
-        // A truncated or forked timeline must not see notes from a later turn.
-        self.reanchor(scope, &owner, messages.len(), home.as_deref());
+    fn update(&mut self, update: NotesUpdate<'_>) {
+        self.reanchor(
+            update.scope,
+            &update.owner,
+            update.messages.len(),
+            update.home.as_deref(),
+        );
+        let NotesUpdate {
+            scope,
+            owner: _,
+            messages,
+            home,
+            plan,
+            extra,
+            before_input,
+        } = update;
         self.ids.clone_from(&scope.included_entry_ids);
         let end = messages.len();
         if let Some(next) = home
@@ -207,15 +228,15 @@ impl Core {
             (reminder, extra)
         };
         let before_input = self.in_personal_workspace();
-        notes.update(
+        notes.update(NotesUpdate {
             scope,
             owner,
-            &mut context.messages,
+            messages: &mut context.messages,
             home,
-            reminder,
+            plan: reminder,
             extra,
             before_input,
-        );
+        });
     }
 }
 
@@ -297,28 +318,28 @@ mod tests {
         let mut messages = scope.messages.clone();
         let initial = "<pm-home >\nunchanged\noriginal\n</pm-home>";
         let updated = "<pm-home >\nunchanged\nupdated\n</pm-home>";
-        notes.update(
-            &scope,
-            "owner".into(),
-            &mut messages,
-            Some(initial.into()),
-            None,
-            None,
-            true,
-        );
+        notes.update(NotesUpdate {
+            scope: &scope,
+            owner: "owner".into(),
+            messages: &mut messages,
+            home: Some(initial.into()),
+            plan: None,
+            extra: None,
+            before_input: true,
+        });
         let sent = messages;
         scope.included_entry_ids.push("second".into());
         scope.messages.push(user_note("second".into(), 2));
         let mut messages = scope.messages.clone();
-        notes.update(
-            &scope,
-            "owner".into(),
-            &mut messages,
-            Some(updated.into()),
-            None,
-            None,
-            true,
-        );
+        notes.update(NotesUpdate {
+            scope: &scope,
+            owner: "owner".into(),
+            messages: &mut messages,
+            home: Some(updated.into()),
+            plan: None,
+            extra: None,
+            before_input: true,
+        });
         assert!(messages.starts_with(&sent));
         let view = texts(&messages);
         assert_eq!(view.len(), 4);
@@ -326,39 +347,39 @@ mod tests {
         assert!(view[2].contains("- original\n+ updated"));
         assert!(!view[2].contains("unchanged"));
         let mut replay = scope.messages.clone();
-        notes.update(
-            &scope,
-            "owner".into(),
-            &mut replay,
-            Some(updated.into()),
-            None,
-            None,
-            true,
-        );
+        notes.update(NotesUpdate {
+            scope: &scope,
+            owner: "owner".into(),
+            messages: &mut replay,
+            home: Some(updated.into()),
+            plan: None,
+            extra: None,
+            before_input: true,
+        });
         assert_eq!(messages, replay);
 
         let fork = home_scope("fork");
         let mut messages = fork.messages.clone();
-        notes.update(
-            &fork,
-            "owner".into(),
-            &mut messages,
-            Some("fork-state".into()),
-            None,
-            None,
-            true,
-        );
+        notes.update(NotesUpdate {
+            scope: &fork,
+            owner: "owner".into(),
+            messages: &mut messages,
+            home: Some("fork-state".into()),
+            plan: None,
+            extra: None,
+            before_input: true,
+        });
         assert_eq!(texts(&messages), vec!["fork-state", "fork"]);
         let mut messages = fork.messages.clone();
-        notes.update(
-            &fork,
-            "new-owner".into(),
-            &mut messages,
-            Some("allowed".into()),
-            None,
-            None,
-            true,
-        );
+        notes.update(NotesUpdate {
+            scope: &fork,
+            owner: "new-owner".into(),
+            messages: &mut messages,
+            home: Some("allowed".into()),
+            plan: None,
+            extra: None,
+            before_input: true,
+        });
         assert_eq!(texts(&messages), vec!["allowed", "fork"]);
     }
 }

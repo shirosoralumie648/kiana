@@ -323,7 +323,7 @@ pub(super) fn transcript_for_context(context: &AgentContext) -> TranscriptContex
         .unwrap_or_default();
     let changes = get_tool_state_changes(&previous, &current);
     let tools = (!changes.tools_added.is_empty()).then_some(changes.tools_added);
-    normalize_context(&Context {
+    kiana_ai::utils::transcript::normalize_owned_context(Context {
         system_prompt: None,
         messages,
         tools,

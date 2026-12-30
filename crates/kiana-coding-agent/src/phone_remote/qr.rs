@@ -223,9 +223,7 @@ fn encode(text: &str) -> Option<Vec<Vec<bool>>> {
     }
     let capacity = data_codewords(version) * 8;
     let terminator = 4.min(capacity - bits.len());
-    for _ in 0..terminator {
-        bits.push(false);
-    }
+    bits.extend(std::iter::repeat_n(false, terminator));
     while bits.len() % 8 != 0 {
         bits.push(false);
     }
@@ -321,9 +319,7 @@ pub fn render(text: &str) -> Option<Vec<String>> {
     let mut lines = Vec::with_capacity(grid.len() / 2);
     for pair in grid.chunks(2) {
         let mut line = String::with_capacity(full);
-        for x in 0..full {
-            let top = pair[0][x];
-            let bottom = pair[1][x];
+        for (&top, &bottom) in pair[0].iter().zip(&pair[1]) {
             line.push(match (top, bottom) {
                 (true, true) => '█',
                 (true, false) => '▀',

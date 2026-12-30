@@ -31,6 +31,7 @@ pub(crate) struct PromptSnapshotState {
     pub(crate) frozen: bool,
     pub(crate) revision: u64,
     pub(crate) snapshot: Option<PromptSnapshot>,
+    last_skill_reminder: Option<(u64, String)>,
     snapshot_guard: Option<scope::BranchGuard>,
     pending_note: Option<PendingPromptNote>,
     eligible_note: Option<String>,
@@ -45,6 +46,7 @@ struct PendingPromptNote {
     guard: scope::BranchGuard,
     paths: Vec<String>,
     reread_paths: Vec<String>,
+    skill_reminder: Option<(u64, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,13 +97,20 @@ fn split_skill_reminder(text: Option<&str>) -> (String, Option<String>) {
     let Some(text) = text else {
         return (String::new(), None);
     };
-    if let Some(start) = text.find("<skill_change_reminders>") {
-        let base = text[..start].trim_end().to_string();
-        let reminder = text[start..].trim().to_string();
-        (base, (!reminder.is_empty()).then_some(reminder))
-    } else {
-        (text.trim_end().to_string(), None)
-    }
+    const OPEN: &str = "<skill_change_reminders>";
+    const CLOSE: &str = "</skill_change_reminders>";
+    let Some(start) = text.find(OPEN) else {
+        return (text.trim_end().to_string(), None);
+    };
+    let Some(end) = text[start + OPEN.len()..].find(CLOSE) else {
+        return (text.trim_end().to_string(), None);
+    };
+    let end = start + OPEN.len() + end + CLOSE.len();
+    let base = format!("{}{}", text[..start].trim_end(), &text[end..]);
+    (
+        base.trim_end().to_string(),
+        Some(text[start..end].to_string()),
+    )
 }
 
 fn update_git_status_note(
@@ -132,10 +141,10 @@ fn update_skills_note(
     let (skills_base, skills_reminder) =
         split_skill_reminder(current.sections.get("skills").map(String::as_str));
     let old_skills = snapshot.skills_section.clone().unwrap_or_default();
+    if let Some(reminder) = skills_reminder {
+        notes.push(reminder);
+    }
     if skills_base == old_skills {
-        if let Some(reminder) = skills_reminder {
-            notes.push(reminder);
-        }
         return false;
     }
     if skills_base.is_empty() {
@@ -491,6 +500,14 @@ impl Core {
         let mut note_paths = Vec::new();
         let mut changed = update_git_status_note(&mut snapshot, current, &mut notes);
         changed |= update_skills_note(&mut snapshot, current, &mut notes);
+        {
+            let run = self.run_sequence.load(Ordering::SeqCst);
+            let state = lock(&self.prompt_snapshot);
+            notes.retain(|note| {
+                !note.starts_with("<skill_change_reminders>")
+                    || state.last_skill_reminder.as_ref() != Some(&(run, note.clone()))
+            });
+        }
         changed |= update_sections_notes(&mut snapshot, current, &mut notes);
         if self.resource_loader_id.and_then(lookup_loader).is_some() {
             changed |= self.update_instruction_notes(&mut snapshot, &mut notes, &mut note_paths);
@@ -501,7 +518,12 @@ impl Core {
             snapshot.revision = snapshot.revision.saturating_add(1).min(MAX_PROMPT_REVISION);
         }
         if !notes.is_empty() {
-            self.queue_prompt_note(notes.join("\n\n"), snapshot, note_paths);
+            let run = self.run_sequence.load(Ordering::SeqCst);
+            let skill_reminder = notes
+                .iter()
+                .find(|note| note.starts_with("<skill_change_reminders>"))
+                .map(|note| (run, note.clone()));
+            self.queue_prompt_note(notes.join("\n\n"), snapshot, note_paths, skill_reminder);
         } else if changed {
             let mut state = lock(&self.prompt_snapshot);
             state.revision = snapshot.revision;
@@ -511,7 +533,13 @@ impl Core {
         }
     }
 
-    fn queue_prompt_note(&self, notes: String, mut snapshot: PromptSnapshot, paths: Vec<String>) {
+    fn queue_prompt_note(
+        &self,
+        notes: String,
+        mut snapshot: PromptSnapshot,
+        paths: Vec<String>,
+        skill_reminder: Option<(u64, String)>,
+    ) {
         let content = format!(
             "Session context changed (the earlier system prompt and messages are unchanged):\n\n{notes}"
         );
@@ -537,6 +565,7 @@ impl Core {
                 guard,
                 paths,
                 reread_paths: Vec::new(),
+                skill_reminder,
             });
             state.eligible_note = None;
             state.eligible_reread = None;
@@ -554,3 +583,6 @@ impl Core {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

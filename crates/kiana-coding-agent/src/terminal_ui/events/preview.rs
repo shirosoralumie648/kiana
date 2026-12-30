@@ -104,12 +104,12 @@ pub(super) fn file_changes(name: &str, args: &Value, cwd: &str) -> Option<Value>
         "write" => {
             let content = args["content"].as_str()?;
             let diff = unified(path, "", content);
-            return Some(json!([change(
+            Some(json!([change(
                 path,
                 json!({"type":"add"}),
                 Some(diff),
                 None
-            )]));
+            )]))
         }
         "edit" => {
             let edits: Vec<ReplaceEdit> = args["edits"]
@@ -138,9 +138,9 @@ pub(super) fn file_changes(name: &str, args: &Value, cwd: &str) -> Option<Value>
                 },
                 Err(error) => (None, Some(error)),
             };
-            return Some(json!([change(path, kind, diff, error)]));
+            Some(json!([change(path, kind, diff, error)]))
         }
-        _ => return None,
+        _ => None,
     }
 }
 

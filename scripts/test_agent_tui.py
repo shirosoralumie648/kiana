@@ -285,17 +285,28 @@ class Agent(Terminal):
     def test_files_and_history_do_not_send_early(self):
         docs = self.project / "docs"
         docs.mkdir()
-        (docs / "项目 说明.md").write_text("PRIVATE_FILE_BODY")
+        referenced = docs / "项目 说明.md"
+        referenced.write_text("BEFORE_SEND_BODY")
+        (docs / "不相关.md").write_text("UNRELATED_PRIVATE_BODY")
         self.key("请检查 @do", "项目 说明.md")
         self.key("\x14", "docs/")
         self.key("\r", "项目 说明.md")
+        self.key("项目", "项目 说明.md")
         self.key("\r", '@"docs/项目 说明.md"')
         self.assertFalse(self.requests)
+        self.assertNotIn(b"BEFORE_SEND_BODY", self.output)
+        self.assertNotIn(b"UNRELATED_PRIVATE_BODY", self.output)
+        referenced.write_text("PRIVATE_FILE_BODY")
         self.key("\r", "确认完成")
         self.assertEqual(len(self.requests), 1)
-        request = json.dumps(self.requests[-1], ensure_ascii=False)
+        users = [message for message in self.requests[-1]["messages"]
+                 if message["role"] == "user"]
+        request = json.dumps(users[-1], ensure_ascii=False)
         self.assertIn("docs/项目 说明.md", request)
-        self.assertNotIn("PRIVATE_FILE_BODY", request)
+        self.assertIn("PRIVATE_FILE_BODY", request)
+        whole_request = json.dumps(self.requests[-1], ensure_ascii=False)
+        self.assertNotIn("BEFORE_SEND_BODY", whole_request)
+        self.assertNotIn("UNRELATED_PRIVATE_BODY", whole_request)
         self.key("第二个问题", "第二个问题")
         self.key("\x12", "输入历史")
         self.key("项目", "项目 说明.md")
@@ -354,7 +365,8 @@ class Decisions(Terminal):
 
     def test_write_cancel_leaves_project_untouched(self):
         self.send("CHECK_WRITE", "APPROVAL_SENTINEL")
-        self.confirm("已收到工具结果")
+        self.confirm("本轮已停止")
+        self.assertEqual(len(self.requests), 1)
         self.assertFalse((self.project / "approval.txt").exists())
         self.quit()
 
@@ -375,7 +387,8 @@ class Decisions(Terminal):
         self.assertEqual(len(self.requests), 1)
         self.size(29, 100)
         self.expect("APPROVAL_SENTINEL")
-        self.confirm("已收到工具结果")
+        self.confirm("本轮已停止")
+        self.assertEqual(len(self.requests), 1)
         self.assertFalse((self.project / "approval.txt").exists())
         self.quit()
 
@@ -384,7 +397,8 @@ class Decisions(Terminal):
         self.assertIn("运行命令前确认".encode(), self.output)
         self.assertIn(b"COMMAND_SENTINEL", self.output)
         self.assertIn(str(self.project).encode(), self.output)
-        self.key("\x1b", "已收到工具结果")
+        self.key("\x1b", "本轮已停止")
+        self.assertEqual(len(self.requests), 1)
         self.quit()
 
 
@@ -394,18 +408,24 @@ class EditReview(Terminal):
 
     def test_cjk_edit_preview_is_complete_and_denied_by_default(self):
         path = self.project / "dialog.txt"
-        path.write_text("请输入密码继续\n")
+        content = "上一行\n请输入密码继续\n下一行\n"
+        path.write_text(content)
         view = self.send("CHECK_EDIT", "请输入账号继续")
         self.assertIn("请求修改文件", view)
-        self.assertIn("-请输入密码继续", view)
-        self.assertIn("+请输入账号继续", view)
+        self.assertIn("› 3 拒绝并说明原因", view)
+        self.assertIn("│ 1 1   上一行", view)
+        self.assertIn("│ 2   - 请输入密码继续", view)
+        self.assertIn("│   2 + 请输入账号继续", view)
+        self.assertIn("│ 3 3   下一行", view)
         if self.env_changes.get("NO_COLOR"):
             self.assertNotIn(b"\x1b[7m", self.output)
+            for word in ["密码", "账号"]:
+                self.assertIn(f"请输入\x1b[4m{word}\x1b[24m继续".encode(), self.output)
         else:
             for word in ["密码", "账号"]:
                 self.assertIn(f"请输入\x1b[7m{word}\x1b[27m继续".encode(), self.output)
-        self.confirm("已收到工具结果")
-        self.assertEqual(path.read_text(), "请输入密码继续\n")
+        self.confirm("本轮已停止")
+        self.assertEqual(path.read_text(), content)
         self.quit()
 
 

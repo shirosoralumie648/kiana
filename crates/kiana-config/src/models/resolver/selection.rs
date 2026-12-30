@@ -246,6 +246,10 @@ pub(super) fn configured_default(
             fallback_message: warning,
         });
     }
+    // 已存默认只在认证已配置时生效；未认证的 provider 不按“列表没取到”伪造模型。
+    if !runtime.has_configured_auth(provider) {
+        return None;
+    }
     if runtime.has_account_catalog(provider) {
         let message = missing_model_message(provider, model_id, &runtime.get_models());
         return Some(InitialModelResult {

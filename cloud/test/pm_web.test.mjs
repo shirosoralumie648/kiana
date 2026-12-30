@@ -147,13 +147,26 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
     await p.getByRole('button',{name:'允许一次',exact:true}).waitFor({timeout:30000});
   }catch(error){
     const stages={workers:site.model.workers,pushRequests:server.messages.length,
-      phoneRefreshes:phoneRefreshes-phoneRefreshesBeforeSend,phoneReadStatus};
+      phoneRefreshes:phoneRefreshes-phoneRefreshesBeforeSend,phoneReadStatus,pageErrors:errors.length};
     const [serverState,phoneState]=await Promise.all([
       approvalSnapshot(server,owner,sent.tickets[0]?.taskId),
-      p.evaluate(()=>({hidden:document.hidden,
-        needsSelected:document.querySelector('nav [data-tab=needs]')?.getAttribute('aria-pressed')==='true',
-        queueVisible:!!document.querySelector('#approval-queue')?.getClientRects().length,
-      })).catch(()=>null),
+      p.evaluate(taskId=>{
+        const queue=document.querySelector('#approval-queue');
+        const task=view?.tickets.find(item=>item.taskId===taskId);
+        const card=task?.approvals?.[0];
+        const rendered=queue?.querySelector('[data-approval]');
+        const buttons=[...queue?.querySelectorAll('button')||[]];
+        return {hidden:document.hidden,
+          needsSelected:document.querySelector('nav [data-tab=needs]')?.getAttribute('aria-pressed')==='true',
+          queueVisible:!!queue?.getClientRects().length,
+          language:['zh-CN','en'].includes(document.documentElement.lang)?document.documentElement.lang:'other',
+          taskPresent:!!task,approvals:task?.approvals?.length??0,allowOnce:!!card?.allowOnce,
+          renderedCurrent:!!card&&rendered?.dataset.approval===card.requestId,
+          chineseAllow:buttons.some(button=>button.textContent==='允许一次'),
+          englishAllow:buttons.some(button=>button.textContent==='Allow once'),
+          visibleAllow:buttons.some(button=>['允许一次','Allow once'].includes(button.textContent)&&!!button.getClientRects().length),
+        };
+      },sent.tickets[0]?.taskId).catch(()=>null),
     ]);
     t.diagnostic('PM approval appearance: '+JSON.stringify({...stages,serverState,phoneState}));
     throw error;

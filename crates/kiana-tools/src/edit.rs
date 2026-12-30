@@ -507,8 +507,8 @@ impl ToolDefinitionExecute for EditExecute {
                 }
                 throw_if_aborted()?;
 
-                let (mut record, baseline_content, stored_encoding) = if remote.is_some() {
-                    (None, None, None)
+                let mut gate = if remote.is_some() {
+                    encoding_io::EditGate::default()
                 } else {
                     encoding_io::check_edit_gate(&read_state, &real_path, &path)?
                 };
@@ -521,7 +521,7 @@ impl ToolDefinitionExecute for EditExecute {
                     .await
                     .map_err(operation_error)?;
                 if remote.is_some() {
-                    record = encoding_io::verify_edit_baseline(
+                    gate.record = encoding_io::verify_edit_baseline(
                         read_state.check_remote_read(&real_path, &buffer),
                         &real_path,
                         &path,
@@ -532,8 +532,8 @@ impl ToolDefinitionExecute for EditExecute {
                 let (raw_content, detected) = encoding_io::decode_for_edit(
                     &buffer,
                     buffer_hash,
-                    record.as_ref(),
-                    stored_encoding,
+                    gate.record.as_ref(),
+                    gate.encoding,
                 )?;
                 throw_if_aborted()?;
 
@@ -543,10 +543,10 @@ impl ToolDefinitionExecute for EditExecute {
                 // 相同）直接放行；别处变了但目标段在旧基线和当前内容里仍唯一且一致时
                 // 保留外部改动继续改；目标段本身变了才拒绝。
                 let mut external_changed = false;
-                if let Some(record) = &record
+                if let Some(record) = &gate.record
                     && fingerprint_bytes(&buffer) != record.content_hash
                 {
-                    let Some(baseline) = baseline_content.as_deref() else {
+                    let Some(baseline) = gate.content.as_deref() else {
                         return Err(multi_edit_error(MultiEditError::FileChanged {
                             path: path.clone(),
                             reason: "content hash changed while the edit was starting".to_string(),
@@ -576,7 +576,7 @@ impl ToolDefinitionExecute for EditExecute {
                         return Err(error);
                     }
                 };
-                if let Some(record) = &record {
+                if let Some(record) = &gate.record {
                     check_edit_coverage(record, &plan, &real_path)?;
                 }
                 if let Err(message) = crate::placeholder_guard::reject_new_placeholders(
@@ -644,13 +644,12 @@ impl ToolDefinitionExecute for EditExecute {
                     .map_err(operation_error)?;
                 // 写成功后旧读快照立即失效，用写出的字节建立新基线；完整读过的文件
                 // 记录覆盖全文件（并行 edit 的第二个调用仍可继续），截断读只清空范围。
-                let was_full_read = record.as_ref().is_some_and(ReadRecord::covers_all_lines);
                 crate::write_evidence::record_edit(
                     &read_state,
                     &real_path,
                     &buffer,
                     &final_bytes,
-                    was_full_read,
+                    gate.covers_all_lines(),
                 );
                 // 注意：写入已经完成。这里被取消会返回 Operation aborted，但文件保留新内容。
                 throw_if_aborted()?;

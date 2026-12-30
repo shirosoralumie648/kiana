@@ -897,7 +897,6 @@ fn print_mode_context_and_init_paths() {
 #[test]
 fn sigkill_after_nested_injection_recovers() {
     use std::os::unix::process::ExitStatusExt;
-
     struct KillOnDrop(Child);
 
     impl Drop for KillOnDrop {
@@ -906,7 +905,6 @@ fn sigkill_after_nested_injection_recovers() {
             let _ = self.0.wait();
         }
     }
-
     let workspace = Workspace::new();
     let subdir = workspace.project().join("sub");
     std::fs::create_dir_all(&subdir).expect("create subdir");
@@ -945,10 +943,10 @@ fn sigkill_after_nested_injection_recovers() {
     let status = child.0.wait().expect("reap kiana");
     assert_eq!(status.code(), None);
     assert_eq!(status.signal(), Some(9));
-
     let session = std::fs::read_to_string(workspace.root.path().join("session.jsonl"))
         .expect("read session after SIGKILL");
-    assert!(!session.contains("Contents of "));
+    assert_eq!(session.matches("Contents of ").count(), 1, "{session}");
+    assert!(session.contains("crash-recovery nested instruction"));
     let complete: Vec<_> = session
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
@@ -970,10 +968,12 @@ fn sigkill_after_nested_injection_recovers() {
     let requests = workspace.provider.taken();
     assert_eq!(requests.len(), 3);
     let resumed_request = requests[2].to_string();
-    assert!(
-        !resumed_request.contains("Contents of "),
+    assert_eq!(
+        resumed_request.matches("Contents of ").count(),
+        1,
         "{resumed_request}"
     );
+    assert!(resumed_request.contains("crash-recovery nested instruction"));
     assert_eq!(resumed_request.matches("after restart").count(), 1);
 }
 

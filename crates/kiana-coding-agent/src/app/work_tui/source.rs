@@ -240,10 +240,10 @@ impl Ui {
                     self.source_point_action(k, &run, &step, point)?;
                 } else if let Some(point) = what.strip_prefix("user:") {
                     self.source_user_action(k, &run, &step, point)?;
-                } else if let Some(idx) = what.strip_prefix("link:") {
-                    if k == "open" {
-                        self.source_link(&run, idx)?;
-                    }
+                } else if let Some(idx) = what.strip_prefix("link:")
+                    && k == "open"
+                {
+                    self.source_link(&run, idx)?;
                 }
             }
         }

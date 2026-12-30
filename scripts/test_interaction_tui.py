@@ -269,15 +269,24 @@ class PathHints(Session):
     def test_partial_name_search_stays_local_and_replaces_only_the_reference(self):
         docs = self.project / "guide"
         docs.mkdir()
-        (docs / "工具 说明.md").write_text("MUST_NOT_READ")
+        referenced = docs / "工具 说明.md"
+        referenced.write_text("BEFORE_SEND_BODY")
         (docs / "other.txt").write_text("UNRELATED")
         self.key("看一下 @说明", "guide/工具 说明.md")
-        self.assertNotIn("MUST_NOT_READ", self.snapshot())
+        self.assertNotIn("BEFORE_SEND_BODY", self.snapshot())
         self.key("\x1b[C", '@"guide/工具 说明.md"')
         self.key("吧", '看一下 @"guide/工具 说明.md" 吧')
         self.assertFalse(self.requests)
+        self.assertNotIn(b"BEFORE_SEND_BODY", self.output)
+        self.assertNotIn(b"UNRELATED", self.output)
+        referenced.write_text("SELECTED_FILE_BODY")
         self.key("\r", "第1次答复完成")
-        self.assertNotIn("MUST_NOT_READ", json.dumps(self.requests))
+        self.assertEqual(len(self.requests), 1)
+        request = self.user_request(1)
+        self.assertIn("SELECTED_FILE_BODY", request)
+        whole_request = json.dumps(self.requests[0], ensure_ascii=False)
+        self.assertNotIn("BEFORE_SEND_BODY", whole_request)
+        self.assertNotIn("UNRELATED", whole_request)
         self.quit()
 
     def test_ignore_rules_symlinks_click_and_escape(self):
@@ -410,7 +419,7 @@ class AgentSessions(Session):
         self.agent_idle()
         self.send("/rename FIRST_ROOM", "已更新会话名称")
         self.key("\x0e", "已新建会话")
-        self.point("最近会话", "FIRST_ROOM")
+        self.key("\x07", "FIRST_ROOM")
         self.key(ESC, "描述任务")
         self.send("WAIT_SECOND", "先返回第一部分")
         self.key("\x07", "FIRST_ROOM")
@@ -460,7 +469,7 @@ class AgentSessions(Session):
         self.send("SECOND_ROOM", "第2次答复完成")
         self.assertNotIn("FIRST_ROOM_QUEUE", json.dumps(self.requests[1]))
         self.agent_idle()
-        self.send("/resume ORIGINAL_ROOM", "本项目会话")
+        self.send("/resume ORIGINAL_ROOM", "1 / 1")
         self.key("\r", "已恢复会话")
         self.assertIn("已暂停", self.snapshot())
         self.assertIn("FIRST_ROOM_QUEUE", self.snapshot())
@@ -582,10 +591,13 @@ class WorkInteraction(Session):
 
     def test_current_chat_search_and_stash_do_not_leak_to_team_design(self):
         self.send("PERSONAL_QUERY", "第1次答复完成")
+        # The final text can paint before the completed turn reaches history.
+        if "Enter 发送" not in self.snapshot():
+            self.expect("Enter 发送")
         self.key("PERSONAL_NOTE", "PERSONAL_NOTE")
         self.key(CTRL_S, "取回暂存")
         self.key("ALTERNATE", "ALTERNATE")
-        self.key(CTRL_R, "输入历史")
+        self.key(CTRL_R, "输入历史  ·  当前对话")
         self.key("no-results", "没有匹配项")
         self.key(ESC, "ALTERNATE")
         self.key(CTRL_R, "输入历史")

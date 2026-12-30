@@ -98,8 +98,8 @@ class Search(agent.Terminal):
         view = self.confirm("本轮已停止")
         if "描述任务" not in view:
             self.expect("描述任务")
-        self.assertEqual(len(self.requests), 1)
         self.assertFalse(self.server.searches)
+        self.assertEqual(len(self.requests), 1)
         self.quit()
 
     def test_offline(self):

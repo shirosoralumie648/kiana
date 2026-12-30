@@ -15,6 +15,10 @@ use web_time::{Duration, Instant};
 use crate::session_telemetry::SessionTelemetry;
 use crate::types::{AgentEvent, AgentMessage};
 
+#[path = "runtime_metrics_message_eq.rs"]
+mod message_eq;
+use message_eq::same_message;
+
 /// 对外暴露的运行时指标快照。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeMetricsSnapshot {
@@ -41,7 +45,7 @@ pub(crate) struct RuntimeMetricsState {
     latest_ms: Option<f64>,
     max_ms: Option<f64>,
     idle_cpu_percent: Option<f64>,
-    digest: WireDigestCache,
+    digest: WireDigestCaches,
 }
 
 impl RuntimeMetricsState {
@@ -175,23 +179,84 @@ impl SessionTelemetry {
     }
 }
 
+/// 两个有界槽分别保留交替出现的准备前和转换后上下文。
+#[derive(Debug, Default)]
+struct WireDigestCaches {
+    slots: [WireDigestCache; 2],
+    last_used: usize,
+}
+
+impl WireDigestCaches {
+    fn digest(&mut self, messages: &[Message]) -> String {
+        let recent = self.last_used;
+        let recent_common = self.slots[recent].common_prefix(messages);
+        if recent_common == messages.len() && self.slots[recent].prefixes.len() == messages.len() {
+            return self.slots[recent].digest_with_common(messages, recent_common);
+        }
+
+        let other = 1 - recent;
+        let other_common = self.slots[other].common_prefix(messages);
+        let index = if other_common == messages.len()
+            && self.slots[other].prefixes.len() == messages.len()
+        {
+            other
+        } else if self.slots[recent].prefixes.is_empty() {
+            recent
+        } else if self.slots[other].prefixes.is_empty()
+            || (recent_common == 0 && other_common == 0)
+            || other_common > recent_common
+        {
+            other
+        } else if recent_common > other_common {
+            recent
+        } else {
+            0
+        };
+        self.last_used = index;
+        let common = if index == recent {
+            recent_common
+        } else {
+            other_common
+        };
+        self.slots[index].digest_with_common(messages, common)
+    }
+}
+
 /// 缓存规范 JSON 中每个消息前缀的 SHA-256 状态，追加时只处理新消息。
 #[derive(Debug, Default)]
 struct WireDigestCache {
     prefixes: Vec<(Message, Sha256)>,
+    #[cfg(test)]
+    serializations: usize,
+    #[cfg(test)]
+    tool_scans: usize,
     tools: Vec<String>,
     tools_json: String,
     digest: Option<String>,
 }
 
 impl WireDigestCache {
-    fn digest(&mut self, messages: &[Message]) -> String {
-        let common = self
-            .prefixes
+    fn common_prefix(&self, messages: &[Message]) -> usize {
+        self.prefixes
             .iter()
             .zip(messages)
-            .take_while(|((cached, _), current)| cached == *current)
-            .count();
+            .take_while(|((cached, _), current)| same_message(cached, current))
+            .count()
+    }
+
+    #[cfg(test)]
+    fn digest(&mut self, messages: &[Message]) -> String {
+        let common = self.common_prefix(messages);
+        self.digest_with_common(messages, common)
+    }
+
+    fn digest_with_common(&mut self, messages: &[Message], common: usize) -> String {
+        if common == self.prefixes.len()
+            && common == messages.len()
+            && let Some(digest) = &self.digest
+        {
+            return digest.clone();
+        }
         if common != self.prefixes.len() || common != messages.len() {
             self.prefixes.truncate(common);
             self.digest = None;
@@ -205,6 +270,10 @@ impl WireDigestCache {
             }
         };
         for message in &messages[common..] {
+            #[cfg(test)]
+            {
+                self.serializations += 1;
+            }
             let value = serde_json::to_value(message).unwrap_or(Value::Null);
             let text = kiana_json::stringify(&kiana_json::normalize_numbers(value));
             if !self.prefixes.is_empty() {
@@ -212,6 +281,10 @@ impl WireDigestCache {
             }
             hasher.update(text.as_bytes());
             self.prefixes.push((message.clone(), hasher.clone()));
+        }
+        #[cfg(test)]
+        {
+            self.tool_scans += 1;
         }
         let tools = current_tool_names(messages);
         if tools != self.tools || self.tools_json.is_empty() {

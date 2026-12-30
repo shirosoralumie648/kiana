@@ -75,7 +75,8 @@ test('Project skills require trust, and load the body only after an Agent asks f
     assert.equal(blocked.turns.length,2);
     assert.ok(names(blocked.turns[0]).includes('skill'));
     assert.match(textContent(blocked.turns[0]),/ALBUM_SKILL_INDEX/);
-    assert.match(toolResult(blocked.turns[1]),/No interactive UI/);
+    assert.match(toolResult(blocked.turns[1]),/This run is non-interactive: no one can approve this action/);
+    assert.match(toolResult(blocked.turns[1]),/--allow "tool:skill"/);
     assert.doesNotMatch(textContent(blocked.turns[1]),/ALBUM_SKILL_BODY/);
     const {turns} = await invoke('--allow','tool:skill');
     assert.equal(turns.length,2);

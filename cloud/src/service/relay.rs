@@ -82,6 +82,9 @@ struct Identity {
     /// Task capabilities belong to this socket, never to a later connection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     approval_v2: Vec<String>,
+    /// Capability probes are one handshake per task on this socket.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approval_probe_v2: Vec<String>,
 }
 
 #[durable_object]
@@ -310,9 +313,7 @@ impl Account {
                     &desk,
                     &snapshot,
                     now(),
-                    input.trusted,
-                    &input.sid,
-                    &input.claim_id,
+                    (input.trusted, &input.sid, &input.claim_id),
                 )
                 .await?;
                 crate::service::push::digest::arm(&self.state, &db, &desk).await?;
@@ -362,6 +363,7 @@ impl Account {
                         expires,
                         last_seen_at: now(),
                         approval_v2: Vec::new(),
+                        approval_probe_v2: Vec::new(),
                     },
                 )
                 .await
@@ -466,6 +468,7 @@ impl Account {
 
     async fn probe_approvals(&self, device: &str, socket: &WebSocket) {
         let _guard = self.pm_lock.lock().await;
+        let mut peer = identity(socket);
         let desk = match self.read_pm_snapshot().await {
             Ok(desk) => desk,
             Err(_) => {
@@ -476,8 +479,20 @@ impl Account {
         for ticket in desk.tickets.iter().filter(|t| {
             t.device.as_deref() == Some(device)
                 && t.expires_at > now()
-                && (t.state.active() || !t.pending_approvals.is_empty())
+                // A probe is an approval handshake, not a general task
+                // capability announcement.  Sending it for every active
+                // ticket races the executor's normal task stream (and older
+                // clients treat the auxiliary frame as task output).
+                && !t.pending_approvals.is_empty()
         }) {
+            if peer.as_ref().is_some_and(|value| {
+                value
+                    .approval_probe_v2
+                    .iter()
+                    .any(|known| known == &ticket.task_id)
+            }) {
+                continue;
+            }
             let key = format!("route/{}", digest(&ticket.task_id));
             let route = self.state.storage().get::<Route>(&key).await;
             let Ok(Some(route)) = route else {
@@ -490,6 +505,14 @@ impl Account {
                 Ok(frame) => {
                     if send(socket, &frame).is_err() {
                         worker::console_warn!("approval capability probe: send failed");
+                    } else if let Some(value) = peer.as_mut() {
+                        if value.approval_probe_v2.len() >= 64 {
+                            value.approval_probe_v2.remove(0);
+                        }
+                        value.approval_probe_v2.push(ticket.task_id.clone());
+                        if let Err(error) = socket.serialize_attachment(value) {
+                            worker::console_warn!("approval capability probe state: {error:?}");
+                        }
                     }
                 }
                 Err(_) => worker::console_warn!("approval capability probe: invalid frame"),
@@ -568,6 +591,13 @@ impl Account {
         if route.finished && !late_control {
             return Err(EXPIRED);
         }
+        let send_approval_probe = recipient == pm::PM
+            && !route.finished
+            && !peer.approval_probe_v2.iter().any(|known| known == task)
+            && matches!(
+                approval_message.as_ref(),
+                Some(WorkMessage::ApprovalRequest(_))
+            );
         if recipient == pm::PM
             && matches!(
                 approval_message.as_ref(),
@@ -585,19 +615,6 @@ impl Account {
         }
         if recipient == pm::PM {
             self.pm_reply(id, &frame).await?;
-            if !route.finished
-                && matches!(
-                    approval_message.as_ref(),
-                    Some(WorkMessage::TaskStatus { .. } | WorkMessage::ApprovalRequest(_))
-                )
-            {
-                let probe = WorkMessage::ApprovalCapabilityProbeV2 {}
-                    .frame(task)
-                    .map_err(|_| INVALID)?;
-                if send(ws, &probe).is_err() {
-                    worker::console_warn!("approval capability probe: send failed");
-                }
-            }
         } else {
             let target = self.socket(recipient)?;
             send(&target, &frame)?;
@@ -608,6 +625,22 @@ impl Account {
             storage.put(&key, &route).await?;
             if route.work {
                 Self::ack(ws, task)?;
+            }
+        }
+        if send_approval_probe {
+            let probe = WorkMessage::ApprovalCapabilityProbeV2 {}
+                .frame(task)
+                .map_err(|_| INVALID)?;
+            if send(ws, &probe).is_err() {
+                worker::console_warn!("approval capability probe: send failed");
+            } else {
+                if peer.approval_probe_v2.len() >= 64 {
+                    peer.approval_probe_v2.remove(0);
+                }
+                peer.approval_probe_v2.push(task.to_owned());
+                if let Err(error) = ws.serialize_attachment(&peer) {
+                    worker::console_warn!("approval capability probe state: {error:?}");
+                }
             }
         }
         Ok(())

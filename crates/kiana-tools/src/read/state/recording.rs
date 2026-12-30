@@ -1,11 +1,11 @@
 use super::*;
 
 /// `store_digest_with_baseline` 的附加信息：读选项与读取时的规范化文本基线。
-pub(super) struct DigestMeta {
-    pub(super) selection: Option<ReadSelection>,
-    pub(super) baseline: Option<String>,
-    pub(super) encoding: Option<DetectedEncoding>,
-    pub(super) excerpt_safe: bool,
+pub(in crate::read) struct DigestMeta {
+    pub(in crate::read) selection: Option<ReadSelection>,
+    pub(in crate::read) baseline: Option<String>,
+    pub(in crate::read) encoding: Option<DetectedEncoding>,
+    pub(in crate::read) excerpt_safe: bool,
 }
 
 impl ReadScope {
@@ -134,23 +134,9 @@ impl ReadScope {
         line_count: u64,
         ranges: Vec<LineRange>,
         text: bool,
-        selection: Option<ReadSelection>,
-        encoding: Option<DetectedEncoding>,
-        baseline: Option<String>,
+        meta: DigestMeta,
     ) -> Option<(ReadRecord, bool)> {
-        self.store_digest_with_baseline(
-            absolute_path,
-            content_hash,
-            line_count,
-            ranges,
-            text,
-            DigestMeta {
-                selection,
-                baseline,
-                encoding,
-                excerpt_safe: false,
-            },
-        )
+        self.store_digest_with_baseline(absolute_path, content_hash, line_count, ranges, text, meta)
     }
 
     /// [`Self::store_digest`] 的完整版本，同时携带读取时的规范化文本基线。

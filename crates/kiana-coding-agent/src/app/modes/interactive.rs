@@ -19,8 +19,7 @@ fn inline_mode(runtime: &AgentSessionRuntime, parsed: &Args) -> bool {
 }
 
 fn report_model_startup_status(runtime: &AgentSessionRuntime, output: &Output) {
-    let config_error =
-        models_config_error(runtime.session().model_runtime().get_error().as_deref());
+    let config_error = models_config_error_for_runtime(runtime.session().model_runtime());
     if let Some(error) = &config_error {
         output.write_line_stderr(error);
     }

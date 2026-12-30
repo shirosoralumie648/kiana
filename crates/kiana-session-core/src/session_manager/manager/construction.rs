@@ -6,7 +6,9 @@ use std::path::Path;
 use crate::session_writer_lease::SessionWriterLease;
 use indexmap::IndexMap;
 
-use super::super::discovery::{read_session_header, resolve_session_dir, session_cwd_matches};
+use super::super::discovery::{
+    find_most_recent_session, read_session_header, resolve_session_dir, session_cwd_matches,
+};
 use super::super::js::now_iso_string;
 use super::super::jsonl::load_stored_entries_from_file;
 use super::super::listing::sort_session_selections;
@@ -255,6 +257,18 @@ impl SessionManager {
         let most_recent = sort_session_selections(sessions).into_iter().next();
         match most_recent {
             Some(info) => Self::open_selected(&info, Some(&dir), false),
+            None => Self::new(cwd, &dir, None, true, None, None),
+        }
+    }
+
+    /// 继续最近会话，打开及迁移前独占写租约；无会话时照常新建。
+    pub fn continue_recent_exclusive(
+        cwd: &str,
+        session_dir: Option<&str>,
+    ) -> Result<Self, SessionManagerError> {
+        let dir = resolve_session_dir(cwd, session_dir)?;
+        match find_most_recent_session(&dir, Some(cwd)) {
+            Some(path) => Self::open_exclusive(&path, Some(&dir), Some(cwd)),
             None => Self::new(cwd, &dir, None, true, None, None),
         }
     }

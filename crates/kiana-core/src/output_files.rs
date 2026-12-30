@@ -44,7 +44,7 @@
 //! ## 完整命令输出文件
 //!
 //! [`create_bounded_output_file`] 写到 Kiana 自己的 `<agentDir>/outputs` 目录（见
-//! [`kiana_core::config::get_outputs_dir`]），不再写 `/tmp`。文件在打开后持有独占文件锁，
+//! [`crate::config::get_outputs_dir`]），不再写 `/tmp`。文件在打开后持有独占文件锁，
 //! 写入超过 `max_bytes` 时只保留头部、省略说明和尾部，最终大小不超过上限。启动流程和
 //! `sessions purge` 通过 [`cleanup_old_output_files`] 按保留期清理，清理时跳过仍持有锁的
 //! 文件（正在被另一个 Kiana 使用）。

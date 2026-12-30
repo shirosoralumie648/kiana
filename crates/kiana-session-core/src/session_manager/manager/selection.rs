@@ -18,9 +18,12 @@ impl SessionManager {
         if read_only {
             return Self::open_selected_with_lease(info, session_dir, None);
         }
-        let lease =
-            SessionWriterLease::acquire_fresh_for_session(Path::new(&info.path), Some(&info.id))
-                .map_err(lease_error_to_session_error)?;
+        let lease = SessionWriterLease::acquire_fresh_for_session(
+            Path::new(&info.path),
+            Some(&info.id),
+            false,
+        )
+        .map_err(lease_error_to_session_error)?;
         Self::open_selected_with_lease(info, session_dir, Some(lease))
     }
 
@@ -96,6 +99,7 @@ impl SessionManager {
             }
             manager.selected_snapshot = None;
             manager.selected_digest = None;
+            lease.enable_sharing();
         }
         Ok(manager)
     }

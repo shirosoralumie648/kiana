@@ -869,6 +869,9 @@ mod real_os_signals {
         // pipe alive through wait so EOF cannot win the race against the OS signal and report 0.
         let _stdin = child.stdin.take();
         send(&child, signal);
+        // `Child::wait` 会先 drop stdin：不接管写端的话，EOF 触发的 `shutdown(0)` 会抢在
+        // 信号关停（正在 dispose）前面按 TS 重入语义 `process.exit(0)`（spec §2.6.9）。
+        let _stdin = child.stdin.take();
         let status = child.wait().expect("wait for the kiana process");
         assert_eq!(
             status.code(),

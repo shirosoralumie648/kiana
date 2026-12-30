@@ -250,10 +250,10 @@ impl Ticket {
         if let Some(code) = reason_code {
             receipt["reasonCode"] = json!(code);
         }
-        if let Some(rows) = r["checkResults"].as_array() {
-            if let Some(clean) = clean_check_results(rows, self.acceptance_criteria.len()) {
-                receipt["checkResults"] = json!(clean);
-            }
+        if let Some(rows) = r["checkResults"].as_array()
+            && let Some(clean) = clean_check_results(rows, self.acceptance_criteria.len())
+        {
+            receipt["checkResults"] = json!(clean);
         }
         self.receipt = Some(receipt);
         self.state = State::after_run(verified, false, false);

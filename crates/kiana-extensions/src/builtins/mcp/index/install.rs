@@ -192,7 +192,7 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
     let local = Rc::downgrade(&local);
     let state = Arc::downgrade(&state);
     tokio::task::spawn_local(async move {
-        let mut handle = |event: ConnectionEvent, kiana: &Arc<dyn ExtensionApi>| {
+        let handle = |event: ConnectionEvent, kiana: &Arc<dyn ExtensionApi>| {
             let (Some(local), Some(state)) = (local.upgrade(), state.upgrade()) else {
                 return false;
             };

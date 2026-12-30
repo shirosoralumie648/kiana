@@ -62,8 +62,7 @@ fn ledger_tracks_today_usage_and_resets_on_new_date() {
     ledger.record_success(
         "2026-12-27",
         "title",
-        "openai",
-        "gpt-6-luna",
+        ("openai", "gpt-6-luna"),
         &usage,
         0.5,
         100,
@@ -71,8 +70,7 @@ fn ledger_tracks_today_usage_and_resets_on_new_date() {
     ledger.record_success(
         "2026-12-27",
         "title",
-        "openai",
-        "gpt-6-luna",
+        ("openai", "gpt-6-luna"),
         &usage,
         0.5,
         100,
@@ -94,8 +92,7 @@ fn ledger_tracks_today_usage_and_resets_on_new_date() {
     ledger.record_success(
         "2026-12-28",
         "title",
-        "anthropic",
-        "claude-haiku-5-5",
+        ("anthropic", "claude-haiku-5-5"),
         &usage,
         0.25,
         10,
@@ -132,8 +129,7 @@ fn ledger_round_trips_through_disk() {
     ledger.record_success(
         &today,
         "title",
-        "openai",
-        "gpt-6-luna",
+        ("openai", "gpt-6-luna"),
         &sample_usage(),
         0.5,
         100,
@@ -200,8 +196,7 @@ fn cross_session_totals_sums_same_date_sessions_only() {
             ledger.record_success(
                 &today,
                 "title",
-                "openai",
-                "gpt-6-luna",
+                ("openai", "gpt-6-luna"),
                 &sample_usage(),
                 0.5,
                 100,

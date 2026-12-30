@@ -5,7 +5,8 @@ use kiana_ai::types::JsonValue;
 
 use super::super::discovery::default_agent_dir;
 use super::super::projection::{
-    build_indexed_context_entries, build_indexed_session_projection, walk_parent_chain,
+    append_projected_message, build_indexed_context_entries, build_indexed_session_projection,
+    walk_parent_chain,
 };
 use super::super::stored_entry::StoredFileEntry;
 use super::super::{
@@ -286,15 +287,26 @@ impl SessionManager {
             .clone()
     }
 
-    pub(super) fn invalidate_projection(&mut self) {
+    pub(super) fn update_projection_after_append(&mut self, appended_message_id: Option<&str>) {
         *self
             .active_branch_cache
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        *self
+        let cache = self
             .projection_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = appended_message_id.and_then(|id| self.by_id.get(id))
+            && let Some(projection) = cache.as_mut().and_then(std::sync::Arc::get_mut)
+        {
+            append_projected_message(projection, entry);
+        } else {
+            *cache = None;
+        }
+    }
+
+    pub(super) fn invalidate_projection(&mut self) {
+        self.update_projection_after_append(None);
     }
 
     /// `buildSessionContext()`。
@@ -425,3 +437,7 @@ impl SessionManager {
             .map_or(JsonValue::Null, StoredFileEntry::to_json_value)
     }
 }
+
+#[cfg(test)]
+#[path = "query_tests.rs"]
+mod tests;

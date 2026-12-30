@@ -58,8 +58,7 @@ fn parse_raw(diff: &str, change_kind: &str) -> Vec<Block> {
     let mut block = Block::default();
     match change_kind {
         "add" => {
-            let mut new = 1usize;
-            for line in lines {
+            for (new, line) in (1usize..).zip(lines) {
                 block.lines.push(DiffLine {
                     old: None,
                     new: Some(new),
@@ -67,12 +66,10 @@ fn parse_raw(diff: &str, change_kind: &str) -> Vec<Block> {
                     text: line.to_owned(),
                     changed: Vec::new(),
                 });
-                new += 1;
             }
         }
         "delete" => {
-            let mut old = 1usize;
-            for line in lines {
+            for (old, line) in (1usize..).zip(lines) {
                 block.lines.push(DiffLine {
                     old: Some(old),
                     new: None,
@@ -80,7 +77,6 @@ fn parse_raw(diff: &str, change_kind: &str) -> Vec<Block> {
                     text: line.to_owned(),
                     changed: Vec::new(),
                 });
-                old += 1;
             }
         }
         _ => {
@@ -217,14 +213,11 @@ pub(super) fn parse_diff(diff: &str, change_kind: &str) -> Vec<Block> {
     let mut new_no_newline = false;
 
     for line in lines {
-        if let Some(current) = state.as_ref() {
-            if current.old_left == 0
-                && current.new_left == 0
-                && line != "\\ No newline at end of file"
-            {
-                let done = state.take().expect("checked");
-                blocks.push(done.block);
-            }
+        if state.as_ref().is_some_and(|current| {
+            current.old_left == 0 && current.new_left == 0 && line != "\\ No newline at end of file"
+        }) {
+            let done = state.take().expect("checked");
+            blocks.push(done.block);
         }
         if let Some(current) = state.as_mut() {
             if line == "\\ No newline at end of file" {
@@ -263,10 +256,11 @@ pub(super) fn parse_diff(diff: &str, change_kind: &str) -> Vec<Block> {
         pair_lines(&mut block.lines);
         trim_context(&mut block.lines, CONTEXT_LINES);
     }
-    if change_kind == "update" && old_no_newline != new_no_newline {
-        if let Some(block) = blocks.last_mut() {
-            block.note = Some("文件末尾换行有变化".into());
-        }
+    if change_kind == "update"
+        && old_no_newline != new_no_newline
+        && let Some(block) = blocks.last_mut()
+    {
+        block.note = Some("文件末尾换行有变化".into());
     }
     blocks
 }
@@ -380,7 +374,9 @@ fn bool_ranges(flags: &[bool], base_char: usize, offsets: &[usize]) -> Vec<(usiz
     ranges
 }
 
-fn changed_ranges(old: &str, new: &str) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+type ChangedRanges = (Vec<(usize, usize)>, Vec<(usize, usize)>);
+
+fn changed_ranges(old: &str, new: &str) -> ChangedRanges {
     if old == new {
         return (Vec::new(), Vec::new());
     }

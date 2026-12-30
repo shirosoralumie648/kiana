@@ -241,6 +241,34 @@ class Workflows(unittest.TestCase):
         self.assertLess(sdk.index("Install the Linux SSH fixture dependencies"),
                         sdk.index("Build the Kiana CLI for SDK tests"))
 
+    def test_workspace_integration_reports_after_unit_failure_without_certification(self):
+        verify = self.jobs("gate-check.yml")["verify"]
+        steps = verify.split("\n      - ")
+        unit = next(step for step in steps if 'name: Workspace unit tests' in step)
+        integration = next(step for step in steps if 'name: Workspace integration tests' in step)
+        certification = next(step for step in steps if 'name: Write a CI-bound gate record' in step)
+        self.assertIn("id: workspace_lib", unit)
+        when = (
+            "if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.compile.outcome == 'success' "
+            "&& steps.test_programs.outcome == 'success' && (steps.workspace_lib.outcome == 'success' "
+            "|| steps.workspace_lib.outcome == 'failure') }}"
+        )
+        self.assertIn(when, integration)
+        self.assertEqual(len(re.findall(r"^        if:", integration, re.M)), 1)
+        self.assertIn("evidence/CI/nextest-lib.xml", integration)
+        self.assertNotIn("continue-on-error:", unit + integration + certification)
+        self.assertNotIn("\n        if:", certification)
+
+    def test_protocol_snapshot_diagnostics_only_follow_failed_integration(self):
+        verify = self.jobs("gate-check.yml")["verify"]
+        steps = verify.split("\n      - ")
+        diagnostic = next(step for step in steps if 'name: Collect pending protocol snapshots' in step)
+        self.assertIn("if: ${{ !cancelled() && steps.workspace.outcome == 'failure' }}", diagnostic)
+        self.assertIn("INSTA_UPDATE: new", diagnostic)
+        self.assertIn("for name in protocol_schema_snapshot typescript_types_snapshot;", diagnostic)
+        self.assertIn('exit "$snapshot_status"', diagnostic)
+        self.assertNotIn("continue-on-error:", diagnostic)
+
     def test_every_listed_file_exists_and_can_be_skipped(self):
         names = devloop.git("ls-files", root=devloop.ROOT).splitlines()
         for pattern in {pattern for _, patterns in ci_scope.SCARCE.values() for pattern in patterns}:

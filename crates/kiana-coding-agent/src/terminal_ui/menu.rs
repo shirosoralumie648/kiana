@@ -150,7 +150,7 @@ pub(crate) fn compose(
     height: usize,
     padded: bool,
 ) -> Composer {
-    compose_accented(
+    compose_accented(AccentedCompose {
         theme,
         editor,
         prompt,
@@ -158,22 +158,35 @@ pub(crate) fn compose(
         width,
         height,
         padded,
-        Mint,
-    )
+        accent: Mint,
+    })
+}
+
+/// `compose` 的输入参数；主输入框用调用方选定的强调色。
+pub(crate) struct AccentedCompose<'a> {
+    pub(crate) theme: Theme,
+    pub(crate) editor: &'a Editor,
+    pub(crate) prompt: &'a str,
+    pub(crate) placeholder: &'a str,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) padded: bool,
+    pub(crate) accent: Ink,
 }
 
 /// Same composer with a caller-chosen rail color, used by the main prompt to
 /// mirror the active permission mode.
-pub(crate) fn compose_accented(
-    theme: Theme,
-    editor: &Editor,
-    prompt: &str,
-    placeholder: &str,
-    width: usize,
-    height: usize,
-    padded: bool,
-    accent: Ink,
-) -> Composer {
+pub(crate) fn compose_accented(input: AccentedCompose<'_>) -> Composer {
+    let AccentedCompose {
+        theme,
+        editor,
+        prompt,
+        placeholder,
+        width,
+        height,
+        padded,
+        accent,
+    } = input;
     // A slash is the first character of the command users can copy.
     // Other prompts are decorative and keep their breathing room.
     let space = if prompt == "/" { "" } else { " " };
@@ -258,23 +271,32 @@ mod tests {
 
     #[test]
     fn compose_accent_colors_prompt_and_rail_without_changing_layout() {
-        let plain = compose_accented(
-            Theme::Plain,
-            &Editor::new("写文件"),
-            "›",
-            "",
-            20,
-            3,
-            true,
-            Red,
-        );
+        let plain = compose_accented(AccentedCompose {
+            theme: Theme::Plain,
+            editor: &Editor::new("写文件"),
+            prompt: "›",
+            placeholder: "",
+            width: 20,
+            height: 3,
+            padded: true,
+            accent: Red,
+        });
         let base = compose(Theme::Plain, &Editor::new("写文件"), "›", "", 20, 3, true);
         assert_eq!(plain.lines, base.lines);
         assert!(plain.lines.iter().all(|line| !line.contains('\x1b')));
         assert!(plain.lines[1].contains('›'));
         assert!(plain.lines[1].contains('│') || plain.lines[1].contains('写'));
         let dark = Theme::Dark(kiana_tui::theme::TerminalColorMode::Ansi16);
-        let painted = compose_accented(dark, &Editor::new("写文件"), "›", "", 20, 1, false, Red);
+        let painted = compose_accented(AccentedCompose {
+            theme: dark,
+            editor: &Editor::new("写文件"),
+            prompt: "›",
+            placeholder: "",
+            width: 20,
+            height: 1,
+            padded: false,
+            accent: Red,
+        });
         assert!(painted.lines[0].contains("\x1b["));
         assert_ne!(
             painted.lines[0],

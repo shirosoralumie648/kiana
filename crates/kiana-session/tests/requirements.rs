@@ -1034,7 +1034,9 @@ async fn harness_three_compactions_keep_first_round_requirement() {
             .session_entries()
             .into_iter()
             .find_map(|entry| match entry {
-                SessionEntry::Message(message) => Some(message.id),
+                SessionEntry::Message(message) if message.message.role() == "user" => {
+                    Some(message.id)
+                }
                 _ => None,
             })
             .expect("first user message");
@@ -1060,6 +1062,7 @@ async fn harness_three_compactions_keep_first_round_requirement() {
         assert_eq!(overlays.len(), 1, "{overlays:?}");
         assert!(overlays[0].contains("kind=\"compaction\""));
         assert!(overlays[0].contains("first requirement: always use tabs"));
+        // Provider requests contain the converted summary as a user message.
         let summary_index = request
             .messages
             .iter()

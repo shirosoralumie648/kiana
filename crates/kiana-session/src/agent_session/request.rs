@@ -6,6 +6,7 @@ use kiana_ai::fallback_models::{FallbackChain, is_overload_error};
 use super::fallback_models::strip_signature_blocks;
 use super::*;
 mod attachments;
+mod fit;
 mod fixed_context;
 pub(super) use fixed_context::FIXED_CONTEXT_TOO_LARGE;
 use fixed_context::{fixed_context_error, fixed_context_too_large};

@@ -93,8 +93,11 @@ impl SessionStream {
             let agent_ref = Arc::clone(&agent);
             let account_binding = account.clone();
             Box::pin(async move {
-                let request_options =
-                    build_request_options(&settings_manager, &extensions, &model, options)?;
+                let request_options = search::request_options(
+                    (&settings_manager, &extensions, &model),
+                    context.as_context(),
+                    options,
+                )?;
                 if let Some(account_binding) = account_binding {
                     if !session_matches {
                         return Err(kiana_ai::AiError::new(

@@ -128,7 +128,7 @@ impl BoundedOutputFile {
 
         if self.total_bytes > self.max_bytes {
             let mut kept_tail = self.tail.len();
-            let mut marker = String::new();
+            let mut marker;
             for _ in 0..8 {
                 let omitted = self.total_bytes - self.written_head - kept_tail;
                 marker = omitted_marker(omitted);

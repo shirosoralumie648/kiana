@@ -56,8 +56,7 @@ impl Core {
         &self,
         engine: &PermissionEngine,
         request: &PermissionRequest,
-        prompt: String,
-        reason: String,
+        (prompt, reason): (String, String),
         force_once: bool,
         tool_call: Option<(&str, &ToolArguments)>,
         signal: Option<&CancellationToken>,
@@ -79,8 +78,7 @@ impl Core {
                     engine,
                     request,
                     reason,
-                    force_once,
-                    tool_call,
+                    (force_once, tool_call),
                     signal,
                 )
                 .await;
@@ -319,8 +317,7 @@ impl Core {
         engine: &PermissionEngine,
         request: &PermissionRequest,
         reason: String,
-        force_once: bool,
-        tool_call: Option<(&str, &ToolArguments)>,
+        (force_once, tool_call): (bool, Option<(&str, &ToolArguments)>),
         signal: Option<&CancellationToken>,
     ) -> Option<String> {
         let decision_reason = if force_once {
@@ -578,9 +575,7 @@ fn path_allow_prefix(request: &PermissionRequest) -> Option<PathBuf> {
             }
         }
     }
-    if prefix.parent().is_none() {
-        return None;
-    }
+    prefix.parent()?;
     Some(prefix)
 }
 

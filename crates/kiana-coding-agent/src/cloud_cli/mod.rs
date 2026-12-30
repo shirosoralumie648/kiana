@@ -152,7 +152,6 @@ pub(crate) async fn run(args: &[String], ephemeral: bool, no_config: bool, outpu
     }
 }
 
-#[async_trait::async_trait(?Send)]
 pub(crate) trait CloudDeployHost {
     async fn fetch(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String>;
     fn extract(&mut self, archive: &Path, destination: &Path) -> Result<(), String>;
@@ -377,7 +376,6 @@ fn affirmative(line: &str) -> bool {
 
 struct SystemHost;
 
-#[async_trait::async_trait(?Send)]
 impl CloudDeployHost for SystemHost {
     async fn fetch(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         Source::parse(url)?.read(max_bytes).await

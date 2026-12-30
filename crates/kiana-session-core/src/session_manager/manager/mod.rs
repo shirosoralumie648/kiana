@@ -88,8 +88,8 @@ struct BranchCache {
 ///
 /// 并发：`append_*` / `branch*` 需要 `&mut self`；跨线程共享由持有它的
 /// 上层加锁（例如会话运行时用 `Mutex<SessionManager>`），只读者可用
-/// [`ReadonlySessionManager`] 的 `&self` 视图。只读投影缓存内部用 `Mutex` 保护，
-/// 任何写操作都会使其失效。
+/// [`ReadonlySessionManager`] 的 `&self` 视图。只读投影缓存内部用 `Mutex` 保护。
+/// 追加消息时扩展未借出的投影，其余写入让缓存失效。
 ///
 /// TS: `session-manager.ts#SessionManager`
 #[derive(Debug)]
@@ -126,7 +126,7 @@ pub struct SessionManager {
     startup_bound_takeover: bool,
     /// 只读打开时发现文件是旧版本，接手后需要备份并迁移重写。
     needs_migration: bool,
-    /// 最近一次构建的会话投影；任何修改会话状态的操作都会清空它。
+    /// 最近一次构建的会话投影。结构变化或仍有借用的快照需要重新构建。
     projection_cache: Mutex<Option<Arc<SessionProjection>>>,
     active_branch_cache: Mutex<Option<BranchCache>>,
 }

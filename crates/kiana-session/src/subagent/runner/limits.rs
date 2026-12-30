@@ -52,10 +52,10 @@ pub(super) fn empty_answer_error(runtime: &SubagentRuntime) -> String {
             let path = ["path", "file_path", "filePath", "file", "filepath"]
                 .into_iter()
                 .find_map(|key| call.arguments.get(key).and_then(JsonValue::as_str));
-            if let Some(path) = path {
-                if !files.iter().any(|seen| seen == path) {
-                    files.push(path.to_string());
-                }
+            if let Some(path) = path
+                && !files.iter().any(|seen| seen == path)
+            {
+                files.push(path.to_string());
             }
         }
     }

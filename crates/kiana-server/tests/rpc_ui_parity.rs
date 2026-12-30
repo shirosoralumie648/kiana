@@ -474,6 +474,29 @@ async fn editor_resolves_value_and_cancellation() {
 }
 
 #[tokio::test]
+async fn external_rpc_declines_structured_questions_without_emitting_them() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let harness = ui_harness().await;
+            for pending in [false, true] {
+                let request: AskUserRequest = serde_json::from_value(json!({
+                    "questions": [{"question": "Which target?", "header": "Tests",
+                        "options": [{"label": "Unit"}]}],
+                    "pending": pending
+                }))
+                .unwrap();
+                assert_eq!(
+                    harness.ui.ask_user(request, None).await.unwrap_err(),
+                    ASK_USER_REQUIRES_UI
+                );
+                assert!(harness.stdout.lines().is_empty());
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn ask_user_sends_pending_only_for_pending_requests() {
     let local = tokio::task::LocalSet::new();
     local

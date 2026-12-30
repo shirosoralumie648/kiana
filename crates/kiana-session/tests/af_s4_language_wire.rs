@@ -72,7 +72,10 @@ async fn language_changes_keep_each_roles_wire_prefix_identical() {
             )),
         );
         let mut first = [None; 4];
-        for (index, language) in ["auto", "auto", "zh", "en", "ja"].into_iter().enumerate() {
+        for (index, language) in ["auto", "auto", "zh", "en", "ja", "zh"]
+            .into_iter()
+            .enumerate()
+        {
             if index > 0 {
                 harness
                     .session
@@ -99,6 +102,7 @@ async fn language_changes_keep_each_roles_wire_prefix_identical() {
                 PromptMode::AgentPrecision,
                 language,
                 true,
+                true,
             )
             .await;
             assert_eq!(has_addendum, index == 2);
@@ -108,7 +112,15 @@ async fn language_changes_keep_each_roles_wire_prefix_identical() {
                 (2, "sub-pm", PromptMode::WorkSubPm),
             ] {
                 run_pm_role(&harness, name, mode, stream.clone()).await;
-                assert_wire(&mut requests, &mut first[slot], mode, language, false).await;
+                assert_wire(
+                    &mut requests,
+                    &mut first[slot],
+                    mode,
+                    language,
+                    false,
+                    false,
+                )
+                .await;
             }
 
             let mut request = SpawnRequest::new("scout", "检查项目规则。");
@@ -130,6 +142,7 @@ async fn language_changes_keep_each_roles_wire_prefix_identical() {
                 PromptMode::AgentPrecision,
                 language,
                 true,
+                false,
             )
             .await;
         }
@@ -219,6 +232,7 @@ async fn assert_wire(
     role: PromptMode,
     language: &str,
     project_context: bool,
+    frozen: bool,
 ) -> bool {
     let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
         .await
@@ -237,7 +251,33 @@ async fn assert_wire(
     assert!(prefix.contains(role.contract()));
     assert!(!prefix.contains("<output_language>"));
     assert_eq!(suffix.matches("<output_language>").count(), 1);
-    assert!(suffix.contains(&OutputLanguage::from(language).system_rule()));
+    let expected = OutputLanguage::from(language).system_rule();
+    if frozen && language != "auto" {
+        assert!(suffix.contains(&OutputLanguage::default().system_rule()));
+        let mut notes = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .flat_map(|message| {
+                message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|block| block["text"].as_str())
+            });
+        assert!(
+            notes
+                .find(|text| text.contains("System section output_language changed:"))
+                .is_some_and(|text| text.contains(&expected)),
+            "missing latest language note for {language}"
+        );
+    } else {
+        assert!(
+            suffix.contains(&expected),
+            "wrong language for {role:?} in {language}"
+        );
+    }
     if project_context {
         assert!(
             suffix.find("<output_language>").unwrap() < suffix.find("<project_context>").unwrap()
@@ -253,7 +293,19 @@ async fn assert_wire(
         digest,
         "changed prefix for {role:?} in {language}"
     );
-    addendum.is_some()
+    if frozen {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .filter_map(|block| block["text"].as_str())
+            .find(|text| text.contains("System section addendum "))
+            .is_some_and(|text| !text.contains("System section addendum removed."))
+    } else {
+        addendum.is_some()
+    }
 }
 
 async fn openai_wire() -> (StreamFn, mpsc::UnboundedReceiver<Value>) {

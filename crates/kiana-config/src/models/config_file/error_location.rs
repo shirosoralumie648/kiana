@@ -28,6 +28,7 @@ pub fn format_models_error_with_location(error: &str) -> String {
         if let Some(rest) = line.strip_prefix("  - ")
             && !line.contains("(line ")
             && let Some((path, _message)) = rest.split_once(": ")
+            && !path.chars().any(|ch| matches!(ch, '[' | ']' | '"' | '\\'))
             && let Some(file) = find_following_file(&lines, index)
         {
             let source = sources.entry(file.to_owned()).or_insert_with(|| {

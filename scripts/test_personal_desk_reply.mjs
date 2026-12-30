@@ -95,7 +95,7 @@ test('the original project can show an accepted reply without passing it into Pe
 });
 
 test('missing or mismatched local entries never fall back to Worker history or change acceptance',options,async t => {
-  const {cli,id,take,ticket,env,requests} = await project(t,answer + '水'.repeat(4000));
+  const {cli,id,take,ticket,env,requests} = await project(t,answer + Array.from({length:4000},(_,i)=>String.fromCharCode(0x4e00+i)).join(''));
   const receipt = await take();
   const count = requests.length;
   const result = JSON.parse(await cli('result',id));

@@ -3,7 +3,9 @@
 //! 这里只负责「把 `tokio::process::Command` 配好并 spawn」；等待、超时、流式输出
 //! 与进程树清理仍由调用方（`kiana-tools` 的 bash 执行器）负责。
 
-use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 

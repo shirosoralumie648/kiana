@@ -8,7 +8,7 @@
     "crates/kiana-resources/src/system_prompt.rs": "f58fe2b69d316dc9215ae618b787b71a4c59631cf924a3157c49cb0c09e011b1",
     "crates/kiana-resources/src/system_prompt/clarification.rs": "bc56dc72a1166422f0bf7fb1f0b5d13a90447395043c0052af501d411fda1c9b",
     "crates/kiana-resources/src/system_prompt/clarification.txt": "f460aba23a24f1597a2fb7d1f21dd6372ec4054c66b1fc239b0eb6e1f1676a4c",
-    "crates/kiana-resources/src/system_prompt/layered.rs": "28dce2cc1e1561b1c5aaf859e4178bf163ce0a32a9e28693669fc030627a55fe",
+    "crates/kiana-resources/src/system_prompt/layered.rs": "1399f32a11b9dcfa6ec32f0b479db6c3e4e241a03b584dc07121185bd19dcf19",
     "crates/kiana-resources/src/system_prompt/pmp.rs": "05e3b03577f14a6b0b7b36a11b9f5a971760451ac167a0f552bd696d242f07aa",
     "crates/kiana-resources/src/system_prompt/pmp/pmp-change-control/SKILL.md": "5ddfbe88bbfdd977f0a89cdb0f9865267233a068b9da3ed3a3470df0b030a3c5",
     "crates/kiana-resources/src/system_prompt/pmp/pmp-estimate-budget/SKILL.md": "e9607f8e4eb6ff3bd9a1923b240a730b39212e01a35b346219e326c859f78835",

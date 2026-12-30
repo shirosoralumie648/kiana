@@ -24,6 +24,9 @@ pub(super) const ALIAS: &str = "work-auto";
 pub(super) const STATE_VERSION: u32 = 2;
 pub(crate) const WORK_HOME_BUSY: i32 = 4;
 
+// Internal retryable result from work reconcile when the project writer is busy.
+pub(crate) const RECONCILE_BUSY: i32 = 75;
+
 const HELP: &str = "Usage: kiana work auto --goal <goal> --project <dir> --max-cost <usd> --max-time <duration> [options]
 
   Plan a goal into handoffs, dispatch them in dependency order, review each
@@ -172,7 +175,7 @@ async fn execute(options: &args::Options, output: &Output) -> Result<i32, String
     .await
 }
 
-pub(super) fn finish(
+fn finish(
     options: &args::Options,
     state: &mut state::AutoState,
     state_dir: &Path,

@@ -89,6 +89,32 @@ async fn side_session_is_in_memory_and_keeps_main_session_untouched() {
 }
 
 #[tokio::test]
+async fn side_loader_retains_main_resources_after_sessions_close() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let main_loader = harness.session.resource_loader();
+        let main_weak = std::sync::Arc::downgrade(&main_loader);
+        let expected_prompt = main_loader.get_system_prompt();
+        let side = SideSession::open(&harness.session).await.unwrap();
+        let side_loader = side.agent_session().resource_loader();
+        drop(main_loader);
+        harness.cleanup();
+        drop(harness);
+        assert!(main_weak.upgrade().is_some());
+        assert_eq!(side_loader.get_system_prompt(), expected_prompt);
+        assert!(side_loader.get_extensions().extensions.is_empty());
+        side.close().await;
+        drop(side);
+        assert!(main_weak.upgrade().is_some());
+        assert_eq!(side_loader.get_system_prompt(), expected_prompt);
+        assert!(side_loader.get_extensions().extensions.is_empty());
+        drop(side_loader);
+        assert!(main_weak.upgrade().is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn side_session_transcript_starts_empty_and_records_the_side_turns() {
     run(async {
         let harness = create_harness(HarnessOptions::default()).await;

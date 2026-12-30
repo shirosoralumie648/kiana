@@ -1317,6 +1317,16 @@ mod live_rpc_mode {
         run_local(async {
             let live = LiveSession::new("compact");
             start_ready(&live.client).await;
+            // Two detail turns exceed the 8,000-token recent-history budget.
+            for turn in 0..3 {
+                live.client
+                    .prompt_and_wait(
+                        format!("Earlier context {turn}: {}", "detail ".repeat(2600)),
+                        None,
+                    )
+                    .await
+                    .expect("older prompt");
+            }
             live.client
                 .prompt_and_wait("Say hello", None)
                 .await
@@ -1693,6 +1703,16 @@ mod live_rpc_mode {
         run_local(async {
             let live = LiveSession::new("retain");
             start_ready(&live.client).await;
+            // Two detail turns exceed the 8,000-token recent-history budget.
+            for turn in 0..3 {
+                live.client
+                    .prompt_and_wait(
+                        format!("Earlier context {turn}: {}", "detail ".repeat(2600)),
+                        None,
+                    )
+                    .await
+                    .expect("older prompt");
+            }
             live.client
                 .prompt_and_wait("Reply with just 'ok'", None)
                 .await

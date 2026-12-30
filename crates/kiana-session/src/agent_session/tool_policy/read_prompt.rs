@@ -104,7 +104,6 @@ impl Core {
         if replace {
             state.rejected_batch = Some(structured_output::RejectedToolBatch {
                 key: batch,
-                tool_call_id: tool_call_id.to_owned(),
                 tool_name: tool_name.to_owned(),
                 step,
             });
