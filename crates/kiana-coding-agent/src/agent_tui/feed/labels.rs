@@ -218,6 +218,16 @@ pub(super) fn turn_summary(
 ) -> String {
     let duration = format_duration(ended_ms.saturating_sub(started_ms), locale);
     let mut parts = vec![locale.format("native.turn.summary.duration", &[("duration", &duration)])];
+    append_counts(&mut parts, tools, changed_files, locale);
+    parts.join(" · ")
+}
+
+pub(super) fn append_counts(
+    parts: &mut Vec<String>,
+    tools: usize,
+    changed_files: usize,
+    locale: Locale,
+) {
     if tools > 0 {
         parts.push(locale.format(
             if tools == 1 {
@@ -238,5 +248,4 @@ pub(super) fn turn_summary(
             &[("count", &changed_files.to_string())],
         ));
     }
-    parts.join(" · ")
 }
