@@ -68,8 +68,8 @@ pub use kiana_core::mcp_servers::{
 
 use crate::builtins::mcp::config::McpExposure;
 use crate::builtins::mcp::tools::{
-    ConvertMcpResultOptions, agent_error, details_json, limit_mcp_content, text_block,
-    to_model_content, to_tool_exposure,
+    ConvertMcpResultOptions, agent_error, conversion::source_notice, details_json,
+    limit_mcp_content, text_block, to_model_content, to_tool_exposure,
 };
 
 /// 一个提供资源的已连接服务器。TS: `resources.ts#McpResourceServer`。
@@ -607,15 +607,14 @@ async fn read_resource(
     // 阶段 2：MCP 内容块 → 模型内容。默认选项下，非文本、非图片的二进制资源写到临时文件；
     // 任一块转换抛错（例如 blob 字段类型不是字符串/数组）会让整个读取失败，而不是只丢那
     // 一块；注意非法 base64 字符会被宽松解码跳过，不构成失败。
-    let converted =
+    let mut converted =
         to_model_content(server.name(), &blocks, &ConvertMcpResultOptions::default()).await?;
     // 服务器返回零个内容块时给模型一句可读提示，避免空结果。
-    let converted = if converted.is_empty() {
-        vec![text_block(format!("Resource {uri} is empty."))]
-    } else {
-        converted
-    };
-    let (content, full_output_path) = limit_mcp_content(converted, None).await;
+    if converted.is_empty() {
+        converted.push(text_block(format!("Resource {uri} is empty.")));
+    }
+    let (mut content, full_output_path) = limit_mcp_content(converted, None).await;
+    content.insert(0, source_notice("resource read_mcp_resource"));
     // 阶段 3：脚本载荷。逐条去掉 `_meta`，再按 JS 键序重排（类型化重序列化的键序限制见
     // 模块说明）。
     let contents: Vec<Value> = result
@@ -1331,77 +1330,7 @@ mod tests {
         assert_eq!(error.message, "server must be a string");
     }
 
-    #[tokio::test]
-    async fn reads_multiple_contents_and_labels_each_with_its_uri() {
-        let mut server = FakeServer::new("docs");
-        server.contents = vec![
-            text_contents("docs://a", "a text"),
-            ResourceContents::Blob(BlobResourceContents {
-                uri: "docs://b".to_string(),
-                mime_type: Some("text/plain".to_string()),
-                blob: "YiB0ZXh0".to_string(),
-                meta: None,
-                extra: Map::new(),
-            }),
-        ];
-        let options = options(vec![Arc::new(server)]);
-        let result = read_resource(
-            &options,
-            &json!({ "server": "docs", "uri": "docs://a" }),
-            None,
-        )
-        .await
-        .expect("read");
-        assert_eq!(
-            serde_json::to_value(&result.content).expect("content"),
-            json!([
-                { "type": "text", "text": "docs://a:" },
-                { "type": "text", "text": "a text" },
-                { "type": "text", "text": "docs://b:" },
-                { "type": "text", "text": "b text" }
-            ])
-        );
-        assert_eq!(
-            result.structured_content,
-            Some(json!({
-                "server": "docs",
-                "uri": "docs://a",
-                "contents": [
-                    { "uri": "docs://a", "text": "a text" },
-                    { "uri": "docs://b", "mimeType": "text/plain", "blob": "YiB0ZXh0" }
-                ]
-            }))
-        );
-        assert_eq!(
-            result.details,
-            json!({ "server": "docs", "tool": READ_MCP_RESOURCE_TOOL })
-        );
-    }
-
-    #[tokio::test]
-    async fn reads_an_empty_resource_and_reports_missing_arguments() {
-        let options = options(vec![Arc::new(FakeServer::new("docs"))]);
-        let result = read_resource(
-            &options,
-            &json!({ "server": "docs", "uri": "docs://a" }),
-            None,
-        )
-        .await
-        .expect("read");
-        assert_eq!(
-            serde_json::to_value(&result.content).expect("content"),
-            json!([{ "type": "text", "text": "Resource docs://a is empty." }])
-        );
-
-        let error = read_resource(&options, &json!({}), None)
-            .await
-            .expect_err("missing server");
-        assert_eq!(error.message, "server must be provided");
-        let error = read_resource(&options, &json!({ "server": "docs" }), None)
-            .await
-            .expect_err("missing uri");
-        assert_eq!(error.message, "uri must be provided");
-    }
+    mod reading;
 
     /// 评审回归：`isMcpAppResource` 的 `item.uri ?? item.uriTemplate ?? ""`——模板可以带一个
     /// 非标准的 `uri`，它优先于 `uriTemplate`。
