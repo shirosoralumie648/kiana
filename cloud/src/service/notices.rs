@@ -154,6 +154,9 @@ enum Settings {
         email: bool,
         push: bool,
     },
+    UnreadProgressEmail {
+        unread_progress_email: bool,
+    },
     Quiet {
         start: Option<i32>,
         end: Option<i32>,
@@ -219,9 +222,15 @@ async fn settings(db: &D1Database, env: &Env, account: &str) -> Api {
             }
         }
     }
+    let unread = one::<Value>(
+        db,
+        "SELECT progress_email AS enabled FROM notice_unread_option WHERE account_id=?",
+        &[account.into()],
+    )
+    .await?;
     let delivery = stmt(
         db,
-        "SELECT category,channel,state,last_result AS result,updated_at AS at
+        "SELECT category,channel,state,CASE WHEN skipped_read=1 THEN 'already_read' ELSE last_result END AS result,updated_at AS at
         FROM notice_delivery WHERE account_id=? AND updated_at IS NOT NULL
         ORDER BY updated_at DESC,id LIMIT 20",
         &[account.into()],
@@ -231,7 +240,7 @@ async fn settings(db: &D1Database, env: &Env, account: &str) -> Api {
     .results::<Value>()?;
     json(
         json!({"categories":CATEGORIES,"preferences":preferences,"emails":emails,"quiet":quiet,
-        "mailEnabled":mail::client(env).is_some(),"delivery":delivery}),
+        "mailEnabled":mail::client(env).is_some(),"unreadProgressEmail":unread.is_some_and(|v| v["enabled"].as_u64()==Some(1)),"delivery":delivery}),
     )
 }
 
@@ -251,6 +260,11 @@ async fn save_settings(req: &mut Request, db: &D1Database, account: &str) -> Api
             run(db,"INSERT INTO notice_preferences VALUES(?1,?2,?3,?4,?5)
                 ON CONFLICT(account_id,category) DO UPDATE SET inbox=excluded.inbox,email=excluded.email,push=excluded.push",
                 &[account.into(),category.into(),ms(u64::from(inbox)),ms(u64::from(email)),ms(u64::from(push))]).await?;
+        }
+        Settings::UnreadProgressEmail {
+            unread_progress_email,
+        } => {
+            run(db, "INSERT INTO notice_unread_option(account_id,progress_email) VALUES(?1,?2) ON CONFLICT(account_id) DO UPDATE SET progress_email=excluded.progress_email", &[account.into(),ms(u64::from(unread_progress_email))]).await?;
         }
         Settings::Quiet {
             start,
@@ -300,6 +314,10 @@ async fn save_settings(req: &mut Request, db: &D1Database, account: &str) -> Api
                       AND closed_at>?3 AND (?4<>0 OR NOT EXISTS
                         (SELECT 1 FROM notice_quiet WHERE account_id=?1 AND timezone IS NOT NULL))",
                     &[account.into(),ms(at),ms(at.saturating_sub(2*86_400_000)),i32::from(mode.is_some()).into()])?,
+                stmt(db, "UPDATE notice_unread_batch SET due_at=max(quiet_original_due,?2),quiet_original_due=NULL
+                    WHERE account_id=?1 AND state='pending' AND quiet_original_due IS NOT NULL
+                      AND (?3<>0 OR NOT EXISTS(SELECT 1 FROM notice_quiet WHERE account_id=?1 AND timezone IS NOT NULL))",
+                    &[account.into(),ms(at),i32::from(mode.is_some()).into()])?,
             ]).await?;
             if saved.first().ok_or(INVALID)?.results::<Value>()?.is_empty() {
                 return Err(Fault(409, "quiet_settings_client_outdated"));

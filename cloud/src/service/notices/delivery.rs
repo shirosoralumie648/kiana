@@ -1,3 +1,5 @@
+mod unread;
+
 use super::mail::ResultKind;
 use super::*;
 
@@ -89,7 +91,7 @@ pub(in crate::service) async fn sweep(env: &Env) -> Api<()> {
         &db,
         "UPDATE notice_delivery SET state='cancelled',last_result='expired',updated_at=?2
         WHERE id IN (SELECT id FROM notice_delivery WHERE state='pending' AND closed_at<=?1
-            AND lease_until<=?2 LIMIT 1000)",
+            AND lease_until<=?2 AND NOT EXISTS(SELECT 1 FROM notice_unread_member m JOIN notice_unread_batch b ON b.id=m.batch_id WHERE m.delivery_id=notice_delivery.id AND b.state='pending') LIMIT 1000)",
         &[ms(at.saturating_sub(MAX_DELIVERY_AGE_MS)), ms(at)],
     )
     .await?;
@@ -107,6 +109,8 @@ pub(in crate::service) async fn sweep(env: &Env) -> Api<()> {
         "UPDATE notice_delivery SET lease_until=?2 WHERE id IN (
         SELECT candidate.id FROM notice_delivery candidate WHERE state='pending' AND due_at<=?1
           AND lease_until<=?1 AND NOT EXISTS(SELECT 1 FROM notice_push_deferred d WHERE d.delivery_id=candidate.id)
+          AND NOT EXISTS(SELECT 1 FROM notice_unread_member m WHERE m.delivery_id=candidate.id)
+          AND NOT EXISTS(SELECT 1 FROM notice_unread_candidate c WHERE c.id=candidate.id)
           AND NOT EXISTS(SELECT 1 FROM account_deletions a
               WHERE a.account_id=candidate.account_id AND a.started_at IS NOT NULL)
           ORDER BY due_at,id LIMIT 12
@@ -123,7 +127,8 @@ pub(in crate::service) async fn sweep(env: &Env) -> Api<()> {
         }
     }))
     .await;
-    Ok(())
+    // A slow progress digest must not consume the ordinary deliveries' leases.
+    unread::sweep(env, db, now()).await
 }
 
 async fn process(env: &Env, db: &D1Database, job: &Job, at: u64) -> Api<()> {
