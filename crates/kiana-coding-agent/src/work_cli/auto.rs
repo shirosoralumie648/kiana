@@ -8,6 +8,7 @@
 
 mod args;
 mod dispatch;
+pub(super) use dispatch::receipt;
 mod permissions;
 mod planning;
 mod profile;
@@ -88,6 +89,7 @@ pub(crate) async fn run(
 }
 
 async fn execute(options: &args::Options, output: &Output) -> Result<i32, String> {
+    receipt::check_directory(&options.state_dir)?;
     state::ensure_dir(&options.state_dir)?;
     let state_dir = options
         .state_dir
@@ -143,6 +145,8 @@ async fn execute(options: &args::Options, output: &Output) -> Result<i32, String
         }
         auto_state.phase = "planning".into();
         state::save(&state_dir, &mut auto_state)?;
+        let run_id = receipt::snapshot(&state_dir, &auto_state, false)?;
+        output.write_line_stderr(&format!("运行编号：{run_id}"));
         let remaining = Duration::from_millis(auto_state.max_time_ms - auto_state.elapsed_ms);
         let (tickets, elapsed_ms) = planning::plan(options, &profile, remaining, output).await?;
         auto_state.tickets = tickets;
@@ -157,9 +161,10 @@ async fn execute(options: &args::Options, output: &Output) -> Result<i32, String
     }
 
     if !options.unattended {
-        report::print_plan(&auto_state, output);
         auto_state.phase = "awaiting-confirmation".into();
         state::save(&state_dir, &mut auto_state)?;
+        let run_id = receipt::snapshot(&state_dir, &auto_state, false)?;
+        report::print_plan(&auto_state, output, &run_id);
         return Ok(1);
     }
 
@@ -186,6 +191,7 @@ fn finish(
     state.phase = phase.to_owned();
     state.exit_code = Some(code);
     state::save(state_dir, state)?;
-    report::print(options, state, output)?;
+    let run_id = receipt::snapshot(state_dir, state, true)?;
+    report::print(options, state, output, &run_id)?;
     Ok(code)
 }

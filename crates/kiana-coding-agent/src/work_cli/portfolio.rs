@@ -84,11 +84,23 @@ fn read_flat_plan() -> Result<String, String> {
 }
 
 async fn execute(args: &[String], policy: SettingsLoadPolicy) -> Result<String, String> {
+    let fields: Vec<_> = args.iter().map(String::as_str).collect();
+    if let ["export", run_id, "--state-dir", dir, tail @ ..] = fields.as_slice() {
+        let raw = auto::receipt::export(Path::new(dir), run_id)?;
+        match tail {
+            [] => {}
+            ["--out", path] => {
+                write_audit_bundle_atomic(Path::new(path), &format!("{raw}\n"), false)
+                    .map_err(|_| "无法写入回执，请指定新的普通文件。")?
+            }
+            _ => return Err(HELP.into()),
+        }
+        return Ok(raw);
+    }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let (agent, custom) = profile(policy);
     let root = kiana_session::workspace_home::root(&agent, custom.as_deref());
     crate::pm_remote::ide::check_local(&root).map_err(|_| "管家已切换，请重新打开工作台。")?;
-    let fields: Vec<_> = args.iter().map(String::as_str).collect();
     match fields.as_slice() {
         ["team", "flat", "--stdin"] => {
             let plan = read_flat_plan()?;
