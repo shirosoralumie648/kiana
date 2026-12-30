@@ -231,6 +231,18 @@ function renderPush(){
     panel.last.textContent='最近尝试状态未知';
   }
   if(countKnown&&failures>=3)panel.last.textContent+=' · 连续失败已达到安全提醒阈值';
+  const batches=Array.isArray(push.digestBatches)?push.digestBatches:[];
+  const states={pending_ack:'等待浏览器确认',held:'暂停中',queued:'待发送或重试',unknown:'未确认',accepted:'推送服务已接受',acknowledged:'浏览器已确认',rejected:'推送服务拒绝',exhausted:'重试已停止',invalid:'订阅已失效'};
+  for(const batch of batches){
+    const count=batch.scope&&typeof batch.scope==='object'?Object.keys(batch.scope).length:0;
+    const remaining=batch.remaining&&typeof batch.remaining==='object'?Object.keys(batch.remaining).length:null;
+    panel.last.textContent+=' · '+formatTime(batch.dueAt)+' 的合并批次 '+count+' 项：'+(states[batch.state]||'状态未知');
+    if(remaining>0&&remaining<count)panel.last.textContent+='，尚有 '+remaining+' 项未确认';
+    if(batch.state==='acknowledged'||batch.state==='pending_ack'){
+      const provider={queued:'推送服务曾临时拒绝',accepted:'推送服务已接受',unknown:'推送服务结果未确认',exhausted:'推送服务重试已停止',rejected:'推送服务拒绝'};
+      if(provider[batch.providerResult])panel.last.textContent+='（'+provider[batch.providerResult]+'）';
+    }
+  }
   renderFilters(push.filters);
   renderDevices(push.devices);
   const active=Number(push.pauseUntil)>Date.now();

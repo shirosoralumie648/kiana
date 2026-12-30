@@ -222,6 +222,7 @@ async fn test_change(db: &D1Database, keys: &Keys, selection: &Selection) -> Api
             session_digest: selection.sid.clone(),
             endpoint: row.endpoint,
             trusted: selection.table.trusted(),
+            digest_only: 0,
         }],
     )
     .await;
@@ -635,6 +636,21 @@ async fn wake_status(
                 "resolved":notify::clean_items(&row.resolved)}),
             );
         }
+        // Bind the claim to the exact batches represented in this snapshot.
+        // A later batch, even for the same ticket, is absent from this list.
+        #[derive(Deserialize)]
+        struct DigestBatch {
+            id: String,
+        }
+        let batches: Vec<DigestBatch> = stmt(db,
+            "SELECT id FROM pm_push_digest_transport t WHERE trusted=?1 AND session_digest=?2 AND desk=?3
+             AND state IN ('queued','unknown','accepted','pending_ack','exhausted','rejected') AND (
+               (?5=1 AND NOT EXISTS(SELECT 1 FROM json_each(t.remaining) j WHERE typeof(j.value)='text')) OR EXISTS (
+                SELECT 1 FROM json_each(t.remaining) j WHERE EXISTS (SELECT 1 FROM json_each(?4) i
+                  WHERE json_extract(i.value,'$.kind')='accepted' AND json_extract(i.value,'$.ticketId')=j.value)
+                  OR EXISTS (SELECT 1 FROM json_each(?6) p WHERE p.value=j.value)))",
+            &[ms(u64::from(selection.table==Table::Device)), selection.sid.as_str().into(), desk.into(), row.items.as_str().into(), ms(u64::from(row.event.as_deref()==Some("accepted"))), row.pause_summary.as_str().into()])?.all().await?.results()?;
+        let batch_ids: Vec<String> = batches.into_iter().map(|batch| batch.id).collect();
         let id = crate::domain::nonce();
         let resolved = if row.resolved_at.saturating_add(RESOLVED_KEEP_MS) > at {
             notify::clean_items(&row.resolved)
@@ -647,7 +663,7 @@ async fn wake_status(
             "ticketId":row.ticket_hint.clone(),"revision":row.revision,"items":notify::clean_items(&row.items),
             "resolved":resolved,"overflow":overflow,"test":row.test_pending!=0,"quota":alerts.quota!=0,"notice":alerts.notice!=0,
             "noticeGeneration":alerts.notice_generation,"quotaGeneration":alerts.quota_generation,
-            "pauseSummary":summary,"pauseLegacySummary":row.pause_legacy_summary!=0});
+            "pauseSummary":summary,"pauseLegacySummary":row.pause_legacy_summary!=0,"digestBatchIds":batch_ids});
         let raw = kiana_json::stringify_native(&body);
         let version = crate::domain::digest(&raw);
         let claim = format!(
@@ -744,6 +760,7 @@ fn public_claim(raw: &str, pause_until: u64, partial: bool) -> Api<Value> {
             map.remove("pauseLegacySummary")
                 .is_some_and(|value| value == true),
         );
+    map.remove("digestBatchIds");
     map.remove("heldLegacy");
     map.remove("noticeGeneration");
     map.remove("quotaGeneration");
@@ -822,6 +839,34 @@ async fn status(
     let prefs = filter::load(db, desk).await?;
     let devices = device::list(db, &user.account_id, selection.device_id.as_deref()).await?;
     let others = other_approval_devices(db, desk, selection, &prefs, at).await?;
+    #[derive(Deserialize)]
+    struct DigestStatus {
+        id: String,
+        state: String,
+        scope: String,
+        provider_result: String,
+        remaining: String,
+        due_at: u64,
+        updated_at: u64,
+        attempt: u64,
+    }
+    let batches: Vec<DigestStatus> = if item.is_some() {
+        stmt(db, "SELECT t.id,t.state,t.scope,
+            CASE WHEN t.provider_result='inflight' THEN 'unknown' ELSE t.provider_result END AS provider_result,
+            t.remaining,t.due_at,t.updated_at,t.attempt FROM pm_push_digest_transport t
+            JOIN TABLE_NAME p ON p.session_digest=t.session_digest AND p.endpoint=t.endpoint AND p.desk=t.desk
+            WHERE t.trusted=?1 AND t.session_digest=?2 AND t.desk=?3 AND p.expires_at>?4 AND t.state<>'invalid'
+            ORDER BY t.due_at DESC,t.id DESC LIMIT 20".replace("TABLE_NAME",selection.table.name()).as_str(),
+            &[ms(u64::from(selection.table==Table::Device)),selection.sid.as_str().into(),desk.into(),ms(at)])?.all().await?.results()?
+    } else {
+        Vec::new()
+    };
+    let batches: Vec<Value> = batches.into_iter().map(|batch| json!({
+        "id":batch.id,"state":batch.state,"dueAt":batch.due_at,"updatedAt":batch.updated_at,
+        "attempt":batch.attempt,"providerResult":batch.provider_result,
+        "remaining":kiana_json::parse_native(&batch.remaining).unwrap_or_else(|_| json!({})),
+        "scope":kiana_json::parse_native(&batch.scope).unwrap_or_else(|_| json!({}))
+    })).collect();
     Ok(json!({
         "publicKey":keys.map(|k| k.public.clone()),
         "enabled":item.is_some(),
@@ -838,6 +883,7 @@ async fn status(
         "lastDeliveredAt":item.as_ref().and_then(|s| s.last_delivered_at),
         "lastFailureAt":item.as_ref().and_then(|s| s.last_failure_at),
         "failureCount":item.as_ref().map_or(0, |s| s.failure_count),
+        "digestBatches":batches,
         "trusted":selection.table==Table::Device,
         "test":false,"wakeClaimed":false,"quota":false,"notice":false,
         "otherApprovalDevices":others,"filters":filter::status_json(&prefs),"devices":devices,

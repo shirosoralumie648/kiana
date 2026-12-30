@@ -11,7 +11,7 @@ class Element {
     this.children=[];
     this.hidden=false;
     this.value='';
-    this.elements={start:{value:''},end:{value:''},address:{value:''}};
+    this.elements={start:{value:''},end:{value:''},mode:{value:''},offset:{value:''},timezone:{value:''},address:{value:''},enabled:{checked:false}};
     this.attributes={};
   }
   append(...nodes) {
@@ -319,4 +319,45 @@ test('a delayed read response does not steal focus after the user moves to anoth
   assert.ok(badge);
   assert.equal(badge.focused,undefined);
   assert.equal(otherControl.ownerDocument.activeElement,otherControl);
+});
+
+test('quiet editor preserves saved zone and reports invalid zone without submitting',async()=>{
+  const writes=[];
+  const data={mailEnabled:false,categories:[],preferences:[],quiet:{start:1320,end:480,offset:-240,
+    timezone:'America/New_York',nextStart:1793500000000,nextEnd:1793538000000},emails:[],delivery:[]};
+  const ui=await page(async(url,options={})=>{
+    if(options.method==='PUT'){writes.push(JSON.parse(options.body));return response(null,204);}
+    if(String(url).endsWith('/settings'))return response(data);
+    return response({items:[],before:null});
+  });
+  const form=ui.get('notice-quiet');
+  assert.equal(form.elements.mode.value,'local');
+  assert.equal(form.elements.timezone.value,'America/New_York');
+  assert.match(ui.get('notice-quiet-next').textContent,/America\/New_York/);
+  form.elements.timezone.value='not/a-zone';
+  await form.onsubmit({preventDefault(){}});
+  assert.equal(writes.length,0);
+  assert.match(ui.get('notice-status').textContent,/无法识别/);
+  form.elements.timezone.value='America/New_York';
+  await form.onsubmit({preventDefault(){}});
+  assert.equal(writes[0].timezone,'America/New_York');
+  assert.equal(writes[0].mode,'local');
+});
+
+test('progress unread email choice is loaded and saved independently',async()=>{
+  const requests=[];
+  const ui=await page(async(url,options={})=>{
+    if (String(url).endsWith('/settings') && options.method==='PUT') {
+      requests.push(JSON.parse(options.body));
+      return response(null,204);
+    }
+    if (String(url).endsWith('/settings')) return response({mailEnabled:true,categories:[],preferences:[],quiet:null,emails:[],delivery:[{category:'progress',channel:'email',result:'already_read',at:1}],unreadProgressEmail:true});
+    return response({items:[],before:null});
+  });
+  assert.match(ui.get('notice-delivery').children[0].textContent,/已读，无需发送/);
+  const form=ui.get('notice-unread');
+  assert.equal(form.elements.enabled.checked,true);
+  form.elements.enabled.checked=false;
+  await form.onsubmit({preventDefault(){}});
+  assert.deepEqual(requests,[{unread_progress_email:false}]);
 });

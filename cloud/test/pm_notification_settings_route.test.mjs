@@ -8,6 +8,7 @@ import vm from 'node:vm';
 const pm=readFileSync(new URL('../web/pm.js',import.meta.url),'utf8');
 const pageHtml=readFileSync(new URL('../web/pm.html',import.meta.url),'utf8');
 const cards=readFileSync(new URL('../web/pm-cards.js',import.meta.url),'utf8');
+const reminders=readFileSync(new URL('../web/pm-reminders.js',import.meta.url),'utf8');
 const sw=readFileSync(new URL('../web/pm-sw.js',import.meta.url),'utf8');
 
 function snippet(source,start,end){
@@ -18,7 +19,7 @@ function snippet(source,start,end){
 
 function createPage(hash,loggedIn=true,oldRoute=false){
   const elements=new Map(),listeners={};
-  const calls={opened:0,pushSettings:0,tabs:[],closed:0,focused:0,scrolled:0,focusTarget:'',scrollTarget:''};
+  const calls={opened:0,pushSettings:0,tabs:[],closed:0,focused:0,scrolled:0,focusTarget:'',scrollTarget:'',reminderReads:0};
   const $=selector=>{
     if(elements.has(selector))return elements.get(selector);
     const el={hidden:false,value:'',textContent:'',disabled:selector==='#notify',
@@ -37,14 +38,16 @@ function createPage(hash,loggedIn=true,oldRoute=false){
   };
   const context=vm.createContext({
     $,window:{pmPlannerHint:null,addEventListener:(name,fn)=>{listeners[name]=fn;}},
-    document:{dispatchEvent(){}},location:{hash},mobile:{matches:false},
+    document:{dispatchEvent(){},addEventListener(){},hidden:false},location:{hash},mobile:{matches:false},
     navigator:{serviceWorker:{addEventListener:(name,fn)=>{listeners['serviceWorker:'+name]=fn;}}},
     pmText:(zh)=>zh,view:null,account:loggedIn?'account-1':'',deadline:Number.MAX_SAFE_INTEGER,
     ready:false,delivery:null,pending:null,tab:'active',mobileTab:'chat',
     setupComposer(){},renderChat(){},renderCards(){calls.tabs.push('render');},watch(){},controls(){},
     connection(){},handledCount(){return 0;},currentTask(){return true;},
     passkeyAvailable:async()=>true,graceMinutes:()=>0,pushSettings(){calls.pushSettings++;},
-    fetch:async()=>({json:async()=>({models:[]})}),
+    accountHeaders:()=>({'X-Kiana-Account':'account-1'}),approvalQueue:()=>[],
+    fetch:async url=>{if(url==='/api/pm/reminders')calls.reminderReads++;return {ok:true,json:async()=>({models:[],reminders:[]})};},
+    AbortSignal,
     preferenceList(el,labels,current,fallback){el.replaceChildren();el.value=current||fallback;},
     Option:class {constructor(label,value){this.label=label;this.value=value;}},
     Date,JSON,Object,Number,Promise,clearTimeout(){},setTimeout(){return 0;},
@@ -56,6 +59,7 @@ function createPage(hash,loggedIn=true,oldRoute=false){
     :snippet(pm,'function usable()','function accountHeaders()');
   const program=[
     'let settingsRoute=false;',
+    reminders,
     cards.split('\n').find(line=>line.startsWith('const tabs=')),
     routing,
     snippet(pm,'function retain(next){','async function refresh('),
@@ -99,6 +103,8 @@ function createWorker(pages=[]){
 }
 
 test('首次数据载入及 hashchange 会打开通知设置一次',async()=>{
+  assert.ok(pageHtml.indexOf('<script defer src="/pm-reminders.js">') >= 0);
+  assert.ok(pageHtml.indexOf('<script defer src="/pm-reminders.js">') < pageHtml.indexOf('<script defer src="/pm.js">'));
   assert.match(pageHtml,/id="notify"[^>]* disabled/u);
   assert.match(pageHtml,/id="push-state" role="status" tabindex="-1"/u);
   const cold=createPage('#settings');
@@ -106,6 +112,7 @@ test('首次数据载入及 hashchange 会打开通知设置一次',async()=>{
   await cold.settle();
   assert.equal(cold.elements.get('#preferences').open,true);
   assert.equal(cold.calls.opened,1);
+  assert.equal(cold.calls.reminderReads,2);
   assert.equal(cold.calls.pushSettings,1);
   assert.equal(cold.calls.focused,1);
   assert.equal(cold.calls.scrolled,1);
