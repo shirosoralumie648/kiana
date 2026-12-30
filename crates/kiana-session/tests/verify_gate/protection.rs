@@ -54,6 +54,144 @@ async fn finish(h: &Harness, id: WorkId, change: impl FnOnce(&Path)) {
     store.finish(&session.session_id(), &result).await.unwrap();
 }
 
+// Fixed deliveries enter the same persisted Work verification path as a worker
+// result. The signed executions are fixtures, not claims that commands ran.
+#[tokio::test]
+async fn fixed_deliveries_keep_test_stage_and_protected_test_separate() {
+    use kiana_session::subagent::result::FailureStage;
+
+    run(async {
+        for (case, status, stage, expected_code, expected_verdict) in [
+            (
+                "pass",
+                ReceiptStatus::Succeeded,
+                None,
+                "recorded_tests_passed",
+                WorkVerdict::Accepted,
+            ),
+            (
+                "no_record",
+                ReceiptStatus::Succeeded,
+                None,
+                "test_evidence_unverifiable",
+                WorkVerdict::Unverified,
+            ),
+            (
+                "not_started",
+                ReceiptStatus::Failed,
+                Some(FailureStage::Setup),
+                "recorded_tests_failed",
+                WorkVerdict::Rejected,
+            ),
+            (
+                "test_failed",
+                ReceiptStatus::Failed,
+                Some(FailureStage::Test),
+                "recorded_tests_failed",
+                WorkVerdict::Rejected,
+            ),
+            (
+                "changed_test",
+                ReceiptStatus::Succeeded,
+                None,
+                "recorded_tests_passed",
+                WorkVerdict::Rejected,
+            ),
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let h = setup(state.path()).await;
+            let cwd = h.temp_dir.path();
+            let test_file = cwd.join("fixed_test.txt");
+            std::fs::write(&test_file, "trusted test\n").unwrap();
+            let header = h
+                .session
+                .create_work_with_contract(
+                    "deliver the requested artifact",
+                    vec![TEST.into()],
+                    vec![],
+                    vec!["protect-file:fixed_test.txt".into()],
+                )
+                .await
+                .unwrap();
+            let id = header.work_id;
+            let store = h.session.durable_work_store().unwrap();
+            let mut req = request(id, cwd);
+            req.acceptance_criteria = vec![TEST.into()];
+            let mut record = WorkRecord::new(req.clone(), h.session.session_id(), None, None, 1);
+            record.worker_session_ids = vec!["child".into()];
+            store.begin_run(record).await.unwrap();
+            if case == "changed_test" {
+                std::fs::write(&test_file, "weakened test\n").unwrap();
+            }
+            let mut acc = ReceiptAccumulator::new();
+            acc.observe_tool_started_with_origin(
+                "fixed".into(),
+                "bash".into(),
+                &json!({"command":"cargo test"}),
+                true,
+            );
+            acc.observe(&SubagentStreamChunk::ToolCallFinished {
+                tool_call_id: "fixed".into(),
+                output: json!("test result: ok. 1 passed; 0 failed"),
+                status,
+            });
+            let mut evidence: Vec<WorkEvidence> =
+                acc.receipts().iter().map(WorkEvidence::from).collect();
+            evidence[0].failure_stage = stage;
+            if case == "no_record" {
+                evidence = vec![verified_evidence("export.rs")];
+            }
+            let mut result = success_result(&req, evidence);
+            result.terminal = WorkTerminal::Success {
+                output: Some(json!("已完成，测试全部通过")),
+            };
+            sign_result(&h, &mut result, &header.work_uid, cwd);
+            store
+                .finish(&h.session.session_id(), &result)
+                .await
+                .unwrap();
+            let persisted = h.session.work_engine().status(id).await.unwrap();
+            let report = verify_work_header(
+                &persisted,
+                Some(cwd),
+                None,
+                &h.settings_manager.agent_dir(),
+                true,
+            );
+            assert_eq!(report.criteria[0].code, expected_code, "{case}: {report:?}");
+            if case == "not_started" {
+                assert!(
+                    report.criteria[0].detail.contains("测试尚未开始"),
+                    "{report:?}"
+                );
+            } else if case == "test_failed" {
+                assert!(
+                    report.criteria[0].detail.contains("测试运行阶段"),
+                    "{report:?}"
+                );
+            } else if case == "changed_test" {
+                assert_eq!(
+                    report.criteria[1].code, "protected_file_changed",
+                    "{report:?}"
+                );
+            }
+            let decision = h.session.verify_work(id).await.unwrap();
+            assert_eq!(decision.verdict, expected_verdict, "{case}: {decision:?}");
+            if matches!(case, "pass" | "changed_test") {
+                let settled = h.session.work_engine().status(id).await.unwrap();
+                let expected = if case == "pass" {
+                    WorkLifecycle::Accepted
+                } else {
+                    WorkLifecycle::Rejected
+                };
+                assert_eq!(settled.state, expected, "{case}");
+            }
+            h.cleanup();
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_passing_test_cannot_cover_created_deleted_or_changed_protected_files() {
     run(async {
