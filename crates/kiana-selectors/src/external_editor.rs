@@ -285,7 +285,7 @@ pub(crate) async fn spawn_editor(command: &str, file_path: &Path) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use kiana_core::atomic_file::{AtomicWriteMode, write_atomic};
 
     #[test]
@@ -318,8 +318,11 @@ mod tests {
         use std::ffi::OsStr;
 
         let program = r"C:\Program Files\Code\code.exe";
-        let words = editor_words(&format!(r#""{program}" --wait"#), true).unwrap();
-        let (editor, args) = words.split_first().unwrap();
+        let words = editor_words(&format!(r#""{program}" --wait"#), true)
+            .expect("quoted Windows editor path and --wait should parse");
+        let (editor, args) = words
+            .split_first()
+            .expect("the first word should be the editor executable");
         for filename in ["a & calc.txt", "$(id).txt"] {
             let command = editor_process(editor, args, Path::new(filename));
             let command = command.as_std();
@@ -338,11 +341,12 @@ mod tests {
                 "editor\t'one two' three\\ four \"\" \"\\$name\" # comment",
                 false
             )
-            .unwrap(),
+            .expect("escaped spaces and empty quoted arguments should parse"),
             ["editor", "one two", "three four", "", "$name"]
         );
         assert_eq!(
-            editor_words(r#"\\host\tools\editor.exe "folder name\\" "a\"b""#, true).unwrap(),
+            editor_words(r#"\\host\tools\editor.exe "folder name\\" "a\"b""#, true)
+                .expect("UNC paths and escaped quotes should parse in Windows mode"),
             [r"\\host\tools\editor.exe", r"folder name\", "a\"b"]
         );
         assert!(editor_words("editor 'unterminated", false).is_err());
@@ -351,7 +355,7 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn opens_literal_metacharacter_filenames() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create a directory for literal filename tests");
         #[cfg(unix)]
         let command = {
             let script = dir.path().join("test editor.sh");
@@ -360,34 +364,47 @@ mod tests {
                 b"printf edited > \"$1\"\n",
                 AtomicWriteMode::Private,
             )
-            .unwrap();
+            .expect("write the shell editor that redirects output to its first argument");
             format!("sh \"{}\"", script.display())
         };
         #[cfg(windows)]
         let command = {
             let script = dir.path().join("test editor.bat");
-            std::fs::write(&script, "@echo off\r\necho edited>\"%~1\"\r\n").unwrap();
+            write_atomic(
+                &script,
+                b"@echo off\r\necho edited>\"%~1\"\r\n",
+                AtomicWriteMode::Private,
+            )
+            .expect("write the batch editor shim for extensionless command lookup");
             format!("\"{}\"", script.with_extension("").display())
         };
         for filename in ["a & calc.txt", "$(id).txt"] {
             let file = dir.path().join(filename);
-            spawn_editor(&command, &file).await.unwrap();
-            assert_eq!(std::fs::read_to_string(file).unwrap().trim_end(), "edited");
+            spawn_editor(&command, &file)
+                .await
+                .expect("the editor should accept a filename containing shell metacharacters");
+            assert_eq!(
+                std::fs::read_to_string(file)
+                    .expect("read the file at the literal path passed to the editor")
+                    .trim_end(),
+                "edited"
+            );
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn reports_editor_exit_and_launch_failures() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create a directory for failing editor commands");
         let script = dir.path().join("editor.sh");
-        write_atomic(&script, b"exit 23\n", AtomicWriteMode::Private).unwrap();
+        write_atomic(&script, b"exit 23\n", AtomicWriteMode::Private)
+            .expect("write the editor script that exits with status 23");
         let result = edit_in_external_editor_with_reason(ExternalEditorOptions {
             command: format!("sh {}", script.display()),
             content: String::new(),
         })
         .await
-        .unwrap();
+        .expect("a nonzero editor exit should return an outcome, not an I/O error");
         assert!(
             matches!(result, ExternalEditorOutcome::Failed(reason) if reason == "sh exited with code 23")
         );
@@ -398,7 +415,7 @@ mod tests {
             content: String::new(),
         })
         .await
-        .unwrap();
+        .expect("a missing executable should return a launch failure outcome");
         assert!(
             matches!(result, ExternalEditorOutcome::Failed(reason) if reason.starts_with(&format!("Could not run editor {}: ", missing.display())))
         );

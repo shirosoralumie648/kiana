@@ -69,7 +69,8 @@ fn strict_parity_failure_lists_missing_and_untranslated_keys() {
     zh.strings.remove("approval.reject");
     let report = check_parity(&zh, &english());
     assert_eq!(report.missing, vec!["approval.reject"]);
-    let error = locale_ci(&[zh], &english()).unwrap_err();
+    let error = locale_ci(&[zh], &english())
+        .expect_err("strict parity should reject a missing approval.reject key");
     let text = error.to_string();
     assert!(text.contains("approval.reject"), "{text}");
 
@@ -80,7 +81,8 @@ fn strict_parity_failure_lists_missing_and_untranslated_keys() {
     );
     let report = check_parity(&zh, &english());
     assert_eq!(report.untranslated_must, vec!["approval.allow_once"]);
-    let error = locale_ci(&[zh], &english()).unwrap_err();
+    let error = locale_ci(&[zh], &english())
+        .expect_err("strict parity should reject untranslated approval.allow_once");
     assert!(error.to_string().contains("approval.allow_once"));
 }
 
@@ -97,25 +99,25 @@ fn non_strict_locale_is_not_blocked_by_parity() {
 
 #[test]
 fn user_locale_overrides_builtin_and_broken_user_file_is_skipped() {
-    let root = tempdir().unwrap();
+    let root = tempdir().expect("create a root for testing user overrides and fallback");
     let builtin_dir = root.path().join("builtin");
     let user_dir = root.path().join("user");
-    fs::create_dir_all(&builtin_dir).unwrap();
-    fs::create_dir_all(&user_dir).unwrap();
+    fs::create_dir_all(&builtin_dir).expect("create the built-in JSON locale directory");
+    fs::create_dir_all(&user_dir).expect("create the user JSON locale directory");
     write_atomic(
         &builtin_dir.join("zh.json"),
         r#"{"locale":"zh","strings":{"approval.title":"内置标题","custom.builtin":"内置值"}}"#
             .as_bytes(),
         AtomicWriteMode::Private,
     )
-    .unwrap();
+    .expect("write the built-in Chinese fallback pack");
     write_atomic(
         &user_dir.join("zh.json"),
         r#"{"locale":"zh","strings":{"approval.title":"用户标题","custom.user":"用户值"}}"#
             .as_bytes(),
         AtomicWriteMode::Private,
     )
-    .unwrap();
+    .expect("write the user pack that overrides the built-in approval title");
     let loader = LocaleLoader::new(&user_dir, &builtin_dir);
     let loaded = loader.load("zh");
     assert_eq!(loaded.source, LocaleSource::User);
@@ -138,7 +140,7 @@ fn user_locale_overrides_builtin_and_broken_user_file_is_skipped() {
         b"{not json",
         AtomicWriteMode::Private,
     )
-    .unwrap();
+    .expect("replace the user pack with malformed JSON to trigger fallback");
     let loaded = loader.load("zh");
     assert_eq!(loaded.source, LocaleSource::Builtin);
     assert!(!loaded.diagnostics.is_empty());
@@ -159,7 +161,7 @@ approval.title = "TOML 标题"
 "multi.line" = ["第一行", "第二行"]
 danger = "require('fs')"
 "#;
-    let pack = parse_locale_toml(toml).unwrap();
+    let pack = parse_locale_toml(toml).expect("parse a TOML locale containing translation arrays");
     assert_eq!(pack.locale, "zh");
     assert!(pack.strict);
     assert_eq!(
@@ -182,17 +184,17 @@ danger = "require('fs')"
 
 #[test]
 fn loader_prefers_toml_when_json_is_absent() {
-    let root = tempdir().unwrap();
+    let root = tempdir().expect("create a root for TOML-only locale lookup");
     let user_dir = root.path().join("user");
     let builtin_dir = root.path().join("builtin");
-    fs::create_dir_all(&user_dir).unwrap();
-    fs::create_dir_all(&builtin_dir).unwrap();
+    fs::create_dir_all(&user_dir).expect("create the user directory for the Japanese TOML pack");
+    fs::create_dir_all(&builtin_dir).expect("create an empty built-in directory for TOML lookup");
     write_atomic(
         &user_dir.join("ja.toml"),
         "locale = \"ja\"\n[strings]\napproval.title = \"許可\"\n".as_bytes(),
         AtomicWriteMode::Private,
     )
-    .unwrap();
+    .expect("write the Japanese TOML pack without a JSON counterpart");
     let loader = LocaleLoader::new(&user_dir, &builtin_dir);
     let loaded = loader.load("ja");
     assert_eq!(loaded.source, LocaleSource::User);
@@ -204,7 +206,8 @@ fn loader_prefers_toml_when_json_is_absent() {
 
 #[test]
 fn json_flat_format_is_accepted() {
-    let pack = parse_locale_json(r#"{"locale":"de","hello":"Hallo"}"#).unwrap();
+    let pack = parse_locale_json(r#"{"locale":"de","hello":"Hallo"}"#)
+        .expect("parse the German translation from flat JSON");
     assert_eq!(pack.locale, "de");
     assert_eq!(
         pack.get("hello"),
@@ -230,12 +233,17 @@ fn locale_detection_and_ui_output_language_are_separate() {
     assert_eq!(settings.ui_locale, "en", "output language 不改变 UI locale");
 
     let settings = LanguageSettings::new("zh", Some("ja".to_string()));
-    assert!(settings.output_rule().unwrap().contains("Japanese"));
+    assert!(
+        settings
+            .output_rule()
+            .expect("Japanese output should require a language rule even with a Chinese UI")
+            .contains("Japanese")
+    );
 }
 
 #[test]
 fn loader_never_panics_for_unknown_locale() {
-    let root = tempdir().unwrap();
+    let root = tempdir().expect("create an empty root for unknown locale fallback");
     let loader = LocaleLoader::new(root.path().join("user"), root.path().join("builtin"));
     let loaded = loader.load("xx");
     assert_eq!(loaded.pack.locale, "xx");
