@@ -176,7 +176,7 @@ fn is_thinking_level(value: &Value) -> bool {
 
 fn safe_mapping(value: &Value, check: impl Fn(&Value) -> bool) -> bool {
     static PRIVATE_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)trust|credential|password|passwd|secret|token|api[._ -]?key|authorization|private[._ -]?key|cookie|__proto__|^constructor$|^prototype$").unwrap()
+        Regex::new(r"(?i)trust|credential|password|passwd|secret|token|api[._ -]?key|authorization|private[._ -]?key|cookie|__proto__|^constructor$|^prototype$").expect("hard-coded private field name regex is valid")
     });
     value.as_object().is_some_and(|object| {
         object
@@ -220,7 +220,7 @@ fn safe_text(value: &str) -> bool {
             | \b(?:sk[-_]|github_pat_|gh[pousr]_|xox[baprs]-)[\w-]{8,}
         "#,
         )
-        .unwrap()
+        .expect("hard-coded private text regex is valid")
     });
     !PRIVATE_TEXT.is_match(value) && !redact_secrets(value).1
 }

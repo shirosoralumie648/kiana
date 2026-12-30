@@ -2451,6 +2451,8 @@ if availableModels.length > 0:
             fallbackMessage: `Could not restore model ${savedProvider}/${savedModelId} (${reason}). Using ${fallbackModel.provider}/${fallbackModel.id}.`}
 return {model: undefined, fallbackMessage: undefined}
 ```
+Rust 的 `restore_model_from_session` 仅在开启提示时向标准输出写入恢复或回退消息。写入失败时，函数发出一条只含错误类别、不含提示内容的日志警告，继续返回所选模型。
+
 颜色：`Restored model: ...` / `Falling back to: ...` 用 `chalk.dim`（stdout），警告用 `chalk.yellow`（stderr）。
 
 ### 2.22 `model-registry.ts`（244 行）
