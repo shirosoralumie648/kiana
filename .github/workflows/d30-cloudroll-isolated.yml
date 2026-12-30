@@ -1,0 +1,230 @@
+name: d30-cloudroll-isolated
+on:
+  push:
+    branches: [diag/d30-cloudroll-0033-0038]
+permissions:
+  contents: read
+
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the only change to the reviewed product
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(git show -s --format=%P HEAD)" = 1b5fc5a1e99ed4e426e6703d87236e680c5dc68d
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/d30-cloudroll-isolated.yml
+          echo 'Not covered from run 52541051829 (model-dependent cases):'
+          echo 'model_console structured output, pm_cli cloud, pm_cli host, pm_planner split, pm_planner phone, pm_web phone/desktop'
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: '1.99.1'
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Prepare locked dependencies and browser binaries
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/cloudroll"
+          mkdir -p "$root"/{cargo,home,tmp,browsers}
+          export CARGO_HOME="$root/cargo" RUSTUP_TOOLCHAIN=1.99.1
+          export PLAYWRIGHT_BROWSERS_PATH="$root/browsers"
+          export CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0
+          prepare() {
+            local label="$1"
+            shift
+            echo "Preparing $label"
+            "$@" >/dev/null 2>&1
+          }
+          for tool in unshare runuser setpriv ip python3; do command -v "$tool" >/dev/null; done
+          prepare workspace cargo fetch --locked
+          prepare cloud cargo fetch --manifest-path cloud/Cargo.toml --locked
+          prepare worker-build cargo install --locked worker-build --version 0.8.7
+          prepare wasm-bindgen cargo install --locked wasm-bindgen-cli --version 0.2.129
+          cd cloud
+          prepare npm npm ci --ignore-scripts --no-fund --no-audit
+          prepare browsers node_modules/.bin/playwright install --with-deps chromium firefox webkit
+          test "$("$CARGO_HOME/bin/wasm-bindgen" --version)" = 'wasm-bindgen 0.2.129'
+          test "$(node_modules/@esbuild/linux-x64/bin/esbuild --version)" = '0.28.2'
+      - name: Build and exercise the account Worker on isolated loopback
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/cloudroll"
+          cat > "$root/check.py" <<'PY'
+          import os
+          import pathlib
+          import re
+          import sqlite3
+          import subprocess
+          import sys
+
+          status = pathlib.Path('/proc/self/status').read_text()
+          if (os.getuid() == 0 or not re.search(r'^CapEff:\s+0+$', status, re.M)
+                  or not re.search(r'^NoNewPrivs:\s+1$', status, re.M)):
+              sys.exit('Runner isolation failed')
+          workspace = pathlib.Path.cwd()
+          cloud = workspace / 'cloud'
+          data = pathlib.Path(os.environ['TMPDIR']) / 'd1'
+          failed = []
+
+          # Raw output can contain session details, signed requests or private fixture text.
+          # Only static labels, status codes, counts and compiler error codes reach the log.
+          def check(label, command, cwd=cloud, env=None, kind='', minimum=1):
+              print('START', label)
+              try:
+                  result = subprocess.run(command, cwd=cwd, env={**os.environ, **(env or {})},
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              except OSError:
+                  failed.append(label)
+                  print('FAIL', label, 'process could not start')
+                  return False
+              text = result.stdout.decode('utf-8', errors='replace')
+              ok = result.returncode == 0
+              summary = ''
+              if kind == 'node':
+                  counts = {k: int(v) for k, v in re.findall(
+                      r'^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$', text, re.M)}
+                  ok = ok and counts.get('tests') == counts.get('pass') == minimum
+                  ok = ok and all(counts.get(k) == 0 for k in ('fail','cancelled','skipped','todo'))
+                  summary = str(counts)
+                  for number in re.findall(r'^not ok (\d+) - ', text, re.M):
+                      print('FAILED_CASE', label, int(number))
+              elif kind == 'rust':
+                  match = re.search(r'test result: ok\. (\d+) passed; 0 failed; 0 ignored;', text)
+                  ok = ok and bool(match) and int(match[1]) >= minimum
+                  summary = f'passed={int(match[1])}' if match else 'no successful test summary'
+              elif kind == 'sql':
+                  match = re.search(r'^Ran (\d+) tests? in ', text, re.M)
+                  ok = ok and bool(match) and int(match[1]) >= minimum and text.rstrip().endswith('\nOK')
+                  summary = f'tests={int(match[1])}' if match else 'no test summary'
+              if not ok:
+                  failed.append(label)
+                  codes = sorted(set(re.findall(r'error\[(E[0-9]{4})\]|clippy::([a-z_]{2,64})', text)))
+                  print('FAIL', label, result.returncode, summary, codes[:20])
+              else:
+                  print('PASS', label, summary)
+              return ok
+
+          def node(label, count, *files, env=None, pattern=None):
+              command = ['node', '--test', '--test-reporter=tap', '--test-concurrency=1']
+              if pattern:
+                  command.append('--test-name-pattern=' + pattern)
+              command.extend(f'test/{name}.test.mjs' for name in files)
+              return check(label, command, env=env,
+                           kind='node', minimum=count)
+
+          def migration_inventory():
+              inventories = []
+              for db in data.rglob('*.sqlite'):
+                  with sqlite3.connect(db.as_uri() + '?mode=ro', uri=True) as conn:
+                      if conn.execute("SELECT 1 FROM sqlite_master WHERE name='d1_migrations'").fetchone():
+                          inventories.append([r[0] for r in conn.execute('SELECT name FROM d1_migrations ORDER BY id')])
+              files = sorted(p.name for p in (cloud / 'migrations').glob('*.sql'))
+              return inventories == [files] and [p[:5] for p in files] == [f'{n:04}_' for n in range(1,39)]
+
+          check('cloud-fmt', ['cargo','fmt','--check'])
+          check('cloud-lib', ['cargo','test','--locked','--lib'], kind='rust')
+          check('cloud-clippy', ['cargo','clippy','--locked','--target','wasm32-unknown-unknown',
+                                 '--lib','--no-deps','--','-D','warnings'])
+          check('console-check', ['npm','run','console:check'])
+          # cloud/package.json defines build as a Wrangler dry-run. No account binding is used.
+          built = check('worker-build', ['npm','run','build'])
+          migrated = False
+          if built:
+              for attempt in (1,2):
+                  label = f'local-d1-{attempt}'
+                  if not check(label, ['node_modules/.bin/wrangler','d1','migrations','apply','DB',
+                                       '--local','--persist-to',str(data)]):
+                      break
+                  try:
+                      valid = migration_inventory()
+                  except (OSError, sqlite3.Error):
+                      valid = False
+                  if not valid:
+                      failed.append(label + '-inventory')
+                      print('FAIL', label, 'inventory')
+                      break
+                  print('PASS', label, 'ordered inventory 0001-0038')
+              else:
+                  migrated = True
+          else:
+              print('NOT RUN local-d1: worker-build failed')
+
+          # These groups are independent of the Worker and its local D1 database.
+          suites = ['pm_snapshot_migration','pm_snapshot_v3_migration','approval_reminders_migration',
+                    'pm_handoff_sql','notifications_sqlite','notice_unread_sqlite','push_sqlite',
+                    'push_pause_alerts_sqlite','push_pause_migration','push_trust_pause_sqlite',
+                    'push_legacy_ack_sqlite','push_legacy_summary_sqlite']
+          check('migration-sql', ['python3','-B','-m','unittest',*[f'{s}_test' for s in suites]],
+                cwd=cloud / 'test', kind='sql', minimum=140)
+          node('notification-route', 6, 'pm_notification_settings_route')
+          node('approval-cards', 40, 'pm_cards','pm_reminders')
+          node('history-and-draft', 25, 'ticket_draft','pm_history_paging')
+          node('handoff', 16, 'pm_handoff','pm_handoff_sql')
+          node('draft-reload', 5, 'pm_draft_scope', env={'KIANA_PLAYWRIGHT':'playwright'})
+          node('push-ui', 27, 'push_pause_ui','push_sw')
+          node('notice-ui', 11, 'notices_page')
+          # console_shell setup uses Chromium unconditionally if KIANA_PLAYWRIGHT is set.
+          for engine in ('chromium','firefox','webkit'):
+              node('console-' + engine, 4, 'console_shell', env={'KIANA_CONSOLE_BROWSER': engine})
+
+          if migrated:
+              # Only these exact history cases call startCloud directly. Never run setup()
+              # in the model-dependent case in this same file.
+              history = (
+                  'persistent account history paginates, filters, exports and clears without dropping tickets',
+                  'stopped planning cannot dispatch; stale confirmation fails; staged retry links original ticket',
+                  'real local D1 serves bounded history pages on ten thousand archived rows',
+              )
+              node('history-worker', 3, 'pm_history_ticket', pattern='^(' + '|'.join(history) + ')$')
+              node('wire-and-approval', 4, 'pm_wire','pm_receipt_784')
+              node('push-worker', 9, 'push')
+              node('push-devices', 6, 'push_devices')
+              node('timezones-and-unread', 5, 'notifications')
+              for engine in ('chromium','firefox','webkit'):
+                  node('web-' + engine, 1, 'web', env={'KIANA_PLAYWRIGHT':'playwright','KIANA_WEB_ENGINE': engine})
+          else:
+              print('NOT RUN history, wire, approvals, push, devices, notifications, web: Worker/D1 prerequisite')
+
+          check('cli-build', ['cargo','build','--locked','-p','kiana-coding-agent','--bin','kiana'], cwd=workspace)
+          for package, target, filters, expected in (
+              ('kiana-pm-core', ['--lib'], ['tests::review::','tests::routing_receipts::'], 15),
+              ('kiana-protocol', ['--lib'], ['presence_tests::'], 2),
+              ('kiana-config', ['--lib'], ['cloud::pm::tests::'], 9),
+              ('kiana-session', ['--lib'], ['personal_home::account::tests::'], 3),
+              ('kiana-server', ['--lib'], ['dispatch_approvals::verify_tests::'], 2),
+              ('kiana-server', ['--test','suite_server'], ['dispatch_approval_owner::'], 1),
+              ('kiana-coding-agent', ['--lib'], ['pm_remote::history_tests::','legacy_projection_omits_instance'], 2),
+          ):
+              check(package + '-' + target[-1], ['cargo','test','--locked','-p',package,*target,'--',*filters],
+                    cwd=workspace, kind='rust', minimum=expected)
+          print('Failed groups:', ', '.join(failed) or 'none')
+          sys.exit(1 if failed else 0)
+          PY
+          sudo -n unshare --net -- bash -c '
+            set -euo pipefail
+            test "$(ip -o link show | wc -l)" -eq 1
+            ip link set lo up
+            test -z "$(ip route show)"
+            test -z "$(ip -6 route show | grep -vE " dev lo( |$)")"
+            exec runuser -u runner -- setpriv --no-new-privs -- env -i \
+              HOME="$1/home" TMPDIR="$1/tmp" PATH="$1/cargo/bin:$2" LANG=C.UTF-8 \
+              CARGO_HOME="$1/cargo" RUSTUP_HOME="$3" RUSTUP_TOOLCHAIN=1.99.1 \
+              CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+              CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=4 npm_config_offline=true \
+              WRANGLER_SEND_METRICS=false CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV=false \
+              PLAYWRIGHT_BROWSERS_PATH="$1/browsers" WASM_BINDGEN_BIN="$1/cargo/bin/wasm-bindgen" \
+              ESBUILD_BIN="$4/cloud/node_modules/@esbuild/linux-x64/bin/esbuild" \
+              python3 -I -u "$1/check.py"
+          ' _ "$root" "$PATH" "$(rustup show home)" "$GITHUB_WORKSPACE"
