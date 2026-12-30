@@ -152,18 +152,37 @@ class RealBareRemotePush(unittest.TestCase):
         self.git("init", "-q", "--bare", str(self.remote), cwd=self.top)
         self.git("init", "-q", "-b", "dev", str(self.root), cwd=self.top)
         self.git("remote", "add", "origin", str(self.remote), cwd=self.root)
-        # commit_record 只检查包含 scripts/commit_record.py 的提交；放个占位文件让提交说明检查真的生效。
-        self.write("scripts/commit_record.py", "# 夹具占位：让 commit_record 检查这些提交。\n")
-        # 造 60 个历史提交：新建共享分支若误把全仓历史当新增，列表里就会多出这 60 个提交。
-        self.history = []
-        for index in range(60):
-            self.write("history.txt", f"history {index}\n")
-            self.commit(f"历史 {index}\n\n跑过：夹具\n没试：无\n")
-            self.history.append(self.rev("HEAD"))
+        self.history = self.import_history()
         self.write("crates/kiana-core/src/lib.rs", "pub fn base() {}\n")
         self.dev_old = self.commit(GOOD_MSG)
         self.git("push", "-q", "--no-verify", "origin", "dev", cwd=self.root)
         self.git("push", "-q", "--no-verify", "origin", f"{self.dev_old}:refs/heads/release/v0.2", cwd=self.root)
+
+    def import_history(self):
+        """每例独立写入 60 个真实提交，防止新分支误把整段历史当新增。"""
+        stream = []
+        for index in range(60):
+            stream.append(f"commit refs/heads/dev\ncommitter t <t@example.com> {1700000000 + index} +0000\n")
+            stream.append(f"data <<END\n历史 {index}\n\n跑过：夹具\n没试：无\nEND\n")
+            if index == 0:
+                # commit_record 只检查包含该脚本的提交，后续提交都继承此文件。
+                stream.append("M 100644 inline scripts/commit_record.py\ndata <<END\n"
+                              "# 夹具占位：让 commit_record 检查这些提交。\nEND\n")
+            stream.append(f"M 100644 inline history.txt\ndata <<END\nhistory {index}\nEND\n\n")
+        stream.append("done\n")
+        subprocess.run(["git", "fast-import", "--quiet", "--done"], cwd=self.root, env=self.env,
+                       input="".join(stream).encode("utf-8"), check=True)
+        self.git("read-tree", "HEAD")
+        self.git("checkout-index", "--all")
+        history = self.git("rev-list", "--reverse", "HEAD").splitlines()
+        self.assertEqual(len(history), 60)
+        subjects = self.git("log", "--first-parent", "--reverse", "--format=%s").splitlines()
+        self.assertEqual(subjects, [f"历史 {i}" for i in range(60)])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("show", f"{history[0]}:history.txt"), "history 0\n")
+        self.assertEqual(self.git("show", "HEAD:history.txt"), "history 59\n")
+        self.assertTrue((self.root / "scripts/commit_record.py").is_file())
+        return history
 
     def git(self, *args, cwd=None):
         done = subprocess.run(["git", *args], cwd=cwd or self.root, env=self.env, capture_output=True,
