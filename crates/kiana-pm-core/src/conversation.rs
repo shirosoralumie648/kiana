@@ -2,7 +2,9 @@
 //! file paths. Plain messages default to a read-only request and an
 //! unverifiable check requires a human, never an automatic pass.
 use super::routing::mentions;
-use super::timing::{plain_untimed, time_expiry, valid_time};
+use super::timing::{
+    has_time_words, has_wait_condition, needs_start_confirmation, time_expiry, valid_time,
+};
 use super::*;
 use std::collections::BTreeSet;
 
@@ -146,7 +148,9 @@ impl Desk {
                     network,
                     timeout_seconds: timeout_seconds.unwrap_or(3600),
                     explicit_timeout: timeout_seconds,
-                    time_unresolved: time.is_none() && !plain_untimed(&text),
+                    // Structured advice assigns event conditions per task in execute_plan.
+                    time_unresolved: time.is_none() && has_time_words(&text)
+                        || advice.is_none() && has_wait_condition(&text),
                     time,
                 };
                 return self.command_message(&request.id, &text, draft, devices, now, advice);
@@ -273,7 +277,7 @@ impl Desk {
             timeout_seconds: 3600,
             explicit_timeout: None,
             time: None,
-            time_unresolved: !plain_untimed(&objective)
+            time_unresolved: needs_start_confirmation(&objective)
                 || self
                     .ticket(task_id)
                     .is_none_or(|t| t.time.is_some() || t.time_unresolved),

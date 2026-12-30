@@ -5,6 +5,7 @@ use kiana_protocol::mesh_sync::relay::{
 };
 
 pub(super) fn has_time_words(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
     [
         "明天",
         "明早",
@@ -48,7 +49,7 @@ pub(super) fn has_time_words(text: &str) -> bool {
         "sunday",
     ]
     .iter()
-    .any(|word| text.to_lowercase().contains(word))
+    .any(|word| lower.contains(word))
         || text.as_bytes().windows(3).any(|w| {
             w[0].is_ascii_digit()
                 && (w[1] == b':' || w[1] == b'-' || w[1] == b'/')
@@ -60,47 +61,13 @@ pub(super) fn has_time_words(text: &str) -> bool {
                 .any(|c| c.is_ascii_digit() || "一二三四五六七八九十".contains(c)))
 }
 
-/// Only narrowly recognised ordinary checks bypass the time clarification.
-/// Other free-form instructions may contain a constraint we cannot parse.
-pub(super) fn plain_untimed(text: &str) -> bool {
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .all(|line| {
-            let mut text = line.trim().trim_end_matches(['。', '.', '！', '!']);
-            if has_time_words(text) {
-                return false;
-            }
-            if text.starts_with('@') {
-                let Some((_, rest)) = text.split_once(char::is_whitespace) else {
-                    return false;
-                };
-                text = rest.trim();
-            }
-            if matches!(
-                text,
-                "检查说明" | "核对交付" | "检查项目说明" | "查一下项目说明" | "看看发票服务"
-            ) {
-                return true;
-            }
-            let path = ["请检查 ", "检查 ", "测试 ", "看看 ", "再看看 ", "check "]
-                .iter()
-                .find_map(|prefix| text.strip_prefix(prefix));
-            let Some(path) = path else {
-                return false;
-            };
-            let path = path
-                .strip_suffix(" 是否存在")
-                .or_else(|| path.strip_suffix(" 写了什么"))
-                .or_else(|| path.strip_suffix(" exists"))
-                .unwrap_or(path)
-                .trim();
-            !path.is_empty()
-                && path.len() <= 256
-                && path
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-        })
-        && !text.trim().is_empty()
+pub(super) fn needs_start_confirmation(text: &str) -> bool {
+    has_time_words(text) || has_wait_condition(text)
+}
+
+pub(super) fn has_wait_condition(text: &str) -> bool {
+    text.split_once('等')
+        .is_some_and(|(_, rest)| rest.contains('再'))
 }
 
 pub(super) fn valid_time(time: &TicketTime, now: u64) -> bool {

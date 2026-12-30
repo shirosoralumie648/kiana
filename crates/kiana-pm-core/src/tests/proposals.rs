@@ -85,15 +85,8 @@ fn one_sentence_two_tickets_and_live_recheck_before_confirmation() {
         assert!(
             view.tickets
                 .iter()
-                .all(|t| t.device.is_none() && t.attention.as_deref() == Some("choose_time"))
+                .all(|t| t.device.is_none() && t.attention.as_deref() == Some("confirm_dispatch"))
         );
-        for (i, ticket) in view.tickets.iter().enumerate() {
-            let clarify = request(
-                &format!("clarify{i}"),
-                json!({"type":"set_time","taskId":ticket.task_id,"time":null,"confirmed":true}),
-            );
-            apply(&store, &pool, clarify, 4).await.unwrap();
-        }
         let confirm = |i: usize, flag: bool| {
             request(
                 &format!("pick{i}"),
@@ -242,6 +235,7 @@ fn planner_rejects_malformed_data_and_unknown_commands() {
         ("network", json!(true)),
         ("project", json!("../src")),
         ("after", json!(["dependency"])),
+        ("after", json!(["user_confirmation", "dependency"])),
         ("access", json!("admin")),
         ("acceptanceCriteria", json!(["tests_passed: make"])),
         ("reason", json!("")),
@@ -342,5 +336,190 @@ fn model_cannot_add_an_unconfirmed_time_to_plain_read() {
         assert!(out.is_empty());
         assert!(state.tickets[0].time_unresolved);
         assert_eq!(state.tickets[0].attention.as_deref(), Some("choose_time"));
+    });
+}
+
+#[test]
+fn ordinary_replies_and_read_plans_do_not_require_a_time_choice() {
+    let devices = [device("laptop", "docs")];
+    for text in [
+        "你好，你能帮我做什么？",
+        "谢谢",
+        "docs 这个项目是干什么的？",
+        "今天进展怎么样？",
+        "把 README 里的错别字改了",
+        "帮我看看 docs 项目的 README 写了什么",
+        "请在 docs 项目检查 README.md 是否存在",
+        "what can you do?",
+        "检查 README.md 是否存在",
+    ] {
+        let mut desk = Desk::default();
+        let answer = format!("答复：{text}");
+        let reply = Advice::Reply {
+            text: answer.clone(),
+        };
+        let frames = desk
+            .command(say("chat", text), &devices, 1, Some(reply))
+            .unwrap();
+        assert!(frames.is_empty() && desk.tickets.is_empty(), "{text}");
+        assert_eq!(desk.conversation.last().unwrap().text, answer);
+
+        desk.preferences.auto_read = true;
+        let plan = advice(vec![task("docs", "laptop", "read")]).unwrap();
+        let frames = desk
+            .command(say("read", text), &devices, 2, Some(plan))
+            .unwrap();
+        assert_eq!(frames.len(), 1, "{text}");
+        assert!(!desk.tickets[0].time_unresolved);
+    }
+}
+
+#[test]
+fn a_reply_never_schedules_work_even_with_a_time() {
+    for time in [
+        Value::Null,
+        json!({"earliestStart":100,"timezone":"Asia/Shanghai"}),
+    ] {
+        let mut desk = Desk::default();
+        let ask = request(
+            "chat",
+            json!({"type":"message","text":"明早八点做","time":time}),
+        );
+        let answer = "你想让我做什么？";
+        let frames = desk
+            .command(
+                ask,
+                &pool(),
+                1,
+                Some(Advice::Reply {
+                    text: answer.into(),
+                }),
+            )
+            .unwrap();
+        assert!(frames.is_empty() && desk.tickets.is_empty());
+        assert_eq!(desk.conversation.last().unwrap().text, answer);
+    }
+}
+
+#[test]
+fn wait_condition_and_ambiguous_time_require_confirmation_before_dispatch() {
+    block_on(async {
+        for (text, wait) in [("明早八点做", false), ("等同步完再跑", true)] {
+            let store = setup(true);
+            let devices = [device("laptop", "gallery")];
+            let mut proposal = task("gallery", "laptop", "read");
+            if wait {
+                proposal["after"] = json!(["user_confirmation"]);
+                proposal["objective"] = json!("同步完成才能检查 gallery");
+            }
+            let (desk, frames) = propose(&store, &devices, say("hold", text), vec![proposal]).await;
+            assert!(frames.is_empty());
+            let ticket = &desk.tickets[0];
+            assert_eq!(ticket.attention.as_deref(), Some("choose_time"));
+            assert!(ticket.time_unresolved);
+            if wait {
+                assert!(desk.conversation.last().unwrap().text.contains("开始条件"));
+            }
+            let pick = request(
+                "early",
+                json!({"type":"choose","taskId":ticket.task_id,"device":"laptop","project":"gallery","confirmed":true}),
+            );
+            assert_eq!(
+                apply(&store, &devices, pick, 5).await.unwrap_err(),
+                Error::Conflict
+            );
+            let (_, frames) =
+                confirm_no_time_and_choose(&store, &devices, &ticket.task_id, "release", 6).await;
+            assert_eq!(frames.len(), 1);
+        }
+    });
+}
+
+#[test]
+fn unmarked_wait_in_request_or_objective_cannot_auto_dispatch() {
+    block_on(async {
+        for (text, objective) in [
+            ("等同步完再跑", "检查 gallery"),
+            ("检查 gallery", "等同步完再检查 gallery"),
+        ] {
+            let mut check = task("gallery", "laptop", "read");
+            check["objective"] = json!(objective);
+            let (desk, frames) =
+                propose(&setup(true), &pool(), say("hold", text), vec![check]).await;
+            assert!(frames.is_empty());
+            assert_eq!(desk.tickets[0].attention.as_deref(), Some("choose_time"));
+            assert!(desk.conversation.last().unwrap().text.contains("开始条件"));
+        }
+    });
+}
+
+#[test]
+fn only_marked_task_waits_and_condition_survives_device_selection() {
+    block_on(async {
+        let store = setup(true);
+        let mut devices = pool().to_vec();
+        devices.push(device("other", "gallery"));
+        let mut dependent = task("gallery", "laptop", "read");
+        dependent["device"] = Value::Null;
+        dependent["after"] = json!(["user_confirmation"]);
+        dependent["objective"] = json!("同步完成才能检查 gallery");
+        let (desk, frames) = propose(
+            &store,
+            &devices,
+            say("both", "检查 billing，等同步完再检查 gallery"),
+            vec![task("billing", "runner", "read"), dependent],
+        )
+        .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].device, "runner");
+        let ticket = &desk.tickets[1];
+        assert_eq!(ticket.attention.as_deref(), Some("choose_time"));
+        assert!(ticket.plan.as_ref().unwrap().suggested_device.is_none());
+        let notice = &desk.conversation.last().unwrap().text;
+        assert!(
+            notice.contains("多台设备") && notice.contains("开始条件"),
+            "{notice}"
+        );
+
+        let choose = |id, confirmed: bool| {
+            request(
+                id,
+                json!({"type":"choose","taskId":ticket.task_id,
+            "device":"laptop","project":"gallery","confirmed":confirmed}),
+            )
+        };
+        assert_eq!(
+            apply(&store, &devices, choose("early", true), 5)
+                .await
+                .unwrap_err(),
+            Error::Conflict
+        );
+        let clear = request(
+            "time",
+            json!({"type":"set_time","taskId":ticket.task_id,"time":null,"confirmed":true}),
+        );
+        let (updated, frames) = apply(&store, &devices, clear, 6).await.unwrap();
+        assert!(frames.is_empty());
+        let pending = updated.ticket(&ticket.task_id).unwrap();
+        assert_eq!(pending.attention.as_deref(), Some("confirm_dispatch"));
+        assert!(
+            pending
+                .plan
+                .as_ref()
+                .unwrap()
+                .routing_note
+                .contains("开始条件")
+        );
+        assert_eq!(
+            apply(&store, &devices, choose("unconfirmed", false), 7)
+                .await
+                .unwrap_err(),
+            Error::Conflict
+        );
+        let (_, frames) = apply(&store, &devices, choose("ready", true), 8)
+            .await
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].device, "laptop");
     });
 }

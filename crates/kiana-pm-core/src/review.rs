@@ -151,7 +151,7 @@ impl Desk {
             },
             time_unresolved: expired_time
                 || parent.time_unresolved
-                || !super::timing::plain_untimed(reason),
+                || super::timing::needs_start_confirmation(reason),
         };
         let mut child = self.new_ticket(&id, &objective, &draft, now)?;
         child.rework_of = Some(parent.task_id.clone());

@@ -492,7 +492,7 @@ fn future_week_language_and_unknown_redispatch_require_time_choice() {
 }
 
 #[test]
-fn plain_read_can_dispatch_but_unclassified_instruction_must_clarify() {
+fn plain_read_can_dispatch_but_direct_wait_instruction_must_clarify() {
     block_on(async {
         let devices = [device("runner", "gallery")];
         let ordinary = Memory::default();
@@ -927,13 +927,7 @@ fn progress_quick_reply_separates_queued_running_and_attention() {
         )
         .await
         .unwrap();
-        assert!(frames.is_empty());
-        assert_eq!(
-            pending.ticket("pm-second-0").unwrap().attention.as_deref(),
-            Some("choose_time")
-        );
-        let (_, frames) =
-            confirm_no_time_and_choose(&store, &devices, "pm-second-0", "second-confirm", 15).await;
+        assert!(!pending.ticket("pm-second-0").unwrap().time_unresolved);
         assert_eq!(frames.len(), 1);
         let (progress, out) = apply(&store, &devices, say("mixed", "进度"), 16)
             .await
