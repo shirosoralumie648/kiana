@@ -2,6 +2,7 @@
 //! headers with a verified principal before making this internal request.
 pub(super) mod phone;
 pub(super) mod pm;
+mod pm_handoff;
 mod pm_history;
 mod presence;
 mod proof;
@@ -351,6 +352,7 @@ impl Account {
                 self.cancel_queued(req, &account).await
             }
             path if path.starts_with("/pm/tickets/") => self.history_api(req).await,
+            "/pm/handoff" => self.handoff(req, &account).await,
             "/pm/plan" => self.pm_plan(req, &account).await,
             "/pm/outcomes-v1" if req.method() == Method::Get => {
                 let _guard = self.pm_lock.lock().await;

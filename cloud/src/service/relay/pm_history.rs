@@ -18,7 +18,7 @@ fn json_text(value: &impl Serialize) -> String {
 }
 
 impl Account {
-    fn history_namespace(&self) -> String {
+    pub(super) fn history_namespace(&self) -> String {
         self.state.id().to_string()
     }
 
@@ -357,7 +357,7 @@ fn ticket_row(db: &D1Database, desk: &str, ticket: &Ticket) -> Api<worker::D1Pre
         nullable(ticket.device.as_deref()),nullable(state.as_str()),ticket.objective.as_str().into(),json_text(ticket).into()])
 }
 
-fn operation_id(id: &str) -> bool {
+pub(super) fn operation_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 96
         && id

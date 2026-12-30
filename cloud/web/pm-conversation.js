@@ -220,11 +220,25 @@ stopButton().onclick=stopPlanning;
 document.getElementById('pm-draft-pending-retry').onclick=()=>{if(!pendingRetry)return;retrySelected=true;warn(pmText('请核对原文、目标和权限后点发送；改动后的内容不能使用原编号。','Review the original text, target and permissions, then send. Changes cannot reuse the original ID.'));};
 document.getElementById('pm-draft-pending-continue').onclick=()=>{retry=null;markDraftPending(false);};
 document.getElementById('pm-draft').onchange=event=>{
+  if(!event.target.checked&&globalThis.pmHandoff?.beforeDisable()===false){
+    event.target.checked=true;return;
+  }
+  const mode=event.target.checked?'on':'off';
   try{
-    sessionStorage.setItem(draftMode,event.target.checked?'on':'off');
-    if(!event.target.checked&&draftOwner){sessionStorage.removeItem(draftKey());sessionStorage.removeItem(draftScopeKey());sessionStorage.removeItem(draftPendingKey());}
-    else {saveDraft();if(draftPending)markDraftPending(true,pendingRetry);}
-  }catch{}
+    sessionStorage.setItem(draftMode,mode);
+    if(sessionStorage.getItem(draftMode)!==mode)throw Error('draft mode not saved');
+    if(!event.target.checked&&draftOwner){
+      if(globalThis.pmHandoff?.clearStoredText()===false)throw Error('handoff not cleared');
+      sessionStorage.removeItem(draftKey());sessionStorage.removeItem(draftScopeKey());sessionStorage.removeItem(draftPendingKey());
+    }else {saveDraft();if(draftPending)markDraftPending(true,pendingRetry);}
+  }catch{
+    event.target.checked=mode==='off';
+    try{
+      if(sessionStorage.getItem(draftMode)===mode)sessionStorage.setItem(draftMode,mode==='off'?'on':'off');
+      event.target.checked=sessionStorage.getItem(draftMode)!=='off';
+    }catch{}
+    warn('未能确认草稿设置已保存或备份已清除，请检查浏览器存储。');
+  }
 };
 document.getElementById('pm-history-form').onsubmit=event=>{event.preventDefault();void readHistory(true);};
 document.getElementById('pm-history-more').onclick=()=>void readHistory(false,'messages');
