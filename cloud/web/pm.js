@@ -93,7 +93,7 @@ function leave(reason,login=true){
   clearTimeout(timer);clearTimeout(expiry);sequence++;
   unwatch();reading=false;dirty=false;composing=false;
   clearDecision();submissionAbort?.abort();
-  chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
+  reminderReset();chatReset();clearConversationMemory();clearCriteriaDrafts();clearGrace(account);showDelivery('');draftOwner='';busy=false;account='';view=null;ready=false;deadline=0;retry=null;
   for(const d of document.querySelectorAll('dialog'))d.close();
   for(const id of ['messages','briefs','project','target','planner'])$('#'+id).replaceChildren();
   input.value=$('#criteria').value='';clearTime(); options=fresh();draftReview=null;draftPending=false;pendingRetry=null;retrySelected=false;draftReviewNotice();draftPendingNotice();scopeLabel();
@@ -135,6 +135,7 @@ function retain(next){
   const updated=first||view.revision!==next.revision;
   const changed=updated||JSON.stringify(view.devices)!==JSON.stringify(next.devices);
   view=next;ready=true;
+  reminderSync();
   setupComposer(account);
   document.dispatchEvent(new CustomEvent("console-approvals",{detail:next}));
   $('#access').hidden=true;

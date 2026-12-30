@@ -351,3 +351,11 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 | VS Code 扩展 | `desktop/` | 校验命令入口、受信工作区要求、配置项和 VSIX 内容 |
 
 Manifest 的当前兼容声明包括 IDE daemon API `v1`、headless `1.x` 和协议 schema `3`。代码支持的实际协议范围应以 schema、manifest 和版本协商逻辑为准；不要仅修改发布 manifest 来宣称兼容。
+
+### 审批提醒核对协议
+
+到点核对使用独立只读消息，绑定任务、请求、审批实例和一次性查询编号；只有执行设备即时确认仍待决才能提醒。旧设备、断线、超时及无法核对均为未知，查询不产生审批决定。旧设备忽略新消息，不改变原有审批协议。
+
+Work 中继把查询放在既有 `stream_chunk` 的 `content` 中：`approval_presence_query` 包含 `probeId`、`requestId`、`instanceId`，外层 `taskId` 标识工单；执行端以相同四项返回 `approval_presence_result`，其 `presence` 为 `pending`、`not_pending` 或 `unknown`。查询不携带决定或理由。账号只接受发给原执行设备、同一连接且未超时的查询对应回复；重连、超时、未实现查询的旧端和无法核对都按未知处理。旧执行端的 Work 消息解码器不认识此类型，现有执行循环忽略无法解码的内容，不会将它当作决定；旧中继无法转发此新类型时也不能得出待决结论。上述旧端行为仍须在组合版本的互操作测试中核实。
+
+本次消息属于账号中继内部 Work 流，不是 headless `stream-json`：Python 与 TypeScript SDK 的公开入口仅封装后者；Rust SDK 的 `mesh` 导出 peer 帧及策略，不导出账号 relay 的 Work 消息。当前三个 SDK 均无此消息的生成或解码器，现有公开 API 无对应类型可同步；若以后暴露账号中继，应同步三种语言的类型和兼容测试。这是适用性检查，不替代仓库 R08 要求的最终协议与 SDK 独立核对。

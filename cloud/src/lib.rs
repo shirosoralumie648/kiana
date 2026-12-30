@@ -7,6 +7,8 @@ mod domain;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod phone_pair;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod presence;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod quota_clock;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod route;

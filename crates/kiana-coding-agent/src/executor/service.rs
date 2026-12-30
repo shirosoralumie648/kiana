@@ -342,6 +342,7 @@ impl Supervisor {
                 Ok(
                     message @ (WorkMessage::ApprovalCapabilityProbeV2 {}
                     | WorkMessage::ApprovalReceiptAckV2 { .. }
+                    | WorkMessage::ApprovalPresenceQuery { .. }
                     | WorkMessage::ApprovalDecisionV2 { .. }),
                 ) => {
                     self.approval_message(&task_id, message).await?;

@@ -89,6 +89,7 @@ impl Route {
                         WorkMessage::ApprovalDecision { .. }
                         | WorkMessage::ApprovalDecisionV2 { .. }
                         | WorkMessage::ApprovalCapabilityProbeV2 {}
+                        | WorkMessage::ApprovalPresenceQuery { .. }
                         | WorkMessage::ApprovalReceiptAckV2 { .. },
                     ) => outbound && self.work,
                     Ok(_) => !outbound && self.work,
@@ -195,6 +196,32 @@ mod tests {
         assert!(route.destination("pm", &result).is_none());
         assert_eq!(route.destination("pm", &ack), Some(route.to.as_str()));
         assert!(route.destination(&route.to, &ack).is_none());
+    }
+
+    #[test]
+    fn approval_presence_messages_are_direction_bound() {
+        use kiana_protocol::mesh_sync::relay::work::WorkApprovalPresence;
+        let mut route = Route::start("pm", &task(), 1).unwrap();
+        route.work = true;
+        let query = WorkMessage::ApprovalPresenceQuery {
+            probe_id: "p".into(),
+            request_id: "r".into(),
+            instance_id: "i".into(),
+        }
+        .frame("ticket1")
+        .unwrap();
+        let result = WorkMessage::ApprovalPresenceResult {
+            probe_id: "p".into(),
+            request_id: "r".into(),
+            instance_id: "i".into(),
+            presence: WorkApprovalPresence::Pending,
+        }
+        .frame("ticket1")
+        .unwrap();
+        assert_eq!(route.destination("pm", &query), Some(route.to.as_str()));
+        assert!(route.destination(&route.to, &query).is_none());
+        assert_eq!(route.destination(&route.to, &result), Some("pm"));
+        assert!(route.destination("pm", &result).is_none());
     }
 
     #[test]

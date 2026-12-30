@@ -3,7 +3,9 @@
 pub(super) mod phone;
 pub(super) mod pm;
 mod pm_history;
+mod presence;
 mod proof;
+mod reminders;
 mod watch;
 use crate::domain::{digest, valid_id};
 use crate::route::{Route, task_id};
@@ -85,11 +87,14 @@ struct Identity {
     /// Capability probes are one handshake per task on this socket.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     approval_probe_v2: Vec<String>,
+    #[serde(default)]
+    connection_id: String,
 }
 
 #[durable_object]
 pub struct Account {
     pm_lock: futures::lock::Mutex<()>,
+    presence: std::cell::RefCell<std::collections::BTreeMap<String, crate::presence::Probe>>,
     state: State,
     env: Env,
 }
@@ -100,6 +105,7 @@ impl DurableObject for Account {
             state,
             env,
             pm_lock: futures::lock::Mutex::new(()),
+            presence: std::cell::RefCell::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -231,6 +237,7 @@ impl Account {
             "pm_console_timeline",
             "pm_console_redispatch",
             "pm_console_approval_decisions",
+            "pm_approval_reminders",
         ] {
             batch.push(super::db::stmt(
                 db,
@@ -334,6 +341,7 @@ impl Account {
                 }
                 Ok(Response::empty()?.with_status(204))
             }
+            "/pm/reminders" if req.method() == Method::Post => self.reminders(req).await,
             "/pm/plan/stop" => self.plan_stop(req).await,
             "/pm/plan/abandon" => self.plan_abandon(req).await,
             "/pm/history" | "/pm/history/export" | "/pm/history/clear" => {
@@ -370,6 +378,7 @@ impl Account {
                         last_seen_at: now(),
                         approval_v2: Vec::new(),
                         approval_probe_v2: Vec::new(),
+                        connection_id: uuid::Uuid::new_v4().to_string(),
                     },
                 )
                 .await
@@ -596,6 +605,17 @@ impl Account {
             );
         if route.finished && !late_control {
             return Err(EXPIRED);
+        }
+        if recipient == pm::PM
+            && let Some(WorkMessage::ApprovalPresenceResult {
+                probe_id,
+                request_id,
+                instance_id,
+                presence,
+            }) = approval_message.as_ref()
+        {
+            self.approval_presence_reply(&peer, task, probe_id, request_id, instance_id, *presence);
+            return Ok(());
         }
         let send_approval_probe = recipient == pm::PM
             && !route.finished
