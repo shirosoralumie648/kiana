@@ -18,6 +18,7 @@
 | [ADR-022](ADR-022-LEGACY-WIDGETS.md) | 移除未承诺的旧界面组件兼容层 | 独立 UI 基础控件和 headless SDK 保留 |
 | [ADR-023](ADR-023-CLOUD-EPHEMERAL-EXECUTION.md) | 云端临时执行环境（提议设计稿，默认关闭） | 仅设计稿，未批准实装、未实装；修订 ADR-020 与开通付费预算均待用户拍板（关联 #187、#552） |
 | [ADR-024](ADR-024-ACCOUNT-LEDGER.md) | 本机管家记录与账号账本合并（#460 提案） | 未批准、未实现，当前部署和切换仍按 ADR-020 |
+| [ADR-025](ADR-025-BALANCE-LEDGER.md) | 预付余额的串行记账、预占与恢复（#181） | 讨论提案，未批准、未实现 |
 
 ## Work 领域决策记录
 
