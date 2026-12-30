@@ -262,12 +262,11 @@ impl RpcServer {
 
         // extension_ui_response：只按 type/id 查 pending map，原样 resolve，不写记录。
         if parsed["type"] == "extension_ui_response" {
-            if let Some((id, reply)) = extension_ui_reply(&parsed) {
-                if !deliver_question(&self.question_enabled, &self.question_pending, id, reply)
-                    && let Some(sender) = lock(&self.pending).remove(id)
-                {
-                    let _ = sender.send(reply.clone());
-                }
+            if let Some((id, reply)) = extension_ui_reply(&parsed)
+                && !deliver_question(&self.question_enabled, &self.question_pending, id, reply)
+                && let Some(sender) = lock(&self.pending).remove(id)
+            {
+                let _ = sender.send(reply.clone());
             }
             return;
         }
