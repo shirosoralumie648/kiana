@@ -316,6 +316,9 @@ impl Core {
                 // TS 的 `_flushPendingCustomMessages` 没有 catch：第一个写失败即中断，
                 // 剩余消息丢弃，异常向上抛出。
                 self.record_persistence_error(&error);
+                if let Some(runner) = self.runner() {
+                    Self::report_send_error(&runner, &error);
+                }
                 return;
             }
         }

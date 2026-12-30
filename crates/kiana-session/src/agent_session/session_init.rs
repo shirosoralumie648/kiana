@@ -226,23 +226,7 @@ impl AgentSession {
                 details: options.message.details,
                 timestamp: now_ms() as f64,
             };
-            // TS: `this.sendCustomMessage(...).catch(err => runner.emitError(...))`：不阻塞
-            // 调用方，但失败必须走扩展错误通道。
-            let error_runner = core.runner();
-            spawn_local_dispatch(async move {
-                if let Err(error) = core
-                    .send_custom_message(message, options.trigger_turn, options.deliver_as)
-                    .await
-                    && let Some(runner) = error_runner
-                {
-                    runner.emit_error(ExtensionError {
-                        extension_path: "<runtime>".to_string(),
-                        event: "send_message".to_string(),
-                        error: error.to_string(),
-                        stack: None,
-                    });
-                }
-            });
+            core.send_extension_message(message, options.trigger_turn, options.deliver_as);
         });
         let send_user_id = session_id;
         let send_user_message: kiana_ext_api::types::SendUserMessageHandler =
