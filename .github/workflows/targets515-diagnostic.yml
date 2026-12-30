@@ -1,0 +1,136 @@
+name: temporary-targets515-diagnostic
+on:
+  push:
+    branches: [diag/d30-targets515-3b95f2e-20261231-0040]
+permissions:
+  contents: read
+jobs:
+  clippy:
+    if: github.event.created && !github.event.deleted && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PRODUCT: "3b95f2eae7dbd88e3471cd7a373d9ac082621566"
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+      TERM: xterm-256color
+      COLORTERM: truecolor
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify a single workflow addition and isolate the exact parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT"
+          test "$(git diff --no-renames --name-status "$PRODUCT" HEAD)" = $'A\t.github/workflows/targets515-diagnostic.yml'
+          git switch --detach "$PRODUCT"
+          test "$(git rev-parse HEAD)" = "$PRODUCT"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+          components: clippy
+      - name: Measure strict workspace Clippy then additional targets on this runner
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import collections, datetime, json, os, pathlib, re, subprocess, time, tomllib, threading
+
+          def emit(**data):
+              print("diag515", json.dumps(data, separators=(",", ":")), flush=True)
+
+          def utc():
+              return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+          root = pathlib.Path.cwd()
+          packages = {}
+          def crate(manifest):
+              if manifest not in packages:
+                  path = pathlib.Path(manifest).resolve()
+                  if not path.is_relative_to(root):
+                      return "external"
+                  with path.open("rb") as f:
+                      packages[manifest] = tomllib.load(f)["package"]["name"]
+              return packages[manifest]
+
+          def measure(phase, flags):
+              cmd = ["cargo", "clippy", "--locked", "--workspace", *flags,
+                     "--no-deps", "--message-format=json", "--", "-D", "warnings"]
+              emit(phase=phase, product=os.environ["PRODUCT"], utc=utc(), command=cmd)
+              groups = {key: collections.Counter() for key in ("level", "crate", "rule", "kind", "detail")}
+              bad = oversized = total = 0
+              finished = []
+              errors = collections.Counter()
+              def drain(stream):
+                  while chunk := stream.readline(65536):
+                      for token in (b"No space left", b"could not compile", b"failed to download",
+                                    b"failed to get", b"failed to run custom build command", b"SIGKILL",
+                                    b"could not find", b"failed to select", b"failed to resolve"):
+                          if token in chunk:
+                              errors[token.decode()] += 1
+              start = time.monotonic()
+              with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                  reader = threading.Thread(target=drain, args=(proc.stderr,))
+                  reader.start()
+                  stream = proc.stdout
+                  limit = 4 * 1024 * 1024
+                  while line := stream.readline(limit):
+                      if not line.endswith(b"\n"):
+                          oversized += 1
+                          while line and not line.endswith(b"\n"):
+                              line = stream.readline(limit)
+                          continue
+                      try:
+                          row = json.loads(line)
+                          if row["reason"] == "build-finished":
+                              if len(finished) < 2:
+                                  finished.append(row["success"])
+                              continue
+                          if row["reason"] != "compiler-message":
+                              continue
+                          msg, target = row["message"], row["target"]
+                          level = msg["level"]
+                          if level not in ("warning", "error", "failure-note", "ice"):
+                              continue
+                          rule = (msg.get("code") or {}).get("code") or "uncoded"
+                          package = crate(row["manifest_path"])
+                          kind = "+".join(target["kind"])
+                          name = target["name"]
+                          fields = [level, package, rule, kind, name]
+                          if not all(re.fullmatch(r"[a-zA-Z0-9_.:+-]{1,160}", x) for x in fields):
+                              raise ValueError()
+                          total += 1
+                          for key, value in zip(groups, (level, package, rule, kind, tuple(fields))):
+                              counts = groups[key]
+                              if value in counts or len(counts) < 8192:
+                                  counts[value] += 1
+                      except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError):
+                          bad += 1
+                  rc = proc.wait()
+                  reader.join()
+              duration = round(time.monotonic() - start, 3)
+              valid = finished == [True] and rc == 0 and not (oversized or bad)
+              emit(phase=phase, utc=utc(), seconds=duration, cargo_exit=rc,
+                   stderr_hints=errors, finished=finished[:2], records=total, malformed=bad, over_limit=oversized,
+                   incomplete=not valid, unit="compiler-message occurrences; no site deduplication",
+                   detail_fields=["level", "crate", "rule", "kind", "name"])
+              for key, counts in groups.items():
+                  top = counts.most_common(1000 if key == "detail" else 256)
+                  emit(phase=phase, group=key, ungrouped=total-counts.total(),
+                       hidden=counts.total()-sum(n for _, n in top))
+                  for value, n in top:
+                      emit(phase=phase, group=key, value=value, n=n)
+              return rc or (0 if valid else 2)
+
+          base = measure("lib_bins", ["--lib", "--bins"])
+          extra = measure("all_targets_warm", ["--all-targets", "--keep-going"])
+          emit(lib_bins=base, all_targets_warm=extra)
+          raise SystemExit(base or extra)
+          PY
