@@ -47,7 +47,7 @@ impl Core {
             let task = portfolio::task_text(&request.objective, &request.acceptance_criteria);
             let quote = portfolio::capture(portfolio::message_time(&timestamp), &id, user, &task)
                 .ok_or("The original user message is unavailable. Do not dispatch.")?;
-            request.origin.push(quote);
+            request.attach_quote(quote)?;
         }
         // A single local dispatch cannot resolve account routing or select a
         // different device. The user-selected channel remains authoritative.

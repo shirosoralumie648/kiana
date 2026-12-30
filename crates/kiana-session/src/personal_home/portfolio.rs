@@ -89,7 +89,7 @@ const MAX_PROJECTS: usize = 64;
 const MAX_TICKETS: usize = 256;
 const EXECUTION_EVIDENCE_VERSION: u32 = 11;
 const APPROVAL_EXPIRY_VERSION: u32 = 12;
-const VERSION: u32 = APPROVAL_EXPIRY_VERSION;
+const VERSION: u32 = plan::SCOPE_VERSION;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -311,7 +311,9 @@ fn validate(state: &Portfolio, owner: &str) -> Result<()> {
                 || (t.objective_item.is_none()
                     && (!t.check_items.is_empty() || !t.opinions.is_empty()))
                 || !t.origin.iter().all(Quote::valid)
-                || t.delivery.as_ref().is_some_and(|d| !d.valid())
+                || t.delivery
+                    .as_ref()
+                    .is_some_and(|d| !d.valid() || !d.sources_match(&t.origin, state.version))
         })
     {
         return Err("Personal PM portfolio is invalid or belongs to another profile.".into());
@@ -356,6 +358,14 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
             .any(Receipt::approval_expired)
     }) {
         state.version = state.version.max(APPROVAL_EXPIRY_VERSION);
+    }
+    if state.tickets.iter().any(|ticket| {
+        ticket
+            .delivery
+            .as_ref()
+            .is_some_and(|d| d.user_exclusions.is_some())
+    }) {
+        state.version = state.version.max(plan::SCOPE_VERSION);
     }
     activity::sync(&mut state, Some(&previous));
     charter::classify(&mut state)?;

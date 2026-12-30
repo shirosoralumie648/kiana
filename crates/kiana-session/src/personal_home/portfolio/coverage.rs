@@ -197,6 +197,9 @@ fn compare(
         (c.file.is_none() && matching::implicit_field(c.text))
             || seen.insert((c.text.trim(), c.file))
     });
+    if let Some(items) = delivery.and_then(|plan| plan.user_exclusions.as_ref()) {
+        clauses.retain(|clause| !items.iter().any(|item| item == clause.text));
+    }
     // The charter and all prohibitions are frozen independently, including duplicates.
     let negative = |text| Clause {
         text,
@@ -212,7 +215,7 @@ fn compare(
         clauses.extend(c.must_not.iter().map(|s| negative(s)));
     }
     if let Some(d) = delivery {
-        clauses.extend(d.out_of_scope.iter().map(|s| negative(s)));
+        clauses.extend(d.frozen().into_iter().map(negative));
     }
     let mut clause_number = 0;
     let omitted = clauses.len() > 32;

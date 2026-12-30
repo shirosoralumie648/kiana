@@ -35,7 +35,18 @@ function setupDispatch({$, node, pair, request, refresh, current, disconnect, dr
       const plan = item.delivery;
       if (!plan) continue;
       if (item !== card) lines.push('并行项目 ' + item.project + ' · ' + item.objective, '验收要求 ' + item.checks.join('、'));
-      lines.push('交付物　' + plan.deliverable, '不做　' + (plan.outOfScope.join('、') || '无'), plan.explanation);
+      lines.push('交付物　' + plan.deliverable);
+      if (Array.isArray(plan.userExclusions)) {
+        lines.push('你明确禁止　' + (plan.userExclusions.join('、') || '无'));
+        const guarded = item => item.trim().startsWith('protect-file:') || item.trim() === 'protect-tests:v1';
+        const protectedFiles = plan.outOfScope.filter(guarded);
+        const guidance = plan.outOfScope.filter(item => !guarded(item) && !plan.userExclusions.includes(item.trim()));
+        if (protectedFiles.length) lines.push('额外文件保护（参与验收）　' + protectedFiles.join('、'));
+        if (guidance.length) lines.push('管家补充（仅提示助手）　' + guidance.join('、'));
+      } else {
+        lines.push('不做　' + (plan.outOfScope.join('、') || '无'));
+      }
+      lines.push(plan.explanation);
       if (plan.sources.length) lines.push('参考资料（不授予权限）　' + plan.sources.join('、'));
     }
     return lines.join('\n');

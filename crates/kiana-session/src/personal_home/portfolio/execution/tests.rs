@@ -364,4 +364,115 @@ fn approval_expiry_upgrades_only_the_affected_portfolio_and_survives_archival() 
     let next = projection::snapshot(root).unwrap();
     assert_eq!(next.tickets[0].receipt_history[1].receipt, expired);
     assert_eq!(next.tickets[0].delivery(), "执行中，尚未验收");
+    let mut proposal = plan::Proposal::parse(
+        serde_json::json!({
+            "project":"photos", "objective":"Create index", "deliverable":"file",
+            "out_of_scope":[], "acceptanceCriteria":["file:new.txt exists"]
+        }),
+        "Create index",
+    )
+    .unwrap();
+    proposal
+        .attach_quote(capture(1, "entry", "Create index", "").unwrap())
+        .unwrap();
+    proposal
+        .queue(
+            root,
+            &DeskView {
+                scope: projection::desk_scope(root, "photos"),
+                facts: false,
+                topic: None,
+                review: false,
+            },
+        )
+        .unwrap();
+    let mixed = projection::snapshot(root).unwrap();
+    assert_eq!(mixed.version, plan::SCOPE_VERSION);
+    assert_eq!(mixed.tickets[0].receipt_history[1].receipt, expired);
+    assert_eq!(mixed.tickets[0].delivery(), "执行中，尚未验收");
+}
+
+#[test]
+fn only_quoted_exclusions_and_explicit_guards_enter_the_new_contract() {
+    let user = "帮我修好 demo 的 inventory.py，让测试通过，不要改测试文件，修完跑一遍 pytest";
+    let mut proposal = plan::Proposal::parse(serde_json::json!({
+        "project":"demo", "objective":"修好 inventory.py", "deliverable":"代码",
+        "out_of_scope":["修改任何测试文件", "新增无关功能", "提交代码或推送", "protect-file:settings.toml"],
+        "acceptanceCriteria":["file:inventory.py exists", "tests_passed:pytest -q"],
+    }), user).unwrap();
+    let legacy = proposal.delivery.clone();
+    assert_eq!(legacy.frozen().len(), 4);
+    proposal
+        .attach_quote(capture(1, "request", user, "").unwrap())
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "demo").unwrap();
+    let view = DeskView {
+        scope: projection::desk_scope(root, "demo"),
+        facts: false,
+        topic: None,
+        review: false,
+    };
+    let card = DispatchCard::proposal(root, &proposal, "draft", &view).unwrap();
+    let shown = serde_json::json!(card);
+    assert_eq!(
+        shown["delivery"]["userExclusions"],
+        serde_json::json!(["不要改测试文件"])
+    );
+    assert_eq!(
+        shown["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["clause"].is_string())
+            .count(),
+        2
+    );
+    let id = card.confirm(root, Some(&view), false).unwrap().id;
+    let state = projection::snapshot(root).unwrap();
+    assert_eq!(state.version, plan::SCOPE_VERSION);
+    let ticket = &state.tickets[0];
+    assert_eq!(ticket.id, id);
+    assert_eq!(
+        ticket_contract(ticket, None).1,
+        ["protect-tests:v1", "protect-file:settings.toml"]
+    );
+    let delivery = ticket.delivery.as_ref().unwrap();
+    assert!(delivery.prompt(&ticket.objective).contains("新增无关功能"));
+    assert!(!delivery.sources_match(&ticket.origin, plan::SCOPE_VERSION - 1));
+    assert!(!delivery.sources_match(&[], plan::SCOPE_VERSION));
+    let mut historical = ticket.clone();
+    historical.delivery = Some(legacy);
+    assert_eq!(ticket_contract(&historical, None).1.len(), 4);
+    let next = DispatchCard::existing(root, &id, Some("别加无关功能")).unwrap();
+    next.confirm(root, None, false).unwrap();
+    let revised = projection::snapshot(root).unwrap();
+    assert_eq!(
+        ticket_contract(&revised.tickets[0], None).1,
+        [
+            "protect-tests:v1",
+            "别加无关功能",
+            "protect-file:settings.toml"
+        ]
+    );
+    let mut fabricated = revised;
+    let owner = fabricated.profile.clone();
+    fabricated.version = APPROVAL_EXPIRY_VERSION;
+    assert!(validate(&fabricated, &owner).is_err());
+    fabricated.version = plan::SCOPE_VERSION;
+    assert!(validate(&fabricated, &owner).is_ok());
+    fabricated.tickets[0]
+        .delivery
+        .as_mut()
+        .unwrap()
+        .user_exclusions = Some(Vec::new());
+    assert!(validate(&fabricated, &owner).is_err());
+    update(root, |state| {
+        begin_run(&mut state.tickets[0]);
+        Ok(())
+    })
+    .unwrap();
+    assert!(DispatchCard::existing(root, &id, Some("不要推送")).is_err());
 }

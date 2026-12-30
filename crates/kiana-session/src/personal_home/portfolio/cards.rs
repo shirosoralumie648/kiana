@@ -248,6 +248,12 @@ impl DispatchCard {
             let task = task_text(&t.objective, &t.acceptance_criteria);
             let quote = origin::capture(timestamp(), "follow-up", note, &task)
                 .ok_or("请填写有效的追加要求。")?;
+            if let Some(delivery) = &mut card.delivery {
+                delivery.add_exclusions(&quote)?;
+                if t.state == State::Running && t.delivery.as_ref() != Some(delivery) {
+                    return Err("开工后不能追加禁止事项，请核对当前执行并重新派工。".into());
+                }
+            }
             match t.state {
                 State::Accepted | State::NeedsReview | State::Failed => {
                     card.parent = Some(id.to_owned());
@@ -481,6 +487,9 @@ fn apply_follow_up(state: &mut Portfolio, index: usize, quote: Quote) -> Result<
             {
                 let ticket = &mut state.tickets[index];
                 if !has_follow_up(&ticket.origin, &quote) {
+                    if let Some(delivery) = &mut ticket.delivery {
+                        delivery.add_exclusions(&quote)?;
+                    }
                     ticket.origin.push(quote);
                     ticket.updated_at_ms = timestamp();
                 }

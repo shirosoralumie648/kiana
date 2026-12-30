@@ -275,7 +275,7 @@ fn ticket_contract(
     if let Some(plan) = &ticket.delivery {
         constraints.push(format!("交付物：{}", plan.deliverable));
         constraints.push(plan.summary().to_owned());
-        must_not.extend(plan.out_of_scope.iter().cloned());
+        must_not.extend(plan.frozen().into_iter().map(str::to_owned));
     }
     (constraints, must_not)
 }
