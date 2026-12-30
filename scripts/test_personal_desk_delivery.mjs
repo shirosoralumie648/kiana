@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {writeFileSync} from 'node:fs';
-import {readFile, writeFile} from 'node:fs/promises';
+import {readFile, readdir, stat, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import test from 'node:test';
 import {fixture, textContent} from './personal_desk_fixture.mjs';
@@ -348,6 +348,23 @@ test('desk to Project PM to a real Worker write, checks, report and invalidated 
   assert.doesNotMatch(textContent(workers[0]),/For each authorized tests_passed/);
   assert.deepEqual(JSON.parse(await readFile(join(cwd,path),'utf8')),{id:marker});
   await assert.rejects(readFile(join(env.KIANA_CODING_AGENT_DIR,'http-daemon','personal-workspace',path)),{code:'ENOENT'});
+  const home = join(env.KIANA_CODING_AGENT_DIR,'http-daemon');
+  const histories = (await readdir(home,{recursive:true})).filter(file => file.endsWith('handoff-writes.v1.json'));
+  if (process.platform === 'win32') {
+    assert.deepEqual(histories,[]);
+  } else {
+    assert.equal(histories.length,1);
+    const local = join(home,histories[0]);
+    assert.equal((await stat(local)).mode & 0o077,0);
+    const raw = await readFile(local,'utf8');
+    assert.doesNotMatch(raw,/TEST_WORKER_VALUE|intake\.json/);
+    const history = JSON.parse(raw);
+    assert.equal(history.version,1);
+    assert.equal(history.proofs.length,1);
+    assert.equal(history.proofs[0].created,true);
+    assert.ok(!JSON.stringify(await tickets()).includes(history.proofs[0].receipt.signature_hex));
+    assert.ok(!JSON.stringify(requests).includes(history.proofs[0].receipt.signature_hex));
+  }
   const [finished] = await tickets();
   assert.equal(finished.state,'accepted');
   const {progress} = finished.receipt;
@@ -498,6 +515,7 @@ test('a read-only answer can be compared with the project source even when the r
     else await assert.rejects(verify(id,result),err=>err.code===1 && err.stdout.includes(number));
     await assert.rejects(verify(id+'x',result),err=>err.code===2 && !err.stdout.includes(number));
     await assert.rejects(verify(id,JSON.stringify({...JSON.parse(result),truncated:true})),{code:2});
+    await assert.rejects(verify(id,JSON.stringify({...JSON.parse(result),accepted:false})),{code:2});
     assert.equal((await tickets()).find(row=>row.id===id).state,'accepted');
     assert.equal(await git(['status','--porcelain','-uall']),'');
     assert.equal(requests.length,count);
@@ -525,8 +543,16 @@ test('a project-owned check rejects a plausible but wrong answer without disclos
     assert.deepEqual(exported,{id:valid?number:number.slice(1)});
     assert.ok(!JSON.stringify(row).includes(number.slice(1)));
     const count = requests.length;
-    if (valid) assert.equal(JSON.parse(await cli('result',id)).text,'Submitted');
-    else await assert.rejects(cli('result',id));
+    const reply = JSON.parse(await cli('result',id));
+    assert.equal(reply.text,'Submitted');
+    assert.equal(reply.runId,row.receipt.runId);
+    if (valid) assert.equal(reply.accepted,undefined);
+    else {
+      assert.equal(reply.accepted,false);
+      assert.equal(reply.state,'needs_review');
+      assert.match(reply.notice,/尚未通过验收/);
+      assert.equal((await tickets())[0].state,'needs_review');
+    }
     await cli('dispatch','gallery','复核相册交付','--accept','file:answer.json exists','--after',id);
     const next = (await tickets()).find(ticket=>ticket.state==='queued');
     assert.deepEqual(next.waitingFor,valid?[]:[id]);

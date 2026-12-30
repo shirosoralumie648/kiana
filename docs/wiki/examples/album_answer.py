@@ -45,6 +45,7 @@ def check_reply():
             raise ValueError()
         reply = json.loads(data)
         if (not isinstance(reply, dict) or reply.get("id") != sys.argv[1] or reply.get("project") != "gallery"
+                or reply.get("accepted", True) is not True
                 or reply.get("truncated") is not False or not isinstance(reply.get("text"), str)):
             raise ValueError()
         expected = album_number()

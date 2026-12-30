@@ -32,7 +32,7 @@ kiana work --web --project-dir .   # 授权本次链接接单、答复规划问�
 kiana work take <派工编号> --source-dir ../billing  # 从当前项目接单，核对账单项目的直接前置验收版本
 kiana work portfolio --json             # 查看目标、前置关系和回执
 kiana work portfolio gallery --json     # 只看已登记的 gallery，也可以换成完整派工编号
-kiana work result <派工编号>            # 在原项目读取已验收的执行者答复，输出 JSON
+kiana work result <派工编号>            # 在原项目读取执行者答复，未验收时 JSON 标有 accepted: false
 kiana work report gallery --json        # 在原目录核对工作区与已验收版本，更新本机核对记录
 kiana work decision <派工编号>          # 在原项目查看待答复的规划问题与本次编号
 kiana --app work                        # 打开当前项目的 PM 或继续原来的 Work

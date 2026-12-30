@@ -1429,10 +1429,7 @@ impl SubagentRuntime {
                     signing,
                 );
                 let output = serde_json::to_value(&result).unwrap_or(JsonValue::Null);
-                self.receipts
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .finish_tool(tool_call_id, &output, status, None, signing);
+                self.finish_tool_receipt(tool_call_id, &output, status, signing, args);
                 Ok(result)
             }
             Err(error) => {

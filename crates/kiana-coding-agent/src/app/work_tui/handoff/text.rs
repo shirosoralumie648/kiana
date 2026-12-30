@@ -2,29 +2,118 @@ use super::details::*;
 use super::{ChangedFile, Extra, FileKind, Step};
 use serde_json::Value;
 
+fn protection_failure(t: &Value, extra: Option<&Extra>) -> bool {
+    extra.is_some_and(|e| e.first_protection_failure.is_some())
+        || t["receipt"]["progress"]["prohibitions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|p| {
+                matches!(
+                    p["outcome"].as_str(),
+                    Some("created" | "deleted" | "changed")
+                )
+            })
+}
+
+fn rejected(t: &Value, extra: Option<&Extra>) -> bool {
+    t["receipt"]["lifecycle"] == "rejected"
+        || protection_failure(t, extra)
+        || first_failed_check(t).is_some()
+        || t["receipt"]["progress"]["checks"] == "failed"
+        || requirements(t).iter().any(|row| row.status == "failed")
+        || extra
+            .and_then(|e| e.terminal.as_ref())
+            .is_some_and(|terminal| terminal.acceptance_failed)
+}
+
+fn checks_passed(t: &Value, extra: Option<&Extra>) -> bool {
+    let checks = check_results(t);
+    let p = &t["receipt"]["progress"];
+    !checks.is_empty()
+        && checks.iter().all(|(_, status)| status == "passed")
+        && p["checks"] == "passed"
+        && !rejected(t, extra)
+        && ticket_ready(t)
+        && requirements(t).iter().all(|row| row.status == "verified")
+        && p["prohibitions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|p| p["outcome"] == "unchanged")
+        && p["workerStatus"].as_str().is_none_or(|s| s == "success")
+        && extra
+            .and_then(|e| e.terminal.as_ref())
+            .is_none_or(|terminal| terminal.status == "success")
+        && stop_reason(t, extra).is_none()
+        && blocker(t).is_none()
+}
+
+fn unavailable(t: &Value, extra: Option<&Extra>) -> bool {
+    t["receipt"]["runId"].is_string()
+        && extra.is_some_and(|e| e.files_error && e.terminal.is_none())
+}
+
+// Strict execution can finish while the verifier still needs evidence.
+// Legacy terminal failures alone do not prove that the worker finished.
+pub(super) fn completed_pending(t: &Value, extra: Option<&Extra>) -> bool {
+    let p = &t["receipt"]["progress"];
+    state(t) == "needs_review"
+        && !unavailable(t, extra)
+        && t["receipt"]["lifecycle"] == "submitted"
+        && p["execution"]["status"] == "completed"
+        && p["checks"] == "unverified"
+        && p["workerStatus"] == "failed"
+        && !rejected(t, extra)
+        && stop_reason(t, extra).is_none()
+        && ticket_ready(t)
+}
+
 pub(super) fn conclusion(t: &Value, extra: Option<&Extra>) -> String {
-    let state = state(t);
+    if unavailable(t, extra) {
+        let prior = match state(t) {
+            "accepted_manual" => "已人工确认收下",
+            _ if t["receipt"]["lifecycle"] == "rejected" => "项目已拒绝本次交付",
+            "accepted" => "该次交付已通过验收",
+            "failed" => "工单失败",
+            _ => "仍需核对",
+        };
+        return format!("工单回执显示{prior}，暂时无法核对原项目的本次执行记录。");
+    }
     let reason = human_reason(t, extra);
-    match state {
-        "accepted" => {
+    match state(t) {
+        "accepted" if !rejected(t, extra) => {
             let files = known_files(extra).map_or(0, |files| files.len());
-            if files > 0 && !check_results(t).is_empty() {
-                format!("做成了：改了 {files} 个文件，自动检查通过。")
-            } else if !check_results(t).is_empty() {
-                "做成了：自动检查通过。".into()
-            } else {
+            if !checks_passed(t, extra) {
                 "做成了：项目已通过验收。".into()
+            } else if files > 0 {
+                format!("做成了：改了 {files} 个文件，自动检查通过。")
+            } else {
+                "做成了：自动检查通过。".into()
             }
         }
+        "accepted_manual" => "已人工确认收下，自动验收结果请看下方记录。".into(),
         "queued" => format!("还没开始：{reason}。"),
         "running" => "还在做：助手正在执行，暂时没有最终结论。".into(),
         "cancelled" => "已取消：这件事没有交付。".into(),
-        "needs_review"
-            if !no_changes(t, extra)
-                && first_failed_check(t).is_none()
-                && uncovered(t).is_empty() =>
-        {
+        "needs_review" if completed_pending(t, extra) => {
+            "助手已执行完，自动验收尚无法确认，需要你核对。".into()
+        }
+        "needs_review" if !no_changes(t, extra) && checks_passed(t, extra) => {
             format!("基本做成，需要你核对：{reason}。")
+        }
+        "needs_review"
+            if known_files(extra).is_some_and(|files| !files.is_empty())
+                && !rejected(t, extra)
+                && stop_reason(t, extra).is_none()
+                && t["receipt"]["progress"]["workerStatus"]
+                    .as_str()
+                    .is_none_or(|s| s == "success")
+                && extra
+                    .and_then(|e| e.terminal.as_ref())
+                    .is_none_or(|terminal| terminal.status == "success") =>
+        {
+            format!("待核对：{reason}。")
         }
         _ => format!("没做成：{reason}。"),
     }
@@ -66,6 +155,19 @@ fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
         "cancelled" => return "这件事已经取消，没有交付".into(),
         _ => {}
     }
+    if let Some(reason) = extra.and_then(|e| e.first_protection_failure.as_ref()) {
+        return reason.trim_end_matches('。').to_owned();
+    }
+    if protection_failure(t, extra) {
+        return "受保护文件发生了不允许的改动".into();
+    }
+    if t["receipt"]["lifecycle"] == "rejected" && t["receipt"]["progress"]["checks"] == "unverified"
+    {
+        if let Some(check) = first_failed_check(t) {
+            return format!("自动检查没有通过：{check}");
+        }
+        return "项目验收没有通过".into();
+    }
     if let Some(reason) = reported_reason(t) {
         return reason;
     }
@@ -93,6 +195,16 @@ fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
     if let Some(stop) = stop_reason(t, extra) {
         return stop_reason_reason(&stop);
     }
+    if rejected(t, extra) {
+        return "项目验收没有通过".into();
+    }
+    if t["receipt"]["progress"]["workerStatus"] == "failed"
+        || extra
+            .and_then(|e| e.terminal.as_ref())
+            .is_some_and(|terminal| terminal.status == "failed")
+    {
+        return "助手未正常结束，没能确认结果".into();
+    }
     let o = ops(t);
     if no_changes(t, extra) {
         return if o.commands == 0 {
@@ -105,13 +217,16 @@ fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
     if files > 0 {
         let missing = uncovered(t);
         if !missing.is_empty() {
-            return format!(
-                "改了 {files} 个文件，但还有 {} 项要求没有自动检查，需要你确认",
-                missing.len()
-            );
+            return format!("改了 {files} 个文件，还有 {} 项要求尚未确认", missing.len());
         }
         if state == "needs_review" {
-            return format!("改了 {files} 个文件，自动检查也通过了，但项目还没确认验收");
+            if checks_passed(t, extra) {
+                return format!("改了 {files} 个文件，自动检查也通过了，但项目还没确认验收");
+            }
+            if check_results(t).is_empty() {
+                return format!("改了 {files} 个文件，但没有保存自动检查结果");
+            }
+            return format!("改了 {files} 个文件，检查结果仍需核对");
         }
     }
     if o.commands > 0 && check_results(t).is_empty() {
@@ -130,6 +245,14 @@ pub(super) fn changed_text(t: &Value, extra: Option<&Extra>) -> Vec<String> {
     match extra {
         Some(extra) if extra.files_known && !extra.files.is_empty() => {
             lines.extend(extra.files.iter().map(file_line));
+            if extra.partial_files {
+                lines.push("仅列出能核对的工具改动，命令等其他操作可能另有改动。".into());
+            }
+            if !extra.patches.is_empty() {
+                lines.push("增删行按操作累计，按 T 或 L 看已保存的差异。".into());
+            } else {
+                lines.push("这次没有可核对的文本差异。".into());
+            }
         }
         Some(extra) if extra.files_known && no_changes(t, Some(extra)) => {
             lines.push("没有发现文件改动".into());
@@ -158,7 +281,7 @@ pub(super) fn changed_text(t: &Value, extra: Option<&Extra>) -> Vec<String> {
                 terminal.status.as_str(),
                 "timed_out" | "cancelled" | "failed" | "suspended" | "skipped"
             ) {
-                lines.push("做到了哪一步：中断前没有保存到已完成步骤。".into());
+                lines.push("本次没有已保存的工具步骤。".into());
             }
         } else if state == "failed" {
             lines.push("失败前没有保存到已完成步骤。".into());
@@ -178,7 +301,11 @@ fn file_line(file: &ChangedFile) -> String {
         FileKind::Renamed => "（改名）",
         _ => "",
     };
-    format!("{name}{suffix}  +{} −{}", file.added, file.removed)
+    if file.counted {
+        format!("{name}{suffix}  +{} −{}", file.added, file.removed)
+    } else {
+        format!("{name}{suffix}（增删行数未知）")
+    }
 }
 
 fn step_summary(steps: &[Step]) -> String {
@@ -293,6 +420,7 @@ pub(super) fn risks(t: &Value, extra: Option<&Extra>) -> Vec<String> {
         risks.push("没有保存文件清单，无法确认具体改了哪些文件。".into());
     }
     if matches!(state(t), "needs_review" | "failed")
+        && !unavailable(t, extra)
         && extra.is_some_and(|extra| extra.assistant.is_none())
     {
         risks.push("没有保存到助手的原始答复，无法核对助手的说法。".into());
@@ -316,6 +444,7 @@ pub(super) fn next_text(t: &Value, extra: Option<&Extra>, risks: &[String]) -> S
             }
         }
         "running" => "现在不用你处理，等助手跑完再看这张交接卡。\n管家推荐：先等它做完。".into(),
+        "accepted" if unavailable(t, extra) => "请检查项目登记和执行进程，再重新打开详情。".into(),
         "accepted" => {
             if risks.is_empty() {
                 "不用返工。按 A 收下即可；想留档可按 L 看记录。\n管家推荐：按 A 收下。".into()
@@ -328,8 +457,12 @@ pub(super) fn next_text(t: &Value, extra: Option<&Extra>, risks: &[String]) -> S
         "needs_review" | "failed" => {
             if outdated(t) {
                 "先前约定已经失效。按 Enter 重新核对派工卡；不需要继续可按 D 标成完成。\n管家推荐：先重新核对派工卡。".into()
+            } else if unavailable(t, extra) {
+                "请检查项目登记和执行进程，再重新打开详情。".into()
             } else if assignment {
                 "这张工单由团队分工执行。按 R 回到原团队分工处理（会重新执行该步骤，不会只补没做的部分），按 S 也可回到原分工换人；按 L 看记录，按 D 标成完成。\n管家推荐：按 R 回到原分工处理。".into()
+            } else if completed_pending(t, extra) {
+                "按 L 核对答复、改动和检查结果，再判断是否需要补充验证。".into()
             } else if state == "failed"
                 || t["receipt"]["progress"]["workerStatus"] == "failed"
                 || extra
