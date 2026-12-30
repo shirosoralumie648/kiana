@@ -218,6 +218,18 @@ pub enum WorkApprovalOutcome {
     Unknown,
 }
 
+/// Result of checking an approval without deciding it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkApprovalPresence {
+    /// The exact instance is still awaiting a decision.
+    Pending,
+    /// The authoritative owner confirmed it is no longer pending.
+    NotPending,
+    /// The owner could not establish its state.
+    Unknown,
+}
+
 /// Structured stream messages, carried by the existing StreamChunk frame.
 /// Unknown content is never interpreted as an approval or acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +294,26 @@ pub enum WorkMessage {
         request_id: String,
         /// Decision identity.
         decision_id: String,
+    },
+    /// Read-only check of one exact approval instance.
+    ApprovalPresenceQuery {
+        /// Per-query correlation identity.
+        probe_id: String,
+        /// Approval identity.
+        request_id: String,
+        /// Exact approval instance.
+        instance_id: String,
+    },
+    /// Result of a read-only check; never an approval decision.
+    ApprovalPresenceResult {
+        /// Per-query correlation identity.
+        probe_id: String,
+        /// Approval identity.
+        request_id: String,
+        /// Exact approval instance.
+        instance_id: String,
+        /// Observed presence.
+        presence: WorkApprovalPresence,
     },
     /// Close sibling cards after either the project or the PM decides.
     ApprovalClosed {
@@ -424,3 +456,7 @@ mod tests {
         assert!(WorkMessage::parse(r#"{"type":"task_ack","tool":"bash"}"#).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "work_presence_tests.rs"]
+mod presence_tests;

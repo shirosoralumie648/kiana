@@ -25,7 +25,8 @@ pub(crate) async fn public(
     origin: &str,
 ) -> Api {
     let path = req.path();
-    if path == "/api/pm/plan/stop"
+    if path == "/api/pm/reminders"
+        || path == "/api/pm/plan/stop"
         || path.starts_with("/api/pm/history")
         || path.starts_with("/api/pm/tickets/")
     {
@@ -54,6 +55,10 @@ pub(crate) async fn public(
         (Method::Post, "/api/pm/plan/stop" | "/api/pm/history/clear") => {
             let value = body::<serde_json::Value>(req, 1024).await?;
             internal(env, user, &path[4..], Some(stringify_native(&value))).await
+        }
+        (Method::Post, "/api/pm/reminders") => {
+            let value = body::<serde_json::Value>(req, 4096).await?;
+            internal(env, user, "/pm/reminders", Some(stringify_native(&value))).await
         }
         (Method::Get, "/api/pm") => {
             match req.headers().get("X-Kiana-Pm-History-Version")?.as_deref() {
