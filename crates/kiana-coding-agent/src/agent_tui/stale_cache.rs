@@ -68,6 +68,7 @@ impl Ui {
             self.keep_text_path = None;
             self.draft = Editor::default();
             self.recalled = None;
+            self.restore_displaced_after_send();
         } else if is("ctrl+r") {
             let Some(pending) = self.stale_cache.take() else {
                 return Ok(true);
@@ -108,6 +109,9 @@ impl Ui {
             self.queue.finish_edit();
             self.keep_text_path = None;
             self.recalled = None;
+            if self.draft.text.is_empty() && !self.draft.rejected {
+                self.restore_displaced_after_send();
+            }
         }
     }
 

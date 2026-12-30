@@ -69,6 +69,7 @@ impl Ui {
                 .stash
                 .as_ref()
                 .is_some_and(|draft| !draft.text.is_empty())
+            || self.originals.recall.has_data()
             || self.sessions.has_drafts();
         screen.sync_session_status(
             waiting,
