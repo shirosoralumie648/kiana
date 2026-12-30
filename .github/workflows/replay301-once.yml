@@ -1,0 +1,255 @@
+name: temporary-replay301-once
+on:
+  push:
+    branches: [diag/d30-replay301-once-228a9dae-20261231]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'shirosoralumie648/kiana' && github.event.created && !github.event.deleted && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 228a9daec9cef9ee642f7a2e1cbd79fec6afb86c
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt
+      - name: Compare frozen selection rules, settings data and approximate format locations
+        shell: bash
+        env:
+          # Each row is a fixed sample identity and a digest, never a command or historical source.
+          SAMPLES: |
+            sample run job attempt utc range representative head tree base base_tree commits paths paths_sha256
+            1 52776766894 163358507384 1 2026-12-30T15:05:44Z pr-range clippy-linux 8de3d2b4a9ed51e41f20e6ab0e5bbfb79ab4173e 1c6932d03e826fe8fb83553b8bdd74812235e0f6 3f4462d3d33357fe4eda2e88ac6c2bcf30877678 a90b172a2b0f76e511a05033c5b616f21dc2ffe2 676 2709 0e046d86df3c4382d475c72898e3920536dbd73860ffe580c4473c689594d1fc
+            2 52590044761 162732038965 1 2026-12-29T18:51:22Z pr-range clippy-linux 6a2fe45258c518cf71669a4ee4aa270f0c1bea66 5a805be8bd0a6382dce3c2191369145b9dc549b6 3f4462d3d33357fe4eda2e88ac6c2bcf30877678 a90b172a2b0f76e511a05033c5b616f21dc2ffe2 605 2601 45145f654d64e6d882e1fac084a9d4208fc45aa4c86a08e5a57983cc4ef6cc70
+            3 52570160311 162663410947 1 2026-12-29T17:02:19Z pr-range clippy-linux 7182e8db32d37d15baf23ac96b929cefc9edeee9 22aea9c7741657f95114aa26c5e1908abd9c7952 3f4462d3d33357fe4eda2e88ac6c2bcf30877678 a90b172a2b0f76e511a05033c5b616f21dc2ffe2 600 2600 6a197893c0d23c8d421052ee687b7e177ead04bfd14469699eeb2d248e87a694
+            4 52471057226 162325510625 1 2026-12-29T07:14:35Z pr-range clippy-win a514421bb0573d11f7a7ab1fc3ac8d511127a01d b23704559b873b1e0c1b0df24341a61670dce93a 3f4462d3d33357fe4eda2e88ac6c2bcf30877678 a90b172a2b0f76e511a05033c5b616f21dc2ffe2 274 1985 5319f51e74e01dcb82217e3c072dd0705fec15fcaf939e7c592e8f643e151183
+            5 52460371819 162290916635 1 2026-12-29T05:56:56Z pr-range clippy-win 8841ea15ddc60151d1258d09e9a8110d6a2f424a 314211f29294fdd17b38c725326fd49e5fdd8b8d 3f4462d3d33357fe4eda2e88ac6c2bcf30877678 a90b172a2b0f76e511a05033c5b616f21dc2ffe2 240 1952 2b1117ecf3ba8a80a18ff85521983759d157054ad2dd8e77914b40ec00511bfc
+            6 52124514965 161179186491 1 2026-12-27T14:42:08Z pr-range clippy-win 2689ebb8564981f30a65dba98ca134f75f211598 9168d4be11fdda2b46a03fe8bb1361299675f2af 3f4462d3d33357fe4eda2e88ac6c2bcf30877678 a90b172a2b0f76e511a05033c5b616f21dc2ffe2 106 1264 0bcb91c823581b112357f2cab12373cd00c8400ec5538992efb7e5a8b3ee6e04
+            7 52112648385 161142005614,161142005586 1 2026-12-27T13:03:30Z pr-range clippy-win-macos e02ad90c46a632927bbb09b045183e3d79711fc3 540683e00fd7e318b3243b13190875bc87ddbfe3 3f4462d3d33357fe4eda2e88ac6c2bcf30877678 a90b172a2b0f76e511a05033c5b616f21dc2ffe2 105 1256 7172efac8683e3be9c12bade4aef5e3fadd62ad003e385bae1a72a37b4b84b50
+            8 52106488974 161122491370,161122491420 1 2026-12-27T12:10:48Z pr-range clippy-win-macos 7ecc86b502d49762d9ab651336fc36ed4b79ecbe 3d524a02a6df02ccbd7cd9d5bc1658b868e950aa 3f4462d3d33357fe4eda2e88ac6c2bcf30877678 a90b172a2b0f76e511a05033c5b616f21dc2ffe2 104 1256 7172efac8683e3be9c12bade4aef5e3fadd62ad003e385bae1a72a37b4b84b50
+            9 51730688377 159918753209 1 2026-12-25T05:17:27Z inferred-push format cc1c68bdc8bf4ae5a495c8c4704b3cc2d609ef1c 337da893672f7cc7ea869b33eb77889d6f86b95b 8e5685695f52bbe15e0f06a430d8b730ea07ddcd 252bc1ce2cf02171569789e804b32b5c05f8178f 15 44 4d271f44672c9816b8a9cb2cb25723ca540bc045128ec7ca84b1a932c3975249
+            10 51155348365 157987217188 1 2026-12-22T19:57:31Z inferred-push document c393388ebd3dae687d7dea1338453442f105bf06 7285558e6f34a0eafea73f4ceca667a891da1e83 13c85fe6be2aa5d6fe5f5bd01165c47985e19720 56e06189d9c80676243e98bdf4dbe8fda362b3fc 7 87 84cc0bba090c40063e30994c8546421c50a7d78f8632118d8e7c418c7dda9521
+            11 51151745907 157982162266 1 2026-12-22T19:40:14Z pr-range document 9bd96bab20318282a4de08e93b3b67a231118e1a 7285558e6f34a0eafea73f4ceca667a891da1e83 13c85fe6be2aa5d6fe5f5bd01165c47985e19720 56e06189d9c80676243e98bdf4dbe8fda362b3fc 7 87 84cc0bba090c40063e30994c8546421c50a7d78f8632118d8e7c418c7dda9521
+            12 51086516503 157745035046 1 2026-12-22T14:46:45Z inferred-push schema 8e5685695f52bbe15e0f06a430d8b730ea07ddcd 252bc1ce2cf02171569789e804b32b5c05f8178f aab630483b1e6f268b9b1cd3a6b2f3dc7dfc6115 dbc4effd71be096773933a6ab55125d1aedbced0 6 62 ee25bc3be866c8341fd52e263b9f4abe8c0678ce1e48ac4e594c7e02c75a6535
+            13 51061471192 157658615013 1 2026-12-22T12:48:32Z inferred-push tool 81d498bf7faa160e3e54275cf99db2018eec3609 ccf5373548df35ffdfbb37d6bc77ebd9c371a174 7dcab6acbf444e5eed8c5f6cfddea59400c801ba 498b276d200280f6e4ea6d081e2f343a4d427920 1 7 782b1f0bf4a15ecfdd09dbeee17fb042641f0ffa2fd5eeab39de3289a352f91e
+            14 51043087564 157595924463 1 2026-12-22T11:13:53Z inferred-push format 6b744475e9f1b26ef5cd27495b83df7161b814bd 02a9397e524942eb2e3825dba7a6bdb8a3ed5f13 e6a844e567ef7e11e347de860457f2f2e00cb842 da3b7097674bb32292daa82eafb489db602b3451 1 7 2f86ce1e038b2b22bb87b14b1d5e7fc407b3226de0ebe6c839f651a4f4a35de1
+            15 51029025516 157547984589 1 2026-12-22T10:02:29Z inferred-push format 79dc49bf8442647b4845624f4c5a9ec99c083237 4f5a5fa5603b0bde47492d0b644ed4282234834a 72dc06289cc5881f7dece96b4dea62ccee2707b5 c6e34c1b3cd7082a6cc735e7f03946c292bdbeac 3 15 0d23f0201da548a1fc28e593cd3901e0a208f6160ce2d4e428b23a5a3bf69e52
+            16 51026452681 157539206140 1 2026-12-22T09:49:18Z inferred-push format 72dc06289cc5881f7dece96b4dea62ccee2707b5 c6e34c1b3cd7082a6cc735e7f03946c292bdbeac 43d53f6198f62b6af9029dc51a1d3fc97a5ad922 84fed7e434777c9deaff5f001fe19781303a245b 1 17 186d6aecf788b8ee235db04300ff16b0169d279e274acdbd97dc64408c70df06
+            17 51013357137 157494945874 1 2026-12-22T08:41:42Z inferred-push env 43d53f6198f62b6af9029dc51a1d3fc97a5ad922 84fed7e434777c9deaff5f001fe19781303a245b e38b17ca1efbffed2305ddec486619d1607eb58a dd12d56e1cb1efff008199b211cb8d06872fa8bb 2 36 47deba0719c5bd980156f35e4f4da76e38f4a6dc9a13bc64268f8642eed75db7
+            18 51007182371 157474185425 1 2026-12-22T08:08:02Z inferred-push env e38b17ca1efbffed2305ddec486619d1607eb58a dd12d56e1cb1efff008199b211cb8d06872fa8bb fc21203dcfeac618bedc694e4ab16fb277e59334 7daddb1e4140354487daf66ff6be9a8277a80f2b 2 17 83890044906c4b4d14278f3b442dd5b0fcf929e88262864b1e8d5dd5950a0833
+            19 50943709790 157265877373 1 2026-12-22T01:20:49Z inferred-push clippy-linux aba0352663fd486178140daa4c420dbe1b08eb4d 89807aa2ef7a16b99fd79814775b82edb8ab573e 9dbec00fdde5b4ebd262cd6c2f9c71afabe3f21e db25bedb284b7c07d0d5d6b7092911749fb50326 1 4 2abc3d8f09786457f0316ddd8e50cf82164d9cc3c9fb04b320f408d725ec2efa
+            20 50930712359 157222073418 1 2026-12-22T00:00:35Z inferred-push clippy-linux 9dbec00fdde5b4ebd262cd6c2f9c71afabe3f21e db25bedb284b7c07d0d5d6b7092911749fb50326 9df8fd8caae406d59959bdebdf35939f9f4f8b98 7f53189d60ed689e8ed0ac0caa14704c395ca747 1 1 f766a672870a5ca42f409ef6750c7e167769eef09ca8e94d44fdb8451429369b
+        run: |
+          set -euo pipefail
+          product=228a9daec9cef9ee642f7a2e1cbd79fec6afb86c
+          test "$(git rev-parse HEAD)" = "$product"
+          test "$(git rev-parse HEAD^{tree})" = ad342faade818b9e76bd552fa2179ab4cc40b783
+          test "$(git show -s --format=%P "$GITHUB_SHA")" = "$product"
+          test "$(git diff --name-status "$product" "$GITHUB_SHA")" = $'A\t.github/workflows/replay301-once.yml'
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test -z "$(git status --porcelain)"
+          nproc
+          rustup run 1.99.1 rustc --version | grep '^rustc 1\.99\.1 '
+          fmt=$(rustup which --toolchain 1.99.1 rustfmt)
+          "$fmt" --version
+          home=$(mktemp -d)
+          env -i PATH=/usr/bin:/bin HOME="$home" LC_ALL=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+            GIT_ALLOW_PROTOCOL='' GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 \
+            RUSTFMT="$fmt" SAMPLES="$SAMPLES" python3 -IB - <<'PY'
+          import csv
+          import difflib
+          from functools import cache
+          from hashlib import sha256
+          import io
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          root = Path.cwd()
+          sys.path.insert(0, str(root / "scripts"))
+          import precheck
+          import check_settings_lists as settings
+          devloop = precheck.devloop
+
+          def require(value):
+              if not value:
+                  raise ValueError("verification failed")
+
+          def git(*args, data=None):
+              return subprocess.run(["git", *args], input=data, capture_output=True, check=True, timeout=40).stdout
+
+          for module in (precheck, devloop, settings, precheck.commit_record, precheck.gate_status):
+              require(Path(module.__file__) == root / "scripts" / (module.__name__ + ".py"))
+          require(devloop.ROOT == root)
+          checks = devloop.read_checks(root)
+          require(sha256(("\n".join(os.environ["SAMPLES"].splitlines()).replace(" ", "\t") + "\n").encode()).hexdigest() ==
+                  "51f994894c62f16e646ff3426367940522113b420a8a5beb052f66766d244a08")
+          rows = list(csv.DictReader(os.environ["SAMPLES"].splitlines(), delimiter=" "))
+          require([int(r["sample"]) for r in rows] == list(range(1, 21)))
+          require(len({r["head"] for r in rows}) == 20 and len({r["tree"] for r in rows}) == 19)
+          require(len({(r["tree"], r["base_tree"], r["paths_sha256"]) for r in rows}) == 19)
+          failed = []
+
+          @cache
+          def touched(commit):
+              return devloop.git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit,
+                                 root=root).splitlines()
+
+          @cache
+          def selection(tree, base_tree, names):
+              # precheck.py:83,91,412. reading_tests adds only COMPILE entries, never FAST.
+              return precheck.plan(names, checks)
+
+          def scope(row):
+              head, base = row["head"], row["base"]
+              for oid, tree in ((head, row["tree"]), (base, row["base_tree"])):
+                  require(re.fullmatch("[0-9a-f]{40}", oid))
+                  require(git("cat-file", "-t", oid) == b"commit\n")
+                  require(git("rev-parse", oid + "^{tree}").decode().strip() == tree)
+              git("merge-base", "--is-ancestor", base, head)
+              git("merge-base", "--is-ancestor", head, "HEAD")
+              commits = devloop.git("rev-list", "--reverse", "--no-merges", head, "^" + base, root=root).split()
+              require(len(commits) == int(row["commits"]) > 0)
+              names = tuple(sorted({p for c in commits for p in touched(c)}))
+              require(len(names) == int(row["paths"]) > 0)
+              require(sha256(("\n".join(names) + "\n").encode()).hexdigest() == row["paths_sha256"])
+              picked = selection(row["tree"], row["base_tree"], names)
+              fast = [item["name"] for item, _ in picked if item["tier"] == precheck.FAST]
+              require(fast)
+              reason = row["representative"]
+              detail = "no-matching-fast-rule"
+              if reason.startswith("clippy"):
+                  require("Clippy" not in fast)
+                  detail = "compile-only:selected=" + str(any(item["name"] == "Clippy" for item, _ in picked))
+                  if row["sample"] in ("19", "20"):
+                      target = "kiana-server" if row["sample"] == "19" else "kiana-extensions"
+                      # Inspect the fixed command vector, never execute it.
+                      selected = [precheck.command(item, files) for item, files in picked if item["name"] == "Clippy"]
+                      covered = any("--workspace" in args or target in args for args in selected)
+                      detail += ":original-crate-selected=" + str(covered)
+              if reason in ("env", "schema"):
+                  require("设置清单" in fast)
+                  detail = "settings-data-only" if reason == "env" else "no-generator-in-fast"
+              if reason == "format":
+                  require("格式" in fast)
+                  detail = "format-location-only"
+              print("按快档规则推演", row["sample"], row["run"], row["range"], reason, detail,
+                    "base/head", base[:12], head[:12], "paths", len(names), row["paths_sha256"],
+                    "fast", len(fast), ",".join(fast), flush=True)
+
+          # Only regular input blobs are ever materialized, outside the trusted checkout.
+          fixed = {settings.REGISTRY, settings.REGISTRY_TEST, settings.SNAPSHOT, settings.SCHEMA, settings.SCHEMA_GOLDEN}
+          target_file = "crates/kiana-memory/src/recall/coverage_trials.rs"
+          variables = ("KIANA_EXPORT_MEMORY_FIXTURES", "KIANA_COVERAGE")
+
+          def collect(tree, wanted):
+              entries = {}
+              total = 0
+              for record in git("ls-tree", "-rlz", tree, "--", "crates", "schemas").split(b"\0"):
+                  if not record:
+                      continue
+                  meta, raw = record.split(b"\t", 1)
+                  mode, kind, oid, length = meta.split()
+                  path = raw.decode("utf-8")
+                  require(kind == b"blob" and mode in (b"100644", b"100755"))
+                  if not wanted(path):
+                      continue
+                  parts = path.split("/")
+                  require(not any(p in ("", ".", "..") for p in parts))
+                  require(path.isprintable() and "\\" not in path and path not in entries)
+                  require(re.fullmatch(b"[0-9a-f]{40}", oid) and 0 <= int(length) <= 8_000_000)
+                  total += int(length)
+                  require(total <= 160_000_000 and len(entries) < 15000)
+                  entries[path] = (oid, int(length))
+              return entries
+
+          @cache
+          def settings_result(tree):
+              entries = collect(tree, lambda p: p in fixed or re.fullmatch(r"crates/[^/]+/src/.+\.rs", p))
+              require(fixed <= entries.keys() and len(entries) > len(fixed))
+              objects = b"".join(oid + b"\n" for oid, _ in entries.values())
+              stream = io.BytesIO(git("cat-file", "--batch", data=objects))
+              with tempfile.TemporaryDirectory() as folder:
+                  dest = Path(folder).resolve()
+                  for path, (oid, length) in entries.items():
+                      require(stream.readline().split() == [oid, b"blob", str(length).encode()])
+                      value = stream.read(length)
+                      require(len(value) == length and stream.read(1) == b"\n")
+                      file = dest / path
+                      require(file.resolve().is_relative_to(dest))
+                      file.parent.mkdir(parents=True, exist_ok=True)
+                      with file.open("xb") as out:
+                          out.write(value)
+                  require(not stream.read())
+                  sources = {f.relative_to(dest).as_posix() for f in (dest / "crates").glob("*/src/**/*.rs")}
+                  require(sources | fixed == entries.keys())
+                  errors = settings.check(dest)
+                  def count(lines):
+                      return sum(any(line.startswith(name + " 没有登记（出现在 " + target_file + "）。在 " +
+                                                     settings.REGISTRY + " ") for line in lines) for name in variables)
+                  return (len(sources), len(errors), count(errors), count(errors[-25:]),
+                          entries[settings.SCHEMA] == entries[settings.SCHEMA_GOLDEN])
+
+          formats = {9: ("crates/kiana-core/src/lib.rs", 135),
+                     14: ("crates/kiana-extensions/tests/tool_search.rs", 1325),
+                     15: (target_file, 155), 16: (target_file, 155)}
+
+          @cache
+          def format_location(path, line, oid, size):
+              data = git("cat-file", "blob", oid.decode())
+              require(len(data) == size and size < 512000)
+              with tempfile.TemporaryDirectory() as folder:
+                  config = Path(folder) / "rustfmt.toml"
+                  config.write_bytes(b"")
+                  # stdin only. No historical workspace, manifests, configuration or child files.
+                  proc = subprocess.run([os.environ["RUSTFMT"], "--config-path", str(config), "--edition", "2024",
+                                         "--style-edition", "2024", "--emit", "stdout"],
+                                        input=data, capture_output=True, cwd=folder, timeout=20,
+                                        env={"HOME": folder, "LC_ALL": "C.UTF-8"})
+                  require(proc.returncode == 0 and proc.stdout and not proc.stderr)
+              if data == proc.stdout:
+                  return "unchanged"
+              original = data.splitlines(keepends=True)
+              diff = difflib.SequenceMatcher(None, original, proc.stdout.splitlines(keepends=True), autojunk=False)
+              if any(group[0][1] + 1 == line for group in diff.get_grouped_opcodes(3)):
+                  return "same-hunk-start-approx"
+              return "different-location-unverified"
+
+          def compare(index, row):
+              scope(row)
+              trees = (row["base_tree"], row["tree"])
+              if index in (12, 17, 18):
+                  before, after = (settings_result(t) for t in trees)
+                  result = "generator-unverified"
+                  if index != 12:
+                      result = "inherited-pair" if before[2] == 2 else "pair-at-head"
+                      if after[2] != 2:
+                          result = "pair-unverified"
+                  print("设置子检查", result, index, "sources,errors,pair-count,visible-in-tail,copies-equal",
+                        "base", before, "head", after, flush=True)
+              if index in formats:
+                  path, line = formats[index]
+                  pair = [collect(t, lambda p: p == path)[path] for t in trees]
+                  before, after = (format_location(path, line, *entry) for entry in pair)
+                  print("格式位置近似", index, line, "location-match", after == "same-hunk-start-approx", "same-blob", pair[0] == pair[1],
+                        "base", before, "head", after, flush=True)
+
+          for index, row in enumerate(rows, 1):
+              try:
+                  compare(index, row)
+              except Exception as error:
+                  print("未证", index, type(error).__name__, flush=True)
+                  failed.append(index)
+          print("No full fast-lane execution or historical hit rate. Comparison errors:", failed)
+          if failed:
+              raise SystemExit(1)
+          PY
