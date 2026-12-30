@@ -66,6 +66,12 @@ export class Panel implements vscode.WebviewViewProvider {
       register('rules', (p) => openRules(p)),
       register('saveRule', (p) => saveRuleFromConversation(p)),
       register('workTerminal', (p) => p.newTerminal(true)),
+      register('workDesk', async (p, scope, selection, epoch) => {
+        if (!(await p.openWorkDesk(scope, selection, epoch, focus))) {
+          p.render();
+          await vscode.window.showInformationMessage('请先核对当前项目和管家，再从“进行中”打开。');
+        }
+      }),
       register('workTicket', async (p, id, scope, selection, epoch) => {
         if (typeof id !== 'string') return;
         const current = () => (p.isCurrentWorkRow(scope, selection, epoch) ? p : undefined);

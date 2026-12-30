@@ -135,7 +135,13 @@ test('Work.refresh reaches Project.render and a failure action targets its Work 
   });
 
   await work.refresh();
-  let rows = activity.getChildren();
+  const ticketRows = () => {
+    const [desk, ...rows] = activity.getChildren();
+    assert.equal(desk.label, '管家');
+    assert.equal(desk.command.command, 'kiana.workDesk');
+    return rows;
+  };
+  let rows = ticketRows();
   assert.equal(rows[0].label, '失败 · same title');
   assert.equal(rows[0].command.command, 'kiana.workTicket');
   assert.equal(rows[0].command.arguments[0], 'failed-1');
@@ -158,15 +164,17 @@ test('Work.refresh reaches Project.render and a failure action targets its Work 
 
   portfolio = [];
   await work.refresh();
-  rows = activity.getChildren();
+  rows = ticketRows();
   assert.equal(rows[0].label, '暂无 Work 任务或验收结果');
   portfolio = [...successes, failure];
   await work.refresh();
-  rows = activity.getChildren();
+  rows = ticketRows();
   assert.equal(rows[0].label, '失败 · same title');
 
   await project.receive({ action: 'mode', value: 'agent' });
+  const agentRevision = project.queueRevision();
   project.focusWorkTicket(id);
+  assert.notEqual(project.queueRevision(), agentRevision);
   assert.equal(messages.findLast((m) => m.action === 'focusWorkTicket').id, id);
   assert.equal(messages.findLast((m) => m.action === 'state').mode, 'work');
   project.focusWorkTicket('failed-1');
@@ -221,8 +229,9 @@ test('a visible Agent view refreshes activity without exposing Work chat or acti
   await new Promise(setImmediate);
   assert.deepEqual(
     activity.getChildren().map((row) => row.label),
-    ['in progress', 'already read'],
+    ['管家', 'in progress', 'already read'],
   );
+  assert.equal(activity.getChildren()[0].description, '本机 · 工单执行中');
   assert.equal(work.tickets[1].activity.reports[0].read, true);
   assert.equal(work.decisions(work.tickets[0]).length, 0);
   await project.receive({ action: 'mode', value: 'work' });
@@ -231,13 +240,23 @@ test('a visible Agent view refreshes activity without exposing Work chat or acti
   portfolio = [handled];
   await project.receive({ action: 'mode', value: 'agent' });
   await new Promise(setImmediate);
-  assert.equal(activity.getChildren()[0].label, 'already read');
+  assert.equal(activity.getChildren()[0].label, '管家');
+  assert.equal(activity.getChildren()[1].label, 'already read');
+  assert.equal(work.deskStatus, '本机 · 空闲');
+  for (const status of ['needs_review', 'failed']) {
+    for (const read of [false, true]) {
+      portfolio = [{ ...handled, state: status, activity: { reports: [{ state: status, read }] } }];
+      await work.refresh();
+      assert.equal(work.deskStatus, read ? '本机 · 空闲' : '本机 · 有工单待查看');
+    }
+  }
   const state = messages.findLast((m) => m.action === 'state');
   assert.equal(state.mode, 'agent');
   assert.deepEqual(state.tickets, []);
   assert.ok(!JSON.stringify(state.messages).includes('private'));
   project.visible(false);
   assert.equal(work.timer, undefined);
+  assert.deepEqual(activity.getChildren(), []);
 });
 
 test('late reads cannot replace a newer selection or survive a destination change', async (t) => {
@@ -286,6 +305,13 @@ for (const location of ['cloud', 'selfhost']) {
       destination = first;
       await work.refresh();
       const epoch = work.epoch;
+      const place = location === 'cloud' ? '云端' : '自托管';
+      assert.equal(work.deskStatus, place + ' · 有工单待查看');
+      work.tickets[0].pendingApprovals = [{ requestId: 'req', instanceId: 'original' }];
+      assert.equal(work.deskStatus, place + ' · 等待审批回执');
+      work.tickets[0].pendingApprovals[0].instanceId = 'older';
+      assert.equal(work.deskStatus, place + ' · 有工单待查看');
+      delete work.tickets[0].pendingApprovals;
       const choice = work.decisions(work.tickets[0])[0];
       assert.deepEqual(choice.args, ['approve', 'same', 'req', 'original', '--confirm']);
       assert.equal(calls.at(-1).target, first);
@@ -431,4 +457,123 @@ test('hiding during a send or decision cannot republish the old desk', async (t)
     await work.refresh();
     assert.notEqual(work.epoch, old);
   }
+});
+
+test('a pinned idle desk opens only for the visible, trusted selection and verified target', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'kiana-pinned-work-'));
+  const activity = new Activity();
+  const states = [];
+  const panel = {
+    context: { workspaceState: { get: () => undefined, update: async () => {} } },
+    activity,
+    projects: [],
+    selectionRevision: 1,
+    updateProjects() {},
+    view: {
+      visible: true,
+      webview: {
+        async postMessage(message) {
+          if (message.action === 'state') states.push(message);
+          return true;
+        },
+      },
+    },
+  };
+  const project = new Project(panel, root, 'Alpha');
+  panel.current = project;
+  const work = new Work({ bin: '/test-bin', root, location: 'local' }, () => project.render());
+  let first = true;
+  project.connect = async () => {
+    if (first) {
+      first = false;
+      throw Error('Host startup failed');
+    }
+    project.work = work;
+  };
+  t.after(async () => {
+    vscode.workspace.isTrusted = true;
+    destination = local;
+    delayProbe = undefined;
+    await project.close();
+    activity.dispose();
+    rmSync(root, { recursive: true, force: true });
+  });
+  portfolio = [];
+  await assert.rejects(project.connect(), /Host startup failed/);
+  await project.reconnect();
+  await new Promise(setImmediate);
+  assert.ok(work.timer);
+  const head = () => activity.getChildren()[0];
+  const open = (row, focus = () => {}) => project.openWorkDesk(...row.command.arguments, focus);
+  const idle = head();
+  assert.equal(idle.label, '管家');
+  assert.equal(idle.description, '本机 · 空闲');
+  assert.deepEqual(idle.command.arguments, [project.scope, 1, work.epoch]);
+  project.busy = true;
+  project.render();
+  assert.deepEqual(
+    activity
+      .getChildren()
+      .slice(0, 2)
+      .map((row) => row.label),
+    ['管家', 'Agent'],
+  );
+  project.busy = false;
+  work.busy = true;
+  project.render();
+  assert.equal(head().description, '本机 · 处理中');
+  work.busy = false;
+  assert.equal(await open(idle, () => panel.selectionRevision++), false);
+  assert.equal(project.mode, 'agent');
+  project.render();
+  const before = states.at(-1).queueRevision;
+  assert.equal(await open(head()), true);
+  assert.equal(states.at(-1).mode, 'work');
+  const opened = states.at(-1).queueRevision;
+  assert.notEqual(opened, before);
+  await project.receive({ action: 'mode', value: 'agent' });
+  await new Promise(setImmediate);
+  const returned = states.at(-1).queueRevision;
+  assert.notEqual(returned, opened);
+  assert.notEqual(returned, before);
+  const old = head();
+  project.visible(false);
+  assert.equal(await open(old), false);
+  assert.deepEqual(activity.getChildren(), []);
+  project.visible(true);
+  await new Promise(setImmediate);
+  assert.equal(await open(old), false);
+
+  destination = 'local:' + '2'.repeat(64);
+  assert.equal(await open(head()), false);
+  assert.equal(project.mode, 'agent');
+  assert.equal(states.at(-1).queueRevision, returned);
+  assert.match(head().description, /无法核对/);
+  assert.equal(await open(head()), false);
+  await work.refresh();
+  const confirmed = head();
+  work.messages = [{ role: 'user', text: 'private' }];
+  let release;
+  delayProbe = (complete) => {
+    release = complete;
+  };
+  const pending = open(confirmed);
+  await new Promise(setImmediate);
+  assert.equal(typeof release, 'function');
+  vscode.workspace.isTrusted = false;
+  project.render();
+  release();
+  assert.equal(await pending, false);
+  assert.equal(project.mode, 'agent');
+  assert.equal(work.epoch, undefined);
+  assert.deepEqual(work.messages, []);
+  assert.deepEqual(activity.getChildren(), []);
+  assert.equal(work.timer, undefined);
+  delayProbe = undefined;
+  vscode.workspace.isTrusted = true;
+  project.visible(true);
+  await new Promise(setImmediate);
+  assert.equal(await open(confirmed), false);
+  assert.equal(await open(head()), true);
+  assert.deepEqual(states.at(-1).messages, []);
 });

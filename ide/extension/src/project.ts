@@ -144,6 +144,7 @@ export class Project {
   private terminal: ApprovalTerminal | undefined;
   private approvals: Approval[] = [];
   private work: Work | undefined;
+  private workHidden = false;
   private environment: ProjectEnvironment | undefined;
   private environmentStatus: vscode.StatusBarItem | undefined;
   private environmentSeq = 0;
@@ -308,8 +309,12 @@ export class Project {
     }
     return review;
   }
+  private get workVisible() {
+    return !this.workHidden && !!this.root && this.view?.visible === true && vscode.workspace.isTrusted;
+  }
   visible(visible: boolean) {
-    this.work?.show(visible && this.selected);
+    this.workHidden = !visible;
+    this.work?.show(visible && this.workVisible);
     if (!this.selected) this.environmentStatus?.hide();
     else this.updateEnvironmentStatus();
     if (visible && this.host?.ready) this.schedule();
@@ -341,12 +346,10 @@ export class Project {
     const root = this.root;
     const host = (this.host = new Host(this.context.asAbsolutePath('bin'), root));
     this.editor = new EditorReview(root, () => this.review, this.scope);
-    this.work = new Work(host, () => this.render());
     try {
       await host.start();
     } catch (error) {
       this.host = undefined;
-      this.work.dispose();
       this.editor.dispose();
       this.status = '无法连接 Host';
       throw error;
@@ -355,6 +358,8 @@ export class Project {
       await host.stop();
       return;
     }
+    // A failed startup must never publish a reusable Work epoch.
+    this.work = new Work(host, () => this.render());
     let verifyingStream = false;
     void host.watch(
       this.cursor,
@@ -423,7 +428,11 @@ export class Project {
   }
 
   async reconnect() {
-    if (!this.host) return this.connect();
+    if (!this.host) {
+      await this.connect();
+      if (this.workVisible) this.visible(true);
+      return;
+    }
     if ((this.host.ready && this.busy) || this.submitting || this.work?.busy) {
       this.error = '请在当前操作结束后重连。';
       this.render();
@@ -2074,9 +2083,20 @@ export class Project {
     return (await this.work?.verify(epoch)) === true;
   }
 
+  async openWorkDesk(scope: unknown, selection: unknown, epoch: unknown, focus: () => unknown) {
+    const current = () => this.isCurrentWorkRow(scope, selection, epoch);
+    if (!current()) return false;
+    await focus();
+    if (!current() || !(await this.verifyWorkTarget(epoch)) || !current()) return false;
+    this.changeMode('work');
+    this.recordOpen = false;
+    this.render();
+    return true;
+  }
+
   isCurrentWorkRow(scope: unknown, selection: unknown, epoch: unknown) {
     return (
-      this.selected &&
+      this.workVisible &&
       this.scope === scope &&
       this.panel.selectionRevision === selection &&
       this.work?.matchesDestination(epoch) === true
@@ -2085,7 +2105,7 @@ export class Project {
 
   focusWorkTicket(taskId: string) {
     const ticket = this.work?.tickets.find((item) => item.taskId === taskId);
-    if (!ticket) return;
+    if (!ticket || !this.workVisible) return;
     this.changeMode('work');
     this.recordOpen = false;
     this.view?.show?.(true);
@@ -2923,7 +2943,7 @@ export class Project {
         if (m.value !== 'agent' && m.value !== 'work') return;
         this.changeMode(m.value);
         if (this.mode === 'work') this.recordOpen = false;
-        this.work?.show(this.view?.visible === true);
+        this.work?.show(this.workVisible);
         this.render();
         return;
       case 'conversationTerminal':
@@ -3208,7 +3228,11 @@ export class Project {
     this.updateEnvironmentStatus();
     if (!this.selected) return;
     const agent = this.mode === 'agent';
-    const work = this.work;
+    if (!vscode.workspace.isTrusted) {
+      this.work?.suspend();
+      if (this.unsent?.mode === 'work') this.unsent = undefined;
+    }
+    const work = this.workVisible ? this.work : undefined;
     const running = this.busy || this.submitting;
     const changes = [...(this.review?.changes.values() ?? [])];
     const conversationId = this.snapshot?.session_id || this.store.active;
@@ -3250,9 +3274,22 @@ export class Project {
         }
       : undefined;
     this.panel.activity.render([
+      ...(work
+        ? [
+            {
+              icon: (work.epoch ? work.busy : work.loading) ? 'sync~spin' : 'comment-discussion',
+              label: '管家',
+              detail: work.deskStatus,
+              command: {
+                title: '打开管家对话',
+                command: 'kiana.workDesk',
+                arguments: [this.scope, this.panel.selectionRevision, work.epoch],
+              },
+            },
+          ]
+        : []),
       ...(running ? [{ icon: 'sync~spin', label: 'Agent', detail: this.tool || '处理中' }] : []),
       ...this.approvals.map((a) => ({ icon: 'shield', label: '等待审批', detail: a.risk })),
-      ...(work?.busy ? [{ icon: 'sync~spin', label: 'Work', detail: '管家正在处理' }] : []),
       ...(work?.activity ?? []).map((t) => {
         const info = workProjection(t);
         const unreadFailure = hasUnreadFailure(t);
@@ -3268,11 +3305,11 @@ export class Project {
           },
         };
       }),
-      ...(work && !work.activity.length
+      ...(work?.epoch && !work.warning && !work.activity.length
         ? [
             {
               icon: 'info',
-              label: work.warning || (work.loading ? '正在读取 Work 状态…' : '暂无 Work 任务或验收结果'),
+              label: '暂无 Work 任务或验收结果',
               detail: '',
             },
           ]

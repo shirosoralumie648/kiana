@@ -1,6 +1,7 @@
 // Work owns its conversation and PM directory. The IDE intentionally
 // uses the same personal routing, account proof and ledger as the terminal.
 import { execFile } from 'node:child_process';
+import * as vscode from 'vscode';
 import { executable } from './host';
 import type { Host, Location, Message } from './host';
 import { activityTickets } from './work_projection';
@@ -27,9 +28,17 @@ type Ticket = WorkProjectionInput & {
   choices?: Choice[];
   plan?: { reason: string; routingNote: string; suggestedDevice?: string };
   approvals?: Card[];
+  pendingApprovals?: { requestId: string; instanceId?: string | null }[];
   acceptanceCriteria?: string[];
   network?: boolean;
 };
+function awaitingReceipt(ticket: Ticket, card: Card) {
+  return (
+    !!card.instanceId &&
+    ticket.pendingApprovals?.some((p) => p.requestId === card.requestId && p.instanceId === card.instanceId)
+  );
+}
+
 type Desk = { conversation: Message[]; tickets: Ticket[] };
 type Portfolio = { tickets: (Ticket & { id: string })[] };
 export type Decision = { label: string; detail: string; args: string[] };
@@ -57,6 +66,27 @@ export class Work {
   get destination() {
     return this.location;
   }
+  get deskStatus() {
+    if (!this.confirmed || !this.location) return this.warning || '正在核对管家…';
+    const location = { local: '本机', cloud: '云端', selfhost: '自托管' }[this.location];
+    if (this.busy) return location + ' · 处理中';
+    if (this.warning) return location + ' · ' + this.warning;
+    const needsReview = this.tickets.some((t) => {
+      if (t.attention || t.choices?.length || t.approvals?.some((card) => !awaitingReceipt(t, card)))
+        return true;
+      if (t.state === 'queued') return t.outdated === true;
+      if (t.state !== 'failed' && t.state !== 'needs_review') return false;
+      return (
+        this.location !== 'local' ||
+        t.activity?.reports?.find((report) => report.state === t.state)?.read !== true
+      );
+    });
+    if (needsReview) return location + ' · 有工单待查看';
+    if (this.tickets.some((t) => t.pendingApprovals?.length)) return location + ' · 等待审批回执';
+    if (this.tickets.some((t) => t.state === 'running')) return location + ' · 工单执行中';
+    if (this.tickets.some((t) => t.state === 'queued')) return location + ' · 工单排队中';
+    return location + ' · 空闲';
+  }
   // A new selection invalidates old actions. Drafts survive a successful recheck of the same desk.
   get epoch() {
     return this.confirmed ? this.generation : undefined;
@@ -72,7 +102,12 @@ export class Work {
     this.confirmed = true;
   }
   matchesDestination(epoch: unknown) {
-    return this.confirmed && this.epoch === epoch && this.host.location === this.location;
+    return (
+      vscode.workspace.isTrusted &&
+      this.confirmed &&
+      this.epoch === epoch &&
+      this.host.location === this.location
+    );
   }
   private clearTarget() {
     if (this.confirmed && this.binding.startsWith('local:'))
@@ -90,6 +125,7 @@ export class Work {
       value.startsWith('local:') !== (this.location === 'local')
     )
       throw Error('unbound');
+    if (!vscode.workspace.isTrusted) throw Error('changed');
     return value;
   }
   async verify(epoch: unknown) {
@@ -124,7 +160,12 @@ export class Work {
     return activityTickets(this.tickets, this.active);
   }
   private run(args: string[], signal = this.abort.signal, inspect = false): Promise<string> {
-    if (signal.aborted || this.host.location !== this.location || (!inspect && !this.binding))
+    if (
+      !vscode.workspace.isTrusted ||
+      signal.aborted ||
+      this.host.location !== this.location ||
+      (!inspect && !this.binding)
+    )
       throw Error('changed');
     return new Promise((resolve, reject) => {
       const child = execFile(
@@ -159,6 +200,11 @@ export class Work {
     return portfolio.tickets.map((t) => ({ ...t, taskId: t.id }));
   }
   async refresh() {
+    if (!vscode.workspace.isTrusted) {
+      this.suspend();
+      this.update();
+      return;
+    }
     if (this.reading || this.busy || this.abort.signal.aborted) return;
     const version = this.version;
     const read = (this.reading = new AbortController());
@@ -214,16 +260,24 @@ export class Work {
     this.reading?.abort();
     this.reading = undefined;
   }
-  show(active: boolean) {
+  suspend() {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
-    if (!active || this.abort.signal.aborted) {
-      this.stopReading();
-      this.clearTarget();
-      this.warning = '';
+    this.stopReading();
+    this.clearTarget();
+    this.warning = '';
+    if (!vscode.workspace.isTrusted) {
+      this.drafts.clear();
+      this.localHistory = undefined;
+    }
+  }
+  show(active: boolean) {
+    if (!active || !vscode.workspace.isTrusted || this.abort.signal.aborted) {
+      this.suspend();
       this.update();
       return;
     }
+    if (this.timer) clearInterval(this.timer);
     if (!this.confirmed) this.update();
     void this.refresh();
     this.timer = setInterval(() => void this.refresh(), this.location === 'local' ? 10000 : 1400);
