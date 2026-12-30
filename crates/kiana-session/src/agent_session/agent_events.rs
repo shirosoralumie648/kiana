@@ -680,11 +680,11 @@ impl Core {
                 None
             }
             AgentEvent::AgentEnd { messages } => {
-                let _ = runner
-                    .emit(ExtensionEvent::AgentEnd(AgentEndEvent {
+                let _ = self
+                    .with_boundary_inputs(runner.emit(ExtensionEvent::AgentEnd(AgentEndEvent {
                         event_type: AgentEndEventType::AgentEnd,
                         messages: messages.clone(),
-                    }))
+                    })))
                     .await;
                 None
             }
