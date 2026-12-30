@@ -162,10 +162,28 @@ fn classify_failure(error: &str, stop_reason: Option<&str>) -> Option<&'static s
     None
 }
 
-fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receipt {
+fn receipt(
+    session: &AgentSession,
+    work: &WorkHeader,
+    ticket: &Ticket,
+    policy: Option<&charter::Charter>,
+) -> Receipt {
     let report = session.project_report(work);
     let run = work.tip_run();
     let result = run.and_then(|r| r.terminal_result());
+    let execution = run
+        .zip(result)
+        .filter(|(run, result)| {
+            result.work_id == work.work_id
+                && result.run_id.as_ref() == Some(&run.run_id)
+                && run.request.acceptance_criteria == ticket.acceptance_criteria
+                && ticket
+                    .reserved_run_id
+                    .as_deref()
+                    .is_none_or(|id| id == run.run_id.0.as_str())
+                && same_contract(ticket, policy, work)
+        })
+        .and_then(|(_, result)| result.execution);
     let acceptance = result
         .filter(|r| {
             r.work_id == work.work_id
@@ -240,6 +258,7 @@ fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receip
             tool_calls: result.map(|r| r.usage.tool_calls),
             operations: result.map(|r| activity::Operations::from_evidence(&r.evidence)),
             reason_code,
+            execution,
         }),
     }
 }
@@ -345,7 +364,7 @@ pub async fn take_reviewed_with_sources(
         &root,
         &ticket,
         State::Running,
-        Some(receipt(session, &work, &ticket)),
+        Some(receipt(session, &work, &ticket, policy.as_ref())),
     )?;
     let prompt = ticket.delivery.as_ref().map_or_else(
         || ticket.objective.clone(),
@@ -410,7 +429,7 @@ async fn execute_claimed(
     if latest.work_uid != work.work_uid || !latest.is_writable_by(&session.session_id()) {
         return Err("The receiving Work changed ownership. Reconciliation required.".into());
     }
-    let mut summary = receipt(session, &latest, ticket);
+    let mut summary = receipt(session, &latest, ticket, policy);
     if let (Err(error), Some(progress)) = (&outcome, &mut summary.progress)
         && let Some(code) = classify_failure(&error.to_string(), None)
     {
@@ -530,7 +549,7 @@ pub async fn reconcile(session: &AgentSession, id: &str) -> Result<String> {
                         .into(),
                 );
             }
-            let latest = receipt(session, &work, &ticket);
+            let latest = receipt(session, &work, &ticket, view.charters.get(&ticket.project));
             // A reserved ID is not evidence that any worker ran. It only
             // permits matching the actual Run in the original Work ledger.
             let matches_reservation = prior.run_id.is_none()
@@ -571,14 +590,11 @@ pub async fn reconcile(session: &AgentSession, id: &str) -> Result<String> {
         current.updated_at_ms = timestamp();
         Ok(())
     })?;
-    Ok(format!(
-        "Handoff {id} · {}",
-        if state == State::Accepted {
-            "accepted"
-        } else {
-            "needs_review"
-        }
-    ))
+    let result = match state {
+        State::Accepted => "accepted",
+        _ => "needs_review",
+    };
+    Ok(format!("Handoff {id} · {result}"))
 }
 
 #[cfg(test)]

@@ -3,11 +3,13 @@
 pub(crate) mod auto;
 pub(crate) mod batch;
 mod current;
+mod ledger_lock;
 pub(crate) mod portfolio;
 mod schedule_history;
 mod scratch;
 pub(crate) use scratch::ScratchDirectory;
 
+use self::ledger_lock::lock_ledger;
 use crate::sessions_cli::headers::{belongs_to, open_regular, read_header};
 use crate::sessions_cli::legacy_work::{self, LEGACY_CONFLICT};
 use std::collections::{BTreeMap, BTreeSet};
@@ -380,40 +382,6 @@ fn sessions(
         return Ok(vec![first]);
     }
     Ok(found.into_iter().take(1).collect())
-}
-
-fn lock_ledger(directory: &Path) -> Result<Option<File>, CliError> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let file = match open_regular(&directory.join("owner.lock")) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(storage(error)),
-        };
-        loop {
-            // SAFETY: file keeps the descriptor open for this nonblocking lock attempt.
-            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
-            if result == 0 {
-                return Ok(Some(file));
-            }
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::WouldBlock => {
-                    return Err((3, "Session is owned by a live process".to_owned()));
-                }
-                io::ErrorKind::Interrupted => {}
-                _ => return Err(storage(error)),
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        if directory.join("owner.json").try_exists().map_err(storage)? {
-            return Err((3, "Session may be owned by a live process".to_owned()));
-        }
-        Ok(None)
-    }
 }
 
 async fn records(root: &Path, session: &Session) -> Result<Vec<WorkEngineRecord>, CliError> {

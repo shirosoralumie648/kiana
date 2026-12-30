@@ -7,6 +7,9 @@ use super::fallback_models::strip_signature_blocks;
 use super::*;
 mod attachments;
 mod fit;
+mod fixed_context;
+pub(super) use fixed_context::FIXED_CONTEXT_TOO_LARGE;
+use fixed_context::{fixed_context_error, fixed_context_too_large};
 mod scoped_tools;
 use scoped_tools::declare_scoped_tools;
 
@@ -413,7 +416,7 @@ impl Core {
                 Err(error) => self.record_persistence_error(&error),
             }
         }
-        if self.exceeds_compaction_threshold_with_scoped(&route.model, &projection, &scoped) {
+        if self.route_needs_compaction(&route.model, &context, &projection, &scoped) {
             self.run_auto_compaction_for(CompactionReason::Threshold, false, Some(&route.model))
                 .await;
             let (_, new_context, _, new_scoped, _, _, _) =

@@ -105,9 +105,17 @@ impl Core {
             self.record_approval_decision(
                 approval_id,
                 decision,
-                decided_by,
+                if decision == ApprovalDecisionKind::Expired {
+                    "policy"
+                } else {
+                    decided_by
+                },
                 now,
-                reason.clone(),
+                if decision == ApprovalDecisionKind::Expired {
+                    Some("approval expired".to_string())
+                } else {
+                    reason.clone()
+                },
                 Some(&view),
                 expected.map(|(_, id)| id),
             )?;
@@ -164,7 +172,13 @@ impl Core {
                 }) {
                     return Err(AgentSessionError::other("approval instance changed"));
                 }
-                if current.as_ref() != Some(expected) || !expected.status.is_pending() {
+                // A deadline-derived Expired view has no decision yet. Permit only
+                // recording its expiry; late approvals still cannot authorize it.
+                let can_record = expected.status.is_pending()
+                    || (decision == ApprovalDecisionKind::Expired
+                        && expected.status == crate::approval_broker::ApprovalStatus::Expired
+                        && expected.decision.is_none());
+                if current.as_ref() != Some(expected) || !can_record {
                     return Err(AgentSessionError::other("approval changed"));
                 }
             }

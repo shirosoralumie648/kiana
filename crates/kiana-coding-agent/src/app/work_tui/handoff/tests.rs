@@ -150,8 +150,8 @@ fn files_extra() -> Extra {
 fn example_first_screen_hides_internal_ids_and_reads_plainly() {
     let extra = Extra::default();
     let screen = card(&example(), Some(&extra), false);
-    assert!(screen.contains("结论\n没做成：助手说改好了，但没有改任何文件，测试也没跑。"));
-    assert!(screen.contains("改了什么\n没有改任何文件"));
+    assert!(screen.contains("结论\n没做成：助手交回了结果，但项目还不能确认验收。"));
+    assert!(screen.contains("改了什么\n文件改动尚无法确认"));
     assert!(screen.contains("怎么验证的\n自动检查：文件存在（通过）。"));
     assert!(screen.contains("风险\n"));
     assert!(screen.contains("要你做什么\n"));
@@ -241,7 +241,7 @@ fn failed_ticket_explains_why_and_offers_row_actions() {
     let next = screen.find("要你做什么\n").unwrap();
     assert!(screen[next..].contains("按 R 重试"));
     assert!(screen[next..].contains("按 S 换人"));
-    assert!(screen[next..].contains("按 D 标成完成"));
+    assert!(!screen[next..].contains("管家推荐：按 D 标成完成"));
     assert!(screen[next..].contains("按 L 看记录"));
     assert!(screen[next..].contains("已经做好的部分也会重做"));
 }
@@ -323,4 +323,49 @@ fn feedback_hint_requires_a_complete_safe_current_receipt() {
     outdated["outdated"] = json!(true);
     assert!(!card(&outdated, None, true).contains("实际使用遇到问题"));
     assert!(!card(&example(), None, true).contains("实际使用遇到问题"));
+}
+
+#[test]
+fn failed_or_no_tool_calls_never_recommend_completion() {
+    for (state, status, calls) in [
+        ("failed", "failed", 1),
+        ("needs_review", "failed", 1),
+        ("needs_review", "success", 0),
+    ] {
+        let mut ticket = example();
+        ticket["state"] = json!(state);
+        ticket["receipt"]["progress"]["workerStatus"] = json!(status);
+        ticket["receipt"]["progress"]["toolCalls"] = json!(calls);
+        let screen = card(&ticket, None, false);
+        assert!(!screen.contains("管家推荐：按 D 标成完成"));
+        assert!(screen.contains("管家推荐：检查原因后按 R 重试"));
+    }
+    let mut extra = files_extra();
+    extra.terminal.as_mut().unwrap().status = "failed".into();
+    let screen = card(&example(), Some(&extra), false);
+    assert!(screen.contains("管家推荐：检查原因后按 R 重试"));
+}
+
+#[test]
+fn missing_tool_or_operation_counts_do_not_imply_no_work() {
+    for (calls, operations) in [
+        (
+            Value::Null,
+            json!({"writes": 0, "edits": 0, "commands": 0, "failed": 0}),
+        ),
+        (json!(1), Value::Null),
+        (json!(1), json!({})),
+        (json!(1), json!({"writes": 0})),
+    ] {
+        let mut ticket = example();
+        ticket["receipt"]["progress"]["toolCalls"] = calls;
+        ticket["receipt"]["progress"]["operations"] = operations;
+        let screen = card(&ticket, None, false);
+        let next = &screen[screen.find("要你做什么\n").unwrap()..];
+        assert!(next.contains("先按 L 看记录"));
+        assert!(!screen.contains("没有改任何文件"));
+        assert!(!screen.contains("测试也没跑"));
+        assert!(!next.contains("助手没有改文件也没有跑测试"));
+        assert!(!next.contains("管家推荐：按 D 标成完成"));
+    }
 }

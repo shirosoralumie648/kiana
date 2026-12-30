@@ -282,7 +282,10 @@ pub async fn execute_headless_with_cancel(
     }
     if matches!(name, "flow" | "workflow") {
         return Some(
-            crate::work_engine::user_flow::execute_with_cancel(session, args, cancel).await,
+            Box::pin(crate::work_engine::user_flow::execute_with_cancel(
+                session, args, cancel,
+            ))
+            .await,
         );
     }
     if matches!(name, "fleet" | "charter") {
@@ -309,7 +312,7 @@ pub async fn execute_headless_with_cancel(
                     .map_err(|error| error.to_string()),
             );
         }
-        return Some(execute_work(session, args).await);
+        return Some(Box::pin(execute_work(session, args)).await);
     }
     if name == "restore" {
         return Some(execute_restore(session, args));
@@ -532,7 +535,7 @@ enum WorkDispatch {
 fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
     match subcommand {
         "run-log" | "run-original" | "rework-brief" | "run-compare" => Some(WorkDispatch::Read),
-        "run-annotate" => Some(WorkDispatch::Write),
+        "run-annotate" | "review-delivery" | "accept-reviewed" => Some(WorkDispatch::Write),
         "focus" if has_args => Some(WorkDispatch::Write),
         "profile" | "memory" | "personal" | "agenda" | "team" | "incoming" | "outbox"
             if !has_args =>
@@ -642,9 +645,9 @@ async fn execute_work_inner(session: &AgentSession, args: &str) -> Result<String
         work_dispatch(parts.first().copied().unwrap_or("status"), parts.len() > 1),
         Some(WorkDispatch::Read)
     ) {
-        return execute_work_read(session, &parts).await;
+        return Box::pin(execute_work_read(session, &parts)).await;
     }
-    if let Some(result) = work::execute_desk_command(session, args, &parts).await {
+    if let Some(result) = Box::pin(work::execute_desk_command(session, args, &parts)).await {
         return result;
     }
     match parts.as_slice() {

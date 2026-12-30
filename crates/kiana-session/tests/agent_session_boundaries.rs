@@ -136,7 +136,9 @@ async fn commits_a_retain_none_turn_end_compaction_and_explicitly_continues_once
         let request = common::json_text(&requests[0].messages).unwrap();
         assert!(request.contains("exact handoff"));
         let user_texts = common::user_texts_in_context(&requests[0]);
-        assert!(!user_texts.iter().any(|text| text == "discarded prompt"));
+        assert!(!user_texts.iter().any(|text| {
+            !text.starts_with("<kiana-requirements") && text.contains("discarded prompt")
+        }));
         assert!(user_texts.iter().any(|text| {
             text.starts_with("<kiana-requirements") && text.contains("discarded prompt")
         }));

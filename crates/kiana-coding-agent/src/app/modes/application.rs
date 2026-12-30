@@ -34,12 +34,18 @@ pub(super) async fn dispatch_mode(dispatch: ModeDispatch) -> CliResult<i32> {
     if let Some(application) = dispatch.parsed.application {
         let session = dispatch.runtime.session();
         if let Some(handoff) = &dispatch.parsed.pm_handoff {
-            let result = super::super::personal_desk::receive(
-                &session,
-                handoff,
-                &dispatch.parsed.pm_source_dirs,
-            )
-            .await;
+            let result = tokio::select! {
+                biased;
+                () = crate::work_cli::auto::worker::cancelled() => {
+                    session.request_abort();
+                    Err("Work auto controller exited during the handoff.".into())
+                }
+                result = super::super::personal_desk::receive(
+                    &session,
+                    handoff,
+                    &dispatch.parsed.pm_source_dirs,
+                ) => result,
+            };
             // Runtime diagnostics go to stderr while print mode owns stdout.
             // Restore the command's output stream before emitting its result.
             dispatch.runtime.dispose().await;

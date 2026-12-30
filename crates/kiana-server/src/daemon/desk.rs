@@ -16,7 +16,7 @@ use control::{json_content_type, json_status};
 mod approvals;
 mod batches;
 mod dispatch;
-pub use dispatch::{DispatchChoice, DispatchPolicy, DispatchReview};
+pub use dispatch::{DispatchChoice, DispatchModel, DispatchPolicy, DispatchReview};
 mod collaboration;
 mod devices;
 mod local;

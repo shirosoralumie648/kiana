@@ -458,7 +458,7 @@ impl LedgerSnapshot {
             .filter(|seq| seq.0 <= MAX_SAFE_JSON_INTEGER)
             .ok_or_else(|| CommitError::InvalidTransition("journal sequence exhausted".into()))?;
         let work_uid = &change.request().work_uid;
-        let state = reduce(self.works.get(work_uid), expected, change, seq)?;
+        let state = reducer::reduce_new(self.works.get(work_uid), expected, change, seq)?;
         if let LedgerChange::BeginTopLevelRun { run_id, .. } = change
             && self.journal.iter().any(|entry| {
                 entry.states.iter().any(|state| {

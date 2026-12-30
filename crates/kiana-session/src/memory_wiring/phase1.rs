@@ -29,26 +29,9 @@ The timestamp beside each message is its speaking time, not an event date or pro
 It does not establish the user local timezone. If that timezone or the timestamp is unknown,
 do not infer a calendar date for relative expressions. Keep quotes verbatim."#;
         let prefix = format!("Session {}:\n", transcript.session_id);
-        let mut budget = MAX_BACKGROUND_CONTEXT_BYTES
+        let budget = MAX_BACKGROUND_CONTEXT_BYTES
             .saturating_sub(json_escaped_len(system) + json_escaped_len(&prefix) + 512);
-        let mut body = String::new();
-        for (index, message) in transcript.messages.iter().enumerate().rev().take(200) {
-            let time = timed
-                .spoken_at
-                .get(index)
-                .and_then(Option::as_deref)
-                .unwrap_or("unknown");
-            let line = format!(
-                "[{index}] {} (spoken_at: {time}): {}\n",
-                message.role, message.text
-            );
-            let cost = json_escaped_len(&line);
-            if cost > budget {
-                continue;
-            }
-            budget -= cost;
-            body.insert_str(0, &line);
-        }
+        let body = render_messages(timed, budget);
         if body.is_empty() {
             return Ok(ExtractionDraft::default());
         }
@@ -71,6 +54,29 @@ do not infer a calendar date for relative expressions. Keep quotes verbatim."#;
         .map_err(|error| MemoryError::Provider(format!("phase 1 JSON shape: {error}")))?;
         Ok(admission::filter(transcript, payload, &self.decisions))
     }
+}
+
+/// Keep the newest 200 candidate messages, then fit whole lines within the budget.
+pub(super) fn render_messages(timed: &TimedTranscript, mut budget: usize) -> String {
+    let mut body = String::new();
+    for (index, message) in timed.transcript.messages.iter().enumerate().rev().take(200) {
+        let time = timed
+            .spoken_at
+            .get(index)
+            .and_then(Option::as_deref)
+            .unwrap_or("unknown");
+        let line = format!(
+            "[{index}] {} (spoken_at: {time}): {}\n",
+            message.role, message.text
+        );
+        let cost = json_escaped_len(&line);
+        if cost > budget {
+            continue;
+        }
+        budget -= cost;
+        body.insert_str(0, &line);
+    }
+    body
 }
 
 #[cfg(test)]

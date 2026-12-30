@@ -25,7 +25,7 @@ use backup::{
 
 use crate::acceptance::AcceptanceStatus;
 use crate::subagent::work::{RunId, WORK_PROTOCOL_VERSION, WorkTerminal};
-use crate::subagent::work_store::WORK_RECORD_VERSION;
+use crate::subagent::work_store::SUPPORTED_WORK_RECORD_VERSIONS;
 
 use super::ledger::{
     DurableWorkLedgerV3, JournalEntry, LedgerEvent, LedgerSnapshot, RunTerminalOutcome,
@@ -553,7 +553,7 @@ fn convert(key: &str, raw: &Value) -> Result<(MigrationIdentity, WorkConversion)
                 .forked_from
                 .as_ref()
                 .is_some_and(|uid| !uid.trim().is_empty());
-        if run.version != WORK_RECORD_VERSION
+        if !SUPPORTED_WORK_RECORD_VERSIONS.contains(&run.version)
             || run.protocol != WORK_PROTOCOL_VERSION
             || run.request.protocol != run.protocol
             || run_key.trim().is_empty()

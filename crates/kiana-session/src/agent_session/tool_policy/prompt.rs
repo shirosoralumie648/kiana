@@ -425,7 +425,7 @@ fn approval_card_request(
 }
 
 /// 无人值守时给模型的权限拒绝说明：不展示给人看的审批卡尾注，改说明没人能批准、
-/// 不要重试，并给出可照抄的 `--allow` 建议（规则自定义 reason 仍保留在 `Reason:` 里）。
+/// 不要重试，并仅给出经权限引擎验证有效的 `--allow` 建议。
 fn unattended_permission_denial_message(
     engine: &PermissionEngine,
     request: &PermissionRequest,
@@ -438,7 +438,7 @@ fn unattended_permission_denial_message(
     let suggestion = allow_suggestion(request);
     if suggestion.rules.is_empty() {
         message.push_str(
-            "\nNo `--allow` rule can be suggested for this action; the user can re-run with `--yes` or approve it interactively.",
+            "\nNo `--allow` rule can be suggested for this action; the user can review the applicable permissions or approve it interactively.",
         );
         return message;
     }
@@ -454,11 +454,10 @@ fn unattended_permission_denial_message(
     if allows {
         message.push_str(&format!("\nTo allow it, the user can re-run with: {flags}"));
     } else {
-        // 规则本身放行不了（网络命令、危险命令、非简单命令或显式 ask 规则）：仍然给出
-        // 最接近的规则，同时说明真正能照抄的是 `--yes`。
-        message.push_str(&format!("\nSuggested --allow rule: {flags}\nThat rule does not allow this action on its own (for example because of network access, dangerous commands, or an explicit ask rule). To allow it, the user can re-run with: `--yes`, or approve it interactively."));
+        // 不展示经权限引擎验证无效的规则。
+        message.push_str("\nNo effective `--allow` rule can be suggested for this action; the user can review the applicable permissions or approve it interactively.");
     }
-    if let Some(note) = suggestion.note {
+    if allows && let Some(note) = suggestion.note {
         message.push('\n');
         message.push_str(note);
     }

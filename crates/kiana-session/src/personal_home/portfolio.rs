@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod approvals;
 mod cards;
 mod opinions;
+mod receipt;
+use receipt::{Progress, Receipt};
 mod receipt_history;
 use receipt_history::HistoricalReceipt;
 mod origin;
@@ -84,7 +86,8 @@ pub use ticket_watch::{
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROJECTS: usize = 64;
 const MAX_TICKETS: usize = 256;
-const VERSION: u32 = 10;
+const EXECUTION_EVIDENCE_VERSION: u32 = 11;
+const VERSION: u32 = EXECUTION_EVIDENCE_VERSION;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -150,103 +153,6 @@ struct Ticket {
 }
 
 use kiana_pm_core::State;
-
-/// The automatic receipt contains only ledger fields. Any display of a
-/// Worker answer requires a separate, explicit read from the project.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Receipt {
-    work_id: i64,
-    work_uid: String,
-    run_id: Option<String>,
-    lifecycle: String,
-    evidence: usize,
-    phase: Option<u64>,
-    // Version 1 receipts have no detail. Never invent worker activity or
-    // infer a pass from an evidence count during migration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    progress: Option<Progress>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Progress {
-    revision: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    workspace_revision: Option<String>,
-    milestones: Option<u64>,
-    escalated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    blocker: Option<crate::work_context::ProjectBlocker>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    lead_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    planning_revision: Option<String>,
-    worker_status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    stop_reason: Option<crate::subagent::SubagentStopReason>,
-    checks: Option<crate::acceptance::AcceptanceStatus>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    check_results: Vec<checks::CheckResult>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    prohibitions: Vec<crate::work_d0::control::protection::Finding>,
-    worker_tokens: Option<u64>,
-    tool_calls: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    operations: Option<activity::Operations>,
-    // 失败原因只记录固定类别，不记录上游原始报错。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reason_code: Option<String>,
-}
-
-impl Receipt {
-    fn valid(&self, criteria_count: usize) -> bool {
-        use crate::subagent::work_store::WorkLifecycle;
-        self.work_id > 0
-            && valid_text(&self.work_uid, 128)
-            && self.run_id.as_ref().is_none_or(|id| valid_text(id, 128))
-            && WorkLifecycle::parse(&self.lifecycle).is_some_and(|s| s.as_str() == self.lifecycle)
-            && self.progress.as_ref().is_none_or(|p| {
-                p.operations.as_ref().is_none_or(|o| o.valid(self.evidence))
-                    && p.reason_code
-                        .as_deref()
-                        .is_none_or(kiana_pm_core::reasons::is_known)
-                    && p.workspace_revision
-                        .as_deref()
-                        .is_none_or(crate::receipt::valid_revision)
-                    && p.planning_revision
-                        .as_deref()
-                        .is_none_or(crate::receipt::valid_revision)
-                    && (p.escalated || p.blocker.is_none())
-                    && (p.stop_reason.is_none()
-                        || self.run_id.is_some() && p.worker_status.as_deref() == Some("failed"))
-                    && (p.check_results.is_empty()
-                        || (self.run_id.is_some()
-                            && checks::consistent(&p.check_results, criteria_count, p.checks)))
-                    && p.prohibitions.iter().all(|f| {
-                        self.run_id.is_some()
-                            && f.intent > 0
-                            && f.clause_id
-                                .as_str()
-                                .strip_prefix("must-not-")
-                                .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0))
-                    })
-                    && p.milestones.is_none_or(|n| n <= 6)
-                    && p.worker_status.as_deref().is_none_or(|s| {
-                        matches!(
-                            s,
-                            "running"
-                                | "success"
-                                | "failed"
-                                | "suspended"
-                                | "cancelled"
-                                | "timed_out"
-                                | "skipped"
-                        )
-                    })
-            })
-    }
-}
 
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -369,7 +275,7 @@ fn validate(state: &Portfolio, owner: &str) -> Result<()> {
                 || !ids.insert(t.id.as_str())
                 || !receipt_history::valid(t, state.version, &mut history_ids)
                 || t.receipt.as_ref().is_some_and(|r| {
-                    !r.valid(t.acceptance_criteria.len())
+                    !r.valid(t.acceptance_criteria.len(), state.version)
                         || state.version < activity::VERSION
                             && r.progress.as_ref().is_some_and(|p| p.operations.is_some())
                 })
@@ -429,6 +335,16 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result
     let result = f(&mut state)?;
     if state.tickets.iter().any(|t| !t.receipt_history.is_empty()) {
         state.version = state.version.max(10);
+    }
+    if state.tickets.iter().any(|t| {
+        t.receipt
+            .as_ref()
+            .is_some_and(Receipt::has_execution_evidence)
+            || t.receipt_history
+                .iter()
+                .any(|old| old.receipt.has_execution_evidence())
+    }) {
+        state.version = state.version.max(EXECUTION_EVIDENCE_VERSION);
     }
     activity::sync(&mut state, Some(&previous));
     charter::classify(&mut state)?;

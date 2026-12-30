@@ -10,10 +10,41 @@ use crate::rpc_mode::approval::{
     ExpectedWorkApproval, HEADLESS_WORK_APPROVAL_REASON, approval_display_text, approval_view_value,
 };
 use crate::rpc_mode::js_values::{command_field, is_truthy, required_text_field};
+use crate::rpc_mode::wire::write_record;
 
 use super::{AgentSessionFacade, RpcResponse, RpcServer, lock, success_response};
 
 impl RpcServer {
+    pub(super) fn question_capability(
+        &self,
+        type_text: &str,
+        command: &Value,
+        id: Option<Value>,
+    ) -> Result<Option<RpcResponse>, String> {
+        let enabled = command
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "enabled must be a boolean".to_string())?;
+        let mut current = lock(&self.question_enabled);
+        *current = enabled;
+        if !enabled {
+            self.question_generation.fetch_add(1, Ordering::SeqCst);
+            for (id, _sender) in lock(&self.question_pending).drain() {
+                self.write_legacy(|io| {
+                    write_record(
+                        io,
+                        &serde_json::json!({"type":"extension_ui_closed", "id":id}),
+                    )
+                });
+            }
+        }
+        Ok(Some(success_response(
+            id,
+            type_text,
+            Some(serde_json::json!({"enabled": enabled})),
+        )))
+    }
+
     pub(super) async fn approval_capability(
         self: &Arc<Self>,
         session: &Arc<dyn AgentSessionFacade>,

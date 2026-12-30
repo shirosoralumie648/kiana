@@ -116,6 +116,8 @@ Chat Completions 的非空 `delta.refusal` 通过独立的文本块流式展示�
 
 ## 模型目录与请求
 
+**在做**（#1131，最后核对 2026-12-29）：自动默认选择按推荐表与可信能力判断，目录顺序不决定结果；没有可信候选时提示用户选择。默认列表隐藏已知非对话型号，可查看全部。官方 OpenAI 的部分未知型号仅展示同家族窗口估算，不把估算用于预算或自动选择；明确配置优先。旧版 OpenAI 目录缓存需联网刷新后恢复。空会话固定内容超过窗口时提示换模型，不压缩空对话。日期型号的可靠能力与价格继承、真实目录顺序样例及真实首句验收仍待完成。
+
 `kiana-ai` 提供 provider 协议适配和统一流类型。`kiana-config::models::runtime::ModelRuntime` 组合以下来源并实现模型运行时查询：
 
 - 内置 provider 及其编译期模型目录。
@@ -138,7 +140,7 @@ Provider 注册和模型配置合成由 `ModelRuntime` 管理。显式允许联�
 
 编译目录位于 `crates/kiana-ai/data/`，由 `build.rs` 验证 manifest/hash 并生成 Rust 表。它支持首次启动与离线回退。具体模型元数据可以由运行时目录和用户配置覆盖或扩展，不能把编译表误认为实时目录。OpenCode Go 目前从本机 OpenCode 模型缓存导入兼容模型描述；该来源尚未通过 Kiana 远程目录刷新。
 
-**目录来源与选中原因要分开看。** 编译快照提供初始能力数据，用户配置和发现结果可以覆盖它。新会话优先使用明确指定的模型、作用域和已保存偏好。缺省时，[模型解析器](../../crates/kiana-config/src/models/resolver/selection.rs)先看可用账号目录，只有缺少相应条目时才依照[离线偏好文件](../../crates/kiana-config/data/offline-model-preferences.json)的顺序，在已有模型中选择。已有会话先尝试恢复上次选择，只有无法恢复才按当前配置回退。更新目录不会自动改变已保存的模型偏好。要稳定复现一次 Agent 和 Work 的对照，给两边显式传同一 `--model PROVIDER/MODEL_ID`，然后核对接口、选项与权限。参见[启动优先级](user/models-and-providers.md#启动时的模型与思考等级优先级)。
+**目录来源与选中原因要分开看。** 编译快照提供初始能力数据，用户配置和发现结果可以覆盖它。新会话优先使用明确指定的模型、作用域和已保存偏好。缺省时，[模型解析器](../../crates/kiana-config/src/models/resolver/selection.rs)按[离线偏好文件](../../crates/kiana-config/data/offline-model-preferences.json)的顺序在可用模型中选择可信候选，随后按稳定顺序检查有明确工具能力的可信候选；均不满足时提示用户选择。已有会话先尝试恢复上次选择，只有无法恢复才按当前配置回退。更新目录不会自动改变已保存的模型偏好。要稳定复现一次 Agent 和 Work 的对照，给两边显式传同一 `--model PROVIDER/MODEL_ID`，然后核对接口、选项与权限。参见[启动优先级](user/models-and-providers.md#启动时的模型与思考等级优先级)。
 
 一次请求经过以下组件。
 

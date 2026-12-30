@@ -2,38 +2,104 @@
 //! allow explicit custom IDs and use their bundled preferences as a fallback.
 use super::{
     DEFAULT_MODEL_PER_PROVIDER, InitialModelResult, Model, ModelReferenceTarget,
-    ModelResolverRuntime, ModelThinkingLevel, ResolveCliModelResult, build_fallback_model,
-    effective_default_thinking_level,
+    ModelResolverRuntime, ModelThinkingLevel, ResolveCliModelResult, RestoreModelResult,
+    build_fallback_model, effective_default_thinking_level,
 };
 use crate::models::model_family::{
     build_family_custom_model, missing_model_message, thinking_level_sent, unverified_model_notice,
 };
 use crate::settings::Settings;
 
+/// Hide known non-chat endpoints from the default model picker. Unknown IDs
+/// remain visible so users can explicitly choose a private or newly released model.
+pub fn is_known_non_chat_model(model: &Model) -> bool {
+    if matches!(
+        model.model_type,
+        Some(kiana_ai::types::ModelType::Image | kiana_ai::types::ModelType::Classifier)
+    ) {
+        return true;
+    }
+    if model.provider != "openai" {
+        return false;
+    }
+    let id = model.id.to_ascii_lowercase();
+    id.starts_with("whisper-")
+        || id.starts_with("tts-")
+        || id.starts_with("text-embedding-")
+        || id.starts_with("omni-moderation-")
+        || id.starts_with("gpt-image-")
+        || id.starts_with("gpt-realtime-")
+        || id.starts_with("gpt-live-")
+        || id.contains("-transcribe")
+}
+
+pub(super) fn prompt(mut result: InitialModelResult) -> InitialModelResult {
+    if result.model.is_none() {
+        result.fallback_message =
+            Some("没有可自动选择的可信模型；请配置渠道，并用 /model 或 --model 选择。".into());
+    }
+    result
+}
+
+pub(super) fn restore_failure(provider: &str, id: &str, reason: &str) -> RestoreModelResult {
+    RestoreModelResult {
+        model: None,
+        fallback_message: Some(format!(
+            "Could not restore model {provider}/{id} ({reason}). 请用 /model 或 --model 选择。"
+        )),
+    }
+}
+
 pub(super) fn preferred<'a>(
     available: &'a [Model],
     provider: Option<&str>,
-    runtime: &dyn ModelResolverRuntime,
+    _runtime: &dyn ModelResolverRuntime,
 ) -> Option<&'a Model> {
-    if let Some(provider) = provider
-        && runtime.has_account_catalog(provider)
-        && let Some(model) = available.iter().find(|m| m.provider == provider)
-    {
-        return Some(model);
-    }
-    available
+    // Account catalogs are availability lists, not rankings or capability claims.
+    // Preserve an explicitly selected provider, and never let response order pick
+    // an arbitrary model from an authenticated catalog.
+    let candidates: Vec<&Model> = available
         .iter()
-        .find(|model| runtime.has_account_catalog(&model.provider))
-        .or_else(|| {
-            DEFAULT_MODEL_PER_PROVIDER
-                .iter()
-                .find_map(|(provider, id)| {
-                    available
-                        .iter()
-                        .find(|model| model.provider == *provider && model.id == *id)
-                })
-        })
-        .or_else(|| available.first())
+        .filter(|m| provider.is_none_or(|p| m.provider == p))
+        .collect();
+    for (preferred_provider, id) in DEFAULT_MODEL_PER_PROVIDER.iter() {
+        if let Some(model) = candidates.iter().copied().find(|model| {
+            model.provider == *preferred_provider && model.id == *id && eligible(model, true)
+        }) {
+            return Some(model);
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|model| eligible(model, false))
+        .min_by(|a, b| (&a.provider, &a.id).cmp(&(&b.provider, &b.id)))
+}
+
+fn eligible(model: &Model, recommended: bool) -> bool {
+    let tools = model
+        .compat
+        .as_ref()
+        .and_then(|c| c.get("supportsTools"))
+        .and_then(|v| v.as_bool());
+    // The generated chat catalog is evidence of chat support; a sparse
+    // gateway row defaults to text and cannot establish that fact by itself.
+    let known_chat = kiana_ai::providers::all::get_builtin_model(&model.provider, &model.id)
+        .is_some_and(|seed| {
+            seed.api == model.api
+                && seed.base_url.trim_end_matches('/') == model.base_url.trim_end_matches('/')
+        });
+
+    known_chat
+        && !is_known_non_chat_model(model)
+        && model
+            .model_type
+            .is_none_or(|t| t == kiana_ai::types::ModelType::Chat)
+        && model
+            .input
+            .contains(&kiana_ai::types::ModelInputModality::Text)
+        && model.context_window.is_some_and(|n| n >= 16_384)
+        && tools != Some(false)
+        && (recommended || tools == Some(true))
 }
 
 pub(super) fn custom_model(

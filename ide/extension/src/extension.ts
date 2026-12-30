@@ -6,9 +6,12 @@ import { Activity } from './editor';
 import { Project } from './project';
 import { focusWorkTicket } from './work_ticket_focus';
 import { openRules, saveRuleFromConversation } from './rules';
+import { importSettings } from './import_settings';
 
 const command = vscode.commands.executeCommand;
 const focus = () => command('kiana.chat.focus');
+const gettingStarted = () =>
+  command('workbench.action.openWalkthrough', 'kiana.kiana#gettingStarted', false);
 let panel: Panel | undefined;
 
 export function activate(context: vscode.ExtensionContext) {
@@ -46,6 +49,8 @@ export class Panel implements vscode.WebviewViewProvider {
         webviewOptions: { retainContextWhenHidden: true },
       }),
       register('focus', focus),
+      register('gettingStarted', gettingStarted),
+      register('importSettings', importSettings),
       register('newConversation', (p) => p.newConversation()),
       register('activityView', () => command('kiana.activity.focus')),
       register('refresh', (p) => p.reconnect()),
@@ -89,8 +94,16 @@ export class Panel implements vscode.WebviewViewProvider {
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.sync()),
     );
     this.sync();
-    if (!this.context.workspaceState.get('visited')) {
-      void focus().then(() => this.context.workspaceState.update('visited', true));
+    const focused = this.context.workspaceState.get('visited')
+      ? Promise.resolve()
+      : Promise.resolve(focus())
+          .then(() => this.context.workspaceState.update('visited', true))
+          .catch(() => undefined);
+    if (!this.context.globalState.get('gettingStartedShown')) {
+      void focused.then(gettingStarted).then(
+        () => this.context.globalState.update('gettingStartedShown', true),
+        () => undefined,
+      );
     }
   }
 

@@ -529,6 +529,11 @@ async fn readonly_skill_sync_and_reset_cannot_restore_old_model_after_takeover()
             Default::default(),
         ))]);
         let old = first.runtime.session();
+        // Project skills are loaded only after this workspace is trusted.
+        old.settings_manager().set_project_trusted(true);
+        old.refresh_skills()
+            .await
+            .expect("load trusted project skill");
         old.prompt("first".into(), PromptOptions::default())
             .await
             .expect("persist");

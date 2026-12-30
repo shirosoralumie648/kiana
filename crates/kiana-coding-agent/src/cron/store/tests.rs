@@ -528,6 +528,8 @@ fn confirmed_legacy_local_rejects_pending_and_active_execution() {
     pending.next_run_at = Some(100);
     pending.pending_slot = Some(50);
     store.save_job_at(&pending, 0).expect("save pending");
+    let pending = store.get_job("pending").expect("get").expect("pending");
+    assert_eq!(pending.pending_slot, Some(50));
     assert!(
         store
             .confirm_legacy_local_schedule("pending", pending.version)
@@ -538,6 +540,7 @@ fn confirmed_legacy_local_rejects_pending_and_active_execution() {
     active.timezone = "Local".into();
     active.next_run_at = Some(100);
     store.save_job_at(&active, 0).expect("save active");
+    let active = store.get_job("active").expect("get").expect("active");
     let execution =
         CronExecution::claimed("running", &active, 50, ProcessFingerprint::current(), 50);
     store.save_execution(&execution).expect("save execution");

@@ -416,28 +416,32 @@ async fn side_exit_leaves_no_extra_session_files_or_side_text() {
     let status = terminal.wait_exit(Duration::from_secs(15));
     assert!(status.success(), "terminal did not exit cleanly: {status}");
     let after = snapshot(sessions.path());
-    // Only the main session's own writer lease files are removed on exit.
+    // Closing the main session releases its writer lease and removes its two
+    // per-session sidecars. The directory coordination lock remains in place.
     let session_files: Vec<_> = before
         .keys()
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
         .collect();
-    assert_eq!(session_files.len(), 1, "one main session");
-    let session_path = session_files[0];
-    let session_name = session_path.file_name().unwrap().to_string_lossy();
-    let lease = session_path.with_file_name(format!(".{session_name}.lock"));
-    let owner = session_path.with_file_name(format!(".{session_name}.lock.owner.json"));
-    let mut expected = before.clone();
+    assert_eq!(session_files.len(), 1, "exactly one main session");
+    let session = session_files[0];
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(session.file_name().expect("session filename"));
+    lock_name.push(".lock");
+    let lock_path = session.with_file_name(&lock_name);
+    lock_name.push(".owner.json");
+    let owner_path = session.with_file_name(&lock_name);
+    let mut expected_after = before.clone();
     assert!(
-        expected.remove(&lease).is_some(),
-        "main writer lease exists before exit"
+        expected_after.remove(&lock_path).is_some(),
+        "main writer lock exists before exit"
     );
     assert!(
-        expected.remove(&owner).is_some(),
+        expected_after.remove(&owner_path).is_some(),
         "main writer owner exists before exit"
     );
     assert_eq!(
-        after, expected,
-        "exit releases the main writer lease and leaves all other files untouched"
+        after, expected_after,
+        "exit removes only the main writer sidecars; session data and other files stay unchanged"
     );
 
     for (name, bytes) in &after {

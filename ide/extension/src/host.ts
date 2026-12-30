@@ -770,7 +770,41 @@ export function displayArgs(item: Approval) {
     item.affected_resources.some((r) => r.includes('"edit_preview_json":true'))
       ? value.arguments_json
       : JSON.stringify(value, null, 2);
-  return notice ? notice + '\n\n' + body : body;
+  const preview = body === value.arguments_json ? editLines(body) : '';
+  return [notice, preview, preview ? '完整原始参数：\n' + body : body].filter(Boolean).join('\n\n');
+}
+
+// The raw JSON remains visible and is still required reading before approval.
+// Quoted lines make whitespace and control characters unambiguous.
+function editLines(raw: string): string {
+  try {
+    const args: unknown = JSON.parse(raw);
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return '';
+    const value = args as Record<string, unknown>;
+    const quote = (line: string) =>
+      JSON.stringify(line).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => {
+        const point = char.codePointAt(0)!;
+        return point <= 0xffff
+          ? '\\u' + point.toString(16).padStart(4, '0')
+          : '\\u{' + point.toString(16) + '}';
+      });
+    const lines = (label: string, text: string) =>
+      text
+        .split('\n')
+        .map((line) => label + ' ' + quote(line))
+        .join('\n');
+    if (typeof value.content === 'string') return '写入内容（逐行预览）：\n' + lines('+', value.content);
+    if (!Array.isArray(value.edits) || !value.edits.length) return '';
+    const edits = value.edits.map((edit: unknown) => {
+      if (!edit || typeof edit !== 'object' || Array.isArray(edit)) return '';
+      const pair = edit as Record<string, unknown>;
+      if (typeof pair.oldText !== 'string' || typeof pair.newText !== 'string') return '';
+      return lines('-', pair.oldText) + '\n' + lines('+', pair.newText);
+    });
+    return edits.every(Boolean) ? '编辑内容（逐行预览，非完整文件差异）：\n' + edits.join('\n\n') : '';
+  } catch {
+    return '';
+  }
 }
 
 function spaceUnverifiedNotice(item: Approval): string {

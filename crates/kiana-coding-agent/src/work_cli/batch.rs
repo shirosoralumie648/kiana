@@ -4,7 +4,6 @@
 //! directly required source directories selected by the host for this launch.
 
 use super::*;
-use kiana_config::atomic_file::{AtomicWriteMode, write_atomic};
 use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
 use kiana_core::config::{ENV_AGENT_DIR, ENV_SESSION_DIR, offline_override_enabled};
 use kiana_session::personal_home::portfolio::{BatchStep, inspect, review_batch};
@@ -240,10 +239,22 @@ fn take_process(
     agent: &Path,
     custom: Option<&Path>,
     no_config: bool,
+    model: Option<&kiana_server::daemon::DispatchModel>,
 ) -> tokio::process::Command {
     let mut child = project_process(&job.path, exe, agent, custom, no_config, false);
     child.args(["work", "take", job.id, "--pm-expect", &job.step.review_key]);
-    for arg in default_model_args(job, agent, no_config) {
+    let model_args = model.map_or_else(
+        || default_model_args(job, agent, no_config),
+        |model| {
+            vec![
+                "--provider".into(),
+                model.provider.clone(),
+                "--model".into(),
+                model.id.clone(),
+            ]
+        },
+    );
+    for arg in model_args {
         child.arg(arg);
     }
     for source in &job.sources {
@@ -293,7 +304,6 @@ pub(crate) async fn run_logged(
     log_path: &Path,
     forward: Option<&Output>,
     timeout: Option<Duration>,
-    pid_file: Option<&Path>,
 ) -> io::Result<RunResult> {
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -308,16 +318,6 @@ pub(crate) async fn run_logged(
     command.process_group(0);
     let started = Instant::now();
     let mut child = command.spawn()?;
-    if let Some(path) = pid_file {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        write_atomic(
-            path,
-            child.id().unwrap_or_default().to_string().as_bytes(),
-            AtomicWriteMode::Private,
-        )?;
-    }
     let mut err = Vec::new();
     let (stdout_pipe, stderr_pipe) = (child.stdout.take(), child.stderr.take());
     let wait = async {
@@ -352,9 +352,6 @@ pub(crate) async fn run_logged(
             match tokio::time::timeout(limit.saturating_add(Duration::from_secs(2)), joined).await {
                 Ok(done) => done,
                 Err(_) => {
-                    if let Some(path) = pid_file {
-                        remove_pid_file(path)?;
-                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "child output pipes stayed open after the timeout",
@@ -364,9 +361,6 @@ pub(crate) async fn run_logged(
         }
         None => joined.await,
     };
-    if let Some(path) = pid_file {
-        remove_pid_file(path)?;
-    }
     let (status, timed_out) = waited?;
     Ok(RunResult {
         success: status.success(),
@@ -375,14 +369,6 @@ pub(crate) async fn run_logged(
         timed_out,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
-}
-
-fn remove_pid_file(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 fn kill_group(child: &mut tokio::process::Child) -> io::Result<()> {
@@ -450,7 +436,7 @@ async fn take(
     desk: bool,
     root: &Path,
 ) -> Outcome {
-    let mut child = take_process(job, exe, agent, custom, no_config);
+    let mut child = take_process(job, exe, agent, custom, no_config, None);
     if desk {
         detach(&mut child);
     }
@@ -526,4 +512,60 @@ fn report(
         lines.join("\n")
     };
     (report, if ok { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod dispatch_model_tests {
+    use super::*;
+    use kiana_server::daemon::DispatchModel;
+
+    #[test]
+    fn reviewed_model_is_sent_to_take_even_without_project_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            id: "ticket-1",
+            path: dir.path().to_owned(),
+            sources: Vec::new(),
+            step: BatchStep {
+                review_key: "review-key".into(),
+                project: "demo".into(),
+                source_projects: Vec::new(),
+                wave: 1,
+                predecessors: Vec::new(),
+            },
+        };
+        for (provider, id) in [("openai", "gpt-6-luna"), ("example", "other/model")] {
+            let model = DispatchModel {
+                provider: provider.into(),
+                id: id.into(),
+            };
+            let cmd = take_process(
+                &job,
+                Path::new("kiana"),
+                dir.path(),
+                None,
+                false,
+                Some(&model),
+            );
+            let args = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                args,
+                [
+                    "work",
+                    "take",
+                    "ticket-1",
+                    "--pm-expect",
+                    "review-key",
+                    "--provider",
+                    provider,
+                    "--model",
+                    id
+                ]
+            );
+        }
+    }
 }

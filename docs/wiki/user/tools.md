@@ -477,12 +477,12 @@ Word 嵌套表格按外层单元格与内层表、行、列的路径输出（例
 | `EnterPlanMode` | `{}` | 进入计划模式并切换到只读权限，返回确认文本 |
 | `ExitPlanMode` | `{}` | 请求批准非空计划。批准后退出并写 Markdown 文件。继续规划时返回 `Plan rejected; still in plan mode` |
 | `AskUserQuestion` | `questions` 含 1–4 个不同问题，每项含 `question`、最多 12 字符的 `header`、2–4 个 `options`（`label`、可选 `description`），可用 `multiSelect` 开启多选。界面自动添加 `Other`。可选顶层 `mode`：`blocking`（默认）或 `default`；`default` 模式每个问题要带合法 `default`（单选为选项 `label` 字符串，多选为 `label` 数组） | `blocking`：交互成功返回 JSON 文本 `{answers, cancelled: false}`，每项含 `header`、`question`、`selected`、`other`；取消、超时或无 UI 时返回工具错误。`default`：立即返回 `{answers, cancelled: false, pending: true, usedDefaults: true, questionId}`，问题挂起在输入框上方，用户回答与默认不同时再让模型按回答修改；删数据、花钱、不可逆等危险操作必须用 `blocking`。无人值守的 `-p` / `--mode json` 运行不提供此工具（从工具表、工具定义和 active 工具列表移除） |
-
-默认问题的迟答以模型发起提问的助手工具调用为分支锚点；保留该调用的分支可接收回答，切到不含该调用的分支或其他会话则丢弃迟答。模型调用的原条目无法在当前分支确认时返回工具错误，不按默认值继续；直接或嵌套调用仍以当前叶子为锚点。
 | `wait` | `timeout_ms`（0–3600000，默认 60000），可选 `task_id`（等指定后台任务到终态） | 不轮询：同时等超时、取消、用户消息和后台变化。返回 `{reason: "timeout" \| "background_task" \| "user_message" \| "cancelled", elapsed_ms}`，有 `task_id` 时附任务状态与输出尾部。等待期间 0 次模型请求，超时不取消后台任务 |
 | `send_message_to_user` | `message`（trim 后非空，≤2000 字符），可选 `level: "info" \| "warning"` | 不结束 turn 的异步捎话：发 `HookNotification`（`hook_event: "agent_message"`），TUI 显示为普通通知。会话级限频 60 秒 5 条，超限返回工具错误。成功返回 `{"delivered": true}` |
 
-计划工具向模型声明参数结构，执行时保留原始参数并严格校验；无效输入不改计划。
+计划工具向模型提供完整参数结构，执行时保留原始输入并由计划工具严格校验，错误输入不写入计划。
+
+默认问题登记时，以模型发起提问的助手工具调用为分支锚点；无法在当前分支确认该原条目时返回工具错误，不按默认值继续。直接或嵌套调用以当前叶子为锚点。处理迟答前会检查会话和锚点是否仍在当前分支。保留该调用的分支可接收回答，切到不含该调用的分支或其他会话则丢弃迟答。这项检查不保证后续异步投递与切换分支原子执行。
 
 下表以默认基础工具集为起点。各行独立，未列出的设置沿用默认值。
 

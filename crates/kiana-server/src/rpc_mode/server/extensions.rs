@@ -29,6 +29,15 @@ impl RpcServer {
     #[doc(hidden)]
     pub async fn rebind_session(self: &Arc<Self>) {
         self.close_side().await;
+        {
+            let _enabled = lock(&self.question_enabled);
+            self.question_epoch.fetch_add(1, Ordering::SeqCst);
+            for (id, _sender) in lock(&self.question_pending).drain() {
+                self.write_legacy(|io| {
+                    write_record(io, &json!({"type":"extension_ui_closed", "id":id}))
+                });
+            }
+        }
         self.projection_failed.store(false, Ordering::SeqCst);
         let session = self.host.session();
         *lock(&self.session) = Some(Arc::clone(&session));
@@ -157,6 +166,26 @@ impl RpcServer {
             }),
         )
         .with_mcp_recovery_commands(self.io.supports_mcp_recovery_commands());
+        let ui_context = if self.io.structured_permissions() {
+            ui_context
+        } else {
+            let server = Arc::downgrade(self);
+            let epoch = self.question_epoch.load(Ordering::SeqCst);
+            ui_context.with_question_channel(
+                Arc::clone(&self.question_enabled),
+                Arc::clone(&self.question_pending),
+                Arc::clone(&self.question_generation),
+                Arc::new(move |generation, request: &Value| {
+                    server.upgrade().is_some_and(|server| {
+                        let enabled = lock(&server.question_enabled);
+                        *enabled
+                            && server.question_generation.load(Ordering::SeqCst) == generation
+                            && server.question_epoch.load(Ordering::SeqCst) == epoch
+                            && server.write_legacy(|io| write_record(io, request))
+                    })
+                }),
+            )
+        };
         if self.io.structured_permissions() {
             self.interactive_work_approval.store(true, Ordering::SeqCst);
             session

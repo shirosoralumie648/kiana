@@ -358,5 +358,10 @@ pub(super) fn known_files(extra: Option<&Extra>) -> Option<&[ChangedFile]> {
 
 pub(super) fn no_changes(t: &Value, extra: Option<&Extra>) -> bool {
     let o = ops(t);
-    o.writes + o.edits == 0 && extra.is_none_or(|extra| extra.files.is_empty())
+    ["writes", "edits", "commands"].iter().all(|key| {
+        t["receipt"]["progress"]["operations"][key]
+            .as_u64()
+            .is_some()
+    }) && o.writes + o.edits == 0
+        && known_files(extra).is_some_and(|files| files.is_empty())
 }

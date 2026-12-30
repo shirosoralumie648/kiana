@@ -724,3 +724,26 @@ fn profile_inheritance_preserves_env_trust_boundaries() {
         &["env.DENIED_COMMAND", "env.INDIRECT", "env.OPENAI_API_KEY"],
     );
 }
+
+#[test]
+fn isolated_in_memory_settings_use_only_explicit_absolute_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("workspace");
+    let agent = root.path().join("agent");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"defaultProvider":"host-fixture"}"#,
+    )
+    .unwrap();
+    let manager = SettingsManager::in_memory_isolated(cwd.clone(), agent.clone()).unwrap();
+    assert_eq!(manager.agent_dir(), agent);
+    let (_, resolved, _) = manager.resolved_with_layers();
+    assert!(resolved.env_default_value("defaultProvider").is_none());
+    assert_ne!(
+        resolved.value().get("defaultProvider"),
+        Some(&json!("host-fixture"))
+    );
+    assert!(SettingsManager::in_memory_isolated("relative".into(), cwd).is_none());
+}

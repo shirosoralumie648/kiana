@@ -452,6 +452,13 @@ fn evaluate_criterion(
         RUN_ANSWERED_CRITERION, is_run_answered_criterion,
     };
     let criterion = criterion.trim();
+    if crate::work_d0::control::manual_acceptance::is_manual_review_criterion(criterion) {
+        return (
+            "unchecked",
+            "manual_review",
+            format!("Requires human judgment: {criterion}"),
+        );
+    }
     if is_run_answered_criterion(criterion) {
         // 与 worker 终态验收共用同一个判定器，不在独立验收里另写规则。
         let context = AcceptanceContext::new(root.unwrap_or_else(|| Path::new("")), executions)
@@ -606,6 +613,7 @@ mod tests {
             );
             let outcome = SubagentRunOutcome {
                 terminal,
+                execution: None,
                 messages: Vec::new(),
                 usage: Default::default(),
                 receipts: Vec::new(),

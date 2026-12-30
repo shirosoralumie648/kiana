@@ -1,13 +1,30 @@
 //! Parse only descriptive, bounded fields. A listing must never supply URLs, headers,
 //! arbitrary request bodies, authentication or executable provider configuration.
-use kiana_ai::types::{Model, ModelCost, ModelInputModality, ModelThinkingLevel as Level};
+use kiana_ai::types::{
+    AnyModel, Model, ModelCost, ModelInputModality, ModelThinkingLevel as Level,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+const DERIVATION_VERSION: &str = "kiana_catalog_derivation";
+
+pub(super) fn current_cache(provider: &str, entry: &kiana_ai::models::ModelsStoreEntry) -> bool {
+    provider != "openai" || entry.extra.get(DERIVATION_VERSION).and_then(Value::as_u64) == Some(1)
+}
+
+pub(super) fn mark_cache(entry: &mut kiana_ai::models::ModelsStoreEntry) {
+    entry
+        .extra
+        .insert(DERIVATION_VERSION.to_owned(), Value::from(1));
+}
 
 /// What the listing actually declared, before seed defaults and user overrides.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CatalogMetadata {
+    /// Local, display-only estimate; it is not a provider declaration or a limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_context_window: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,6 +55,16 @@ fn supported(value: &Value) -> Option<bool> {
     value
         .as_bool()
         .or_else(|| value.get("supported")?.as_bool())
+}
+
+pub(super) fn supports_generation(row: &Value) -> bool {
+    row.get("supportedGenerationMethods")
+        .and_then(Value::as_array)
+        .is_none_or(|methods| {
+            methods
+                .iter()
+                .any(|method| method == "generateContent" || method == "streamGenerateContent")
+        })
 }
 
 fn capability(row: &Value, fields: &[&str]) -> Option<bool> {
@@ -181,6 +208,57 @@ fn levels(row: &Value) -> Option<Vec<Level>> {
 }
 
 impl CatalogMetadata {
+    pub(super) fn finalize(
+        &mut self,
+        model: &mut AnyModel,
+        id: &str,
+        target: &super::GatewayCatalog,
+        auth: &super::ModelAuth,
+        seeds: &[Model],
+        known: bool,
+    ) {
+        if !known {
+            self.estimate_for(id, target, auth, seeds);
+        }
+        self.clear_fallback(model);
+        if known {
+            crate::models::model_family::apply_catalog_family_thinking(
+                &target.provider,
+                model,
+                seeds,
+            );
+        }
+    }
+    pub(super) fn estimate_for(
+        &mut self,
+        id: &str,
+        target: &super::GatewayCatalog,
+        auth: &super::ModelAuth,
+        seeds: &[Model],
+    ) {
+        if self.context_window.is_some()
+            || !target.endpoint(auth).ok().is_some_and(|url| {
+                url.scheme() == "https"
+                    && url.host_str() == Some("api.openai.com")
+                    && url.port_or_known_default() == Some(443)
+            })
+        {
+            return;
+        }
+        self.estimated_context_window = estimated_context(id, &target.provider, seeds);
+    }
+
+    pub(super) fn clear_fallback(&self, model: &mut AnyModel) {
+        if self.estimated_context_window.is_some() {
+            match model {
+                AnyModel::Chat(model)
+                | AnyModel::Image(model)
+                | AnyModel::Classifier(model)
+                | AnyModel::Remote { model, .. } => model.context_window = None,
+            }
+        }
+    }
+
     pub(super) fn parse(row: &Value) -> Self {
         let thinking_levels = levels(row);
         let reasoning = capability(
@@ -221,6 +299,7 @@ impl CatalogMetadata {
             })
         });
         Self {
+            estimated_context_window: None,
             api: protocol(row),
             cost: row
                 .get("cost")
@@ -307,3 +386,125 @@ impl CatalogMetadata {
         }
     }
 }
+
+/// Derive a display-only estimate from same-provider chat seeds. A date suffix
+/// must have a valid calendar date and an exact known base; a new version must
+/// have an explicit named family (e.g. gpt-6.1-terra), not merely "gpt".
+pub(super) fn estimated_context(id: &str, provider: &str, seeds: &[Model]) -> Option<u64> {
+    if provider != "openai" {
+        return None;
+    }
+    if let Some(base) = dated_base(id) {
+        return seeds
+            .iter()
+            .find(|m| m.provider == provider && m.id == base)?
+            .context_window
+            .filter(|window| *window > 0);
+    }
+    let mut parts = id.split('-');
+    if parts.next() != Some("gpt") {
+        return None;
+    }
+    let version_part = parts.next()?;
+    let name = parts.next()?;
+    if parts.next().is_some()
+        || name.is_empty()
+        || !name.bytes().all(|c| c.is_ascii_lowercase())
+        || !version_part
+            .split('.')
+            .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let (family, version) = crate::models::model_family::family_key_and_version(id);
+    if !family.starts_with("gpt-") || version.is_empty() {
+        return None;
+    }
+    seeds
+        .iter()
+        .filter(|m| {
+            m.provider == provider
+                && crate::models::model_family::family_key_and_version(&m.id).0 == family
+        })
+        .filter_map(|m| m.context_window.filter(|window| *window > 0))
+        .min()
+}
+
+fn dated_base(id: &str) -> Option<&str> {
+    let (base, date) = id.split_at_checked(id.len().checked_sub(11)?)?;
+    let b = date.as_bytes();
+    if b.len() != 11
+        || b[0] != b'-'
+        || b[5] != b'-'
+        || b[8] != b'-'
+        || !b
+            .iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 0 | 5 | 8) || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: u32 = date[1..5].parse().ok()?;
+    let month: u32 = date[6..8].parse().ok()?;
+    let day: u32 = date[9..11].parse().ok()?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    (year > 0 && day > 0 && day <= max_day && !base.is_empty()).then_some(base)
+}
+
+pub(super) fn model_from_row(
+    row: &Value,
+    id: &str,
+    target: &super::GatewayCatalog,
+    seed: Option<&AnyModel>,
+    auth: &super::ModelAuth,
+    metadata: &CatalogMetadata,
+) -> AnyModel {
+    let mut model = seed.map_or_else(Model::default, |entry| entry.model().clone());
+    model.id = id.to_owned();
+    model.provider = target.provider.clone();
+    let shared_endpoint = |api: &str| matches!(api, "openai-completions" | "openai-responses");
+    let native_messages = target.provider == "openrouter" && model.api == "anthropic-messages";
+    if model.api.is_empty()
+        || (model
+            .model_type
+            .is_none_or(|kind| kind == kiana_ai::types::ModelType::Chat)
+            && !native_messages
+            && !(shared_endpoint(&target.api) && shared_endpoint(&model.api)))
+    {
+        model.api.clone_from(&target.api);
+    }
+    model.base_url.clear();
+    model.headers = None;
+    model.name = ["display_name", "displayName", "name"]
+        .into_iter()
+        .find_map(|field| row.get(field).and_then(Value::as_str))
+        .filter(|name| {
+            !name.is_empty()
+                && !name.chars().any(char::is_control)
+                && !name.starts_with("models/")
+                && !super::contains_credential(name, auth)
+        })
+        .or_else(|| seed.map(|entry| entry.model().name.as_str()))
+        .unwrap_or(id)
+        .to_owned();
+    metadata.apply(&mut model);
+    let kind = seed
+        .map(AnyModel::model_type)
+        .unwrap_or(kiana_ai::types::ModelType::Chat);
+    model.model_type = (kind != kiana_ai::types::ModelType::Chat).then_some(kind);
+    match kind {
+        kiana_ai::types::ModelType::Image => AnyModel::Image(model),
+        kiana_ai::types::ModelType::Classifier => AnyModel::Classifier(model),
+        kiana_ai::types::ModelType::Chat => AnyModel::Chat(model),
+    }
+}
+
+#[cfg(test)]
+mod tests;

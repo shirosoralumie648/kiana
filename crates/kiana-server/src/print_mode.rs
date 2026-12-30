@@ -1476,10 +1476,10 @@ impl PrintRun {
         let session = self.session();
         session.begin_invocation();
         self.last_was_local_command.store(false, Ordering::SeqCst);
-        if let Some(outcome) = self
-            .try_local_command(&*session, &mut text, last_message.as_deref_mut(), interrupt)
-            .await
-        {
+        // Keep command dispatch state separate from the model invocation.
+        let command =
+            self.try_local_command(&*session, &mut text, last_message.as_deref_mut(), interrupt);
+        if let Some(outcome) = Box::pin(command).await {
             return outcome;
         }
 

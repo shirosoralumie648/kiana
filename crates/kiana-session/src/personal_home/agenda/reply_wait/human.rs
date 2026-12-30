@@ -18,6 +18,8 @@ pub(super) fn source_capability(wait: &ReplyWait) -> &'static str {
     let view = super::source::read_source(&wait.source);
     if !view.targets_wait(wait) {
         "当前来源不可读或不匹配，无法判断分类能力"
+    } else if view.conflicting_human_id(wait, None).is_some() {
+        "当前来源有矛盾分类，不能可靠地区分人工与自动回复"
     } else if view.matching_kind(wait, Some(ReplyKind::Unknown)).is_some() {
         "当前来源有未分类来信，不能可靠地区分人工与自动回复"
     } else if view.matching_kind(wait, Some(ReplyKind::Human)).is_some()

@@ -5,7 +5,8 @@ mod control;
 mod desk;
 pub mod dispatch_approvals;
 pub use desk::{
-    DeskClient, DeskExecutor, DispatchChoice, DispatchPolicy, DispatchReview, serve_personal_desk,
+    DeskClient, DeskExecutor, DispatchChoice, DispatchModel, DispatchPolicy, DispatchReview,
+    serve_personal_desk,
 };
 mod gateway;
 mod image_preview;

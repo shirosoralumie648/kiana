@@ -707,6 +707,41 @@ async fn unknown_dispatch_and_external_write_are_not_replayed() {
     items[0].attempts = 1;
     store.save_item(&spec.batch_id, &items[0]).unwrap();
     let state = Rc::new(RefCell::new(MockState::default()));
+    let run = BatchRun::new(
+        store.clone(),
+        spec.clone(),
+        mock_worker(&state, None),
+        BatchControl::new(),
+    );
+    let blocked = run.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(blocked.recovered_reconciliation, 1);
+    assert_eq!(blocked.stop, Some(BatchStopReason::AccountingUncertain));
+    assert_eq!(blocked.dispatched, 0);
+    assert_eq!(blocked.pending, 2);
+    assert!(state.borrow().calls.is_empty());
+    assert_eq!(
+        store.load_items(&spec).unwrap()[0].status,
+        BatchItemStatus::NeedsReconciliation
+    );
+    let blocked_again = run.execute(RunMode::Pending).await.unwrap();
+    assert_eq!(
+        blocked_again.stop,
+        Some(BatchStopReason::AccountingUncertain)
+    );
+    assert_eq!(blocked_again.dispatched, 0);
+    let failed_only = run.execute(RunMode::FailedOnly).await.unwrap();
+    assert_eq!(failed_only.dispatched, 0);
+    assert!(state.borrow().calls.is_empty());
+
+    // A separate clean batch exercises external-write handling without inventing
+    // a receipt or clearing the unsettled accounting in the interrupted batch.
+    let manifest = manifest_rows(
+        dir.path(),
+        "external.csv",
+        &[row("b", "b.txt", "read"), row("c", "c.txt", "read")],
+    );
+    let store = BatchStore::new(dir.path().join("external-store"));
+    let spec = import_manifest(&store, &manifest, BatchLimits::default()).unwrap();
     state.borrow_mut().external_write.push("b".into());
     let run = BatchRun::new(
         store.clone(),
@@ -715,18 +750,18 @@ async fn unknown_dispatch_and_external_write_are_not_replayed() {
         BatchControl::new(),
     );
     let report = run.execute(RunMode::Pending).await.unwrap();
-    assert_eq!(report.recovered_reconciliation, 1);
+    assert_eq!(report.recovered_reconciliation, 0);
     assert_eq!(report.dispatched, 2);
     assert_eq!(report.saved, 1);
-    assert_eq!(report.needs_reconciliation, 2);
+    assert_eq!(report.needs_reconciliation, 1);
     let calls = state.borrow().calls.clone();
     assert_eq!(calls.len(), 2);
     assert!(calls.contains(&"b".to_string()));
     assert!(calls.contains(&"c".to_string()));
     let after = store.load_items(&spec).unwrap();
     assert_eq!(after[0].status, BatchItemStatus::NeedsReconciliation);
-    assert_eq!(after[1].status, BatchItemStatus::NeedsReconciliation);
-    assert!(after[1].receipt.as_ref().unwrap().external_write);
+    assert_eq!(after[1].status, BatchItemStatus::Saved);
+    assert!(after[0].receipt.as_ref().unwrap().external_write);
     let run2 = BatchRun::new(
         store.clone(),
         spec.clone(),

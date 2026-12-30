@@ -90,6 +90,7 @@ async fn begin_fails_closed_when_the_records_map_is_missing() {
     );
 }
 
+mod execution;
 mod ledger_cost;
 
 #[test]

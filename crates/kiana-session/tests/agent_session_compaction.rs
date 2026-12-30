@@ -1145,6 +1145,8 @@ async fn compacts_after_oversized_tool_result(model_override: bool) {
             harness.events_of_type("agent_start").len(),
             agent_starts_before + 1
         );
+        // The retained tool result still exceeds this small window, so the
+        // continuation triggers overflow recovery after threshold compaction.
         assert_eq!(
             compaction_starts(&harness),
             vec![CompactionReason::Threshold, CompactionReason::Overflow],

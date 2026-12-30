@@ -22,6 +22,11 @@ pub(super) struct Profile {
 }
 
 impl Profile {
+    pub(super) fn root(state_dir: &Path) -> PathBuf {
+        let profile = state_dir.join("profile");
+        kiana_session::workspace_home::root(&profile.join("agent"), Some(&profile.join("sessions")))
+    }
+
     pub(super) fn create(state_dir: &Path) -> Result<Profile, String> {
         let base = state_dir.join("profile");
         let home = base.join("home");
@@ -37,7 +42,7 @@ impl Profile {
         }
         seed_models(&agent)?;
         seed_settings(&agent)?;
-        let root = kiana_session::workspace_home::root(&agent, Some(&sessions));
+        let root = Self::root(state_dir);
         Ok(Profile {
             home,
             agent,

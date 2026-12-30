@@ -61,6 +61,11 @@ pub struct RpcServer {
     unsubscribe_backpressure: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// 待响应的扩展 UI 请求。
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    /// Ordinary questions have their own opt-in and reply registry.
+    question_enabled: Arc<Mutex<bool>>,
+    question_epoch: AtomicU64,
+    question_generation: Arc<AtomicU64>,
+    question_pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     /// 仅客户端的显式协商可开启 Work 交互审批。
     interactive_work_approval: AtomicBool,
     /// RPC 决定和无交互拒绝共用同一把锁，覆盖读取绑定与提交的整个过程。
@@ -163,6 +168,10 @@ impl RpcServer {
             unsubscribe: Mutex::new(None),
             unsubscribe_backpressure: Mutex::new(None),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            question_enabled: Arc::new(Mutex::new(false)),
+            question_epoch: AtomicU64::new(0),
+            question_generation: Arc::new(AtomicU64::new(0)),
+            question_pending: Arc::new(Mutex::new(HashMap::new())),
             interactive_work_approval: AtomicBool::new(false),
             work_approval_decision: tokio::sync::Mutex::new(()),
             headless_work_approvals: Mutex::new(HashSet::new()),

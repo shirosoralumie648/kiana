@@ -1630,6 +1630,32 @@ async fn follower_defers_refresh_during_navigation_and_keeps_selected_branch() {
         });
         let path = session.session_file().expect("session file");
         session.downgrade_to_reader();
+        let original_file = std::fs::read(&path).expect("read session before navigation");
+        let original_leaf =
+            session.with_session_manager_mut(|manager| manager.get_leaf_id().map(str::to_owned));
+        for options in [
+            kiana_session::agent_session::NavigateTreeOptions {
+                summarize: Some(true),
+                ..Default::default()
+            },
+            kiana_session::agent_session::NavigateTreeOptions {
+                label: Some("label".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                session
+                    .navigate_tree(target.clone(), options)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original_file);
+            assert_eq!(
+                session
+                    .with_session_manager_mut(|manager| manager.get_leaf_id().map(str::to_owned)),
+                original_leaf
+            );
+        }
         let navigation = tokio::task::spawn_local({
             let session = session.clone();
             async move { session.navigate_tree(target, Default::default()).await }

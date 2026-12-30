@@ -991,3 +991,22 @@ fn differential_fuzz_changes_keep_a_mirror_equal_to_the_reference() {
         }
     }
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 64, rng_seed: proptest::test_runner::RngSeed::Fixed(518), ..proptest::test_runner::Config::default() })]
+    #[test]
+    fn complete_object_is_independent_of_chunk_boundaries(
+        value in "[a-zA-Z0-9 ]{0,40}", number in 0u16..1000,
+        chunk_size in 1usize..16,
+    ) {
+        let document = format!("{{\"text\":\"{value}\",\"number\":{number},\"nested\":[true,null]}}");
+        let mut whole = StreamingJsonParser::new();
+        whole.append(&document);
+        let mut fragmented = StreamingJsonParser::new();
+        for chunk in document.as_bytes().chunks(chunk_size) {
+            fragmented.append(std::str::from_utf8(chunk).unwrap());
+        }
+        proptest::prop_assert_eq!(fragmented.snapshot(), whole.snapshot());
+        proptest::prop_assert_eq!(whole.snapshot(), Some(serde_json::json!({"text": value, "number": number, "nested": [true, null]})));
+    }
+}

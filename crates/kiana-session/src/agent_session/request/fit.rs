@@ -28,6 +28,9 @@ impl Core {
         if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
             return (None, None);
         }
+        if fixed_context_too_large(model, context) {
+            return (Some(fixed_context_error()), None);
+        }
         let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
             model,
             transcript_for_context(context),

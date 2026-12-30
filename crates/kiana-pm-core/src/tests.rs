@@ -919,7 +919,7 @@ fn progress_quick_reply_separates_queued_running_and_attention() {
         assert!(reply.contains("正在执行 1 张"), "{reply}");
         assert!(reply.contains("尚未开始（排队或等待接单）0 张"), "{reply}");
 
-        let (_, frames) = apply(
+        let (pending, frames) = apply(
             &store,
             &devices,
             say("second", "@gallery 核对 README.md 内容"),
@@ -927,6 +927,13 @@ fn progress_quick_reply_separates_queued_running_and_attention() {
         )
         .await
         .unwrap();
+        assert!(frames.is_empty());
+        assert_eq!(
+            pending.ticket("pm-second-0").unwrap().attention.as_deref(),
+            Some("choose_time")
+        );
+        let (_, frames) =
+            confirm_no_time_and_choose(&store, &devices, "pm-second-0", "second-confirm", 15).await;
         assert_eq!(frames.len(), 1);
         let (progress, out) = apply(&store, &devices, say("mixed", "进度"), 16)
             .await

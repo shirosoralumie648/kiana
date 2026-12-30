@@ -239,10 +239,12 @@ def grade_answer(expected, answer):
         return {"correct": False, "fields": {key: False for key in fields},
                 "missing": fields, "wrong": [], "extra": []}
     missing = [key for key in fields if key not in answer]
-    wrong = [key for key in fields if key in answer and answer[key] != expected[key]]
+    wrong = [key for key in fields if key in answer and
+             (type(answer[key]) is not type(expected[key]) or answer[key] != expected[key])]
     extra = sorted(set(answer) - set(expected))
     return {"correct": not missing and not wrong and not extra,
-            "fields": {key: key in answer and answer[key] == expected[key] for key in fields},
+            "fields": {key: key in answer and type(answer[key]) is type(expected[key])
+                       and answer[key] == expected[key] for key in fields},
             "missing": missing, "wrong": wrong, "extra": extra}
 
 

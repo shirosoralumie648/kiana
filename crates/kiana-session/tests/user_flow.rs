@@ -535,6 +535,22 @@ async fn flow_yes_does_not_authorize_a_command_without_an_approver() {
     .await;
 }
 
+#[tokio::test]
+async fn flow_fixture_approver_denies_a_different_command() {
+    common::run(async {
+        let harness = common::create_harness(common::HarnessOptions::default()).await;
+        let approver = approve_fixture_commands(&harness, &["echo 2 >> failcounts.txt"]);
+        write_workflow(&harness, "reopenfail", REOPEN_FAIL_FLOW);
+        let result = flow(&harness, "/flow run --yes reopenfail").await.unwrap();
+        assert!(result.contains("在节点 step1 失败"), "{result}");
+        assert!(result.contains("unexpected fixture command"), "{result}");
+        assert_eq!(approver.requested.lock().unwrap().len(), 1);
+        assert!(!harness.temp_dir.path().join("failcounts.txt").exists());
+        harness.cleanup();
+    })
+    .await;
+}
+
 const STOP_FLOW: &str = r#"
 schema_version: 1
 id: stopme

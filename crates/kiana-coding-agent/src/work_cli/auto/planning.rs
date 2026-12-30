@@ -6,6 +6,7 @@ use crate::work_cli::batch;
 pub(super) async fn plan(
     options: &args::Options,
     profile: &profile::Profile,
+    remaining: Duration,
     output: &Output,
 ) -> Result<(Vec<state::TicketState>, u64), String> {
     let prompt = planning_prompt(&options.goal);
@@ -22,7 +23,7 @@ pub(super) async fn plan(
         "--tools",
         "+task",
     ]);
-    let result = batch::run_logged(command, &log, Some(output), Some(options.max_time), None)
+    let result = batch::run_logged(command, &log, Some(output), Some(remaining))
         .await
         .map_err(|error| error.to_string())?;
     if !result.success {

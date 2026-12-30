@@ -4013,6 +4013,7 @@ pub fn resolve_cli_model(options: &ResolveCliModelOptions<'_>) -> ResolveCliMode
 }
 
 mod selection;
+pub use selection::is_known_non_chat_model;
 
 /// 不悄悄替换设置里的默认模型：命中返回原模型；列表未取到返回原名自定义模型并附
 /// 未核对提示；账号列表已取到但缺失时 `model` 为 `None`、`fallback_message` 说明可用型号。
@@ -4034,12 +4035,11 @@ pub fn resolve_configured_default_model(
     )
 }
 
-/// `findInitialModel(options)`：初始模型优先级。
-///
+/// 初始模型优先级。
 /// 1. 作用域模型的第一个（不在继续/恢复会话时）；
 /// 2. 设置里的已保存默认模型（且认证已配置）；
-/// 3. 账号目录顺序，缺少账号目录时沿用内置偏好；
-/// 4. 无。
+/// 3. 推荐型号，或账号目录中证据充分的候选；
+/// 4. 没有可信候选时提示用户选择。
 ///
 /// The legacy options carry an explicit default for scoped and saved models.
 pub async fn find_initial_model(options: &FindInitialModelOptions<'_>) -> InitialModelResult {
@@ -4137,7 +4137,7 @@ fn find_initial_model_impl(
     let explicit_thinking = settings
         .and(model)
         .and_then(|model| per_model(&model.provider, &model.id));
-    finish(model, explicit_thinking, &defaults)
+    selection::prompt(finish(model, explicit_thinking, &defaults))
 }
 
 /// `restoreModelFromSession(savedProvider, savedModelId, currentModel, shouldPrintMessages, modelRuntime)`。
@@ -4216,7 +4216,7 @@ pub async fn restore_model_from_session(
         };
     }
 
-    // 尝试任意可用模型。
+    // 只尝试同渠道可信的自动候选。
     let available_models = model_runtime.get_available_snapshot();
     if let Some(fallback_model) =
         selection::preferred(&available_models, Some(saved_provider), model_runtime)
@@ -4236,10 +4236,7 @@ pub async fn restore_model_from_session(
         };
     }
 
-    RestoreModelResult {
-        model: None,
-        fallback_message: None,
-    }
+    selection::restore_failure(saved_provider, saved_model_id, reason)
 }
 
 // ---------------------------------------------------------------------------

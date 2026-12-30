@@ -29,6 +29,8 @@ Personal PM 的任务路由已经有一条确定性观测路径。`task_tool::en
 Project PM 当前阶段规划，规划回执通过后才启动原 Worker。路由事件仍保留“待交接”状态，
 Project PM 规划完成后追加 project_pm_planned 事件，避免把建议误报成已执行。
 
+子助手有独立 token 上限时，在剩余量不超过此前每轮平均用量的两倍时提示尽快收尾；提醒不增加预算，也不保证有足够 token 完成结论。
+
 Project PM 回执使用 kiana.work.project-pm.v1，包含 owner、Work UID、稳定
 projectPmId、leadSessionId、workerSessionId、revision、phase 和 milestones。Worker
 结束后会追加同一项目的 worker_result 回执，带 Run、终态和 workerSucceeded。后台路径会先追加
@@ -65,6 +67,8 @@ PM 的固定提示在 [templates.rs](../../crates/kiana-resources/src/system_pro
 
 项目的长期约定保存在[章程](../../crates/kiana-session/src/personal_home/portfolio/charter.rs)。版本随委派冻结到接收项目的 Work 合约。章程变更时，旧委派以及依赖它的工作按建立顺序标记为过期。历史验收仍然可读。已过期的派工不能继续认领、放行下游或通过对账继承另一份交付。
 
+**在做**（#1136，最后核对 2026-12-29）：派工卡展示当前 Work 的接单会话模型，开始时传递并核对渠道与模型；模型变化时重新核对。项目的委派配置仍可能为执行助手选择其他模型，此时不能将接单会话模型视为最终执行模型。
+
 交互式工作台的 `dispatch_project` 先生成[派工卡](user/agent-and-work.md#在项目中登记并接单)。普通本机卡的“开始”确认当前工单和已显示的权限、预算。主机在项目组合锁内写入工单并计算预期 `review_key`，再用 `review_batch` 复核，在项目目录后台执行 `kiana work take <ID> --pm-expect <review_key>`。有前置工单时首次只入队，上游通过后在“进行中”另行确认。使用个人事实或指定远程设备时只允许原有的核对草稿流程。
 
 主机按工单编号和结论记录每条系统汇报。终端和网页读取同一份数据，刷新和重启都不调用模型或认领任务。“收下”与“放弃”只改变已读状态。派工时把用户原话（时间、出处、超长时的连续截取和范围）写进工单，执行说明末尾附上原话并要求冲突以原话为准、在结果中指出，独立验收按原话逐句对照检查项。返工和重试不新建工单：后续要求以原话追加到原工单，排队中的只追加，已结束的重置为排队，运行中的只追加并转告正在工作的执行者（[做到一半改要求](user/agent-and-work.md#做到一半改要求)）。未确认接单的请求保留在“需要你”，已认领后异常退出要到原项目运行 `work reconcile`。进程退出码不能代替验收。
@@ -74,6 +78,10 @@ PM 的固定提示在 [templates.rs](../../crates/kiana-resources/src/system_pro
 恢复时若项目会话仍被占用，在剩余时间内等待并重新对账；等待不接管、不重派，超时保留运行状态，其他对账错误仍明确失败。`work reconcile` 因项目会话写锁占用而无法打开时退出码为 `75`；已验收的工单再次对账只确认既有结果，不启动新执行。
 
 `kiana work auto` 把这条流水线合成一条命令：给一句目标，先拆单（带依赖），再按依赖逐张派工，独立验收，不合格退回并写明原因，直到全部通过或到上限。它用状态目录下的一份空白个人档案运行，状态写在 `--state-dir`，杀掉进程后重跑同一条命令会跳过已通过的单。不加 `--unattended` 只拆单并打印确认步骤，不派工。权限在派工前用 `--allow-cmd`、`--write-scope`、`--network` 声明，没声明的命令不执行并记进汇报的「没做」。详见[使用 Agent 和 Work](user/agent-and-work.md#无人值守跑一组-work)。
+
+启动派工子进程前，状态文件记录工单和本次启动的令牌。一个状态目录同时只允许一个 `work auto` 管理进程。子进程持有执行锁，并在原管理进程退出时停止。重跑同一条命令会在有限时间内等待执行锁，再按账本继续。已经认领的工单先对账，仍未认领的工单可以派工。重启后迟到的子进程不能再使用作废的启动令牌。遇到会话写锁竞争时会短暂重试，等待计入时间预算，仍被占用则保留工单状态和重试次数。状态文件从 v1 升到 v2。若旧版状态显示已尝试派工但当时仍待认领，或记为执行中，先核对该次运行的旧进程都已退出，再用原命令加 `--confirm-legacy-workers-stopped` 继续。
+
+**在做**（#484，最后核对 2026-12-29）：评测专用事件时序将使用单调模拟时钟，在时间、工单阶段或模型调用计数到达时按脚本顺序提出待执行事件；当前离线组件只要求调用方提供动作和处理证据引用，无法验证引用真伪；待接入执行器后才能确认静默变更、送达和处理。评测 JSONL 脚本逐行校验 #338 事件字段、唯一编号与触发条件，不携带授权或可执行操作；送达时间由实际入口填写。评测进程内入口使用显式空环境的内存设置并自行创建临时空白 Work 会话；模型运行时初始化仍读取进程的 `KIANA_OFFLINE` 标记，但关闭目录网络刷新且不配置凭据或模型。评测驱动须显式建立并确认订阅，通知事件复用 #338 的来源、版本和所有权检查；它不接收用户会话、不自动处理事件、不记录虚构处理结果。该组件不修改正式时钟；运行中跨进程接线和完整回执尚待接通。
 
 每次 Work 运行可以另存一份完整回执，记录工单、选人、验收与退回、各次尝试的用量与花费、事件、用户打扰和最终汇报。回执保存在 Personal PM 目录的 `work-runs/<runId>/work-run.json`，用 `kiana work export <runId>` 导出脱敏的规范 JSON，用 `kiana work export --verify <path>` 复核摘要、结构和花费不变量。字段和未知用量的写法见[Work 运行回执](reference/work-run-receipt.md)。
 
@@ -129,7 +137,7 @@ stateDiagram-v2
     Closed --> Archived
 ```
 
-生命周期实现还保留 `UserAcceptedUnverified`。该状态表示用户覆盖未通过或无法完成的自动验收，不能当作系统验证通过。当前 `/work accept` 与 `/work reject` 文本命令已移除。`accept`、`reject` 会提示使用独立 Acceptance Gate，v3 的用户覆盖数据操作受独立控制命令约束。
+生命周期实现还保留 `UserAcceptedUnverified`。该状态表示用户显式收下仍有主观条件待判的交付。系统验证通过继续单独记录；早期账本中的人工决定保留历史语义。当前 `/work accept` 与 `/work reject` 文本命令已移除。`accept`、`reject` 会提示使用独立 Acceptance Gate，v3 的用户覆盖数据操作受独立控制命令约束。
 
 `Open`、`Submitted` 和 `Rejected` 可以开始新 Run。`Running` 与 `AwaitingApproval` 要求存在活动 Run。`Accepted`、`UserAcceptedUnverified`、`NeedsManualReconciliation`、`Closed` 和 `Archived` 不会由普通完成事件自动推进。需要人工对账的状态不能自动重放。
 
@@ -148,6 +156,8 @@ stateDiagram-v2
 Work v3 的 `BeginTopLevelRun` 与 `FinishTopLevelRun` 将活动 Run 和终态摘要写进账本。兼容 Header 的 `runs` 保存更详细的请求、执行者、结果、时间、用量与证据。当前 `:work runs <id>` 展示可用的运行明细。运行结果是否成功与 Work 是否 Accepted 是两个独立事实。
 
 ## 个人 PM 派工
+
+派工工具向管家说明可自动核验的条件格式和项目根目录相对路径，目前模型仍会看到 `acceptanceCriteria` 和兼容名 `acceptance_criteria`，只能填写其中一个。请求跑测试时，工具说明要求管家填写 `tests_passed:` 和命令，实际仍须由执行记录核验。路径别名及自然语言条件在派工前的自动检查尚未实现（#1138）。
 
 ### 普通 Worker 路径
 
@@ -211,6 +221,14 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 
 **部分实现**。账本包含用户未验证接受、变更控制、记忆候选、预算和审查状态等更丰富字段，但不能据此推断这些状态都有对应的终端交互或完整跨端验收。Acceptance 数据模型与用户可用命令必须分别核对。
 
+### 主观交付的人工确认
+
+项目 Work 会话可用 `/work create 写一段欢迎词 --accept run_answered:non_empty --accept manual_review:语气亲切` 冻结交付要求。管家提交时，Worker 仍须通过答复非空这一机器检查。这里的人工确认只覆盖账本保存的答复正文。用户运行 `/work review-delivery <id>` 可同时看到本次答复和需要判断的条目，再用 `/work accept-reviewed <id> <revision> <reason>` 确认所见版本。
+
+宿主只为创建时明确授权、当前意图仍与原合约一致的有界文本答复准备人工确认。旧合同中同名的文本条目需要新建合同才能获得人工确认授权。含文件或命令验收、工具回执、额外约束、强制审查、未知候选、过期证据或确定性失败的交付无法走这条确认路径。Owner 在一次账本提交内核对 Work、终态 Run、候选版本和核查证明，并保存操作者、时间、理由和证据引用。人工确认结论使用 `UserAcceptedUnverified`。历史账本仍可读。v3 的 `acceptance.accept_unverified` 使用同一事务，旧的不带版本的 `force_accept_work` 请求需要改用可核对的入口。
+
+Personal PM 的跨项目依赖选择、撤回与下游标记、网页和手机操作仍待接入（#294，最后核对 2026-12-29）。
+
 ## 持久化与恢复
 
 | 数据 | 当前归属 | 实现状态 |
@@ -240,7 +258,7 @@ Host 按冻结的验收标准检查运行回执与产物，验证证据引用来
 | PM Home 与列表 | `/work home`、`/work list` |
 | 建立工作或更换焦点 | `/work create <objective> [--accept <criterion>]`、`/work use <id>`、`/work focus <id>`、`/work clear` |
 | 查看状态和记录 | `/work status [id]`、`/work runs <id>`、`/work timeline`、`/work bench`、`/work approvals [--all]` |
-| 交付生命周期 | `/work submit <id>`、`/work verify <id>`、`/work rework <id> [reason]`、`/work close <id>`、`/work archive <id>`、`/work fork <id>` |
+| 交付生命周期 | `/work submit <id>`、`/work verify <id>`、`/work review-delivery <id>`、`/work accept-reviewed <id> <revision> <reason>`、`/work rework <id> [reason]`、`/work close <id>`、`/work archive <id>`、`/work fork <id>` |
 | 审批 | `/work approve <approvalId>`、`/work deny <approvalId> [--reason <text>]` |
 | 项目记忆 | `/work memory`、`/work memory approve <id> confirm`、`/work memory discard <id>` |
 | 批量只读资料（#557） | `/work batch preview <manifest> [--concurrency N] [--max-cost USD] [--max-tokens N]`、`/work batch run <batch-id> [--only-failed] [--role <role>]`、`/work batch status <batch-id>`、`/work batch export <batch-id> [path]`、`/work batch pause\|resume <batch-id>`、`/work batch recheck <batch-id> <manifest>` |

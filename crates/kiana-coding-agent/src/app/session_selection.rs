@@ -296,6 +296,7 @@ pub(super) fn default_session(
         && parsed.remote.is_none()
     {
         use kiana_session::workspace_home::{WorkspaceHome, root};
+        use kiana_session_core::session_writer_lease::SessionWriterLeaseError;
         use std::path::Path;
         let home_root = root(&settings_manager.agent_dir(), session_dir.map(Path::new));
         return WorkspaceHome::prepare(&home_root, Path::new(cwd))
@@ -308,20 +309,15 @@ pub(super) fn default_session(
                 } else {
                     output.write_line_stderr(&format!("Cannot open this project's PM Home. {error}"));
                 }
-                let busy = error.get_ref().is_some_and(|source| {
-                    matches!(
-                        source.downcast_ref::<kiana_session_core::session_writer_lease::SessionWriterLeaseError>(),
-                        Some(kiana_session_core::session_writer_lease::SessionWriterLeaseError::Busy { .. })
-                    )
-                });
-                let code = if busy
-                    && matches!(parsed.pm_handoff.as_ref(), Some(crate::cli::args::Handoff::Reconcile { .. }))
-                {
-                    crate::work_cli::auto::RECONCILE_BUSY
-                } else {
-                    1
-                };
-                CliExit::new(code)
+                let busy = matches!(
+                    error.get_ref().and_then(|cause| cause.downcast_ref::<SessionWriterLeaseError>()),
+                    Some(SessionWriterLeaseError::Busy { .. })
+                );
+                CliExit::new(match (busy, parsed.pm_handoff.as_ref()) {
+                    (true, Some(crate::cli::args::Handoff::Take { .. })) => crate::work_cli::auto::WORK_HOME_BUSY,
+                    (true, Some(crate::cli::args::Handoff::Reconcile { .. })) => crate::work_cli::auto::RECONCILE_BUSY,
+                    _ => 1,
+                })
             });
     }
     SessionManager::create(

@@ -132,8 +132,8 @@ impl AgentSession {
         context.shared_budget = self.core.agent.budget();
         context.loop_guard = resume_api::parent_loop_guard_config(&self.core.agent);
         context.output_language = Some(self.output_language());
-        self.core.flush_pending_tool_refresh();
-        (context.custom_tools, context.bundled_extension_tools) = self.core.subagent_tool_names();
+        (context.custom_tools, context.bundled_extension_tools) =
+            self.core.subagent_tool_names(&context.tools);
         context.shell_command_prefix = self.settings_manager().get_shell_command_prefix();
         // MCP annotations 是权限决策的一部分：子代理必须拿到同一份 hints，避免绕过强制确认。
         context.mcp_annotations = lock(&self.core.tool_definitions)

@@ -19,9 +19,35 @@ pub struct DispatchPolicy {
     pub budget: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DispatchModel {
+    pub provider: String,
+    pub id: String,
+}
+
+fn model(session: &AgentSession) -> Option<DispatchModel> {
+    let selected = session.selected_model()?;
+    Some(DispatchModel {
+        provider: selected.provider.as_str().to_owned(),
+        id: selected.id,
+    })
+}
+
+fn start_allowed(
+    linked: bool,
+    model: Option<&DispatchModel>,
+    current_model: Option<&DispatchModel>,
+    reviewed: Option<&DispatchPolicy>,
+    current: Option<&DispatchPolicy>,
+) -> bool {
+    linked && model.is_some() && model == current_model && reviewed.is_some() && reviewed == current
+}
+
 pub struct DispatchReview {
     card: DispatchCard,
     policy: Option<DispatchPolicy>,
+    model: Option<DispatchModel>,
+    model_binding_unavailable: bool,
     token: String,
     recovery_token: String,
     revision: u64,
@@ -37,22 +63,31 @@ pub enum DispatchChoice {
 }
 
 impl DispatchReview {
-    fn current(&self, chat: &Conversation, exec: Option<&dyn DeskExecutor>) -> bool {
+    fn current(
+        &self,
+        session: &AgentSession,
+        chat: &Conversation,
+        exec: Option<&dyn DeskExecutor>,
+    ) -> bool {
         chat.idle_at(self.revision)
             && self.issued.elapsed() <= Duration::from_secs(120)
+            && self.model == model(session)
             && self.policy
                 == exec
-                    .filter(|_| self.card.linked())
+                    .filter(|e| {
+                        self.card.linked() && e.supports_model_dispatch() && self.model.is_some()
+                    })
                     .and_then(|e| e.dispatch_policy(self.card.project(), self.card.sources()))
     }
 
     fn edit(
         &mut self,
+        session: &AgentSession,
         chat: &Conversation,
         exec: Option<&dyn DeskExecutor>,
         operation: CardEdit,
     ) -> Result<(), String> {
-        if !self.current(chat, exec) {
+        if !self.current(session, chat, exec) {
             return Err(STALE.into());
         }
         match operation {
@@ -86,16 +121,26 @@ impl DispatchReview {
             (Some(id), instructions) => session.ticket_card(id, instructions)?,
             _ => return Err(STALE.into()),
         };
-        Ok(Self::for_card(card, exec, revision))
+        Ok(Self::for_card(session, card, exec, revision))
     }
 
-    fn for_card(card: DispatchCard, exec: Option<&dyn DeskExecutor>, revision: u64) -> Self {
+    fn for_card(
+        session: &AgentSession,
+        card: DispatchCard,
+        exec: Option<&dyn DeskExecutor>,
+        revision: u64,
+    ) -> Self {
+        let model = model(session);
+        let model_binding_unavailable =
+            card.linked() && exec.is_some_and(|e| !e.supports_model_dispatch());
         let policy = exec
-            .filter(|_| card.linked())
+            .filter(|e| card.linked() && e.supports_model_dispatch() && model.is_some())
             .and_then(|e| e.dispatch_policy(card.project(), card.sources()));
         Self {
             card,
             policy,
+            model,
+            model_binding_unavailable,
             token: Uuid::new_v4().simple().to_string(),
             recovery_token: Uuid::new_v4().simple().to_string(),
             revision,
@@ -112,6 +157,8 @@ impl DispatchReview {
         json!({
             "card": self.card,
             "policy": self.policy,
+            "model": self.model,
+            "modelBindingUnavailable": self.model_binding_unavailable,
             "permissionWarning": warning,
             "deferred": self.card.waits_for_review(),
             "revision": self.revision
@@ -129,14 +176,19 @@ impl DispatchReview {
             return Err(STALE.into());
         }
         let start = choice == DispatchChoice::Start;
-        if start
-            && (!self.card.linked()
-                || self.policy.is_none()
-                || self.policy
-                    != exec
-                        .and_then(|e| e.dispatch_policy(self.card.project(), self.card.sources())))
-        {
-            return Err(STALE.into());
+        if start {
+            let current_policy = exec
+                .filter(|e| e.supports_model_dispatch())
+                .and_then(|e| e.dispatch_policy(self.card.project(), self.card.sources()));
+            if !start_allowed(
+                self.card.linked(),
+                self.model.as_ref(),
+                model(session).as_ref(),
+                self.policy.as_ref(),
+                current_policy.as_ref(),
+            ) {
+                return Err(STALE.into());
+            }
         }
         if choice == DispatchChoice::Queue && (!self.card.linked() || self.card.is_existing()) {
             return Err(STALE.into());
@@ -173,8 +225,8 @@ impl DispatchReview {
         if !start {
             return Ok(Resolved::Message(format!("已入队 {id}，尚未执行。")));
         }
-        if let (Some(host), Some(policy)) = (exec, self.policy)
-            && host.launch_dispatch(&id, &key, &policy)
+        if let (Some(host), Some(policy), Some(model)) = (exec, self.policy, self.model)
+            && host.launch_dispatch_with_model(&id, &key, &policy, &model)
         {
             return Ok(Resolved::Message(format!(
                 "已提交接单请求 {id}，进度以项目回执为准。"
@@ -243,7 +295,7 @@ impl DeskClient {
             _ => return Err(STALE.into()),
         };
         review
-            .edit(&self.conversation.borrow(), exec, operation)
+            .edit(&self.session, &self.conversation.borrow(), exec, operation)
             .map_err(Into::into)
     }
 
@@ -259,7 +311,12 @@ impl DeskClient {
             return Err(STALE.into());
         }
         let card = self.session.unlocked_ticket_card(ticket, event)?;
-        Ok(DispatchReview::for_card(card, exec, revision))
+        Ok(DispatchReview::for_card(
+            &self.session,
+            card,
+            exec,
+            revision,
+        ))
     }
 
     pub fn review_dispatch(
@@ -437,7 +494,9 @@ impl Desk {
                 if review.token != token || review.revision != revision {
                     return stale();
                 }
-                if let Err(message) = review.edit(&self.conversation.borrow(), exec, operation) {
+                if let Err(message) =
+                    review.edit(&self.session, &self.conversation.borrow(), exec, operation)
+                {
                     return text_response(StatusCode::CONFLICT, message);
                 }
                 let mut data = review.view();
@@ -455,7 +514,7 @@ impl Desk {
                 };
                 if review.revision != revision
                     || review.recovery_token != recovery_token
-                    || !review.current(&self.conversation.borrow(), exec)
+                    || !review.current(&self.session, &self.conversation.borrow(), exec)
                 {
                     return stale();
                 }
@@ -475,6 +534,43 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_requires_a_current_model_and_host_capability() {
+        let policy = DispatchPolicy {
+            mode: "workspace".into(),
+            engagement: "auto".into(),
+            project_pm_budget: 100,
+            budget: "none".into(),
+        };
+        let model = DispatchModel {
+            provider: "provider".into(),
+            id: "model".into(),
+        };
+        // Unsupported host has no reviewed policy; revoked capability produces no current policy.
+        assert!(!start_allowed(true, Some(&model), Some(&model), None, None));
+        assert!(!start_allowed(
+            true,
+            Some(&model),
+            Some(&model),
+            Some(&policy),
+            None
+        ));
+        assert!(!start_allowed(
+            true,
+            None,
+            None,
+            Some(&policy),
+            Some(&policy)
+        ));
+        assert!(start_allowed(
+            true,
+            Some(&model),
+            Some(&model),
+            Some(&policy),
+            Some(&policy)
+        ));
+    }
 
     #[test]
     fn follow_up_message_only_says_told_after_an_ack() {

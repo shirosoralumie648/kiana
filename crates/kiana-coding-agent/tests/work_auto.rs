@@ -1,4 +1,4 @@
-//! `kiana work auto` 假模型验收测试：一条命令无人值守跑完一组 Work。
+//! `kiana work auto` 批量执行及离线崩溃恢复的入口测试。
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -523,6 +523,205 @@ async fn auto_denies_undeclared_commands_and_continues_other_handoffs() {
     assert!(!w.cwd.join("forbidden.txt").exists());
 }
 
+const OFFLINE_GOAL: &str = "核对一张已排队的工单";
+
+fn seed_offline_handoff(
+    w: &Workspace,
+    version: u32,
+    pending: bool,
+) -> (std::path::PathBuf, String) {
+    let dir = w.root().join("offline-state");
+    let sessions = dir.join("profile").join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let root = kiana_session::workspace_home::root(&w.agent, Some(&sessions));
+    let project = w.cwd.canonicalize().unwrap();
+    kiana_session::personal_home::portfolio::link(&root, &project, "work-auto").unwrap();
+    let id = kiana_session::personal_home::portfolio::enqueue(
+        &root,
+        "work-auto",
+        OFFLINE_GOAL,
+        vec!["file:never.txt exists".to_owned()],
+    )
+    .unwrap();
+    let pending_take = pending.then(|| json!({ "ticket": id, "token": "previous-launch" }));
+    let state = json!({
+        "version": version,
+        "alias": "work-auto",
+        "stateDir": dir,
+        "goal": OFFLINE_GOAL,
+        "project": project,
+        "planningDone": true,
+        "maxRework": 2,
+        "maxParallel": 4,
+        "tickets": [{ "id": id, "state": "queued", "attempts": u32::from(pending) }],
+        "pendingTake": pending_take,
+    });
+    fs::write(dir.join("state.json"), kiana_json::stringify(&state)).unwrap();
+    (dir, id)
+}
+
+fn auto_state(dir: &Path) -> Value {
+    kiana_json::parse(&fs::read_to_string(dir.join("state.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn auto_recovery_fences_a_delayed_take_before_it_can_claim() {
+    let w = Workspace::new();
+    let (dir, id) = seed_offline_handoff(&w, 2, true);
+    let worker =
+        kiana_core::file_lock::FileLock::try_acquire_exclusive(dir.join("take-worker.lock"))
+            .unwrap()
+            .unwrap();
+    let mut saved = auto_state(&dir);
+    saved["elapsedMs"] = json!(700);
+    fs::write(dir.join("state.json"), kiana_json::stringify(&saved)).unwrap();
+    let out = run_long(auto_command(&w, &dir, OFFLINE_GOAL, true).args(["--max-time", "1s"]));
+    ops_support::code(&out, 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("previous work auto worker still owns"));
+    let after_timeout = auto_state(&dir);
+    assert!(after_timeout["elapsedMs"].as_u64().unwrap() >= 1000);
+    // With the remaining budget spent, another retry must fail without
+    // consuming the whole timeout again or changing the outstanding launch.
+    let another = run_long(auto_command(&w, &dir, OFFLINE_GOAL, true).args(["--max-time", "1s"]));
+    ops_support::code(&another, 1);
+    assert!(
+        String::from_utf8_lossy(&another.stderr).contains("previous work auto worker still owns")
+    );
+    let after_retry = auto_state(&dir);
+    assert_eq!(after_retry, after_timeout);
+    assert_eq!(after_timeout["pendingTake"], saved["pendingTake"]);
+    assert_eq!(after_timeout["tickets"][0]["state"], "queued");
+    assert_eq!(after_timeout["tickets"][0]["attempts"], 1);
+    assert_eq!(after_timeout["tickets"][0]["exhausted"], false);
+    assert_eq!(after_timeout["limitReached"], false);
+    assert_eq!(fs::read_dir(dir.join("logs")).unwrap().count(), 0);
+
+    drop(worker);
+    let launch_without_parent = run_long(
+        w.command()
+            .args(["--offline", "--internal-work-auto-take"])
+            .arg(&dir)
+            .args(["previous-launch", "work", "take", &id]),
+    );
+    ops_support::code(&launch_without_parent, 1);
+    assert!(
+        String::from_utf8_lossy(&launch_without_parent.stderr)
+            .contains("parent of this work auto take has exited")
+    );
+    assert_eq!(auto_state(&dir), after_retry);
+
+    // Keep this fixture entirely offline. The confirmation-only entry must
+    // revoke the abandoned launch without executing the now-ready handoff.
+    let out = run_long(&mut auto_command(&w, &dir, OFFLINE_GOAL, false));
+    ops_support::code(&out, 1);
+    let recovered = auto_state(&dir);
+    assert_eq!(recovered["phase"], "awaiting-confirmation");
+    assert_eq!(recovered["pendingTake"], Value::Null);
+    assert_eq!(recovered["tickets"][0]["attempts"], 0);
+    assert_eq!(recovered["tickets"][0]["state"], "queued");
+
+    // A current controller could already own its parent lease. The delayed
+    // child still needs its own persisted launch token to begin.
+    let _parent =
+        kiana_core::file_lock::FileLock::try_acquire_exclusive(dir.join("take-parent.lock"))
+            .unwrap()
+            .unwrap();
+    let out = run_long(
+        w.command()
+            .args(["--offline", "--internal-work-auto-take"])
+            .arg(&dir)
+            .args(["previous-launch", "work", "take", &id]),
+    );
+    ops_support::code(&out, 1);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no longer authorized by its launch record")
+    );
+    assert_eq!(auto_state(&dir), recovered);
+    assert!(!w.cwd.join("never.txt").exists());
+}
+
+#[test]
+fn auto_busy_pm_home_preserves_a_legacy_queued_handoff() {
+    use kiana_session_core::session_writer_lease::SessionWriterLease;
+
+    let w = Workspace::new();
+    let (dir, _) = seed_offline_handoff(&w, 1, false);
+    let mut legacy = auto_state(&dir);
+    legacy["tickets"][0]["attempts"] = json!(1);
+    fs::write(dir.join("state.json"), kiana_json::stringify(&legacy)).unwrap();
+
+    let unknown = run_long(&mut auto_command(&w, &dir, OFFLINE_GOAL, true));
+    ops_support::code(&unknown, 1);
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("--confirm-legacy-workers-stopped"));
+    assert_eq!(auto_state(&dir), legacy);
+    assert_eq!(fs::read_dir(dir.join("logs")).unwrap().count(), 0);
+
+    let sessions = dir.join("profile").join("sessions");
+    let root = kiana_session::workspace_home::root(&w.agent, Some(&sessions));
+    let project = w.cwd.canonicalize().unwrap();
+    let home = kiana_session::workspace_home::directory(&root, &project).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let journal = home.join("session.jsonl");
+    let writer = SessionWriterLease::acquire(&journal).unwrap();
+
+    let out = run_long(
+        auto_command(&w, &dir, OFFLINE_GOAL, true).arg("--confirm-legacy-workers-stopped"),
+    );
+    ops_support::code(&out, 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Work Home is busy. Run the same"));
+    let state = auto_state(&dir);
+    assert_eq!(state["version"], 2);
+    assert_eq!(state["pendingTake"], Value::Null);
+    assert_eq!(state["limitReached"], false);
+    assert_eq!(state["tickets"][0]["state"], "queued");
+    assert_eq!(state["tickets"][0]["attempts"], 1);
+    assert_eq!(state["tickets"][0]["exhausted"], false);
+    assert!(state["elapsedMs"].as_u64().unwrap() > 0);
+
+    drop(writer);
+    // An I/O error reaching the same session-open code path must still
+    // surface as a failure. A directory is never a valid session journal.
+    fs::create_dir(&journal).unwrap();
+    let out = run_long(auto_command(&w, &dir, OFFLINE_GOAL, true).arg("--json"));
+    ops_support::code(&out, 1);
+    let report = ops_support::json_output(&out);
+    assert_eq!(report["phase"], "stopped");
+    assert_eq!(report["tickets"][0]["state"], "queued");
+    assert_eq!(report["tickets"][0]["attempts"], 2);
+    assert_eq!(report["tickets"][0]["exhausted"], true);
+    assert!(!w.cwd.join("never.txt").exists());
+}
+
+#[test]
+fn auto_legacy_migration_preserves_ownership_uncertainty_after_terminal_publication() {
+    let w = Workspace::new();
+    let (dir, id) = seed_offline_handoff(&w, 1, false);
+    let mut legacy = auto_state(&dir);
+    legacy["tickets"][0]["attempts"] = json!(1);
+    fs::write(dir.join("state.json"), kiana_json::stringify(&legacy)).unwrap();
+    let sessions = dir.join("profile").join("sessions");
+    let root = kiana_session::workspace_home::root(&w.agent, Some(&sessions));
+    kiana_session::personal_home::portfolio::cancel(&root, &id).unwrap();
+
+    let out = run_long(&mut auto_command(&w, &dir, OFFLINE_GOAL, true));
+    ops_support::code(&out, 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--confirm-legacy-workers-stopped"));
+    assert_eq!(auto_state(&dir), legacy);
+    assert_eq!(fs::read_dir(dir.join("logs")).unwrap().count(), 0);
+
+    let out = run_long(
+        auto_command(&w, &dir, OFFLINE_GOAL, true)
+            .args(["--confirm-legacy-workers-stopped", "--json"]),
+    );
+    ops_support::code(&out, 1);
+    let report = ops_support::json_output(&out);
+    assert_eq!(report["version"], 2);
+    assert_eq!(report["tickets"][0]["state"], "cancelled");
+    assert_eq!(report["tickets"][0]["attempts"], 1);
+    assert_eq!(fs::read_dir(dir.join("logs")).unwrap().count(), 0);
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_resumes_after_the_process_is_killed() {
@@ -611,16 +810,8 @@ async fn auto_resumes_after_the_process_is_killed() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-    }
-    let status = child.wait().unwrap();
-    assert!(!status.success());
-    drop(stdout);
-    drop(stderr);
-
-    // The detached take still owns the project session. This is a temporary
-    // lease conflict, distinguishable from an invalid handoff below.
+    // Check the lease while the worker is still running. Once its controller
+    // exits, the worker watches the parent lock and can release the session.
     let profile = state_dir.join("profile");
     let reconcile = |id: &str| {
         let mut command = w.command();
@@ -633,6 +824,14 @@ async fn auto_resumes_after_the_process_is_killed() {
     };
     let busy = reconcile("00000000-0000-4000-8000-000000000000");
     ops_support::code(&busy, 75);
+
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    drop(stdout);
+    drop(stderr);
 
     let mut command = auto_command(&w, &state_dir, "做出 one.txt 和 two.txt", true);
     command.arg("--json");

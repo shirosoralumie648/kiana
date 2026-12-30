@@ -1245,9 +1245,9 @@
     "max_prod_lines": 646
   },
   "crates/kiana-session/src/agent_session/compaction.rs": {
-    "max_fn_lines": 420,
+    "max_fn_lines": 415,
     "max_inline_test_lines": 0,
-    "max_prod_lines": 1087
+    "max_prod_lines": 930
   },
   "crates/kiana-session/src/agent_session/core_init.rs": {
     "max_fn_lines": 518,

@@ -28,6 +28,20 @@ pub trait DeskExecutor {
     fn launch_dispatch(&self, _id: &str, _key: &str, _policy: &DispatchPolicy) -> bool {
         false
     }
+    /// Hosts explicitly advertise whether they can bind a selected model.
+    fn supports_model_dispatch(&self) -> bool {
+        false
+    }
+    /// Hosts must opt in to launching a model-bound reviewed card.
+    fn launch_dispatch_with_model(
+        &self,
+        _id: &str,
+        _key: &str,
+        _policy: &DispatchPolicy,
+        _model: &DispatchModel,
+    ) -> bool {
+        false
+    }
     async fn report_site(&self, alias: &str) -> bool;
     async fn project_reply(&self, _id: &str, _alias: &str) -> Option<ProjectReply> {
         None

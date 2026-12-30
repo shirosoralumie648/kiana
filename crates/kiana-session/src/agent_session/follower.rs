@@ -60,6 +60,55 @@ impl AgentSession {
             .map_err(|error| AgentSessionError::other(error.to_string()))?
     }
 
+    pub(super) fn check_navigation_access(
+        &self,
+        options: &super::NavigateTreeOptions,
+    ) -> Result<(), AgentSessionError> {
+        if self.is_read_only() && (options.summarize == Some(true) || options.label.is_some()) {
+            return Err(AgentSessionError::other(
+                "只读跟随不能生成摘要或修改标签，请先接手。",
+            ));
+        }
+        if self.core.is_streaming_active() {
+            return Err(AgentSessionError::TreeWhileStreaming);
+        }
+        if self.core.is_compacting() {
+            return Err(AgentSessionError::TreeWhileCompacting);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_navigation_label(
+        &self,
+        label: &Option<String>,
+    ) -> Result<(), AgentSessionError> {
+        if self.is_read_only() && label.is_some() {
+            return Err(AgentSessionError::other("只读跟随不能修改标签，请先接手。"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn select_navigation_branch(
+        &self,
+        target: Option<&str>,
+    ) -> Result<(), AgentSessionError> {
+        self.core
+            .with_session_mut(|manager| {
+                if manager.is_read_only() {
+                    match target {
+                        Some(id) => manager.branch(id),
+                        None => {
+                            manager.reset_leaf();
+                            Ok(())
+                        }
+                    }
+                } else {
+                    manager.select_branch_durable(target)
+                }
+            })
+            .map_err(|error| AgentSessionError::other(error.to_string()))
+    }
+
     /// 导航期间推迟采纳外部会话更新，保留用户选择的分支。
     pub async fn navigate_tree(
         &self,

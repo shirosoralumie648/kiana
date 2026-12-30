@@ -734,9 +734,13 @@ fn legacy_resume_without_terminal_lists_without_migrating() {
     let original = session_for_cwd(&path, "legacy-resume", DATE, 3, &w.cwd);
     let output = w.run(&["--resume"]);
     code(&output, 0);
-    let shown = String::from_utf8_lossy(&output.stdout);
+    // Non-terminal startup reserves stdout for the headless protocol; the
+    // human-readable session list and hint are routed to stderr.
+    assert!(output.stdout.is_empty(), "protocol stdout must stay empty");
+    let shown = String::from_utf8_lossy(&output.stderr);
     assert!(shown.contains("legacy-resume"), "{shown}");
     assert!(shown.contains("fixture"), "{shown}");
+    assert!(shown.contains("kiana --session <id>"), "{shown}");
     assert!(!shown.contains("正在另一个窗口使用"), "{shown}");
     assert_eq!(fs::read(path).unwrap(), original);
 }

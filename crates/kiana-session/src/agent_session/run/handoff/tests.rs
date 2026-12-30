@@ -111,9 +111,9 @@ async fn pending_answer_waits_for_a_run_that_can_consume_it() {
                     multi_select: false,
                 }],
                 vec![response("default")],
-                "ask-test",
+                "handoff-test",
             )
-            .unwrap();
+            .expect("pending question should be recorded");
             let previous_run = run_after_final_queue_drain(core).await;
             let mut cancelled = Box::pin(
                 session.answer_pending_question(&question.id, vec![response("cancelled")]),
