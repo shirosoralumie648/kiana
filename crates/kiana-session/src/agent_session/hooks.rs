@@ -11,6 +11,18 @@ use hook_listing::HookListingSnapshot;
 
 use super::*;
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum HookPromptFailure {
+    #[error("No interactive approval UI is available.")]
+    Unavailable,
+    #[error("Approval was cancelled or the interface returned no selection.")]
+    NoSelection,
+    #[error("Unknown permission choice.")]
+    InvalidChoice,
+    #[error("Unknown permission scope.")]
+    InvalidScope,
+}
+
 impl AgentSession {
     /// Snapshot the configured hooks and their current eligibility for the TUI.
     pub fn hook_listing_snapshot(&self) -> HookListingSnapshot {
@@ -261,16 +273,16 @@ impl Core {
                 terminate: Some(true),
             });
         }
-        if outcome.is_asking() && !self.approve_hook_ask(&outcome).await {
+        if outcome.is_asking()
+            && let Some(feedback) = self.hook_ask_refusal(&outcome).await
+        {
             let reason = outcome
                 .reason
-                .clone()
-                .unwrap_or_else(|| "Blocked by hook: approval is required".to_string());
-            return PreToolUseHookEffect::Block(BeforeToolCallResult {
-                block: Some(true),
-                reason: Some(reason),
-                terminate: Some(false),
-            });
+                .as_deref()
+                .unwrap_or("Blocked by hook: approval is required");
+            return PreToolUseHookEffect::Block(blocked_tool_result(format!(
+                "{reason}\n{feedback}"
+            )));
         }
         let additional_context = outcome.additional_context_xml();
         if let Some(updated) = outcome.updated_input {
@@ -283,20 +295,29 @@ impl Core {
         }
     }
 
-    /// hook 的 `Ask` 决策复用权限审批 UI；没有 UI 时 fail-closed。
-    async fn approve_hook_ask(&self, outcome: &HookOutcome) -> bool {
-        let Some(ui_context) = lock(&self.extension_ui_context).clone() else {
-            return false;
-        };
-        let prompt = outcome.reason.clone().unwrap_or_else(|| {
-            "A hook requires approval before this tool call can run.".to_string()
-        });
-        let decision = dispatch_local(async move { ask_for_approval(&*ui_context, &prompt).await })
-            .await
-            .unwrap_or(ApprovalDecision::Reject {
-                reason: Some("Approval was cancelled.".to_string()),
+    /// 通过这次询问只允许继续走原来的权限检查，不授予工具权限。
+    async fn hook_ask_refusal(&self, outcome: &HookOutcome) -> Option<String> {
+        let ui_context = lock(&self.extension_ui_context).clone();
+        let decision = if let Some(ui_context) = ui_context {
+            let prompt = outcome.reason.clone().unwrap_or_else(|| {
+                "A hook requires approval before this tool call can run.".to_string()
             });
-        !matches!(decision, ApprovalDecision::Reject { .. })
+            dispatch_local(async move { ask_for_approval(&*ui_context, &prompt).await })
+                .await
+                .unwrap_or(Err(HookPromptFailure::Unavailable))
+        } else {
+            Err(HookPromptFailure::Unavailable)
+        };
+        match decision {
+            Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowAlways { .. }) => None,
+            Ok(ApprovalDecision::Reject {
+                reason: Some(reason),
+            }) => Some(format!("Permission denied by the user: {reason}")),
+            Ok(ApprovalDecision::Reject { reason: None }) => {
+                Some("Permission denied by the user.".into())
+            }
+            Err(error) => Some(error.to_string()),
+        }
     }
 
     /// PostToolUse / PostToolUseFailure：只做反馈合并，不改变已执行的副作用。

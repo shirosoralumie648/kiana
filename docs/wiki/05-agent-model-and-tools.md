@@ -227,6 +227,8 @@ IDE 设置保存默认模型时，Host 让仍无实际模型的已打开会话�
 
 ## 工具权限、审批与沙箱
 
+主会话 `PreToolUse` 钩子单独询问时，工具结果保留钩子的说明。只有明确选择拒绝时才标记为用户拒绝，并原样附上非空白理由。未绑定界面或派发失败时提示界面不可用。旧选择框关闭和宿主未返回选项都会得到空结果，统一提示取消或未收到选择。无效选项、无效范围也会阻止执行。通过钩子的询问后仍要走工具本身的权限检查。原生终端仍不接受以 `Permission required` 开头的旧式审批选择框（#400）。
+
 工具调用在执行前会经过会话的 `before_tool_call` 链路，主要实现位于 `crates/kiana-session/src/agent_session/tool_policy.rs`。执行顺序包括角色/会话限制、安全地板、PreToolUse hook、扩展回调、权限判断、工作区约束复核，以及变更工具执行前的 provenance/checkpoint 记录。扩展或 hook 改写参数时，相关安全检查会对最终参数重新进行。
 
 扩展在 `tool_call` 里能看到全部工具参数，包括新增字段。只有扩展实际修改、添加或删除的参数才写回。扩展拦截时工具不执行。审批和 shell 执行都使用最终参数中的 `workdir`，其他参数如 `background`、`read` 的 `pages`、`byteStart`、`byteEnd`、`previewVersion` 不因监听事件而丢失。
