@@ -32,10 +32,10 @@ impl Core {
         self.agent.set_after_tool_call(hooks.after_tool_call);
 
         // finishTurn：turn_end 边界。
-        let previous_finish_turn = self.agent.finish_turn();
+        let previous_finish_turn = self.agent.shared_finish_turn();
         let finish_bridge = bridge.clone();
         self.agent
-            .set_finish_turn(Some(Arc::new(move |turn, signal| {
+            .set_shared_finish_turn(Some(Arc::new(move |turn, signal| {
                 let previous = previous_finish_turn.clone();
                 let bridge = finish_bridge.clone();
                 Box::pin(async move {

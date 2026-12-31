@@ -148,6 +148,9 @@ pub mod custom_projection;
 mod listener;
 mod pending_queue;
 mod run;
+pub(crate) mod turn_hook;
+pub use turn_hook::SharedFinishTurnFn;
+use turn_hook::{FinishTurn, RunConfig};
 
 use listener::ListenerEntry;
 pub use listener::{AgentListener, AgentPersistenceListener, Subscription};
@@ -612,7 +615,7 @@ struct AgentConfig {
     on_provider_stream_event: Option<OnProviderStreamEventFn>,
     before_tool_call: Option<BeforeToolCallFn>,
     after_tool_call: Option<AfterToolCallFn>,
-    finish_turn: Option<FinishTurnFn>,
+    finish_turn: Option<FinishTurn>,
     prepare_request: Option<PrepareRequestFn>,
     prepare_next_turn: Option<AgentPrepareNextTurnFn>,
     prepare_next_turn_with_context: Option<AgentPrepareNextTurnWithContextFn>,
@@ -712,7 +715,7 @@ impl Agent {
                     on_provider_stream_event: options.on_provider_stream_event,
                     before_tool_call: options.before_tool_call,
                     after_tool_call: options.after_tool_call,
-                    finish_turn: options.finish_turn,
+                    finish_turn: options.finish_turn.map(FinishTurn::Owned),
                     prepare_request: options.prepare_request,
                     prepare_next_turn: options.prepare_next_turn,
                     prepare_next_turn_with_context: options.prepare_next_turn_with_context,
@@ -1001,12 +1004,28 @@ impl Agent {
 
     /// `finishTurn`。
     pub fn finish_turn(&self) -> Option<FinishTurnFn> {
-        lock(&self.inner.config).finish_turn.clone()
+        lock(&self.inner.config)
+            .finish_turn
+            .clone()
+            .map(FinishTurn::into_owned)
     }
 
     /// `finishTurn = f`。
     pub fn set_finish_turn(&self, finish_turn: Option<FinishTurnFn>) {
-        lock(&self.inner.config).finish_turn = finish_turn;
+        lock(&self.inner.config).finish_turn = finish_turn.map(FinishTurn::Owned);
+    }
+
+    /// Read the hook for chaining while preserving shared snapshots.
+    pub fn shared_finish_turn(&self) -> Option<SharedFinishTurnFn> {
+        lock(&self.inner.config)
+            .finish_turn
+            .clone()
+            .map(FinishTurn::into_shared)
+    }
+
+    /// Replace the finish hook with one that can share the next turn's snapshot.
+    pub fn set_shared_finish_turn(&self, finish_turn: Option<SharedFinishTurnFn>) {
+        lock(&self.inner.config).finish_turn = finish_turn.map(FinishTurn::Shared);
     }
 
     /// `prepareRequest`。
@@ -1636,7 +1655,7 @@ impl Agent {
     ///
     /// 在 run 启动时调用一次：配置与模型在这里被快照，因此 run 中的 `set_*` 不影响本轮
     /// （`prepareNextTurn*` 的实现另行重读配置）。
-    fn create_loop_config(&self) -> AgentLoopConfig {
+    fn create_loop_config(&self) -> RunConfig {
         let config = lock(&self.inner.config).clone();
         let state = lock(&self.inner.state);
         let reasoning = to_ai_thinking_level(state.thinking_level);
@@ -1696,13 +1715,13 @@ impl Agent {
             None
         };
 
-        AgentLoopConfig {
+        let settings = AgentLoopConfig {
             options,
             model,
             convert_to_llm: config.convert_to_llm,
             transform_context: config.transform_context,
             get_api_key: config.get_api_key,
-            finish_turn: config.finish_turn,
+            finish_turn: None,
             prepare_request: config.prepare_request,
             prepare_next_turn,
             get_steering_messages: None,
@@ -1714,6 +1733,10 @@ impl Agent {
             after_tool_call: config.after_tool_call,
             loop_guard: config.loop_guard.clone(),
             budget: config.budget.clone(),
+        };
+        RunConfig {
+            settings,
+            finish_turn: config.finish_turn.map(FinishTurn::into_shared),
         }
     }
 
