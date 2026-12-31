@@ -4,6 +4,23 @@ use super::*;
 
 const AUDIT: &str = "kiana.work.verification";
 
+// record_work_verification_audit writes a decimal string, never a JSON number.
+fn matches_work_id(value: &serde_json::Value, work_id: WorkId) -> bool {
+    let canonical = work_id.0.to_string();
+    value.as_str() == Some(canonical.as_str())
+}
+
+#[test]
+fn audit_requires_the_exact_decimal_work_id_string() {
+    let id = WorkId(42);
+    assert!(matches_work_id(&serde_json::json!("42"), id));
+    assert!(!matches_work_id(&serde_json::json!(42), id));
+    assert!(!matches_work_id(&serde_json::Value::Null, id));
+    for text in ["43", "042", "+42", "42 "] {
+        assert!(!matches_work_id(&serde_json::json!(text), id), "{text}");
+    }
+}
+
 pub(super) fn failure(
     manager: &SessionManager,
     work: &WorkHeader,
@@ -47,7 +64,7 @@ pub(super) fn failure(
     })?;
     if data["source"] != AUDIT
         || data["decidedBy"] != "verifier"
-        || data["workId"] != work.work_id.0.to_string()
+        || !matches_work_id(&data["workId"], work.work_id)
         || data["runId"] != run
         || data["verdict"] != "rejected"
         || data["workspaceRevision"] != revision
