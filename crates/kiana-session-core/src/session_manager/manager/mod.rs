@@ -59,11 +59,12 @@ pub(crate) struct AppendTransactionMarker {
     leaf_selected: bool,
 }
 
-/// Both views are lazy and expire together, even when a message append can
-/// extend the projection. Marker-only readers never need to clone messages.
+/// Marker-only readers never copy messages. The fixed-size slice is built
+/// only for callers of current_branch_shared. Requests use a growable snapshot.
 #[derive(Debug, Default)]
 struct BranchCache {
     entries: Option<Arc<[SessionEntry]>>,
+    request_entries: Option<Arc<Vec<SessionEntry>>>,
     custom_ids: Option<Arc<[String]>>,
 }
 
@@ -275,6 +276,7 @@ mod tests {
             let cache = manager.active_branch_cache.lock().unwrap();
             let branch = cache.as_ref().unwrap();
             assert!(branch.entries.is_none());
+            assert!(branch.request_entries.is_none());
             Arc::clone(branch.custom_ids.as_ref().unwrap())
         };
         assert!(Arc::ptr_eq(&cached_ids(), &cached_ids()));
@@ -290,5 +292,102 @@ mod tests {
         assert!(manager.active_branch_cache.lock().unwrap().is_none());
         assert_eq!(manager.current_branch_shared().len(), 2);
         assert_eq!(manager.current_branch_custom_entries().count(), 1);
+    }
+
+    fn reply(timestamp: i64) -> AgentMessage {
+        AgentMessage::Standard(Message::Assistant(AssistantMessage {
+            timestamp,
+            ..AssistantMessage::default()
+        }))
+    }
+
+    #[test]
+    fn appending_messages_extends_an_unretained_request_branch() {
+        let mut manager = SessionManager::in_memory(".", None, None).unwrap();
+        manager.append_custom_entry("marker", None).unwrap();
+        manager.append_message(reply(1)).unwrap();
+        let fixed = manager.current_branch_shared();
+        let initial = manager.current_request_branch();
+        assert_eq!(initial.as_slice(), fixed.as_ref());
+        assert!(Arc::ptr_eq(&initial, &manager.current_request_branch()));
+        let address = Arc::as_ptr(&initial);
+        drop(initial);
+        assert_eq!(manager.current_branch_custom_entries().count(), 1);
+        let ids = {
+            let cache = manager.active_branch_cache.lock().unwrap();
+            Arc::clone(cache.as_ref().unwrap().custom_ids.as_ref().unwrap())
+        };
+
+        for timestamp in 2..=32 {
+            manager.append_message(reply(timestamp)).unwrap();
+        }
+        {
+            let cache = manager.active_branch_cache.lock().unwrap();
+            let branch = cache
+                .as_ref()
+                .expect("message appends must keep the branch");
+            assert_eq!(
+                address,
+                Arc::as_ptr(branch.request_entries.as_ref().unwrap())
+            );
+            assert!(Arc::ptr_eq(&ids, branch.custom_ids.as_ref().unwrap()));
+            assert!(branch.entries.is_none());
+        }
+        assert_eq!(fixed.len(), 2);
+        let expected = manager.get_branch(None);
+        assert_eq!(manager.current_request_branch().as_slice(), expected);
+        assert_eq!(manager.current_branch_shared().as_ref(), expected);
+    }
+
+    #[test]
+    fn retained_and_revised_request_branches_follow_the_selected_history() {
+        let mut manager = SessionManager::in_memory(".", None, None).unwrap();
+        let check = |manager: &SessionManager| {
+            assert_eq!(
+                manager.current_request_branch().as_slice(),
+                manager.get_branch(None)
+            );
+        };
+        check(&manager);
+        let first = manager.append_message(reply(1)).unwrap();
+        let saved = manager.current_request_branch();
+        let history = manager.get_branch(None);
+        let second = manager.append_message(reply(2)).unwrap();
+        check(&manager);
+        assert_eq!(saved.as_slice(), history);
+        manager.replace_message(&first, reply(3)).unwrap();
+        check(&manager);
+        assert_eq!(saved.as_slice(), history);
+        manager.branch(&first).unwrap();
+        check(&manager);
+        let mut fork = manager.clone();
+        fork.branch(&second).unwrap();
+        check(&fork);
+        manager.append_custom_entry("new-marker", None).unwrap();
+        check(&manager);
+        assert_eq!(manager.current_branch_custom_entries().count(), 1);
+        check(&fork);
+        manager.reset_leaf();
+        check(&manager);
+        assert!(manager.current_request_branch().is_empty());
+        assert_eq!(saved.as_slice(), history);
+    }
+
+    #[test]
+    fn rollback_discards_incremental_request_entries() {
+        let mut manager = SessionManager::in_memory(".", None, None).unwrap();
+        manager.append_message(reply(1)).unwrap();
+        let marker = manager.append_transaction_marker();
+        let expected = manager.get_branch(None);
+        drop(manager.current_request_branch());
+        let id = manager.append_message(reply(2)).unwrap();
+        assert_eq!(manager.current_request_branch().len(), 2);
+        manager.rollback_append_transaction(marker, &[id]).unwrap();
+        assert_eq!(manager.current_request_branch().as_slice(), expected);
+        manager.append_message(reply(3)).unwrap();
+        assert_eq!(
+            manager.current_request_branch().as_slice(),
+            manager.get_branch(None)
+        );
     }
 }
