@@ -15,11 +15,6 @@
     },
     {
       "path": "crates/kiana-agent-core/src/agent.rs",
-      "name": "set_convert_to_llm",
-      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置转 LLM 消息的回调（该方法修改 Agent 内配置）。"
-    },
-    {
-      "path": "crates/kiana-agent-core/src/agent.rs",
       "name": "set_get_api_key",
       "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置 API key 获取回调（该方法修改 Agent 内配置）。"
     },

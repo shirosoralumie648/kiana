@@ -8,28 +8,8 @@ use std::future::Future;
 impl Core {
     pub(super) fn install_context_hooks(&self, session_id: usize, bridge: SessionThreadBridge) {
         let previous = self.agent.transform_context();
-        let hidden_bridge = bridge.clone();
-        self.agent
-            .set_transform_context(Some(Arc::new(move |messages, signal| {
-                let previous = previous.clone();
-                dispatch_context(
-                    &hidden_bridge,
-                    messages,
-                    signal,
-                    move |mut messages, signal| async move {
-                        match lookup_core(session_id) {
-                            Some(core) => {
-                                order_request_sections(&mut messages);
-                                core.transform_hidden_declarations(messages, signal, previous)
-                                    .await
-                            }
-                            None => messages,
-                        }
-                    },
-                )
-            })));
-
-        let previous = self.agent.transform_context();
+        // Both projections use the same session thread and failure fallback.
+        // Keep one copy of the input until the whole transform has succeeded.
         self.agent
             .set_transform_context(Some(Arc::new(move |messages, signal| {
                 let previous = previous.clone();
@@ -37,29 +17,21 @@ impl Core {
                     &bridge,
                     messages,
                     signal,
-                    move |messages, signal| async move {
-                        match lookup_core(session_id) {
-                            Some(core) => {
-                                core.transform_request_prompt(messages, signal, previous)
-                                    .await
-                            }
-                            None => messages,
-                        }
+                    move |mut messages, signal| async move {
+                        let Some(core) = lookup_core(session_id) else {
+                            return messages;
+                        };
+                        order_request_sections(&mut messages);
+                        let messages = core
+                            .transform_hidden_declarations(messages, signal, previous)
+                            .await;
+                        core.transform_request_prompt(messages)
                     },
                 )
             })));
     }
 
-    async fn transform_request_prompt(
-        &self,
-        messages: Vec<AgentMessage>,
-        signal: Option<CancellationToken>,
-        previous: Option<kiana_agent_core::types::TransformContextFn>,
-    ) -> Vec<AgentMessage> {
-        let mut messages = match previous {
-            Some(previous) => previous(messages, signal).await,
-            None => messages,
-        };
+    fn transform_request_prompt(&self, mut messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
         let options = lock(&self.run_system_prompt_options).clone();
         let forced = options
             .as_ref()
@@ -140,6 +112,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod dispatch;
 
     fn input() -> Vec<AgentMessage> {
         vec![AgentMessage::Standard(Message::User(
