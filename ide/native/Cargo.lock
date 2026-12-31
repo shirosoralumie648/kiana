@@ -1809,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-agent-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "hex",
@@ -1833,7 +1833,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-desktop-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -1982,7 +1982,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-ide-native"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kiana-config",
  "kiana-desktop-core",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-json"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cedar-policy",
  "ed25519-dalek",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kiana-json",
  "schemars 1.2.3",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-sandbox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "seccompiler",
@@ -2053,7 +2053,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-session-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "indexmap 2.14.2",
@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-telemetry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http-body-util",
  "indexmap 2.14.2",

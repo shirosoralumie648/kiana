@@ -263,7 +263,7 @@ kiana --version</pre>
 
   <section class="card" id="package-managers">
     <h2>4. 用包管理器安装 CLI（Homebrew / Scoop / winget）</h2>
-    <p class="muted">以下包管理器清单来自本仓库专用的 orphan 分支 <code>packages</code>（分支上只有 <code>Formula/kiana.rb</code> 与 <code>bucket/kiana.json</code>；仓库主分支根目录的同名文件只是审阅用种子）。<strong>当前就绪状态：Homebrew 与 Scoop 均为「<code>packages</code> 分支首次播种后可用」，winget 为「上架后可用」。</strong>GitHub 远端目前还没有 <code>packages</code> 分支（<code>refs/heads/packages</code> 查询返回 404）：合并到 <code>dev</code>、推送 tag 但 <code>publish=false</code>、以及 <code>auto_release.py</code> 中 <code>PUBLISH=False</code> 的自动候选构建都<strong>不会</strong>创建它。只有 <code>publish=true</code> 的正式非预发布 Release 发布成功（<code>packages</code> CI 任务自动写入），或维护者按<a href="wiki/13-release-and-compatibility.md#包管理器清单元数据">发布文档</a>手动播种一次后才会创建。播种前执行 Homebrew 块会在 <code>git clone</code>/<code>git fetch</code> 以非零退出码中止（不会执行安装或升级），Scoop 会收到 HTTP 404；届时请先用第 2、3 节的直接下载或脚本安装。</p>
+    <p class="muted">Homebrew 与 Scoop 在 <code>packages</code> 分支首次播种后可用，winget 在上架后可用。正式版发布成功后，工作流会把 <code>Formula/kiana.rb</code> 和 <code>bucket/kiana.json</code> 写入独立的 <code>packages</code> 分支。维护者也能按<a href="wiki/13-release-and-compatibility.md#包管理器清单元数据">发布文档</a>手动播种。若分支还不存在，Homebrew 会在 <code>git clone</code> 或 <code>git fetch</code> 时停止，Scoop 会收到 HTTP 404。此时请先用第 2、3 节的直接下载或脚本安装。</p>
 
     <h3>4.1 Homebrew（macOS arm64、macOS x86_64、Linux x86_64；packages 分支首次播种后可用）</h3>
     <p>支持范围：macOS Apple Silicon（arm64）、macOS Intel（x86_64）、Linux x86_64。Homebrew on Linux 或 Intel Mac 走 Linux x86_64 / macOS x86_64 归档；其他 CPU 架构（例如 Linux arm64）会被 formula 明确拒绝并提示仅支持上述平台。</p>

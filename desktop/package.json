@@ -2,7 +2,7 @@
   "name": "kiana-vscode",
   "displayName": "Kiana",
   "description": "在集成终端里使用 Kiana Agent，或让 Work 的个人项目经理协调任务。",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "kiana",
   "license": "MIT",
   "repository": {

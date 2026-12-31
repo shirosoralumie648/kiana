@@ -4,14 +4,14 @@
 | --- | --- |
 | 页面范围 | 版本来源、发布门禁、发行工件、协议兼容和升级责任 |
 | 负责维护者 | 发布负责人协调流程。CLI、Host、兼容客户端、VS Code 扩展、Kiana IDE、Cloud 和 SDK 维护者负责各自的交付物 |
-| 最后核对 | 2026-12-27，核对下载入口、包管理器元数据与 SDK 发布配置 |
+| 最后核对 | 2027-01-01，核对 v0.2.0 的分包、自动发布与升级步骤 |
 | 权威性 | 当前发布行为以 `.github/workflows/release.yml`、门禁工作流、安装脚本和版本检查器为准；本页说明责任与兼容边界 |
 
 ## 本版交付范围
 
 [最新 Release](https://github.com/shirosoralumie648/kiana/releases/latest) · [安装与核验](user/getting-started.md#1-安装) · [变更记录](../../CHANGELOG.md)
 
-这次发行包括四个平台的 CLI、跨平台 VS Code 扩展、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不向 crates.io 或 VS Code Marketplace 推送包；Python 和 TypeScript SDK 在配置凭证后随 GitHub Release 发布到 PyPI 和 npm（配置见 [SDK 包发布](11-extensions-and-sdk.md#sdk-包发布)）。
+v0.2.0 的发布流程为四个平台构建 CLI 和 Kiana IDE，另提供 VS Code 扩展、自托管账号服务、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不向 crates.io 或 VS Code Marketplace 推送包。Python 和 TypeScript SDK 在配置凭证后随 GitHub Release 发布到 PyPI 和 npm（配置见 [SDK 包发布](11-extensions-and-sdk.md#sdk-包发布)）。
 
 下表 `{tag}` 是带 `v` 的完整发布标签（如 `v0.1.0`），`{版本}` 是不带 `v` 的三段式版本号。仓库内轻量下载引导页 `docs/download.html` 与终端 / IDE 的区分说明会随发布文档一起更新。
 
@@ -23,9 +23,9 @@
 | Windows x86_64 | `kiana-{tag}-windows-x86_64.zip` |
 | VS Code | `kiana-vscode-{版本}.vsix`，需要另装 CLI（历史首版 `v0.1.0` 对应 `kiana-vscode-0.1.0.vsix`） |
 
-平台归档中的 `kiana` 自带 Agent 和 Work。另有 `kiana-rpc`、`kiana-host`、显式兼容模式使用的 `kiana-codex`、两套许可说明、固定的兼容客户端源码版本与本版更新摘要。原生桌面原型不在本次发行范围。
+主归档中的 `kiana` 自带 Agent 和 Work。安装脚本会创建 `kiana-rpc`、`kiana-host` 入口。兼容客户端 `kiana-codex` 单独下载，详见[分包格式](#开发分支的分包格式)。自托管账号服务包为 `kiana-cloud-{版本}.tar.gz`，使用方法见[从零部署](user/cloud.md#从零部署)。
 
-**v0.1.0 使用 GitHub 构建证明和 SHA256。** 本版没有长期 Ed25519 更新密钥、Apple Developer ID 公证或 Windows Authenticode 签名。私有镜像、源码构建或手动复制的程序有各自的信任来源。本次运行的提交、验证记录和已知限制见下节。
+**v0.1.0 使用 GitHub 构建证明和 SHA256。** 首版没有长期 Ed25519 更新密钥、Apple Developer ID 公证或 Windows Authenticode 签名。私有镜像、源码构建或手动复制的程序有各自的信任来源。首版的提交、验证记录和已知限制见下节。
 
 ## 首版发布记录
 
@@ -153,7 +153,9 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
 ## 包管理器清单元数据
 
-正式发布成功后（`release` job 成功且不是候选预检时），`release.yml` 的 `packages` job 会把 Homebrew formula、Scoop manifest 写好并发布到专门的 `packages` 分支，并向外部 `microsoft/winget-pkgs` 提交 winget 三份清单的 PR（未配置 `WINGET_TOKEN` 时打印中文手动步骤并跳过），不改 `master`、`main` 或 `dev` 的代码与分支保护，也不改变默认分支 `master`。仓库根目录只保留种子文件 `Formula/kiana.rb` 和 `bucket/kiana.json`（来自 `v0.1.0` 真实 `SHA256SUMS` 哈希）供审阅与手动播种参考，用户安装时指向 `packages` 分支上的实时文件。**当前就绪状态（本段核对时）：GitHub 远端尚未创建 `refs/heads/packages`**（查询该分支返回 404，`git ls-remote --heads https://github.com/shirosoralumie648/kiana.git` 只有 `dev` 与 `master`）。因此用户文档里 Homebrew 与 Scoop 标为「`packages` 分支首次播种后可用」，winget 标为「上架后可用」。合并到 `dev`、跑 `publish=false` 的候选发布或 `auto_release.py`（`PUBLISH = False`）都**不会**创建 `packages`；它只会被下面两种事件之一创建：① 触发 `release.yml` 手动运行并设 `publish=true` 且正式非预发布 Release 发布成功；② 维护者按下面步骤手动播种一次。播种完成前，用户执行 Homebrew 块会在 `git clone` / `git fetch` 非零退出（不会执行 `brew install` 或 `brew upgrade`），Scoop 拉取清单 URL 会得到 HTTP 404。
+自动或手动运行 `release.yml` 时，只有 `publish=true` 且正式版的 `release` 任务成功后，`packages` 任务才会发布 Homebrew formula 和 Scoop manifest。合并到 `dev` 或完成 `publish=false` 的候选构建不会直接写清单。配置 `WINGET_TOKEN` 后，工作流还会向 `microsoft/winget-pkgs` 提交 winget 清单 PR。未配置时会给出手动步骤。默认分支仍是 `master`，分支保护保持不变。
+
+用户安装时读取独立的 `packages` 分支。仓库根目录的 `Formula/kiana.rb` 和 `bucket/kiana.json` 来自 `v0.1.0` 的 `SHA256SUMS`，只供审阅和手动播种。Homebrew 与 Scoop 在 `packages` 分支首次播种后可用，winget 在上架后可用。先用 `git ls-remote --heads origin refs/heads/packages` 核对分支。若尚未创建，Homebrew 会在 `git clone` 或 `git fetch` 时停止，Scoop 会收到 HTTP 404。可等正式发布写入清单，或按下面的步骤手动播种。
 
 维护者一次性手动播种（在干净的临时目录进行，使用有仓库内容写权限的 `GH_TOKEN` 或 `GITHUB_TOKEN`；推荐直接用已发布正式版 `vX.Y.Z` 的真实附件）：
 
@@ -206,7 +208,9 @@ scoop install https://raw.githubusercontent.com/shirosoralumie648/kiana/packages
 
 ## 自动发布功能版
 
-大功能使用 minor 版本，例如 v0.2.0。只修问题的使用 patch 版本，例如 v0.2.1。当前 `auto_release.py` 的 `PUBLISH` 为 `False`，自动流程会构建并验证候选包。推进 `master`、打标签和公开附件需要启用自动公开。
+功能版用 `minor`（如 v0.2.0），补丁版用 `patch`（如 v0.2.1）。[`auto_release.py`](../../scripts/auto_release.py) 已开启自动公开（`PUBLISH = True`）。合入 `dev` 后，只有同一提交的完整检查和候选包验证都通过，工作流才会快进 `master`、打标签并公开附件。
+
+v0.2.0 合入前，先用默认服务地址走通设备登录，核对仓库变量 `KIANA_DEFAULT_CLOUD_ORIGIN` 和 `KIANA_CATALOG_PUBLIC_KEY`。在待发布提交上运行 `CATALOG_ORIGIN="$KIANA_DEFAULT_CLOUD_ORIGIN" CATALOG_PUBLIC_KEY="$KIANA_CATALOG_PUBLIC_KEY" python3 -B scripts/catalog_refresh/tool.py release`，确认线上签名清单的版本、长度和摘要与随包目录一致。未设置公钥时脚本只检查随包目录，仍需单独完成线上验证。
 
 在交付该功能的最后一个 PR 中提升版本号，触发候选流程。
 
@@ -222,8 +226,8 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 | --- | --- | --- |
 | 1. 等变绿 | `gate-check`、`cloud` 和 `Kiana IDE` 在同一个提交上都通过，而且[跑过完整测试](10-engineering-operations.md#只改文档时跑什么) | 不开始。修好后的新提交会接上 |
 | 2. 构建 | 建 `release/v版本号` 分支，构建全部平台，真实安装一遍 | 不公开。同一个提交不会反复重试 |
-| 3. 更新 `master`（启用自动公开后） | 再核对一次检查结果，只前进，不强推。目录数据有变化时另行触发模型目录工作流 | 不打标签 |
-| 4. 发布（启用自动公开后） | 打标签，复用刚验证过的文件，生成构建证明后公开 | 保留草稿，可以重跑失败的任务 |
+| 3. 更新 `master` | 再核对一次检查结果，只前进，不强推。目录数据有变化时另行触发模型目录工作流 | 不打标签 |
+| 4. 发布 | 打标签，复用刚验证过的文件，生成构建证明后公开 | 保留草稿，可以重跑失败的任务 |
 
 发布前运行 `python3 -B scripts/live_models.py release-checklist`，核对[真模型渠道通过表](12-validation.md#真模型测试与回放)里每个渠道最后一次通过日期；没有记录或超过 90 天的渠道按“没测”处理。
 
@@ -233,7 +237,7 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 - **排队**：一次只发一个，旧版本先发。上次最慢的 Intel Mac 用了 3 小时 47 分。
 - **大版本不会自动发**：第一位数字变了就停下，等用户确认后走下面的步骤。
 - **先看会发什么**：`python3 scripts/auto_release.py next --plan`，只查看，不改任何东西。
-- **自动公开开关**：修改 `auto_release.py` 的 `PUBLISH` 并合进 `dev`。只有 `True` 才执行候选验证后的公开步骤。
+- 要暂时只构建和验证候选包，可以将 `PUBLISH` 设为 `False` 并合进 `dev`。若候选包验证成功却未找到标签，请按脚本给出的链接检查发布记录，不要移动现有标签。
 - **工作流文件以 `master` 为准**：GitHub 只用 `master` 上的 `release-auto.yml`，改了它要等下次发布才生效。脚本用 `dev` 上的。
 - **分支保护**：给 `master` 只开“禁止删除”和“禁止强推”。如果还要求必须经过 PR，自动更新会被拦下。
 

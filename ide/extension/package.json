@@ -2,7 +2,7 @@
   "name": "kiana",
   "displayName": "Kiana",
   "publisher": "kiana",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "内置 Agent、Work、审批和编辑器差异审查。",
   "private": true,
   "license": "MIT",

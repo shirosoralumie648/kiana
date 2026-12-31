@@ -56,7 +56,7 @@ kiana --version
 
 ### 包管理器安装 CLI（Homebrew / Scoop / winget）
 
-**Homebrew（macOS arm64 / x86_64、Linux x86_64，`packages` 分支首次播种后可用）**：上游 Homebrew 已拒绝通过 URL 加载 formula，下面这段把 `packages` 分支克隆为 tap 后按名称安装。注意：GitHub 远端目前还没有 `packages` 分支（`refs/heads/packages` 返回 404），只有 `publish=true` 的正式非预发布版发布成功、或维护者按[发布文档手动播种](docs/wiki/13-release-and-compatibility.md#包管理器清单元数据)一次后才会创建；合并到 `dev` 或跑 `PUBLISH=False` 的自动候选流程都不会创建它。播种前执行下面整块会在 `git clone` 或 `git fetch` 处以非零退出码中止，**不会**执行 `brew install` 或 `brew upgrade`：
+**Homebrew（macOS arm64 / x86_64、Linux x86_64，`packages` 分支首次播种后可用）**。下面的命令把 `packages` 分支克隆为 tap，再按名称安装。正式版发布成功后，工作流会写入软件包清单，维护者也可以按[发布文档手动播种](docs/wiki/13-release-and-compatibility.md#包管理器清单元数据)。如果分支还不存在，命令会停在 `git clone` 或 `git fetch`，此时请先用安装脚本。
 
 ```bash
 (

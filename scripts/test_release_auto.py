@@ -153,6 +153,7 @@ class AutoRelease(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             auto.next_release("", plan=True)
         self.assertIn(f"会构建 v0.2.0，提交 {green[:8]}", out.getvalue())
+        self.assertIn("通过后自动公开", out.getvalue())
         self.assertEqual(self.hub.writes, [])
         self.assertIn("开始构建 v0.2.0", self.run_next())
         self.assertEqual(self.hub.refs["refs/heads/release/v0.2.0"], green)
@@ -249,16 +250,22 @@ class AutoRelease(unittest.TestCase):
         self.hub.git("checkout", "-q", sha)
         return patch.dict(os.environ, {"GITHUB_REF": f"refs/heads/release/{tag}"})
 
-    def promote(self, sha, tag="v0.2.0", publish=True):
-        with self.at(sha, tag), patch.object(auto, "PUBLISH", publish), contextlib.redirect_stdout(io.StringIO()):
+    def promote(self, sha, tag="v0.2.0"):
+        with self.at(sha, tag), contextlib.redirect_stdout(io.StringIO()):
             auto.promote(tag, sha)
 
+    @patch.object(auto, "PUBLISH", False)
     def test_rehearsal_stops_before_anything_public(self):
         sha = self.commit("0.2.0")
-        self.promote(sha, publish=False)
+        self.promote(sha)
         self.assertEqual(self.hub.writes, [])
         self.ended(sha, "v0.2.0", "success")
         self.assertIn("自动发布没有打开", self.run_next())
+        self.assertEqual(self.hub.writes, [])
+
+    def test_verified_candidate_without_tag_reports_missing_tag_and_never_rebuilds(self):
+        self.ended(self.commit("0.2.0"), "v0.2.0", "success")
+        self.assertIn("未找到标签", self.run_next())
         self.assertEqual(self.hub.writes, [])
 
     def test_promotion_moves_master_then_tags_then_publishes(self):

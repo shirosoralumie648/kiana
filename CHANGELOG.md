@@ -5,12 +5,25 @@
 [Keep a Changelog 1.1.0]: https://keepachangelog.com/en/1.1.0/
 [语义化版本 2.0.0]: https://semver.org/spec/v2.0.0.html
 [Unreleased]: docs/wiki/13-release-and-compatibility.md
+[0.2.0]: https://github.com/shirosoralumie648/kiana/releases/tag/v0.2.0
 [0.1.0]: https://github.com/shirosoralumie648/kiana/releases/tag/v0.1.0
 
 ## [Unreleased]
 
-- **Rust 兼容性** 移除 `kiana-coding-agent::sdk_widgets` 和旧界面组件的根级再导出。使用这些兼容组件的嵌入方可参阅 [迁移说明](docs/wiki/decisions/ADR-022-LEGACY-WIDGETS.md)。独立的 `kiana-tui` 共用控件保留。
+## [0.2.0] - 2026-12-31
 
+本机 Agent 和 Work 无需登录 Kiana 账号。要在多台设备之间接着工作，请使用发行包的默认账号服务，或按[自托管指南](https://github.com/shirosoralumie648/kiana/blob/v0.2.0/docs/wiki/user/cloud.md#从零部署)运行 `kiana cloud deploy`。已有服务可用 `KIANA_API_BASE_URL` 指定地址。
+
+### 账号与多设备
+
+- **设备配对** 在每台电脑上运行 `kiana login --device-code`，通过浏览器授权后，用 `kiana devices list` 查看设备和在线状态。可单独撤销不再使用的设备。
+- **多设备管家** 在工作电脑上登记项目并启动 `kiana daemon --executor`，就能从其他设备派工、审批和跟进结果。项目命令仍在获准接单的电脑上执行。
+- **加密备份** 默认关闭。启用后可按项目备份会话。换机前请[导出并妥善保存恢复密钥](https://github.com/shirosoralumie648/kiana/blob/v0.2.0/docs/wiki/user/backup.md)，在新设备上用 `kiana backup restore --dry-run` 预览恢复范围。
+- **托管模型与控制台** 管理员配置模型后，可使用 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Gemini 四种接口。登录网页控制台可查看用量、请求记录，管理设备、通知和备份。
+
+### 安装与日常使用
+
+- **安装包** CLI、RPC 和 Host 共享一个主程序。需要兼容客户端时再单独下载 `kiana-codex`。发行附件另含 VS Code 扩展 `kiana-vscode-0.2.0.vsix`、Kiana IDE 安装包和自托管包 `kiana-cloud-0.2.0.tar.gz`。
 - **Agent** 支持在任务运行中用 `Shift+Tab` 切换权限。`/permissions` 可设默认档位，`/permissions report` 查看权限与沙箱。`/model` 可一起选择并保存模型和推理强度。
 - **模型选择** 没有设置默认模型时，优先按配置顺序选择可用的自定义对话模型。有多个可用的自定义对话模型时，会提示选中了哪一个。
 - **终端** Work 栏目切换时标签保持原位，窄屏优先保留关键操作和当前权限。为 `ui.locale` 设置 `zh` 或 `en` 后重开终端，可切换已翻译的主要界面。
@@ -23,8 +36,15 @@
 - **技能与扩展** 当前会话可使用新启用的技能。撤销项目信任后再刷新，会取消该项目技能的激活。扩展监听工具调用时，命令的工作目录、后台运行选项和分段读取参数不再丢失。
 - **审批** 工单因审批过期而失败时，会显示“审批过期，未及时处理”。请核对工单后重新派工。
 - **检查点** 保存检查点时，如果私有 Git 仓库的 `exclude` 文件是符号链接，Kiana 会停止保存，不改写链接指向的文件。
-- **升级提示** 请先[备份本机档案](docs/wiki/13-release-and-compatibility.md#personal-pm-本地数据兼容)。项目组合写入新的派工活动至少需要 v7，首次保存带审批过期原因的当前或历史回执时会升到 v12。旧程序无法读取 v12，回退时请恢复升级前的备份。旧项目在原目录再次执行 `kiana work link <别名>` 可恢复终端目录提示。
-- **Rust 调用方** 穷举匹配后台助手的停止原因时，请补上 `SubagentStopReason::ApprovalExpired`。构造内置工具输入和 `ReplaceEdit` 的完整结构体字面量时需补 `extra`，可用 `..Default::default()`。测试代码直接构造 `MockStep::Respond` 时改传 `Box::new(response)`。详见[兼容性说明](docs/wiki/13-release-and-compatibility.md)。
+
+### 从 v0.1.0 升级
+
+先退出旧客户端，备份本机 `personal-pm` 档案和会话目录。项目组合按使用的功能升级，写入新的派工活动至少需要 v7，保存含执行证据的回执会升至至少 v11，保存含审批过期原因的当前或历史回执会升至 v12。v0.1.0 最多能读取 v5，回退时请恢复升级前的备份，避免新旧版本交替写入。详见[本机数据兼容说明](https://github.com/shirosoralumie648/kiana/blob/v0.2.0/docs/wiki/13-release-and-compatibility.md#personal-pm-本地数据兼容)。
+
+旧项目在原目录再次执行 `kiana work link <别名>` 可恢复终端目录提示。
+
+- **Rust 兼容性** 移除 `kiana-coding-agent::sdk_widgets` 和旧界面组件的根级再导出。使用这些兼容组件的嵌入方可参阅 [迁移说明](https://github.com/shirosoralumie648/kiana/blob/v0.2.0/docs/wiki/decisions/ADR-022-LEGACY-WIDGETS.md)。独立的 `kiana-tui` 共用控件保留。
+- **Rust 调用方** 穷举匹配后台助手的停止原因时，请补上 `SubagentStopReason::ApprovalExpired`。构造内置工具输入和 `ReplaceEdit` 的完整结构体字面量时需补 `extra`，可用 `..Default::default()`。测试代码直接构造 `MockStep::Respond` 时改传 `Box::new(response)`。详见[兼容性说明](https://github.com/shirosoralumie648/kiana/blob/v0.2.0/docs/wiki/13-release-and-compatibility.md)。
 
 ## [0.1.0] - 2026-12-19
 
