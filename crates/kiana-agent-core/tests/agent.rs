@@ -8,6 +8,8 @@
 
 #[path = "agent/startup.rs"]
 mod startup;
+#[path = "agent/turn_snapshots.rs"]
+mod turn_snapshots;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2198,10 +2200,6 @@ async fn keeps_legacy_prepare_next_turn_signal_callback_behavior() {
     assert_eq!(request_count.load(Ordering::SeqCst), 2);
     assert!(saw_abort_signal.load(Ordering::SeqCst));
 }
-
-// ---------------------------------------------------------------------------
-// 30. forwards finishTurn through AgentOptions with the active abort signal
-// ---------------------------------------------------------------------------
 
 /// TS: it("forwards finishTurn through AgentOptions with the active abort signal")
 #[tokio::test]

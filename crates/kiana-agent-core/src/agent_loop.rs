@@ -40,6 +40,7 @@ use tokio_util::sync::CancellationToken;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_futures::spawn_local as spawn_run;
 
+use crate::agent::turn_hook::RunConfig;
 use crate::stream_fn::{DefaultStreamFnError, get_default_stream_fn};
 use crate::types::{
     AfterToolCallContext, AfterToolCallFn, AfterToolCallResult, AgentContext, AgentEvent,
@@ -468,7 +469,7 @@ pub async fn run_agent_loop(
     run_agent_loop_with_queues(
         prompts.into_iter().map(RunInput::from).collect(),
         context,
-        config,
+        config.into(),
         emit.into(),
         signal,
         stream_fn,
@@ -480,14 +481,14 @@ pub async fn run_agent_loop(
 pub(crate) async fn run_agent_loop_with_queues(
     mut prompts: Vec<RunInput>,
     mut context: AgentContext,
-    config: AgentLoopConfig,
+    config: RunConfig,
     emit: RunEventSink,
     signal: Option<CancellationToken>,
     stream_fn: Option<StreamFn>,
     queues: RunQueues,
 ) -> Result<Vec<AgentMessage>, AgentLoopError> {
     // 新 prompt 开始独立的 run。续跑入口保留当前 guard 历史。
-    if let Some(guard) = &config.loop_guard {
+    if let Some(guard) = &config.settings.loop_guard {
         lock(guard).reset_for_new_run();
     }
     // 初始消息 = 调用方 prompts 加上必要的工具声明差量；它们既追加进上下文，也计入
@@ -530,13 +531,20 @@ pub async fn run_agent_loop_continue(
     stream_fn: Option<StreamFn>,
 ) -> Result<Vec<AgentMessage>, AgentLoopError> {
     let queues = RunQueues::from_config(&config);
-    run_agent_loop_continue_with_queues(context, config, emit.into(), signal, stream_fn, queues)
-        .await
+    run_agent_loop_continue_with_queues(
+        context,
+        config.into(),
+        emit.into(),
+        signal,
+        stream_fn,
+        queues,
+    )
+    .await
 }
 
 pub(crate) async fn run_agent_loop_continue_with_queues(
     context: AgentContext,
-    config: AgentLoopConfig,
+    config: RunConfig,
     emit: RunEventSink,
     signal: Option<CancellationToken>,
     stream_fn: Option<StreamFn>,
