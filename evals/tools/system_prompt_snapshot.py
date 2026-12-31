@@ -107,7 +107,18 @@ def rust_const_string(text: str, name: str) -> str:
     return _rust_unescape(match.group(1))
 
 
-def _parse_pmp(root: Path) -> str:
+def _desk_labels(source: str, method: str) -> dict[str, str]:
+    body = re.search(
+        rf"\bfn\s+{method}\(self\)[^{{]+\{{\s*match\s+self\s*\{{(.*?)\n\s*\}}",
+        source, re.DOTALL,
+    )
+    if body is None:
+        raise ValueError(f"missing PMP skill method: {method}")
+    pairs = re.findall(r'(\w+)\s*=>\s*"((?:\\.|[^"\\])*)"', body.group(1))
+    return {skill: _rust_unescape(label) for skill, label in pairs}
+
+
+def _parse_pmp(root: Path) -> tuple[str, str]:
     base = root / "crates/kiana-resources/src/system_prompt"
     pmp_source = (base / "pmp.rs").read_text(encoding="utf-8")
     order_match = re.search(r"ALL\s*:\s*&\[Skill\]\s*=\s*&\[(.*?)\];", pmp_source, re.DOTALL)
@@ -115,8 +126,16 @@ def _parse_pmp(root: Path) -> str:
         raise ValueError("missing pmp::ALL skill order")
     order = re.findall(r"\b([A-Z][A-Za-z]+)\b", order_match.group(1))
     paths = dict(re.findall(r'(\w+)\s*=>\s*include_str!\("([^"]+)"\)', pmp_source))
+    titles = _desk_labels(pmp_source, "title")
+    hints = _desk_labels(pmp_source, "desk_hint")
+    layered = (base / "layered.rs").read_text(encoding="utf-8")
+    intro = rust_const_string(layered, "DESK_DIRECTORY_INTRO")
+    directory = []
     rules = []
     for variant in order:
+        if variant not in titles or variant not in hints:
+            raise ValueError(f"missing desk skill label for {variant}")
+        directory.append(f"{titles[variant]} {hints[variant]}")
         if variant not in paths:
             raise ValueError(f"missing PMP skill path for {variant}")
         source = (base / paths[variant]).read_text(encoding="utf-8")
@@ -140,7 +159,7 @@ def _parse_pmp(root: Path) -> str:
         if not rule:
             raise ValueError(f"missing PMP skill rule for {variant}")
         rules.append(f"[{name}] {rule}")
-    return "\n".join(rules)
+    return "\n".join(rules), "\n".join([intro, *directory])
 
 
 def _source_files(root: Path) -> dict[str, str]:
@@ -190,15 +209,13 @@ def _build_rules(selected_tools: list[str]) -> str:
     return "\n".join(f"- {rule}" for rule in rules)
 
 
-def _render(role: str, template: str, include_docs: bool, has_pmp: bool,
-            ordered_text: str, truth: str, docs: str, pmp_rules: str,
+def _render(role: str, template: str, include_docs: bool,
+            ordered_text: str, truth: str, docs: str, appendix: str,
             language_rule: str, ordered: bool) -> str:
     contract = template
     if ordered:
         contract = _ordered_contract(role, template, ordered_text)
-    instructions = contract
-    if has_pmp:
-        instructions = f"{contract}\n\n{pmp_rules}"
+    instructions = f"{contract}\n\n{appendix}" if appendix else contract
     selected_tools = ["read", "bash", "edit", "write"] if role == "agent_precision" else []
     tools_text = "\n".join(f"- {name}" for name in selected_tools) or "(none)"
     rules_text = _build_rules(selected_tools)
@@ -241,21 +258,24 @@ def build_snapshot(root: Path = REPO_ROOT) -> dict:
     auto_rule = _rust_unescape(auto_match.group(1))
     language_rule = f"{auto_rule} {preserve}"
     ordered_text = (root / "crates/kiana-resources/src/system_prompt/clarification.txt").read_text(encoding="utf-8").strip()
-    pmp_rules = _parse_pmp(root)
+    pmp_rules, desk_directory = _parse_pmp(root)
     truth = constants["TRUTH_AND_COCKPIT"] + "\n\n" + constants["SAFETY_AND_BOUNDARIES"]
 
     variants: dict[str, str] = {}
     for role, template_name, include_docs, has_pmp, ordered_applies in ROLES:
+        appendix = pmp_rules if has_pmp else ""
+        if role == "personal_desk":
+            appendix = desk_directory
         variants[role] = _render(
-            role, constants[template_name], include_docs, has_pmp,
+            role, constants[template_name], include_docs,
             ordered_text, truth, default_docs,
-            pmp_rules, language_rule, ordered=False,
+            appendix, language_rule, ordered=False,
         )
         if ordered_applies:
             variants[f"{role}_ordered"] = _render(
-                role, constants[template_name], include_docs, has_pmp,
+                role, constants[template_name], include_docs,
                 ordered_text, truth, default_docs,
-                pmp_rules, language_rule, ordered=True,
+                appendix, language_rule, ordered=True,
             )
     return {
         "schema": 1,
