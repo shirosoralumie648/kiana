@@ -39,7 +39,9 @@
 
 ### 从 v0.1.0 升级
 
-先退出旧客户端，备份本机 `personal-pm` 档案和会话目录。项目组合按使用的功能升级，写入新的派工活动至少需要 v7，保存含执行证据的回执会升至至少 v11，保存含审批过期原因的当前或历史回执会升至 v12。v0.1.0 最多能读取 v5，回退时请恢复升级前的备份，避免新旧版本交替写入。详见[本机数据兼容说明](https://github.com/shirosoralumie648/kiana/blob/v0.2.0/docs/wiki/13-release-and-compatibility.md#personal-pm-本地数据兼容)。
+**先退出旧客户端，备份本机 `personal-pm` 档案和会话。** 默认备份 `~/.kiana/agent/` 下的 `http-daemon/` 和 `sessions/`。使用自定义会话目录时请一并备份其中的 `.kiana-work/`。v0.1.0 最多能读取 v5 的项目组合。回退前请退出新版，另存升级后的工作，再恢复升级前的备份。
+
+用 `kiana work portfolio` 查看清单不会改写项目组合。v0.2.0 新建的组合从 v8 开始。旧组合按写入的内容升级，派工活动至少需要 v7，用户原话至少需要 v8，带执行证据的回执至少需要 v11，带审批过期原因的当前或历史回执需要 v12。详见[本机数据兼容说明](https://github.com/shirosoralumie648/kiana/blob/v0.2.0/docs/wiki/13-release-and-compatibility.md#personal-pm-本地数据兼容)。
 
 旧项目在原目录再次执行 `kiana work link <别名>` 可恢复终端目录提示。
 
