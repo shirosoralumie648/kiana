@@ -46,6 +46,7 @@ test('buildCloudPackage writes the Node-only archive without the Rust build sect
     'build/index_bg.wasm',
     'scripts/deploy.mjs',
     'scripts/doctor.mjs',
+    'scripts/worker-cpu.mjs',
     'scripts/wrangler.mjs',
     'scripts/vapid.mjs',
     'scripts/node.mjs',

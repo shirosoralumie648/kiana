@@ -51,6 +51,10 @@ npm run doctor
 
 `npm run doctor` 使用当前 Cloudflare 身份读取部署信息。自定义名称请传 `-- --name my-kiana`。自检会检查健康响应、实际绑定的 D1 迁移版本、OAuth Secrets 名称和授权跳转中的回调地址，在 R2 的 `doctor/` 前缀下写入并删除唯一测试对象，并按 Worker 发送推送时的规则检查 VAPID 配置。关闭推送是有效状态。自检返回非零时可按每项提示分别排查。OAuth 检查不会跟随到 GitHub，确认客户端密钥有效及 GitHub 后台的回调设置仍需实际完成一次登录。
 
+远程自检还会读取这个 Worker 最近 15 分钟的 CPU P99。达到配置上限的 80% 时显示提醒。没有可用上限时按 [Workers Free 的 10 毫秒](https://developers.cloudflare.com/workers/platform/limits/)标注参考值。缺少样本、[账号分析读取权限](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)或查询失败时显示未测，仍继续其他检查。本地模式不查询云端分析。自检提示不会变更套餐或调整上限。
+
+免费版能否覆盖日常使用和每月的实际费用，还需要真实流量及 D1、R2、Durable Objects 的用量记录。请按[真实账号验收清单](https://github.com/shirosoralumie648/kiana/blob/master/docs/wiki/maintainer/cloud-operations.md#真实账号验收)记录，再对照 [Workers 价格](https://developers.cloudflare.com/workers/platform/pricing/)核算。
+
 自检还检查规划模型：按实际生效的模型列表（`MODEL_CATALOG` 加上管理后台的托管模型，以及管理员的 `config.models` 白名单）检查；没有 `MODEL_CATALOG` 且管理员也没有托管模型、`MODEL_CATALOG` 空白或解析失败、地址或模型配置错误、密钥 Secret 缺失或上游拒绝、协议不能规划会分别报告。`MODEL_CATALOG` 缺失或解析失败按“地址/配置不对”报错，不算通过；读取管理员配置（`admin_revisions`）失败也会报错。设置可选的 `DOCTOR_TOKEN` 后，`npm run doctor` 会通过管理员探测接口 `POST /api/admin/models/probe` 做上游连通性探测；未设置时明确说明跳过，只做静态校验，不算失败。
 
 本地运行 `npm run dev` 后可在另一终端执行 `npm run doctor -- --local http://127.0.0.1:8787`。本地数据目录改过时，追加相同的 `--persist-to <目录>`，不要指向生产凭据。本地检查从 `.dev.vars` 读取绑定和 Secret 名（可用 `--dev-vars <文件>` 指定路径），只探测本地回环地址；文件不存在或读不了会直接报错。

@@ -4,10 +4,32 @@
 | --- | --- |
 | 页面范围 | 账号服务探针、日志、状态页、预览、回滚和恢复 |
 | 负责维护者 | `cloud/` 服务与发布运维维护者 |
-| 最后核对 | 2026-12-23 |
+| 最后核对 | 2027-01-01 |
 | 权威性 | 部署行为以 Cloud 源码、配置、迁移和运维脚本为准 |
 
 ## 探针和告警
+
+远程 `npm run doctor` 通过 [Cloudflare GraphQL Analytics](https://developers.cloudflare.com/analytics/graphql-api/tutorials/querying-workers-metrics/) 查询目标账号和 Worker 最近 15 分钟的请求数和 CPU P99。P99 是 99% 请求的 CPU 时间不超过的值，单位换算为毫秒。它不包含等待网络的时间。优先使用[当前版本配置](https://developers.cloudflare.com/api/workers/legacy/scripts/script-and-version-settings/methods/get/)的 `limits.cpu_ms`。没有有效值时，按 [Workers Free 的 10 毫秒](https://developers.cloudflare.com/workers/platform/limits/)提供参考，不据此判断套餐。
+
+达到上限或参考值的 80% 时自检会提醒。达到或超过 100% 时，请到该 Worker 的 [Metrics](https://developers.cloudflare.com/workers/observability/metrics-and-analytics/) 核对超限错误和请求时间。单凭 P99 不能判定请求失败，也不能证明所有请求都成功。分析权限不足时核对 [Account Analytics 读取权限](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)。缺少样本、权限不足或查询异常会标为未测。该提示不改变其他自检的退出状态。`--local` 不查云端分析。
+
+CPU 显示值在阈值附近保留必要精度。发行检查和 `kiana cloud deploy` 会在部署前检查自检依赖的 `scripts/worker-cpu.mjs`，缺少该文件的发行包无法通过检查。
+
+## 真实账号验收
+
+每项单独记录 UTC 起止时间、代码和部署版本、套餐、请求量、CPU P99、超限次数、D1 读写行数、R2 操作和存储量、Durable Objects 请求和时长。使用隔离的测试账号和无敏感内容的项目。不要保存凭据、登录码或完整会话。若时间窗口内还有其他流量，注明混合样本，不能直接归因给单个操作。
+
+| 验收项 | 实际操作和通过条件 | 实测日期和结果 |
+| --- | --- | --- |
+| 登录 | 从空账号完成部署。网页用 GitHub 登录，终端运行 `kiana login --device-code`，两端显示同一账号 | 未测 |
+| 两台执行者 | 登记两台设备，双向核对中继。撤销一台，确认原连接失效且另一台仍可用 | 未测 |
+| 云端管家 | 一句话拆成两单，分别派给两台设备。在手机端批准一次写操作，核对执行记录和两单的验收结论 | 未测 |
+| 备份与恢复 | 在设备 A 备份，在设备 B 恢复同一会话，核对历史并追加一轮 | 未测 |
+| 模型用量 | 分别运行 OpenAI Completions、OpenAI Responses、Anthropic Messages 和 Google Generative AI。逐笔核对上游记录、`/usage` 和管理后台 | 未测 |
+| 审批推送 | 分别在 Chrome、Firefox 和 iPhone 主屏应用允许通知，后台收到测试审批，点开后回到对应工单 | 未测 |
+| 定时唤醒 | 跨过 15 分钟调度点，核对定时事件与 Durable Object 闹钟，确认过期工单按时转复核且没有重复派工 | 未测 |
+
+每日用量按实测操作次数计算，另计空闲调度与存储。用代表性工作日和休息日的数据估算一个月，再按各服务的免费额度和超出部分单价计算。模型费用另计。保留计价日期和官方价目链接。没有线上数据时，套餐结论和月费保持未测。
 
 `GET /api/health` 只检查 Worker 能否接收请求。`GET /api/ready` 并行读取 D1 账号表，列出两个 R2 桶的至多一个对象，并通过内部绑定检查预留 Durable Object 的存储。可在 Worker 配置 `KIANA_UPSTREAM_READINESS_URL`，指向固定的 HTTPS 无凭据健康地址。上游配置缺省时报告 `null`，它表示未验证。探针在单个 Worker 隔离实例内共用一分钟缓存，并发首次刷新可得到 429。每项检查三秒截止。公开端点可另在边缘按路由部署流量限制。
 
