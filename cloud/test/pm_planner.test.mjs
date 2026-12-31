@@ -46,8 +46,18 @@ test('account PM splits one sentence, waits for card review, then routes to two 
     if(ran.approvals.length){
       assert.equal(ran.approvals.length,1);
       assert.equal(ran.approvals[0].tool,'bash');
-      const done=await call(a,'approve',ran.taskId,ran.approvals[0].requestId,'--confirm','--wait');
+      const {requestId}=ran.approvals[0];
+      const instanceId=ran.approvals[0].instanceId??await waitFor(async()=>{
+        const ticket=(await call(a,'status')).tickets.find(t=>t.taskId===execute.taskId);
+        return ticket.approvals.find(c=>c.requestId===requestId)?.instanceId;
+      });
+      assert.ok(typeof instanceId==='string'&&instanceId.length>0);
+      const done=await call(a,'approve',ran.taskId,requestId,instanceId,'--confirm','--wait');
       ran=done.tickets.find(t=>t.taskId===execute.taskId);
+      assert.equal(ran.state,'accepted',JSON.stringify(ran));
+      assert.equal(ran.approvals.length,0);
+      const applied=ticket=>ticket.approvalReceipts?.some(r=>r.requestId===requestId&&r.outcome==='applied');
+      if(!applied(ran))await waitFor(async()=>applied((await call(a,'status')).tickets.find(t=>t.taskId===execute.taskId)));
     }
     assert.equal(ran.device,b.device.id);
     assert.equal(ran.state,'accepted',JSON.stringify(ran));

@@ -582,12 +582,7 @@ impl Account {
         } else {
             None
         };
-        let late_control = recipient == pm::PM
-            && route.work
-            && matches!(
-                approval_message.as_ref(),
-                Some(WorkMessage::ApprovalResultV2 { .. } | WorkMessage::ApprovalCapabilityV2 {})
-            );
+        let late_control = route.late_approval(approval_message.as_ref(), recipient == pm::PM);
         if route.finished && !late_control {
             return Err(EXPIRED);
         }

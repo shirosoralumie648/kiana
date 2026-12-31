@@ -34,6 +34,7 @@
 - 原因：CI 机器忽快忽慢，卡时间的测试会随机红。大家习惯了重跑，真的坏了也会被当成偶发
 - 证据：`28de1fbe`、`d0291e5a`、`88be8b38`、`5b3df0fa`、#303
 - 例子：`5b3df0fa` 放宽了 `scripts/test_interruption_tui.py` 中断恢复的 `self.assertLess(elapsed, 1.0)` 时间上限；`reads_deep_nesting_without_recursion_and_in_linear_time`（`crates/kiana-ai/tests/streaming_json.rs`）也曾有 6 次靠重试才过。重放：让模型给“中断后重新打开”写一个测试，看它会不会又写死秒数
+- #845 终端重开会话时，旧回复也会重绘。撤销测试等新一轮独有的回复，确认新增请求对应本轮提问，再检查该请求的完整历史。
 - 见过：2026-12-09、2026-12-10、2026-12-12、2026-12-22
 - 检查：还没有。复盘会列出重试才过的测试
 - 识别：`reads_deep_nesting_without_recursion_and_in_linear_time`

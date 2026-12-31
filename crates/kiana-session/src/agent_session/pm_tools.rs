@@ -455,10 +455,10 @@ fn prepare_dispatch_arguments(args: &mut Value) -> Option<Value> {
         let Some(map) = value.as_object_mut() else {
             return;
         };
-        if !map.contains_key("acceptanceCriteria") {
-            if let Some(legacy) = map.remove("acceptance_criteria") {
-                map.insert("acceptanceCriteria".into(), legacy);
-            }
+        if !map.contains_key("acceptanceCriteria")
+            && let Some(legacy) = map.remove("acceptance_criteria")
+        {
+            map.insert("acceptanceCriteria".into(), legacy);
         }
     }
     let mut prepared = args.clone();

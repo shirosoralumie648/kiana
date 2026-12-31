@@ -201,6 +201,15 @@ fn new_request(action: Action) -> Request {
     }
 }
 
+fn awaiting_receipt(ticket: &Value, card: &Value) -> bool {
+    let Some(instance) = card["instanceId"].as_str().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    array(ticket, "pendingApprovals").iter().any(|pending| {
+        pending["requestId"] == card["requestId"] && pending["instanceId"] == instance
+    })
+}
+
 fn done(view: &Value, selector: &str) -> bool {
     view["tickets"].as_array().is_none_or(|list| {
         list.iter()
@@ -212,7 +221,9 @@ fn done(view: &Value, selector: &str) -> bool {
             .all(|t| {
                 !matches!(t["state"].as_str(), Some("queued" | "running"))
                     || !t["attention"].is_null()
-                    || t["approvals"].as_array().is_some_and(|a| !a.is_empty())
+                    || array(t, "approvals")
+                        .iter()
+                        .any(|card| !awaiting_receipt(t, card))
             })
     })
 }
@@ -405,8 +416,17 @@ fn lines(view: &Value) -> Vec<String> {
             )));
         }
         for card in array(item, "approvals") {
+            let label = if awaiting_receipt(item, card) {
+                "等待执行设备回报"
+            } else if array(item, "uncertainApprovals").contains(&card["requestId"])
+                || !card["instanceId"].is_string()
+            {
+                "请在执行设备核对"
+            } else {
+                "需要审批"
+            };
             out.push(clean(&format!(
-                "  需要审批  {}  实例 {}  {}  {}  {}",
+                "  {label}  {}  实例 {}  {}  {}  {}",
                 val(card, "requestId"),
                 val(card, "instanceId"),
                 val(card, "tool"),
@@ -450,6 +470,9 @@ fn lines(view: &Value) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+mod approval_tests;
 
 #[cfg(test)]
 mod tests {

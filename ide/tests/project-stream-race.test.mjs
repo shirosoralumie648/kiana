@@ -4,6 +4,7 @@ import Module, { createRequire } from 'node:module';
 import { test } from 'node:test';
 
 const require = createRequire(import.meta.url);
+const projectPath = require.resolve('../extension/src/project.ts');
 const ts = require('typescript');
 const load = Module._load;
 const extension = Module._extensions['.ts'];
@@ -25,7 +26,8 @@ class FakeHost {
   settingsResult = deferred();
   activeResult = deferred();
   async start() {}
-  watch(_cursor, connected) {
+  watch(_cursor, connected, _frame, _lost, health) {
+    this.health = health;
     this.connected = connected;
   }
   settings() {
@@ -40,11 +42,11 @@ class Empty {
 }
 Module._load = function (name, parent, ...args) {
   if (name === 'vscode') return { commands: { executeCommand() {} }, workspace: { isTrusted: true } };
-  if (parent?.filename.endsWith('/project.ts') && name === './host')
+  if (parent?.filename === projectPath && name === './host')
     return { Host: FakeHost, HostError: Error, withTurnUsage: (items) => items, asMessage: () => [] };
-  if (parent?.filename.endsWith('/project.ts') && name === './editor')
+  if (parent?.filename === projectPath && name === './editor')
     return { EditorReview: Empty, ApprovalTerminal: Empty };
-  if (parent?.filename.endsWith('/project.ts') && name === './work') return { Work: Empty };
+  if (parent?.filename === projectPath && name === './work') return { Work: Empty };
   return load.call(this, name, parent, ...args);
 };
 Module._extensions['.ts'] = (module, filename) => {
@@ -55,9 +57,33 @@ Module._extensions['.ts'] = (module, filename) => {
     filename,
   );
 };
-const { Project } = require('../extension/src/project.ts');
+const { Project } = require(projectPath);
 Module._load = load;
 Module._extensions['.ts'] = extension;
+
+test('a recovered stream restarts model reads once without restoring tabs or advancing the queue', async () => {
+  const project = Object.create(Project.prototype);
+  const calls = [];
+  Object.assign(project, {
+    root: '/project',
+    panel: { context: { asAbsolutePath: () => '/fake' } },
+    render() {},
+    syncSessionModel: () => calls.push('session'),
+    loadModelChoices: () => calls.push('choices'),
+    restoreActive: async () => calls.push('restore'),
+    advanceQueue: async () => calls.push('queue'),
+  });
+  await project.connect();
+  const host = FakeHost.last;
+  host.ready = false;
+  host.syncVersion++;
+  host.health(true, 1);
+  assert.deepEqual(calls, []);
+  host.ready = true;
+  host.health(false, 2);
+  host.health(false, 3);
+  assert.deepEqual(calls, ['session', 'choices']);
+});
 
 test('old connection and planning requests cannot publish after the stream generation changes', async () => {
   const project = Object.create(Project.prototype);

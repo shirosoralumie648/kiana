@@ -101,7 +101,6 @@ use kiana_extensions::runner::ExtensionRunner;
 use kiana_resources::loader::{
     DefaultResourceLoader, DefaultResourceLoaderOptions, ResourceLoader,
 };
-use kiana_session_core::messages::convert_to_llm;
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use kiana_session_core::virtual_models::get_branch_selection;
 use serde_json::Value;
@@ -684,7 +683,7 @@ pub(crate) async fn create_agent_session_with_env(
     // 都动态读 get_block_images()，因此会话中改设置立即生效（spec 阶段 E）。
     let settings_for_convert = settings_manager.clone();
     let convert_to_llm_with_block_images = Arc::new(move |messages: Vec<AgentMessage>| {
-        let converted = convert_to_llm(&messages);
+        let converted = request_stream::convert_owned_messages(messages);
         if !settings_for_convert.get_block_images() {
             return converted;
         }

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};
-use kiana_session::agent_session::PromptOptions;
+use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
 use kiana_session::subagent::WorkId;
 use kiana_session::work_context::work_checkpoint;
 use kiana_session_core::session_manager::SessionEntry;
@@ -41,12 +41,60 @@ fn summary_factory(
     })
 }
 
-fn request_containing<'a>(requests: &'a [String], needle: &str) -> &'a String {
+// The stream boundary carries a display string. Keep only the budget numbers
+// and local failure class, never an arbitrary error or the full request.
+fn budget_diagnostic(error: &str) -> (&'static str, Vec<i64>) {
+    let label = if error.contains("上下文窗口（context window）") {
+        if error.contains("已尝试自动压缩") {
+            "after compaction: window,input,system,tools,history,reserve,available,minimum,shortfall"
+        } else {
+            "answer room: window,input,system,tools,history,reserve,available,minimum,shortfall"
+        }
+    } else if error.contains("input exceeds the context window before dispatch") {
+        "input: window,estimate,reserve,available"
+    } else if error.contains("fixed instructions and tool declarations") {
+        return ("FixedContextTooLarge", Vec::new());
+    } else {
+        return ("other", Vec::new());
+    };
+    let values = error
+        .split(|c: char| !c.is_ascii_digit() && c != '-')
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    (label, values)
+}
+
+fn request_containing<'a>(harness: &Harness, requests: &'a [String], needle: &str) -> &'a String {
     requests
         .iter()
         .rev()
         .find(|request| request.contains(needle))
-        .unwrap_or_else(|| panic!("no request containing {needle}; {requests:?}"))
+        .unwrap_or_else(|| {
+            // last_context_error only covers scope and attestation failures. A rejected
+            // preflight ends the assistant turn before the provider receives the request.
+            let events = harness.events_of_type("message_end");
+            let errors: Vec<_> = events
+                .iter()
+                .filter_map(|event| {
+                    let AgentSessionEvent::MessageEnd { message } = event else {
+                        return None;
+                    };
+                    let error = message.as_assistant()?.error_message.as_deref()?;
+                    Some(budget_diagnostic(error))
+                })
+                .collect();
+            let summaries = requests
+                .iter()
+                .filter(|request| request.contains("context summarization assistant"))
+                .count();
+            panic!(
+                "no request containing {needle}; normal={}, summaries={summaries}, active_tools={}, \
+                 assistant_errors={errors:?}, timeline={:?}",
+                requests.len() - summaries,
+                harness.session.get_active_tool_names().len(),
+                harness.compaction_diagnostics()
+            )
+        })
 }
 
 #[test]
@@ -214,7 +262,7 @@ fn work_checkpoint_isolates_compaction_between_works() {
         assert!(!preview.contains("current-token-999"));
         {
             let requests = requests.lock().unwrap_or_else(|p| p.into_inner());
-            let request = request_containing(&requests, "after-switch");
+            let request = request_containing(&harness, &requests, "after-switch");
             assert!(
                 !request.contains("summary: scoped-alpha"),
                 "Work B must not receive Work A's checkpoint: {request}"
@@ -239,7 +287,7 @@ fn work_checkpoint_isolates_compaction_between_works() {
         );
         {
             let requests = requests.lock().unwrap_or_else(|p| p.into_inner());
-            let request = request_containing(&requests, "back-a");
+            let request = request_containing(&harness, &requests, "back-a");
             assert!(
                 request.contains("summary: scoped-alpha"),
                 "Work A must replay its own checkpoint: {request}"
@@ -302,6 +350,13 @@ fn default_tools_keep_compacted_work_histories_isolated() {
             )
             .await
             .expect("B prompt");
+        {
+            let requests = requests.lock().unwrap_or_else(|p| p.into_inner());
+            let initial =
+                request_containing(&harness, &requests, "B-only secret: bravo-secret-456");
+            assert!(!initial.contains("context summarization assistant"));
+            assert!(!initial.contains("alpha-token-123"));
+        }
         harness.session.set_active_work(Some(WorkId(1)));
         harness
             .session
@@ -311,7 +366,7 @@ fn default_tools_keep_compacted_work_histories_isolated() {
             )
             .await
             .expect("A history prompt");
-        // 超窗口：在 A 的焦点下触发压缩；压缩后当前 prompt 仍能放进窗口。
+        // A 的长原话自身就超出可用预算。保留它并触发压缩，回到 A 时再验证短请求。
         harness
             .session
             .prompt(
@@ -389,8 +444,23 @@ fn default_tools_keep_compacted_work_histories_isolated() {
             "Work A's compaction must not create a Work B checkpoint"
         );
 
-        // 切到 B：B 的请求不得看到 A 的 checkpoint 摘要。
+        // B 的短对话本身可以放进窗口，显式压缩它，不能依赖预检拒发来生成摘要。
         harness.session.set_active_work(Some(WorkId(2)));
+        let before = requests.lock().unwrap_or_else(|p| p.into_inner()).len();
+        harness.session.compact(None).await.expect("compact Work B");
+        {
+            let requests = requests.lock().unwrap_or_else(|p| p.into_inner());
+            let summaries = &requests[before..];
+            assert!(summaries.iter().any(|request| {
+                request.contains("context summarization assistant")
+                    && request.contains("bravo-secret-456")
+            }));
+            for summary in summaries {
+                assert!(!summary.contains("alpha-token-123"));
+                assert!(!summary.contains("scoped-alpha"));
+                assert!(!summary.contains("current-token-999"));
+            }
+        }
         harness
             .session
             .prompt("after-switch".to_string(), PromptOptions::default())
@@ -421,7 +491,8 @@ fn default_tools_keep_compacted_work_histories_isolated() {
         assert!(!preview.contains("current-token-999"));
         {
             let requests = requests.lock().unwrap_or_else(|p| p.into_inner());
-            let request = request_containing(&requests, "after-switch");
+            let request = request_containing(&harness, &requests, "after-switch");
+            assert!(!request.contains("context summarization assistant"));
             assert!(
                 !request.contains("summary: scoped-alpha"),
                 "Work B must not receive Work A's checkpoint: {request}"
@@ -447,7 +518,8 @@ fn default_tools_keep_compacted_work_histories_isolated() {
         );
         {
             let requests = requests.lock().unwrap_or_else(|p| p.into_inner());
-            let request = request_containing(&requests, "back-a");
+            let request = request_containing(&harness, &requests, "back-a");
+            assert!(!request.contains("context summarization assistant"));
             assert!(
                 request.contains("summary: scoped-alpha"),
                 "Work A must replay its own checkpoint: {request}"

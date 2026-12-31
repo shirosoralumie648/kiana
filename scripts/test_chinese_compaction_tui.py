@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """32K Chinese-context compaction against an isolated, usage-reporting SSE model."""
 import json
+import re
 import time
 import unittest
 
@@ -203,6 +204,49 @@ class ChineseCompaction(agent.Terminal):
         self.assertFalse(self.requests)
         self.quit()
 
+    def preflight_trace(self, count, offset):
+        # The last PTY frame often contains only the retry hint. Recover the budget
+        # from the isolated assistant error too, without printing messages or paths.
+        requests = self.requests[count:]
+        summaries = sum(map(summary_request, requests))
+        view = re.sub(r"\x1b\[[?0-9;>]*[A-Za-z~]", "",
+                      self.output[offset:].decode(errors="replace"))
+        errors = []
+        stop = "unknown"
+        checkpoints = 0
+        session_status = "missing"
+        try:
+            for path in (self.root / "agent" / "sessions").rglob("*.jsonl"):
+                with path.open(encoding="utf-8") as session:
+                    session_status = "ok"
+                    for line in session:
+                        entry = json.loads(line)
+                        if not isinstance(entry, dict):
+                            continue
+                        if entry.get("customType") == "kiana.work.context_checkpoint":
+                            checkpoints += 1
+                        message = entry.get("message")
+                        if isinstance(message, dict) and message.get("role") == "assistant":
+                            reason = message.get("stopReason")
+                            if reason in ("stop", "error", "length", "aborted", "tokenCapped", "turnCapped"):
+                                stop = reason
+                            if reason == "error":
+                                errors.append(str(message.get("errorMessage", ""))[:2048])
+        except (OSError, ValueError):
+            session_status = "incomplete"
+        text = "".join((view + "\n" + "\n".join(errors)).split())
+        budget = dict(re.findall(
+            r"(输入估算|系统提示词|工具说明|历史消息|输出安全余量|仅剩|最低需要|还差)([0-9]{1,10})", text))
+        markers = [label for label in ("已压缩", "已尝试自动压缩", "仍放不下", "空输入按Enter重试",
+                                       "ContextWindowExceeded", "AnswerRoomInsufficient",
+                                       "FixedContextTooLarge") if label in text]
+        previous = self.server.usages[:count]
+        usage = previous[-1][1] if previous else None
+        return (f"exit={self.proc.poll()}, previous_usage={usage}, "
+                f"summary_requests={summaries}, normal_requests={len(requests) - summaries}, "
+                f"session={session_status}, checkpoints={checkpoints}, errors={len(errors)}, last_stop={stop}, "
+                f"markers={markers}, budget={budget}")
+
     def test_preflight_compacts_before_oversized_request_and_keeps_original(self):
         self.send("/autocompact 90%", "28800 tokens")
         self.exchanges(lambda: any(usage >= 20000 for _, usage in self.server.usages))
@@ -210,8 +254,15 @@ class ChineseCompaction(agent.Terminal):
         count = len(self.requests)
         reply = f"回合回复{self.server.turns + 1:02}"
         large = "大段补充资料" * 1400
-        self.send(large, "正在压缩上下文")
-        self.wait_output(reply)
+        offset = len(self.output)
+        marker = "正在压缩上下文"
+        try:
+            self.send(large, marker)
+            marker = reply
+            self.wait_output(reply)
+        except AssertionError:
+            raise self.failureException(
+                f"Missing {marker!r}. {self.preflight_trace(count, offset)}") from None
         self.assertTrue(summary_request(self.requests[count]))
         regular = [r for r in self.requests[count:] if not summary_request(r)]
         self.assertEqual(len(regular), 1)

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { waitFor } from './fixture.mjs';
+import { startHostStream, waitFor } from './fixture.mjs';
 
 // Real extension host + project code against a scripted HTTP Host. Only the
 // vscode editor window API and the native sidecar bridge are stand-ins.
@@ -164,8 +164,7 @@ async function open(t, { recoverError, failAfterRecover } = {}) {
     for await (const part of request) raw += part;
     const url = new URL(request.url, 'http://local');
     if (url.searchParams.get('stream')) {
-      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      response.write('data: {"kind":"reply"}\n\n');
+      startHostStream(response, host.seq);
       stream = response;
       return;
     }

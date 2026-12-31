@@ -107,7 +107,7 @@ Agent 和 Work 工作台的 `/model` 列表最前面都有三档：**省钱**、
 
 **如何理解能力数据**
 
-- [OpenAI 的模型列表](https://developers.openai.com/api/reference/resources/models/methods/list/)只提供 ID 等基础信息，[Anthropic 的列表](https://platform.claude.com/docs/en/api/models/list)还可以提供输入、输出限制和能力。Kiana 不按 ID 前缀推断推理能力。远端和本地资料都没有数值时，暂用 8,192 个上下文 token 和 4,096 个输出 token 作为预算，详情会标为本地参考。`--list-models` 在账号目录中用 `~` 标出这类参考数值，用 `?` 标出未确认的能力。
+- [OpenAI 的模型列表](https://developers.openai.com/api/reference/resources/models/methods/list/)只提供 ID 等基础信息，[Anthropic 的列表](https://platform.claude.com/docs/en/api/models/list)还可以提供输入、输出限制和能力。Kiana 不按 ID 前缀推断推理能力。账号目录只返回 ID，且用户配置、公共目录和内置资料都没有提供窗口时，`/runtime --json` 的 `model.contextWindow` 为 `null`，`model.profile.origins.contextWindow` 为 `unknown`。如果最大输出也未知，暂用 4,096 个 token 作为本地输出预算。
 - `/runtime --json` 的 `model.profile.gateway.declared` 保存渠道声明，`origins` 说明各字段的生效来源，`thinkingLevels` 是当前可选档位。接口优先使用手动设置。只有在未指定接口时，兼容网关才可用明确的协议声明在 Chat Completions 和 Responses 之间选择。目录里的地址、密钥、请求头和请求体不会成为请求配置。
 - `model.profile.observed` 记录本次运行成功请求的输入和输出峰值、是否出现过推理内容或工具调用、请求过的思考档位。输入包含缓存命中和写入。请求成功无法证明服务端执行了指定档位，峰值也无法推导最大窗口。观测值不修改模型参数。
 - 该统计只存在本地运行时内存中，重载渠道配置、切换凭据或退出会清空相关统计。模型目录刷新只请求列表，不自动发起生成或预检请求。统计不包含提示词、回答、工具参数或密钥，无需打开遥测导出。
@@ -417,7 +417,7 @@ kiana --provider openai --list-models
 
 - 列出**当前认证就绪**的模型。要查看编译目录里的渠道列表，见[支持的 provider](#支持的-provider)。
 - 六列：`provider`、`model`、`context`、`max-out`、`thinking`、`images`；上下文/输出用
-  `K`/`M` 缩写。账号目录中 `~` 表示本地参考预算，`?` 表示缺少明确的能力声明。
+  `K`/`M` 缩写。账号目录中 `~` 表示本地参考值，`?` 表示未知的窗口或能力。窗口只有估算值时会标出 `(estimated)`，该值仅供参考。
 - 可选搜索词按 `"<provider> <id>"` 做模糊匹配；空白或 `/` 分隔的多个 token 必须全部命中。
   搜索词只有不以 `-` 或 `@` 开头时才会被消费。
 - 没有可用模型时，CLI 提示 `kiana auth login --provider PROVIDER`。用真实的渠道名代替 `PROVIDER`，登录后重新查询。用同一行前两列拼成 `--model PROVIDER/MODEL_ID`。若只想整理个人待办，见[无模型时可用的操作](personal-desk-web.md#选择对话模型)。

@@ -110,6 +110,8 @@ cargo check -p kiana-coding-agent --no-default-features
 `kiana-ai` 的 provider 适配器把厂商响应翻译成统一的 `AssistantMessageEvent`；
 按当前 provider 的错误类型、HTTP 状态、错误码和取消分支定位，再核对适配层对用户呈现的文案。协议字段以当前测试为准。
 
+`scripts/test_chinese_compaction_tui.py` 的发送前预检用例使用默认工具和 32000 token 窗口。等待压缩或回复失败时，先看追加长消息后的摘要和普通请求次数，再看隔离会话里的检查点数、最后一次回复的结束原因和预算。预算数字只从终端或会话错误中提取，缺失时不能据此断定请求被预检拦下。
+
 ### 5.2 代理
 
 `kiana-core::http_dispatcher` 统一配置代理与空闲超时；启动时先应用 bootstrap 设置，

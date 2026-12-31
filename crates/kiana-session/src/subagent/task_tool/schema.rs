@@ -42,24 +42,24 @@ fn common_properties() -> Value {
     json!({
         "description": {
             "type": "string",
-            "description": "Short (3-5 word) description of the delegated task for logs and UI."
+            "description": "Task summary for logs and UI (3-5 words)."
         },
         "prompt": {
             "type": "string",
-            "description": "The complete task for the subagent. It starts with no conversation context, so state the goal, constraints, relevant file paths and what to report back."
+            "description": "Give the goal, constraints, relevant paths and expected report. The worker sees no prior conversation."
         },
         "subagent_type": {
             "type": "string",
-            "description": "Agent profile name to run. Defaults to general-purpose. Built-in profiles: general-purpose (full inherited tool set for research or implementation), explore (read-only codebase search; accepts thoroughness), plan (read-only implementation planning), reviewer (read-only review with git_diff/git_status and severity-tagged findings). Custom profiles loaded from agent definition files are also accepted."
+            "description": "general-purpose (default) uses the full inherited tool set for research or implementation. Read-only profiles: explore (codebase search with thoroughness), plan (implementation planning), reviewer (git_diff/git_status review with severity-tagged findings). Custom agent file profiles are allowed."
         },
         "thoroughness": {
             "type": "string",
             "enum": ["quick", "medium", "thorough"],
-            "description": "Explore thoroughness level: quick for fast direct hits, medium (default) for definitions plus direct callers, thorough for exhaustive cross-module search. Only valid with subagent_type explore."
+            "description": "Only for explore. quick finds direct hits, medium (default) includes definitions and direct callers, thorough searches all modules exhaustively."
         },
         "resumable": {
             "type": "boolean",
-            "description": "Persist the child transcript so the run can be continued later with task_resume or task_send. Defaults to false. Requires a durable Work ledger."
+            "description": "Save the transcript for task_resume or task_send. Defaults to false. Requires a durable Work ledger."
         },
         "acceptance_criteria": {
             "type": "array",
@@ -78,27 +78,27 @@ fn pm_properties() -> Value {
         "work_id": {
             "type": "integer",
             "minimum": 1,
-            "description": "Project PM only. At Home, pass an existing numeric Work ID to continue that assignment. Omit for a new assignment or the currently focused Work."
+            "description": "Project PM only. At Home, supply the existing Work ID to continue. Omit for new or focused Work."
         },
         "final_submission": {
             "type": "boolean",
-            "description": "Project PM only. Request independent host verification of the final worker against the stored acceptance criteria, after its run is saved. Defaults to true for a non-resumable general-purpose PM task with tests_passed or file_written criteria. Set false for drafts and intermediate work. A queued background task has no verdict yet."
+            "description": "Project PM only. Request independent host verification against stored criteria once the final run is saved. Defaults to true for non-resumable general-purpose tasks with tests_passed or file_written. Use false for drafts and interim work. Queued jobs have no verdict yet."
         },
         "sub_pm": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Project PM only. Set subagent_type to sub-pm and authorize one foreground worker with a package token budget shared by lead and worker. Use only for a separable sub-goal.",
+            "description": "Project PM only. For a separable sub-goal, set subagent_type to sub-pm and authorize one foreground worker.",
             "required": ["worker", "token_budget"],
             "properties": {
                 "worker": {
                     "type": "string",
                     "enum": ["explore", "reviewer", "general-purpose"],
-                    "description": "Worker profile the sub-PM may dispatch: explore, reviewer, or general-purpose."
+                    "description": "Worker profile the sub-PM may dispatch."
                 },
                 "token_budget": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Positive combined token budget shared by the sub-PM lead and its worker."
+                    "description": "Positive token budget shared by the sub-PM and worker."
                 }
             }
         }
