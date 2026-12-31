@@ -92,6 +92,40 @@ class SnapshotTest(unittest.TestCase):
             updated = json.loads(snap_path.read_text(encoding="utf-8"))
             self.assertNotIn(STRICT_RULE, updated["variants"]["agent_precision"])
 
+    def test_only_desk_prompts_include_the_ordered_skill_directory(self):
+        variants = build_snapshot(REPO_ROOT)["variants"]
+        intro = "勿复述目录，问答和小修改直接处理。\n"
+        for name, text in variants.items():
+            with self.subTest(name=name):
+                if name in {"personal_desk", "personal_desk_ordered"}:
+                    self.assertEqual(text.count(intro), 1)
+                    listing = text.split(intro)[1].split("\n</mode_contract>")[0].splitlines()
+                    self.assertEqual(len(listing), 9)
+                    self.assertEqual(listing[0], "团队章程 组队定分工")
+                    self.assertEqual(listing[-1], "收尾复盘 交付后总结")
+                    self.assertNotIn("[pmp-team-charter]", text)
+                else:
+                    self.assertNotIn(intro, text)
+                    self.assertNotIn("团队章程 组队定分工", text)
+
+    def test_desk_hints_follow_the_source_without_changing_project_prompts(self):
+        with tempfile.TemporaryDirectory(prefix="sp-desk-") as temp:
+            root = Path(temp)
+            copy_sources(root)
+            baseline = build_snapshot(root)["variants"]
+            pmp = root / "crates/kiana-resources/src/system_prompt/pmp.rs"
+            original = pmp.read_text(encoding="utf-8")
+            pmp.write_text(original.replace("组队定分工", "新用途"), encoding="utf-8")
+            current = build_snapshot(root)["variants"]
+            changed = {name for name in current if current[name] != baseline[name]}
+            self.assertEqual(changed, {"personal_desk", "personal_desk_ordered"})
+            for name in changed:
+                self.assertEqual(current[name], baseline[name].replace("组队定分工", "新用途"))
+
+            pmp.write_text(original.replace('TeamCharter => "组队定分工",', ''), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing desk skill label for TeamCharter"):
+                build_snapshot(root)
+
     def test_added_source_file_is_detected(self):
         with tempfile.TemporaryDirectory(prefix="sp-snap-") as temp:
             root = Path(temp)
