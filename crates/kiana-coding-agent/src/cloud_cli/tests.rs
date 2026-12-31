@@ -289,6 +289,15 @@ fn validate_package_tree_requires_expected_layout() {
     .unwrap();
     assert!(validate_package_tree(&missing_catalog).is_err());
 
+    let missing_cpu = temp.path().join("missing-cpu");
+    write_tree(&missing_cpu, &format!("kiana-cloud-{VERSION}"), VERSION).unwrap();
+    std::fs::remove_file(missing_cpu.join(format!("kiana-cloud-{VERSION}/scripts/worker-cpu.mjs")))
+        .unwrap();
+    assert_eq!(
+        validate_package_tree(&missing_cpu).unwrap_err(),
+        "账号服务发行包缺少 scripts/worker-cpu.mjs"
+    );
+
     let extra = temp.path().join("extra");
     write_tree(&extra, &format!("kiana-cloud-{VERSION}"), VERSION).unwrap();
     std::fs::write(extra.join("unexpected.txt"), "x").unwrap();

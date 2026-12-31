@@ -32,6 +32,7 @@ const REQUIRED_FILES: &[&str] = &[
     "scripts/vapid.mjs",
     "scripts/node.mjs",
     "scripts/model-catalog.mjs",
+    "scripts/worker-cpu.mjs",
 ];
 
 const USAGE: &str = "\

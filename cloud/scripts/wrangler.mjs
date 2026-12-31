@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { workerCpuReport } from './worker-cpu.mjs';
 
 export const root = fileURLToPath(new URL('..', import.meta.url));
 export const template = readFileSync(join(root, 'wrangler.toml'), 'utf8');
@@ -154,7 +155,8 @@ export function account(env = process.env, run = command(env), request = fetch) 
         '。请核对账号和权限。',
     );
   }
-  return { id, wrangler, api };
+  const workerCpu = (name, limitMs) => workerCpuReport({ request, id, token, name, limitMs });
+  return { id, wrangler, api, workerCpu };
 }
 
 export function resourceNames(name = 'kiana-account') {
@@ -180,6 +182,10 @@ export function originFor(name, subdomain) {
 }
 
 export async function settings(api, name) {
+  return (await deploymentSettings(api, name))?.bindings ?? null;
+}
+
+export async function deploymentSettings(api, name) {
   const current = await api('/workers/scripts/' + name + '/settings', { missing: [10007, 10090] });
   if (!current) return null;
   if (!Array.isArray(current.bindings)) throw new SetupError('读取 Worker 绑定失败，已停止。');
@@ -187,7 +193,10 @@ export async function settings(api, name) {
   // query the names before deciding whether a new VAPID key is needed.
   const secrets = await api('/workers/scripts/' + name + '/secrets');
   if (!Array.isArray(secrets)) throw new SetupError('无法核对 Worker 密钥名称，已停止。');
-  return new Map([...current.bindings, ...secrets].map((v) => [v.name, v]));
+  return {
+    bindings: new Map([...current.bindings, ...secrets].map((v) => [v.name, v])),
+    cpuMs: current.limits?.cpu_ms,
+  };
 }
 
 // Wrangler supports an additive JSON secrets file on the initial publish.

@@ -45,6 +45,7 @@ def write_cloud_archive(path: Path, version: str = "0.1.0") -> None:
         f"{top}/scripts/vapid.mjs": b"export {};\n",
         f"{top}/scripts/node.mjs": b"export {};\n",
         f"{top}/scripts/model-catalog.mjs": b"export {};\n",
+        f"{top}/scripts/worker-cpu.mjs": b"export {};\n",
         f"{top}/web/index.html": b"<html></html>\n",
         f"{top}/migrations/0001_init.sql": b"CREATE TABLE t (id TEXT);\n",
     }

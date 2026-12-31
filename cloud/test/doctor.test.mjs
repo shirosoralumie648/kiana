@@ -46,6 +46,7 @@ test(
   async (t) => {
     const cloud = await startCloud(t);
     const { status, report } = check(cloud, devVarsFile(t, cloud.origin));
+    assert.match(report, /本地模式不读取 Cloudflare 的 Worker CPU/);
     assert.equal(status, 0, report);
     assert.ok(report.includes(migrations.at(-1)));
     assert.match(report, /未启用推送/);
