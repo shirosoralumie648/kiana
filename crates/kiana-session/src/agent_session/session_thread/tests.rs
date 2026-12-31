@@ -142,3 +142,22 @@ async fn detached_dispatch_can_commit_after_caller_drops() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_recent_reply_does_not_make_a_paused_host_live() {
+    let host = tokio::task::LocalSet::new();
+    host.run_until(async {
+        let _local = session_local_set().unwrap();
+        assert!(session_local_driver_is_live().await);
+    })
+    .await;
+    // The host still exists, but it is no longer driving its local tasks.
+    assert!(
+        !session_local_driver_is_live().await,
+        "paused host reused a stale reply"
+    );
+    host.run_until(async {
+        assert!(session_local_driver_is_live().await);
+    })
+    .await;
+}
