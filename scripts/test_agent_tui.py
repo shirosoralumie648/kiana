@@ -48,14 +48,17 @@ class Model(BaseHTTPRequestHandler):
         prompt = json.dumps([m for m in messages if m.get("role") == "user"], ensure_ascii=False)
         tools = [m for m in messages if m.get("role") == "tool"]
         try:
-            if tools:
-                self.chunk({"content": "已收到工具结果"}, "stop")
-            elif "SHOW_TOOL" in prompt:
-                self.tool("read", dict(path="README.md"))
-            elif "CHECK_EDIT" in prompt:
+            if "CHECK_EDIT" in prompt and not tools:
+                self.tool("read", dict(path="dialog.txt"), call_id="read-dialog")
+            elif (("CHECK_EDIT" in prompt and len(tools) == 1)
+                  or ("UNREAD_EDIT" in prompt and not tools)):
                 self.tool("edit", dict(path="dialog.txt", edits=[
                     dict(oldText="请输入密码继续\n", newText="请输入账号继续\n")
                 ]))
+            elif tools:
+                self.chunk({"content": "已收到工具结果"}, "stop")
+            elif "SHOW_TOOL" in prompt:
+                self.tool("read", dict(path="README.md"))
             elif "DELAY_WRITE" in prompt:
                 self.chunk({"content": "正在核对写入"})
                 self.server.release.wait(timeout=20)
@@ -392,6 +395,19 @@ class Decisions(Terminal):
         self.assertFalse((self.project / "approval.txt").exists())
         self.quit()
 
+    def test_unread_edit_returns_to_the_model_without_asking_for_approval(self):
+        path = self.project / "dialog.txt"
+        content = "请输入密码继续\n"
+        path.write_text(content)
+        self.send("UNREAD_EDIT", "已收到工具结果")
+        self.assertEqual(len(self.requests), 2)
+        _, results = current_turn(self.requests[1]["messages"])
+        self.assertEqual(len(results), 1)
+        self.assertIn("请先用 read", results[0]["content"])
+        self.assertNotIn("请求修改文件".encode(), self.output)
+        self.assertEqual(path.read_text(), content)
+        self.quit()
+
     def test_command_shows_full_preview_and_can_be_declined(self):
         self.send("CHECK_COMMAND", "请求运行命令")
         self.assertIn("运行命令前确认".encode(), self.output)
@@ -411,6 +427,11 @@ class EditReview(Terminal):
         content = "上一行\n请输入密码继续\n下一行\n"
         path.write_text(content)
         view = self.send("CHECK_EDIT", "请输入账号继续")
+        self.assertEqual(len(self.requests), 2)
+        _, results = current_turn(self.requests[1]["messages"])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["tool_call_id"], "read-dialog")
+        self.assertIn("请输入密码继续", results[0]["content"])
         self.assertIn("请求修改文件", view)
         self.assertIn("› 3 拒绝并说明原因", view)
         self.assertIn("│ 1 1   上一行", view)
@@ -425,6 +446,7 @@ class EditReview(Terminal):
             for word in ["密码", "账号"]:
                 self.assertIn(f"请输入\x1b[7m{word}\x1b[27m继续".encode(), self.output)
         self.confirm("本轮已停止")
+        self.assertEqual(len(self.requests), 2)
         self.assertEqual(path.read_text(), content)
         self.quit()
 
