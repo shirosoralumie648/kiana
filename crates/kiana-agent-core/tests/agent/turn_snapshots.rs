@@ -234,3 +234,53 @@ async fn prepared_context_only_appends_to_live_successful_updates() {
         }
     }
 }
+
+#[test]
+fn unchanged_declarations_require_exact_unique_schemas_and_no_other_deltas() {
+    use kiana_agent_core::agent_loop::tool_declarations_match;
+    use kiana_agent_core::types::AgentContext;
+
+    let mut tool = noop_tool();
+    tool.parameters = serde_json::json!({"type":"object", "properties":{}});
+    let mut declaration = tool_declaration(&tool.name);
+    declaration.description.clone_from(&tool.description);
+    declaration.parameters.clone_from(&tool.parameters);
+    let declaring = |tools| {
+        let mut message = system_message("instructions", 1);
+        let AgentMessage::Standard(Message::System(system)) = &mut message else {
+            unreachable!()
+        };
+        system.tools_added = Some(tools);
+        message
+    };
+    let mut context = AgentContext {
+        messages: vec![
+            declaring(vec![declaration.clone()]),
+            create_user_message("task"),
+        ],
+        tools: Some(vec![tool.clone()]),
+    };
+    assert!(tool_declarations_match(
+        &context,
+        &[system_message("note", 2)]
+    ));
+    let custom = custom_system_message("", None, Some(vec![declaration.clone()]), None, 3);
+    assert!(!tool_declarations_match(&context, &[custom]));
+    assert!(!tool_declarations_match(
+        &context,
+        &[declaring(vec![declaration.clone()])]
+    ));
+    let mut removed = system_message("", 4);
+    if let AgentMessage::Standard(Message::System(system)) = &mut removed {
+        system.tools_removed = Some(vec![ToolReference {
+            name: tool.name.clone(),
+        }]);
+    }
+    assert!(!tool_declarations_match(&context, &[removed]));
+    context.tools.as_mut().expect("declared tools")[0].parameters =
+        serde_json::json!({"properties":{}, "type":"object"});
+    assert!(!tool_declarations_match(&context, &[]));
+    context.messages = vec![declaring(vec![declaration.clone(), declaration])];
+    context.tools = Some(vec![tool.clone(), tool]);
+    assert!(!tool_declarations_match(&context, &[]));
+}

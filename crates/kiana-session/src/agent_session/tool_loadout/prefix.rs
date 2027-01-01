@@ -18,12 +18,37 @@ fn is_prefix(message: &AgentMessage) -> bool {
         })
 }
 
+// Only sections contribute to the prompt diff. Keep the canonical replay for
+// removals, key order and lenient custom messages, without copying tools or chat.
+fn section_history(messages: &[AgentMessage]) -> Vec<Message> {
+    let mut history = Vec::new();
+    for message in messages {
+        match message {
+            AgentMessage::Standard(Message::System(system)) if system.sections.is_some() => {
+                history.push(Message::System(SystemMessage {
+                    role: SystemRole::System,
+                    content: SystemContent::Text(String::new()),
+                    sections: system.sections.clone(),
+                    tools_added: None,
+                    tools_removed: None,
+                    timestamp: system.timestamp,
+                }));
+            }
+            AgentMessage::Custom(_) if message.role() == "system" => {
+                history.extend(convert_to_llm(std::slice::from_ref(message)));
+            }
+            _ => {}
+        }
+    }
+    history
+}
+
 pub(super) fn prompt_message(
     prompt: &LayeredSystemPrompt,
     baseline: Option<&[AgentMessage]>,
 ) -> Option<SystemMessage> {
     let previous = baseline
-        .and_then(|messages| get_current_system_message(&convert_to_llm(messages)))
+        .and_then(|messages| get_current_system_message(&section_history(messages)))
         .and_then(|message| message.sections)
         .unwrap_or_default();
     Some(SystemMessage {
@@ -77,5 +102,54 @@ impl Core {
         if self.on_pm_home() {
             crate::work_context::projection::remove_home_project_sections(&mut context.messages);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_replay_keeps_custom_updates_and_deletions_without_copying_chat() {
+        let patch = |entries: &[(&str, Option<&str>)]| {
+            AgentMessage::Standard(Message::System(SystemMessage {
+                role: SystemRole::System,
+                content: SystemContent::Text("static".into()),
+                sections: Some(
+                    entries
+                        .iter()
+                        .map(|(name, value)| ((*name).to_owned(), value.map(str::to_owned)))
+                        .collect(),
+                ),
+                tools_added: None,
+                tools_removed: None,
+                timestamp: 1,
+            }))
+        };
+        let mut custom = kiana_agent_core::types::JsonObject::new();
+        custom.insert("role".into(), "system".into());
+        custom.insert(
+            "sections".into(),
+            serde_json::json!({"mode":"updated","more":"yes"}),
+        );
+        let messages = [
+            patch(&[("mode", Some("first")), ("old", Some("remove"))]),
+            AgentMessage::Standard(Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Text("chat".into()),
+                timestamp: 2,
+            })),
+            AgentMessage::Custom(Box::new(custom)),
+            patch(&[("old", None)]),
+        ];
+        let replay = section_history(&messages);
+        assert_eq!(replay.len(), 3);
+        let expected =
+            get_current_system_message(&convert_to_llm(&messages)).expect("reference replay");
+        let actual = get_current_system_message(&replay).expect("projected sections");
+        assert_eq!(actual.sections, expected.sections);
+        let sections = actual.sections.expect("sections after deletion");
+        assert_eq!(sections["mode"].as_deref(), Some("updated"));
+        assert!(!sections.contains_key("old"));
     }
 }

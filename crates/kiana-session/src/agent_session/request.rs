@@ -170,13 +170,16 @@ impl Core {
     }
 
     /// 仅在作用域和窗口检查完成后，按一致顺序附加主请求和路由请求的临时上下文。
+    /// Returns whether the prechecked request needs another budget calculation.
     async fn attach_request_contexts(
         &self,
         context: &mut AgentContext,
         model: &Model,
         scoped: &crate::work_context::ScopedProjection,
-    ) {
-        if self.on_pm_home() {
+    ) -> bool {
+        let original_len = context.messages.len();
+        let pm_home = self.on_pm_home();
+        if pm_home {
             // Project hook hints and unscoped recovery excerpts can include
             // source code. Consume them without replaying them on a later turn.
             self.take_hook_contexts();
@@ -194,8 +197,19 @@ impl Core {
             self.attach_pending_memory_overlays(context);
             self.attach_requirement_overlays(context);
         }
-        self.apply_pm_rules(context, model);
+        let pm = self.is_pm();
+        if pm {
+            self.apply_pm_rules(context, model);
+        }
         self.attach_work_projection(context, model, scoped).await;
+        // Only ordinary Agent overlays are insertions. A skill patch also
+        // inserts its notice. PM rules can edit sections in place, and Work
+        // can change the projection, so always recheck those requests.
+        pm_home
+            || pm
+            || scoped.work_id.is_some()
+            || scoped.work_uid.is_some()
+            || context.messages.len() != original_len
     }
 
     // -- prepareRequest 投影 -------------------------------------------------
@@ -492,64 +506,4 @@ pub(crate) fn set_fast_mode_request_option(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
-    use kiana_agent_core::types::{AgentRequestUpdate, PrepareRequestContext, PrepareRequestFn};
-    use kiana_ai::auth::credential_store::InMemoryCredentialStore;
-    use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelsPathOption};
-
-    #[tokio::test]
-    async fn request_without_a_model_keeps_queued_hook_context() {
-        let dir = tempfile::tempdir().expect("session directory");
-        let cwd = dir.path().to_str().expect("UTF-8 directory").to_owned();
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
-                    credentials: Some(Arc::new(InMemoryCredentialStore::new())),
-                    models_path: ModelsPathOption::Disabled,
-                    refresh_on_create: Some(false),
-                    ..Default::default()
-                })
-                .await
-                .expect("model runtime");
-                let session = create_agent_session(CreateAgentSessionOptions {
-                    cwd: Some(cwd.clone()),
-                    agent_dir: Some(cwd.clone()),
-                    model: Some(Model::default()),
-                    model_runtime: Some(runtime),
-                    settings_manager: Some(SettingsManager::in_memory(Default::default())),
-                    session_manager: Some(
-                        SessionManager::in_memory(&cwd, None, None).expect("session manager"),
-                    ),
-                    no_tools: Some(NoTools::All),
-                    ..Default::default()
-                })
-                .await
-                .expect("session")
-                .session;
-                let core = &session.core;
-                let hook = "<hook-context>queued hook context</hook-context>";
-                lock(&core.pending_hook_contexts).push(hook.to_owned());
-                let previous: PrepareRequestFn =
-                    Arc::new(|_, _| Box::pin(async { Some(AgentRequestUpdate::default()) }));
-                let update = core
-                    .prepare_request_with_model(
-                        PrepareRequestContext {
-                            context: AgentContext::default(),
-                            model: core.agent.model(),
-                            thinking_level: core.agent.thinking_level(),
-                        },
-                        None,
-                        Some(previous),
-                        |_| None,
-                    )
-                    .await
-                    .expect("previous prepare update");
-                assert!(update.model.is_none() && update.context.is_none());
-                assert_eq!(*lock(&core.pending_hook_contexts), [hook]);
-                session.dispose();
-            })
-            .await;
-    }
-}
+mod tests;

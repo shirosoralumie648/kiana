@@ -26,9 +26,7 @@ use kiana_ai::types::{
     SystemMessage, SystemRole, TextContent, TextKind, Tool, ToolResultMessage, ToolResultRole,
     UserContentBlock,
 };
-use kiana_ai::utils::transcript::{
-    ToolStateChanges, get_current_tools, get_tool_state_changes, to_tool_declaration,
-};
+use kiana_ai::utils::transcript::{ToolStateChanges, get_current_tools, get_tool_state_changes};
 use kiana_ai::utils::validation::{
     check_json_schema, coerce_with_json_schema, collect_json_schema_errors, format_validation_path,
     normalize_optional_nulls, validate_tool_arguments, value_convert,
@@ -53,6 +51,8 @@ mod argument_repair;
 mod input;
 pub use input::QueuedMessageDelivery;
 pub(crate) use input::{DeliveryEventSink, GetRunInputs, RunEventSink, RunInput, RunQueues};
+mod tool_declarations;
+pub use tool_declarations::tool_declarations_match;
 mod tool_scheduler;
 mod tool_scope;
 mod tool_suggestions;
@@ -716,16 +716,19 @@ fn declare_tool_changes(context: &AgentContext, pending_messages: &mut Vec<RunIn
             }
         })
         .collect();
-    let transcript_messages = collect_transcript_messages(&context.messages, &baseline);
-    // 回放 `context.messages` 与 baseline 里的 system 消息得到的工具集。
-    let previous = get_current_tools(&transcript_messages);
-    // 当前可执行工具集投影成声明；`context.tools = None` 视作空集。
-    let current: Vec<Tool> = context
-        .tools
-        .as_ref()
-        .map(|tools| tools.iter().map(agent_tool_declaration).collect())
-        .unwrap_or_default();
-    let changes = get_tool_state_changes(&previous, &current);
+    let changes = if tool_declarations_match(context, &baseline) {
+        ToolStateChanges::default()
+    } else {
+        let transcript = collect_transcript_messages(&context.messages, &baseline);
+        let previous = get_current_tools(&transcript);
+        let current: Vec<_> = context
+            .tools
+            .iter()
+            .flatten()
+            .map(agent_tool_declaration)
+            .collect();
+        get_tool_state_changes(&previous, &current)
+    };
     let unchanged = changes.tools_added.is_empty() && changes.tools_removed.is_empty();
 
     if let Some(index) = system_index {
@@ -848,12 +851,12 @@ fn custom_system_projection(object: &JsonObject) -> SystemMessage {
 
 /// `toToolDeclaration(agentTool)`：把 `AgentTool` 投影成模型可见的工具声明。
 fn agent_tool_declaration(tool: &AgentTool) -> Tool {
-    to_tool_declaration(&Tool {
+    Tool {
         name: tool.name.clone(),
         description: tool.description.clone(),
         parameters: tool.parameters.clone(),
         constrained_sampling: tool.constrained_sampling.clone(),
-    })
+    }
 }
 
 /// `withToolChanges(message, changes)`：复制 system 消息，用 `changes` 替换工具字段。
