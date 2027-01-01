@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""每晚 Windows / macOS 全量测试和未引用快照检查：收集 JUnit 结果，维护 nightly-red issue。"""
+"""每晚 Windows / macOS 全量测试、未引用快照和 Intel Mac 安装包：收集结果，维护 nightly-red issue。"""
 
 import argparse
 import json
@@ -13,7 +13,7 @@ import gate_status
 
 PLATFORMS = ("windows", "macos")
 NAMES = {"windows": "Windows", "macos": "macOS"}
-EXTRA_JOBS = {"snapshots": "未引用快照"}
+EXTRA_JOBS = {"snapshots": "未引用快照", "intel-mac": "Intel Mac 安装包"}
 JUNIT = Path("target/nextest/ci/junit.xml")
 FAILURES = Path("scripts/nightly_failures.txt")
 LABEL = "nightly-red"
@@ -335,7 +335,7 @@ def extra_state(name, job):
         state["state"] = "green"
     elif result in RED_RESULTS:
         state["state"] = "red"
-        state["reasons"].append("未引用快照检查失败")
+        state["reasons"].append(f"{EXTRA_JOBS[name]}检查失败")
     elif result in UNKNOWN_RESULTS:
         state["state"] = "unknown"
         state["reasons"].append(f"任务 {result}，不算绿")
@@ -447,7 +447,7 @@ def issue_body(sha, run_id, run_number, states, allowed, failure_errors, load_er
         "2. 名单过期就删掉对应行；修好的测试不要留在名单里。",
         "3. 在 `dev` 上手动跑一次 `Nightly Windows and macOS tests` 确认。",
         "",
-        "这条由 CI 维护，两个系统都通过后自动关闭。",
+        "这条由 CI 维护，上表全部通过后自动关闭。",
         "",
         f"<!-- nightly-red run={run_number} -->",
     ]

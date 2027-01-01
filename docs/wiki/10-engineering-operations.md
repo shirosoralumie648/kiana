@@ -418,13 +418,17 @@ python3 -B scripts/check_terminal_leaks.py cargo test --locked --workspace
 | `account-mesh-tests` | `cloud/test/` 的测试，分 4 份。`account-mesh` 留着编译、控制台和打包检查 |
 | `check-windows`、`test-windows` | Clippy 一台，测试和安装脚本一台 |
 
-安装包检查（`ide.yml`）慢在给自己的代码做最高优化，缓存帮不上：依赖全部命中缓存时，Intel Mac 编主程序仍要 36 分钟。所以平时用低优化编译，只有 `release.yml` 调用时才用完整优化。安装脚本的测试放在 `kiana-core` 里，Windows 和 Mac 不用为它编整个主程序。
+安装包检查（`ide.yml`）慢在给自己的代码做最高优化，缓存帮不上：依赖全部命中缓存时，Intel Mac 编主程序仍要 36 分钟。所以平时用低优化编译，只有 `release.yml` 和每晚检查调用时才用完整优化。
+
+Intel Mac 安装包不在 PR 和推送 `dev` 时打，改成每晚打一次，发布前再打一次（2026-12 到 2027-01 量过：它要一小时左右，占住 5 台 Mac 里的一台，32 轮里没有单独发现过问题）。代价是只在 Intel Mac 上出现的安装包问题，要到当晚才知道。`release/**` 分支和 `release.yml` 照样打全四个平台，Intel Mac 红了就不能发布。
+
+安装脚本的测试放在 `kiana-core` 里，Windows 和 Mac 不用为它编整个主程序。
 
 脚本测试怎么分由 [`ci_parts.py`](../../scripts/ci_parts.py) 决定，按里面写的每个文件耗时排匀。新加的测试文件不用登记，会自动分进某一份。某一份明显变慢时，更新那张耗时表。
 
 检查用的编译缓存只在推送 `dev` 时保存，PR 只读。另外 `next` 的编译在推送 `next` 时存一份，发布构建每个平台存一份。仓库一共只有 10 GB，超了就删最久没用的，所以每晚检查、性能测试和真模型测试不存缓存。缓存的名字也算进任务里所有 `CARGO_` 开头的变量，共用一份缓存的任务要设得一样。
 
-每晚 [`nightly.yml`](../../.github/workflows/nightly.yml) 在 UTC 18:23 对 `dev` 跑 Windows 和 macOS 的全量 Rust 测试（`cargo nextest run --locked --workspace --profile ci --test-threads 4`），不参与白天的推送拦截。每轮开始只解析一次 `dev` 完整提交号，两个系统、快照检查和汇总都检出该版本及其失败名单。结果摘要写明各跑了多少条、跳过多少条；汇总核验两份摘要的完整提交号与计划版本一致，缺失或不一致时保留结果与失败详情，不自动关单。同一次夜里还有一个 Linux 的 `snapshots` 任务，跑 `cargo insta test --workspace --unreferenced=reject --check --test-runner nextest` 检查没人引用的快照（`--unreferenced=reject` 让未引用的快照直接判失败）。当前在这两个系统上过不了的测试记在 [`scripts/nightly_failures.txt`](../../scripts/nightly_failures.txt)，这份名单只许变短：修好一条就删掉对应行，名单里的测试不再失败或消失时夜检也会红。出现名单外失败、名单过期、测试报告缺失、任务失败或未引用快照检查失败时，`report` 任务会自动新建或更新一条带 `nightly-red` 标签的 issue；两个系统都通过且未引用快照检查也通过后自动关闭。手动触发用 `workflow_dispatch`。
+每晚 [`nightly.yml`](../../.github/workflows/nightly.yml) 在 UTC 18:23 对 `dev` 跑 Windows 和 macOS 的全量 Rust 测试（`cargo nextest run --locked --workspace --profile ci --test-threads 4`），不参与白天的推送拦截。每轮开始只解析一次 `dev` 完整提交号，两个系统、快照检查和汇总都检出该版本及其失败名单。结果摘要写明各跑了多少条、跳过多少条；汇总核验两份摘要的完整提交号与计划版本一致，缺失或不一致时保留结果与失败详情，不自动关单。同一次夜里还调用 `ide.yml` 打一份 Intel Mac 安装包，装好并打开窗口，设置和正式发布一样。另有一个 Linux 的 `snapshots` 任务，跑 `cargo insta test --workspace --unreferenced=reject --check --test-runner nextest` 检查没人引用的快照（`--unreferenced=reject` 让未引用的快照直接判失败）。当前在这两个系统上过不了的测试记在 [`scripts/nightly_failures.txt`](../../scripts/nightly_failures.txt)，这份名单只许变短：修好一条就删掉对应行，名单里的测试不再失败或消失时夜检也会红。出现名单外失败、名单过期、测试报告缺失、任务失败、未引用快照检查失败或 Intel Mac 安装包没通过时，`report` 任务会自动新建或更新一条带 `nightly-red` 标签的 issue；这四项都通过后自动关闭。手动触发用 `workflow_dispatch`。
 
 每晚 [`perf.yml`](../../.github/workflows/perf.yml) 在固定 `ubuntu-24.04` 上用正式版编译设置测 `--help` 冷启动、第一屏、2,000 行一帧、流式一帧，写进 `perf-trend` issue 的最近 30 天表；连续两晚比前 7 晚中位数慢 20% 以上才开 `perf-regression` issue。PR 的 `perf-smoke` 只跑两个 bench 的 `--smoke` 确认没坏，不看快慢。汇总和判定在 [`scripts/perf_report.py`](../../scripts/perf_report.py)。手动触发用 `workflow_dispatch`。
 
@@ -453,7 +457,7 @@ python3 -m unittest discover -s evals/tools -p 'test_*.py'
 | 只有 Wiki、`AGENTS.md`、issue 和 PR 模板、钩子，或开发流程用的脚本 | 只跑 `gate-contract`：文档链接、Wiki 状态、开发规则、脚本测试等。其他任务显示为跳过，整次运行仍然是绿的 |
 | 文档会被程序或测试读到，例如 `docs/wiki/user/cli.md` | 全部 |
 | 还有别的文件 | 全部。PR 上 Mac 和安装包按下面的规则少跑 |
-| `release/**` 分支、发布时调用的 IDE 构建 | 全部 |
+| `release/**` 分支、发布时调用的 IDE 构建 | 全部，包括 Intel Mac 安装包。其他时候它[每晚才打](#长任务分到几台机器) |
 
 PR 上还有两条，让 Agent 开很多 PR 时也不用排半天队（2026-12-26 用户同意）：
 
@@ -463,9 +467,9 @@ PR 上还有两条，让 Agent 开很多 PR 时也不用排半天队（2026-12-2
 | 任务 | PR 改到什么才跑 |
 | --- | --- |
 | Mac 沙箱、配置和安装脚本测试 | `kiana-sandbox`、`kiana-config`、安装脚本、依赖和编译器版本，或任何写了 `target_os = "macos"` 的 Rust 文件 |
-| Mac、Windows 的 IDE 安装包 | `ide/`、`kiana-desktop-core`、安装包里的图标和许可文件、依赖和编译器版本 |
+| Apple 芯片 Mac、Windows 的 IDE 安装包 | `ide/`、`kiana-desktop-core`、安装包里的图标和许可文件、依赖和编译器版本 |
 
-其他 PR 不跑这两项，合进 `dev` 后照样全部跑，所以 `dev` 变绿、更新 `master` 和发布的要求都没变。代价是少数只在 Mac 或安装包上出现的问题，要合并后才发现。Linux 的 IDE 安装包和 Windows 的编译、测试仍然每个改程序的 PR 都跑。名单在 `ci_scope.py` 的 `SCARCE`。
+其他 PR 不跑这两项，合进 `dev` 后照样跑，所以 `dev` 变绿、更新 `master` 和发布的要求都没变。代价是少数只在 Mac 或安装包上出现的问题，要合并后才发现。Linux 的 IDE 安装包和 Windows 的编译、测试仍然每个改程序的 PR 都跑。名单在 `ci_scope.py` 的 `SCARCE`。
 
 - **和谁比**：PR 和它要合进的分支比。推送到 `dev` 时，和同一个工作流最近一次通过的提交比，不和上一个提交比。这样，还没通过的代码后面跟一个文档提交，照样全部跑，不会算绿。
 - **哪些文档会被读到**：脚本每次现查，不用手工登记。代码里写了这个文档的路径就算，只在注释里提到不算。
@@ -507,7 +511,7 @@ VS Code 扩展没有独立构建脚本。打包 VSIX 时，CI 使用 `@vscode/vs
 
 | 产物 | 工作流与验证 |
 | --- | --- |
-| CLI、兼容客户端、VSIX 与 Kiana IDE 安装包 | `release.yml` 为同一提交构建和核对附件。独立 IDE 由 `ide.yml` 执行四个平台的安装和窗口测试。见 [Kiana IDE 的构建与发布](13-release-and-compatibility.md#kiana-ide-的构建与发布) |
+| CLI、兼容客户端、VSIX 与 Kiana IDE 安装包 | `release.yml` 为同一提交构建和核对附件。独立 IDE 由 `ide.yml` 执行四个平台的安装和窗口测试，其中 Intel Mac 只在每晚和发布前跑。见 [Kiana IDE 的构建与发布](13-release-and-compatibility.md#kiana-ide-的构建与发布) |
 | 公共模型目录 | `catalog-update.yml` 向 `dev` 提交供审查的 PR，`catalog-publish.yml` 从默认分支将已核对的目录发布到配置好的 R2。见[目录流程](13-release-and-compatibility.md#公共模型目录的更新与发布) |
 | Cloud Worker 和控制台 | `cloud.yml` 在本地 Worker 上验证服务。配置独立 Pages 后，`cloud-preview.yml` 可生成同仓库 PR 的静态预览。生产部署和迁移通过 `cloud/` 的部署入口执行。见 [Cloud 的检查、预览与部署](13-release-and-compatibility.md#cloud-的检查预览与部署) |
 

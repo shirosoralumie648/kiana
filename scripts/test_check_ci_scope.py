@@ -200,12 +200,37 @@ class Workflows(unittest.TestCase):
         self.assertIn(f"    if: needs.changes.outputs.full == 'true' && {asks} != 'false'\n",
                       gate["verify-seatbelt-macos"])
         self.assertEqual([job for job, body in cloud.items() if asks in body], [])
-        few, every = re.search(rf"fromJSON\({asks} == 'false' && '(.+?)' \|\| '(.+?)'\)", ide["package"], re.S).groups()
-        self.assertEqual([row["target"] for row in json.loads(few)], ["linux-x86_64"])
-        self.assertEqual([row["target"] for row in json.loads(every)],
-                         ["linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"])
+        self.assertEqual(self.packages("refs/pull/1/merge", scarce="false"), ["linux-x86_64"])
         for jobs in (gate, ide):
             self.assertIn("      scarce: ${{ steps.scope.outputs.scarce }}\n", jobs["changes"])
+
+    def packages(self, ref, scarce="true", revision="", intel_mac_only=False):
+        """The installers that ide.yml builds. GitHub's && and || choose a value the way Python's and/or do."""
+        choice = re.search(r"include: >-\n\s+\$\{\{ fromJSON\((.+?)\) \}\}\n", self.jobs("ide.yml")["package"], re.S)[1]
+        for name, value in (("inputs.intel_mac_only", intel_mac_only), ("inputs.revision", revision),
+                            ("startsWith(github.ref, 'refs/heads/release/')", ref.startswith("refs/heads/release/")),
+                            ("needs.changes.outputs.scarce", scarce)):
+            self.assertIn(name, choice)
+            choice = choice.replace(name, repr(value))
+        choice = choice.replace("&&", " and ").replace("||", " or ").replace("'[", "'''[").replace("]'", "]'''")
+        return [row["target"] for row in json.loads(eval(f"({choice})", {}))]  # Only text from our own workflow.
+
+    def test_the_intel_mac_package_is_built_every_night_and_before_a_release(self):
+        every = ["linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"]
+        usual = [name for name in every if name != "macos-x86_64"]
+        self.assertEqual(self.packages("refs/heads/dev"), usual)
+        self.assertEqual(self.packages("refs/pull/1/merge"), usual)
+        self.assertEqual(self.packages("refs/heads/release/v1.0.0"), every)
+        self.assertEqual(self.packages("refs/heads/master", revision="a" * 40), every)
+        self.assertEqual(self.packages("refs/heads/master", revision="a" * 40, intel_mac_only=True), ["macos-x86_64"])
+        nightly, release = self.jobs("nightly.yml"), self.jobs("release.yml")
+        self.assertIn("    uses: ./.github/workflows/ide.yml ", nightly["intel-mac"])
+        self.assertIn("    with:\n      revision: ${{ needs.resolve.outputs.sha }}\n      intel_mac_only: true\n",
+                      nightly["intel-mac"])
+        self.assertNotIn("    if:", nightly["intel-mac"])
+        # Without the job in needs, a red package would not reach the nightly record.
+        self.assertRegex(nightly["report"], r"needs: \[.*\bintel-mac\b.*\]")
+        self.assertNotIn("intel_mac_only", release["ide"])
 
     def test_the_desktop_bridge_is_linted_on_one_machine_while_every_system_compiles_all_of_it(self):
         steps = [step for step in self.jobs("ide.yml")["package"].split("\n      - ") if "cargo clippy" in step]
@@ -215,7 +240,7 @@ class Workflows(unittest.TestCase):
         for path in (devloop.ROOT / "ide/native/src").rglob("*.rs"):
             self.assertNotRegex(path.read_text(encoding="utf-8"), r"#!?\[cfg", "有只在某个平台编译的代码时，每个平台都要跑 Clippy")
 
-    def test_only_a_release_waits_for_full_optimization(self):
+    def test_only_a_release_and_the_nightly_run_wait_for_full_optimization(self):
         package = self.jobs("ide.yml")["package"]
         self.assertIn("      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ inputs.revision && '3' || '1' }}\n", package)
         calls = re.search(r"uses: \./\.github/workflows/ide\.yml\n    with:\n((?:      .+\n)+)",
