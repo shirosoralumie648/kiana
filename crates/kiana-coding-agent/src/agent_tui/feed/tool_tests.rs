@@ -394,10 +394,16 @@ async fn load_replays_nested_script_calls_as_numbered_steps() {
             let mut feed = Feed::load(&session, false);
             feed.set_tools(ToolDisplay::Detailed);
             assert!(feed.tool_items().any(|item| item["durationMs"] == 3019.0));
-            let rendered = view(&mut feed);
-            assert!(rendered.contains("脚本第 1 步"), "{rendered}");
-            assert!(rendered.contains("脚本第 2 步"), "{rendered}");
-            assert!(rendered.contains("boom"), "{rendered}");
+            for (locale, first, second) in [
+                (Locale::Chinese, "脚本第 1 步", "脚本第 2 步"),
+                (Locale::English, "Script step 1", "Script step 2"),
+            ] {
+                feed.set_locale(locale);
+                let rendered = view(&mut feed);
+                assert!(rendered.contains(first), "{rendered}");
+                assert!(rendered.contains(second), "{rendered}");
+                assert!(rendered.contains("boom"), "{rendered}");
+            }
         })
         .await;
 }
