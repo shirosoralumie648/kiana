@@ -34,7 +34,9 @@ use super::{
     fail_tool_calls_from_truncated_message, is_aborted, lock, model_level_to_ai, now_unix_ms,
     reasoning_or_off, sync_assistant_message,
 };
-use crate::agent::turn_hook::{RunConfig, SharedFinishTurnFn};
+use crate::agent::turn_hook::{
+    HookContext, HookContexts, PrepareTurn, RunConfig, SharedFinishTurnFn,
+};
 use crate::budget::{BudgetStopReason, BudgetWarning, final_turn_instruction, usage_token_count};
 use crate::loop_guard::{LoopDetection, LoopGuardOutcome, tool_result_text};
 use crate::types::{
@@ -67,7 +69,9 @@ pub(super) async fn run_loop(
         emit,
         stream_fn,
         queues,
+        hook_contexts: options.hook_contexts,
         finish: options.finish_turn,
+        prepare: options.prepare_turn,
         last_turn: None,
         pending_messages: Vec::new(),
         edit_reminder: EditReminder::default(),
@@ -90,7 +94,9 @@ struct Run<'a> {
     emit: RunEventSink,
     stream_fn: StreamFn,
     queues: RunQueues,
+    hook_contexts: HookContexts,
     finish: Option<SharedFinishTurnFn>,
+    prepare: Option<PrepareTurn>,
     last_turn: Option<Arc<AgentTurnContext>>,
     pending_messages: Vec<RunInput>,
     edit_reminder: EditReminder,
@@ -248,8 +254,11 @@ impl Run<'_> {
     ) -> bool {
         let mut prepared_messages = Vec::new();
         if let Some(turn) = self.last_turn.take() {
-            if let Some(prepare) = &self.config.prepare_next_turn
-                && let Some(update) = prepare(Arc::unwrap_or_clone(turn)).await
+            // Steering remains queued until after preparation. The live history
+            // here is still the one observed at the end of the preceding turn.
+            if let Some(prepare) = &self.prepare
+                && let Some(update) =
+                    prepare(Arc::unwrap_or_clone(turn), &self.context, self.new_messages).await
             {
                 if let Some(context) = update.context {
                     self.context = context;
@@ -299,7 +308,7 @@ impl Run<'_> {
         if let Some(prepare) = &self.config.prepare_request
             && let Some(update) = prepare(
                 PrepareRequestContext {
-                    context: self.context.clone(),
+                    context: self.hook_contexts.prepare.select(&self.context).clone(),
                     model: self.config.model.clone(),
                     thinking_level: reasoning_or_off(&self.config),
                 },
@@ -411,8 +420,11 @@ impl Run<'_> {
         let turn = Arc::new(AgentTurnContext {
             message: message.clone(),
             tool_results: tool_results.clone(),
-            context: self.context.clone(),
-            new_messages: self.new_messages.clone(),
+            context: self.hook_contexts.finish.select(&self.context).clone(),
+            new_messages: match self.hook_contexts.finish {
+                HookContext::Full => self.new_messages.clone(),
+                HookContext::Empty => Vec::new(),
+            },
         });
         self.last_turn = Some(Arc::clone(&turn));
         let decision = match &self.finish {
@@ -461,16 +473,23 @@ impl Run<'_> {
                 false,
             )
         } else {
-            self.control
+            // The loop cannot mutate the transcript while the batch runs.
+            // A nested tool may retain the scope; only then copy on return.
+            let context = Arc::new(std::mem::take(&mut self.context));
+            let outcome = self
+                .control
                 .drain_at_deadline(execute_tool_calls(
-                    &self.context,
+                    Arc::clone(&context),
                     message,
                     &self.config,
                     &self.queues,
                     self.control.signal.clone(),
                     &self.emit.event,
+                    self.hook_contexts,
                 ))
-                .await
+                .await;
+            self.context = Arc::unwrap_or_clone(context);
+            outcome
         };
         if let Some(budget) = &self.config.budget {
             let mut budget = lock(budget);

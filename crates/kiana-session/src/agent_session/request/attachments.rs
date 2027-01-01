@@ -3,14 +3,17 @@ use super::*;
 use kiana_session_core::compaction::answer_room_fits;
 
 impl Core {
+    /// Called immediately after a successful precheck for this model, including
+    /// any refresh after compaction. An unchanged request has the same budget.
     pub(super) async fn attach_checked_contexts(
         &self,
         context: &mut AgentContext,
         model: &Model,
         scoped: &crate::work_context::ScopedProjection,
     ) {
-        self.attach_request_contexts(context, model, scoped).await;
-        if let Some(error) = self.check_final_request_fits(model, context) {
+        if self.attach_request_contexts(context, model, scoped).await
+            && let Some(error) = self.check_final_request_fits(model, context)
+        {
             self.reject_prompt_note_request();
             *lock(&self.pending_stream_error) = Some(error);
         }
@@ -31,6 +34,15 @@ impl Core {
             transcript_for_context(context),
         );
         match precheck_input_with_defaults(&transcript, model) {
+            Ok(input)
+                if answer_room_fits(
+                    input.estimated_input_tokens,
+                    model.context_window.unwrap_or(0),
+                    model.max_tokens,
+                ) =>
+            {
+                return None;
+            }
             Ok(_) => {}
             Err(_) if self.compiled_history_fits(model, &transcript) => return None,
             Err(error) => return Some(error.into()),
@@ -71,10 +83,10 @@ impl Core {
     }
 
     fn attach_recovery_if_fits(context: &mut AgentContext, model: &Model, text: String) {
-        let mut candidate = context.clone();
+        let original_len = context.messages.len();
         // CTX-03：恢复附件包含文件正文、工具输出与技能正文，是低信任参考数据。
         // 它只能以 user 消息进入请求，不能提升为 system 指令。
-        candidate
+        context
             .messages
             .push(AgentMessage::Standard(Message::User(UserMessage {
                 role: UserRole::User,
@@ -83,20 +95,19 @@ impl Core {
             })));
         let transcript = kiana_ai::api::input_projection::project_transcript_for_model(
             model,
-            transcript_for_context(&candidate),
+            transcript_for_context(context),
         );
-        let Ok(input) = precheck_input_with_defaults(&transcript, model) else {
-            return;
-        };
-        // An optional attachment must leave the same answer budget as final dispatch.
-        if !answer_room_fits(
-            input.estimated_input_tokens,
-            model.context_window.unwrap_or(0),
-            model.max_tokens,
-        ) {
-            return;
+        // This is the private request copy. Roll back only our optional insertion
+        // if it would crowd out either mandatory input or the minimum answer.
+        if !precheck_input_with_defaults(&transcript, model).is_ok_and(|input| {
+            answer_room_fits(
+                input.estimated_input_tokens,
+                model.context_window.unwrap_or(0),
+                model.max_tokens,
+            )
+        }) {
+            context.messages.truncate(original_len);
         }
-        *context = candidate;
     }
 
     /// 把内容重试的短提醒注入本次请求副本（#415）。
@@ -174,7 +185,16 @@ mod tests {
             .messages
             .push(user("。".repeat(remaining as usize)));
         let mut boundary = required.clone();
+        let text_address = |request: &AgentContext| match &request.messages[0] {
+            AgentMessage::Standard(Message::User(UserMessage {
+                content: UserContent::Text(text),
+                ..
+            })) => text.as_ptr(),
+            _ => panic!("expected the original text"),
+        };
+        let original = text_address(&boundary);
         Core::attach_recovery_if_fits(&mut boundary, &model, recovery.clone());
+        assert_eq!(original, text_address(&boundary));
         assert_eq!(boundary.messages.len(), required.messages.len() + 1);
         assert!(boundary.messages.starts_with(&required.messages));
         assert!(
@@ -199,6 +219,8 @@ mod tests {
         required.messages.push(extra);
         let mut request = required.clone();
         Core::attach_recovery_if_fits(&mut request, &model, recovery);
+        assert_eq!(request.messages, required.messages);
+        Core::attach_recovery_if_fits(&mut request, &model, "x".repeat(200_000));
         assert_eq!(request.messages, required.messages);
     }
 }

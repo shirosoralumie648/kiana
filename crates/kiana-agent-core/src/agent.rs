@@ -139,8 +139,8 @@ use crate::stream_fn::{DefaultStreamFnError, require_default_stream_fn};
 use crate::types::{
     AfterToolCallFn, AgentContext, AgentEvent, AgentLoopConfig, AgentLoopTurnUpdate, AgentMessage,
     AgentState, AgentTool, BeforeToolCallFn, BoxFuture, DEFAULT_MAX_TOOL_CONCURRENCY, FinishTurnFn,
-    GetApiKeyFn, JsonValue, PrepareNextTurnContext, PrepareNextTurnFn, PrepareRequestFn, StreamFn,
-    StreamFnGuard, ThinkingLevel, ToolExecutionMode, TransformContextFn,
+    GetApiKeyFn, JsonValue, PrepareNextTurnContext, PrepareRequestFn, StreamFn, StreamFnGuard,
+    ThinkingLevel, ToolExecutionMode, TransformContextFn,
 };
 
 pub(crate) mod continuation;
@@ -150,7 +150,7 @@ mod pending_queue;
 mod run;
 pub(crate) mod turn_hook;
 pub use turn_hook::SharedFinishTurnFn;
-use turn_hook::{FinishTurn, RunConfig};
+use turn_hook::{FinishTurn, HookContext, HookContexts, RunConfig};
 
 use listener::ListenerEntry;
 pub use listener::{AgentListener, AgentPersistenceListener, Subscription};
@@ -615,6 +615,7 @@ struct AgentConfig {
     on_provider_stream_event: Option<OnProviderStreamEventFn>,
     before_tool_call: Option<BeforeToolCallFn>,
     after_tool_call: Option<AfterToolCallFn>,
+    hook_contexts: HookContexts,
     finish_turn: Option<FinishTurn>,
     prepare_request: Option<PrepareRequestFn>,
     prepare_next_turn: Option<AgentPrepareNextTurnFn>,
@@ -713,6 +714,7 @@ impl Agent {
                     on_payload_async: options.on_payload_async,
                     on_response: options.on_response,
                     on_provider_stream_event: options.on_provider_stream_event,
+                    hook_contexts: HookContexts::default(),
                     before_tool_call: options.before_tool_call,
                     after_tool_call: options.after_tool_call,
                     finish_turn: options.finish_turn.map(FinishTurn::Owned),
@@ -989,7 +991,9 @@ impl Agent {
 
     /// `beforeToolCall = f`。
     pub fn set_before_tool_call(&self, before_tool_call: Option<BeforeToolCallFn>) {
-        lock(&self.inner.config).before_tool_call = before_tool_call;
+        let mut config = lock(&self.inner.config);
+        config.before_tool_call = before_tool_call;
+        config.hook_contexts.before = HookContext::Full;
     }
 
     /// `afterToolCall`。
@@ -999,7 +1003,9 @@ impl Agent {
 
     /// `afterToolCall = f`。
     pub fn set_after_tool_call(&self, after_tool_call: Option<AfterToolCallFn>) {
-        lock(&self.inner.config).after_tool_call = after_tool_call;
+        let mut config = lock(&self.inner.config);
+        config.after_tool_call = after_tool_call;
+        config.hook_contexts.after = HookContext::Full;
     }
 
     /// `finishTurn`。
@@ -1012,7 +1018,9 @@ impl Agent {
 
     /// `finishTurn = f`。
     pub fn set_finish_turn(&self, finish_turn: Option<FinishTurnFn>) {
-        lock(&self.inner.config).finish_turn = finish_turn.map(FinishTurn::Owned);
+        let mut config = lock(&self.inner.config);
+        config.finish_turn = finish_turn.map(FinishTurn::Owned);
+        config.hook_contexts.finish = HookContext::Full;
     }
 
     /// Read the hook for chaining while preserving shared snapshots.
@@ -1025,7 +1033,9 @@ impl Agent {
 
     /// Replace the finish hook with one that can share the next turn's snapshot.
     pub fn set_shared_finish_turn(&self, finish_turn: Option<SharedFinishTurnFn>) {
-        lock(&self.inner.config).finish_turn = finish_turn.map(FinishTurn::Shared);
+        let mut config = lock(&self.inner.config);
+        config.finish_turn = finish_turn.map(FinishTurn::Shared);
+        config.hook_contexts.finish = HookContext::Full;
     }
 
     /// `prepareRequest`。
@@ -1035,7 +1045,9 @@ impl Agent {
 
     /// `prepareRequest = f`。
     pub fn set_prepare_request(&self, prepare_request: Option<PrepareRequestFn>) {
-        lock(&self.inner.config).prepare_request = prepare_request;
+        let mut config = lock(&self.inner.config);
+        config.prepare_request = prepare_request;
+        config.hook_contexts.prepare = HookContext::Full;
     }
 
     /// `prepareNextTurn`（旧形态）。
@@ -1060,7 +1072,9 @@ impl Agent {
         &self,
         prepare_next_turn_with_context: Option<AgentPrepareNextTurnWithContextFn>,
     ) {
-        lock(&self.inner.config).prepare_next_turn_with_context = prepare_next_turn_with_context;
+        let mut config = lock(&self.inner.config);
+        config.prepare_next_turn_with_context = prepare_next_turn_with_context;
+        config.hook_contexts.next = HookContext::Full;
     }
 
     /// `sessionId`。
@@ -1688,28 +1702,36 @@ impl Agent {
             || config.prepare_next_turn.is_some()
         {
             let inner = Arc::clone(&self.inner);
-            let prepare: PrepareNextTurnFn = Arc::new(move |context: PrepareNextTurnContext| {
-                let inner = Arc::clone(&inner);
-                Box::pin(async move {
+            let deferred = matches!(config.hook_contexts.finish, HookContext::Empty);
+            let prepare: turn_hook::PrepareTurn =
+                Arc::new(move |mut turn, context, new_messages| {
                     let signal = lock(&inner.active_run)
                         .as_ref()
                         .map(|run| run.signal.clone());
-                    let (with_context, legacy) = {
+                    let (with_context, legacy, history) = {
                         let config = lock(&inner.config);
                         (
                             config.prepare_next_turn_with_context.clone(),
                             config.prepare_next_turn.clone(),
+                            config.hook_contexts.next,
                         )
                     };
-                    match with_context {
-                        Some(with_context) => with_context(context, signal).await,
-                        None => match legacy {
-                            Some(legacy) => legacy(signal).await,
-                            None => None,
-                        },
+                    if with_context.is_some() && deferred && matches!(history, HookContext::Full) {
+                        turn.context = context.clone();
+                        turn.new_messages = new_messages.to_vec();
                     }
-                })
-            });
+                    // The hook may unregister itself while constructing its
+                    // future. Keep its captures until that future has finished.
+                    Box::pin(async move {
+                        match with_context {
+                            Some(hook) => hook(turn, signal).await,
+                            None => match legacy {
+                                Some(hook) => hook(signal).await,
+                                None => None,
+                            },
+                        }
+                    })
+                });
             Some(prepare)
         } else {
             None
@@ -1723,7 +1745,7 @@ impl Agent {
             get_api_key: config.get_api_key,
             finish_turn: None,
             prepare_request: config.prepare_request,
-            prepare_next_turn,
+            prepare_next_turn: None,
             get_steering_messages: None,
             get_follow_up_messages: None,
             tool_execution: Some(config.tool_execution),
@@ -1736,6 +1758,8 @@ impl Agent {
         };
         RunConfig {
             settings,
+            prepare_turn: prepare_next_turn,
+            hook_contexts: config.hook_contexts,
             finish_turn: config.finish_turn.map(FinishTurn::into_shared),
         }
     }
