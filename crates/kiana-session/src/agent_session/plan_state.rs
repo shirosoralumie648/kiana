@@ -133,7 +133,7 @@ pub(super) fn entry_data(
     )
 }
 
-pub(super) fn fold(entries: &[SessionEntry]) -> SessionPlanState {
+pub(super) fn fold<'a>(entries: impl IntoIterator<Item = &'a SessionEntry>) -> SessionPlanState {
     let mut state = SessionPlanState::default();
     for entry in entries {
         if let SessionEntry::Custom(custom) = entry {
