@@ -356,7 +356,8 @@ def stable_problems(tip, root=devloop.ROOT):
     """The stable branch only moves to a commit of the development branch whose every push check is green."""
     stable, dev = devloop.STABLE, devloop.DEV
     if not devloop.git("branch", "-r", "--contains", tip, "--list", f"origin/{dev}", root=root, check=False).strip():
-        return [f"{stable} 只能前进到 {dev} 上已有的提交。先把改动合进 {dev}，变绿后再更新 {stable}。"]
+        return [f"{stable} 只能前进到 {dev} 上已有的提交。先把改动合进 {dev}，变绿后再更新 {stable}。"
+                f"已经合进去的话，本机记的 origin/{dev} 是旧的，先运行 git fetch origin。"]
     waiting = []
     for workflow in (WORKFLOW, *OTHERS):
         reply = api(f"actions/workflows/{workflow}/runs?head_sha={tip}&event=push&per_page=10")

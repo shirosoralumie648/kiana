@@ -669,6 +669,7 @@ class Gate(unittest.TestCase):
         self.runs = self.RUNS[2:]
         self.assertEqual(stable(), "")
         self.assertIn("只能前进到 dev", stable(""))
+        self.assertIn("git fetch origin", stable(""))
         self.others = {"ide.yml": [dict(self.RUNS[2], conclusion=None)]}
         self.assertIn("ide.yml：还没跑完", stable())
         with mock.patch.object(gate_status, "api", lambda *a, **k: None):
