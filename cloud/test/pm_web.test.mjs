@@ -233,12 +233,6 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   d.on('response',response=>{
     if(response.url()===pmUrl&&response.request().method()==='GET')desktopReads.push(response.status());
   });
-  // Claiming a wake clears the queued event. Observe the service worker's
-  // actual delivery without issuing a second claim or racing its ACK.
-  const wakes=[];
-  phone.on('response',response=>{
-    if(response.request().serviceWorker()&&response.url()===pmUrl+'/push?wake=2&partial=1')wakes.push(response);
-  });
   await p.getByRole('button',{name:'确认允许一次'}).tap();
   try{
     await d.locator('#decision').waitFor({state:'hidden',timeout:2000});
