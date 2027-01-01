@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
 const source=readFileSync(new URL('../web/pm-handoff.js',import.meta.url),'utf8');
+const language=readFileSync(new URL('../web/pm-language.js',import.meta.url),'utf8');
 function page() {
   const nodes=new Map(), storage=new Map(), calls=[];
   function node(id='') {
@@ -18,9 +19,17 @@ function page() {
     fetch:async (_url,opts)=>{const body=opts.method==='POST'?JSON.parse(opts.body):null;if(body)calls.push(body);return {ok:true,json:async()=>body?{}:initial};},
     AbortSignal,Date,JSON,confirm:()=>true,account:'alice',input:{value:'',addEventListener(name,fn){this[name]=fn;}},busy:false,draftPending:false,usable:()=>true,
     accountHeaders:()=>({}),options:{},fresh:()=>({}),clearTime:()=>{},draftReview:null,saveDraft:()=>{},scopeLabel:()=>{},draftReviewNotice:()=>{},controls:()=>{}});
+  const listeners=new Map();
+  ctx.window=ctx;
+  ctx.document.documentElement={lang:'zh-CN'};
+  ctx.document.addEventListener=(name,fn)=>listeners.set(name,fn);
+  const descendants=n=>[n,...n.children.flatMap(descendants)];
+  get('pm-handoff').querySelectorAll=()=>[...nodes.values()].flatMap(descendants);
   get('pm-handoff').open=true;
+  vm.runInContext(language,ctx);
   vm.runInContext(source,ctx);
-  return {ctx,get,storage,calls,initial,run:s=>vm.runInContext(s,ctx)};
+  return {ctx,get,storage,calls,initial,run:s=>vm.runInContext(s,ctx),
+    switchLanguage(lang){ctx.document.documentElement.lang=lang;listeners.get('console-preferences')?.();}};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
@@ -287,4 +296,48 @@ test('surviving browser must explicitly resolve a lost peer without submitting',
   p.get('pm-handoff-refresh').onclick();await tick();
   await button().onclick();
   assert.deepEqual(p.calls.map(x=>x.op),['abandon','acknowledge']);
+});
+
+test('English handoff consent describes storage and expiry before sending any text',async()=>{
+  const p=page();p.switchLanguage('en');p.run('pmHandoff.refreshSoon()');await tick();
+  const target=p.get('pm-handoff-target');
+  target.value='phone';
+  p.ctx.input.value='撤销交接\n  private ';
+  let notice='';
+  p.ctx.confirm=text=>{notice=text;return false;};
+  await p.get('pm-handoff-offer').onclick();
+  for(const phrase of ['Phone','plain text','cloud database','30 minutes','15 minutes','delayed','revoke'])
+    assert.ok(notice.includes(phrase),phrase);
+  assert.equal(p.calls.length,0);
+  assert.equal(p.ctx.input.value,'撤销交接\n  private ');
+  p.ctx.confirm=()=>true;
+  await p.get('pm-handoff-offer').onclick();
+  assert.deepEqual(p.calls,[{op:'offer',target:'phone',text:'撤销交接\n  private '}]);
+  assert.match(p.get('pm-handoff-status').textContent,/original/);
+  p.switchLanguage('zh-CN');
+  assert.match(p.get('pm-handoff-status').textContent,/原稿/);
+  assert.equal(target.value,'phone');
+});
+
+test('changing language updates live handoff controls without translating drafts or claiming them',async()=>{
+  const p=page();
+  p.initial.handoffs=[{id:'h',direction:'incoming',state:'offered',text:'等待领取',createdAt:1,expiresAt:100}];
+  p.run('pmHandoff.refreshSoon()');await tick();
+  const [label,preview,take,revoke]=p.get('pm-handoff-list').children[0].children;
+  p.get('pm-handoff-target').value='phone';
+  p.ctx.input.value='接着写';
+  p.switchLanguage('en');
+  assert.match(label.textContent,/From Browser .*Awaiting pickup.*Expires/);
+  assert.equal(preview.textContent,'等待领取');
+  assert.equal(p.ctx.input.value,'接着写');
+  assert.equal(p.get('pm-handoff-target').value,'phone');
+  assert.equal(take.textContent,'Continue writing');
+  assert.equal(revoke.textContent,'Revoke handoff');
+  assert.equal(p.calls.length,0);
+  await take.onclick();
+  assert.equal(p.ctx.input.value,'等待领取');
+  assert.equal(p.storage.get('kiana.pm.handoff.alice.backup'),'接着写');
+  assert.match(p.get('pm-handoff-status').textContent,/project, device and permissions/);
+  p.run('pmHandoff.reset()');p.switchLanguage('zh-CN');
+  assert.equal(p.get('pm-handoff-status').textContent,'');
 });

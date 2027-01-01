@@ -3,6 +3,14 @@
 window.pmText = (zh,en) => document.documentElement.lang === 'en' ? en : zh;
 document.addEventListener('DOMContentLoaded', () => {
   const copy = {
+    '将这份草稿交给另一台已登录的浏览器':'Hand this draft to another signed-in browser',
+    '仅主动选择的文字会以明文暂存在账号云数据库，30 分钟后不可领取；到期清理每 15 分钟尝试，故障时可能延迟。可在这里撤销。接收不等于发送，发送前须重新核对项目、设备和权限。':
+      'Only text you choose to hand off is stored temporarily as plain text in your account’s cloud database. Pickup expires after 30 minutes. Cleanup runs every 15 minutes and may be delayed by service errors. You can revoke the handoff here. Picking up a draft does not send it. Review the project, device and permissions before sending.',
+    '接收浏览器':'Receiving browser','核对并交接当前草稿':'Review and hand off this draft','刷新交接':'Refresh handoffs',
+    '核对此前提交后解除交接限制':'Unlock handoffs after reviewing past submissions','恢复交接文字':'Restore handoff text',
+    '恢复本机原稿':'Restore local original','查看已撤销的交接文字':'View revoked handoff text',
+    '删除已保存的交接文字':'Delete saved handoff text','保留文字并解除失效交接':'Keep text and detach invalid handoff',
+    '本次浏览器会话保留未发送草稿':'Keep unsent drafts for this browser session',
     '个人管家':'Assistant','连接中':'Connecting','你的个人管家':'Your assistant',
     '正在打开工作台…':'Opening your workspace…','使用 GitHub 登录':'Sign in with GitHub',
     '重新连接':'Reconnect','你好':'Hello','，从哪件事开始？':', what would you like to do?',
