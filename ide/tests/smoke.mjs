@@ -45,6 +45,25 @@ async function findPanel(page, selector) {
     40000,
   );
 }
+// 像人一样先点输入框。对话面板跑在另一个进程里，只用 fill 时，焦点还没切过去字就写丢了。
+async function say(view, text) {
+  await view.locator('#prompt').click();
+  await view.locator('#prompt').fill(text);
+  await view
+    .locator('#send')
+    .click({ timeout: 5000 })
+    .catch(async (e) => {
+      console.log(
+        'could not send',
+        await view.evaluate(() => ({
+          typed: document.getElementById('prompt').value,
+          connection: document.getElementById('connection').textContent,
+          focus: document.hasFocus() && document.activeElement?.id,
+        })),
+      );
+      throw e;
+    });
+}
 try {
   const product = JSON.parse(
     readFileSync(join(install, 'usr/share/kiana-ide/resources/app/product.json'), 'utf8'),
@@ -90,10 +109,11 @@ try {
   await chat.locator('#activity').click();
   const panel = page.locator('.part.panel');
   await panel.getByText('进行中', { exact: true }).first().waitFor({ timeout: 4500 });
-  const send = async (text) => {
-    await chat.locator('#prompt').fill(text);
-    await chat.locator('#send').click({ timeout: 5000 });
-  };
+  // 打开活动面板会把焦点带走，等它到了再去打字。
+  await page.waitForFunction(() => document.activeElement?.closest('.part.panel'), undefined, {
+    timeout: 8500,
+  });
+  const send = (text) => say(chat, text);
   await send('Update the first and last lines of note.txt');
   const approve = chat.getByRole('button', { name: '允许一次', exact: true });
   await approve.waitFor({ timeout: 15000 }).catch(async (e) => {
@@ -235,8 +255,7 @@ try {
     'Native supervisor did not restart the Host',
   );
   await recovered.locator('#connection.ready').waitFor({ timeout: 16000 });
-  await recovered.locator('#prompt').fill('Confirm the resumed conversation');
-  await recovered.locator('#send').click();
+  await say(recovered, 'Confirm the resumed conversation');
   await recovered
     .locator('#messages')
     .getByText('Local Work complete', { exact: true })
