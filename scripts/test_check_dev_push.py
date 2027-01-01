@@ -265,6 +265,50 @@ class RealBareRemotePush(unittest.TestCase):
         self.assertTrue(failed)
         self.assertIn("Clippy", err)
 
+    def dev_with_a_badly_described_commit(self):
+        """dev 上早就有一个说明不合格的提交，master 落后两个提交。"""
+        self.git("push", "-q", "--no-verify", "origin", f"{self.dev_old}:refs/heads/master")
+        self.write("crates/kiana-core/src/lib.rs", "pub fn old_mistake() {}\n")
+        bad = self.commit("说明不合格的旧提交")
+        self.assertTrue(precheck.commit_record.check_commit(bad, self.root))
+        self.write("crates/kiana-core/src/lib.rs", "pub fn latest() {}\n")
+        return bad, self.commit()
+
+    def test_master_moves_to_dev_without_checking_dev_commits_again(self):
+        _, tip = self.dev_with_a_badly_described_commit()
+        self.git("push", "-q", "--no-verify", "origin", "dev")
+        line = f"refs/remotes/origin/dev {tip} refs/heads/master {self.dev_old}"
+        self.assertEqual(list(precheck.pushed_commits([line], "origin", self.root)), [("master", tip, [])])
+        failed, executed, _, err = self.hook_with_fake_checks(line)
+        self.assertFalse(failed, err)
+        self.assertEqual(executed, [])
+        with self.subTest("但没有全绿的提交仍然拦住"), \
+                mock.patch.object(precheck.gate_status, "api", return_value={"workflow_runs": [{"conclusion": "failure"}]}), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertTrue(precheck.hook("origin", self.root, [line]))
+            self.assertIn("只放检查全绿的提交", stderr.getvalue())
+
+    def test_master_still_checks_commits_that_dev_does_not_have(self):
+        bad, tip = self.dev_with_a_badly_described_commit()
+        # 还没推到 dev，或者本机记的 origin/dev 是旧的。
+        line = f"refs/heads/dev {tip} refs/heads/master {self.dev_old}"
+        self.assertEqual(list(precheck.pushed_commits([line], "origin", self.root)), [("master", tip, [bad, tip])])
+        failed, _, _, err = self.hook_with_fake_checks(line)
+        self.assertTrue(failed)
+        self.assertIn(bad[:8], err)
+        self.assertIn("Clippy", err)
+        self.assertIn("只能前进到 dev", "".join(precheck.gate_status.stable_problems(tip, self.root)))
+
+    def test_only_master_skips_commits_that_are_already_on_dev(self):
+        bad, tip = self.dev_with_a_badly_described_commit()
+        self.git("push", "-q", "--no-verify", "origin", "dev")
+        for branch in ("dev", "release/v0.2"):
+            with self.subTest(branch=branch):
+                failed, _, _, err = self.hook_with_fake_checks(f"refs/heads/dev {tip} refs/heads/{branch} {self.dev_old}")
+                self.assertTrue(failed)
+                self.assertIn(bad[:8], err)
+                self.assertIn("Clippy", err)
+
     def test_task_branch_push_never_compiles_locally(self):
         self.make_task_commit_already_on_origin()
         # 在 feat/x 上继续推一个新提交（尚未出现在任何远端分支上），走任务分支原有逻辑。
