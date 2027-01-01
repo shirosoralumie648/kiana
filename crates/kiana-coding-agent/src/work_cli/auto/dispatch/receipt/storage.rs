@@ -30,6 +30,12 @@ pub(super) struct Launch {
     pub started_at_ms: u64,
 }
 
+#[cfg(unix)]
+fn effective_uid() -> libc::uid_t {
+    // SAFETY: geteuid only reads the effective user ID and has no caller preconditions.
+    unsafe { libc::geteuid() }
+}
+
 fn optional_meta(path: &Path) -> Result<Option<fs::Metadata>, String> {
     match path.symlink_metadata() {
         Ok(meta) => Ok(Some(meta)),
@@ -73,8 +79,7 @@ pub(super) fn archive_exists(dir: &Path, run_id: &str) -> Result<bool, String> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                // SAFETY: geteuid has no caller preconditions.
-                if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+                if meta.mode() & 0o077 != 0 || meta.uid() != effective_uid() {
                     return Err(INVALID.into());
                 }
             }
@@ -95,11 +100,7 @@ impl Index {
         {
             use std::os::unix::fs::MetadataExt;
             let meta = file.metadata().map_err(|_| INVALID)?;
-            // SAFETY: geteuid reads the effective uid without caller preconditions.
-            if meta.mode() & 0o077 != 0
-                || meta.nlink() != 1
-                || meta.uid() != unsafe { libc::geteuid() }
-            {
+            if meta.mode() & 0o077 != 0 || meta.nlink() != 1 || meta.uid() != effective_uid() {
                 return Err(INVALID.into());
             }
         }
