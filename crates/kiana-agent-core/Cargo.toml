@@ -42,7 +42,7 @@ reqwest = { workspace = true }
 hyper = { workspace = true, features = ["http1"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-tokio = { version = "=1.54.1", features = ["macros", "rt", "sync", "time", "io-util"] }
+tokio = { version = "=1.55.0", features = ["macros", "rt", "sync", "time", "io-util"] }
 wasm-bindgen-futures = { workspace = true }
 
 wasm-bindgen = { workspace = true }
