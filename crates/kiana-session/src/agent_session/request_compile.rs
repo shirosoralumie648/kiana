@@ -155,7 +155,7 @@ impl Core {
             contract.facts.clear();
         }
         let (marker, pinned_uid) = self.with_session(|manager| {
-            crate::work_context::work_branch_rev(manager)
+            super::session_admin::focus_markers(manager)
                 .find(|e| crate::work_context::focus_work_id(e).is_some())
                 .map(|e| {
                     (
