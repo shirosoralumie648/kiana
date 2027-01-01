@@ -172,7 +172,12 @@ mod tests {
         assert!(!project.root().join("scratch").exists());
         let scratch = project.scratch_dir();
         assert!(scratch.is_dir());
-        assert_eq!(std::fs::read_dir(scratch).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(scratch)
+                .expect("新建的 scratch 目录应可读")
+                .count(),
+            0
+        );
         assert_eq!(project.scratch_dir(), scratch);
     }
 
@@ -180,7 +185,10 @@ mod tests {
     fn write_file_creates_parents_and_returns_path() {
         let project = TempProject::new();
         let path = project.write_file("nested/file.txt", "hello");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("刚写入的 nested/file.txt 应能按 UTF-8 读取"),
+            "hello"
+        );
         assert!(path.starts_with(project.root()));
     }
 
@@ -211,7 +219,11 @@ mod tests {
         assert!(project.path_str().contains("kiana-test-support-"));
         assert_eq!(
             project.join_str("x"),
-            project.root().join("x").to_str().unwrap()
+            project
+                .root()
+                .join("x")
+                .to_str()
+                .expect("测试中的临时路径应为有效的 UTF-8")
         );
         project.mkdir("sub");
         assert!(project.root().join("sub").is_dir());

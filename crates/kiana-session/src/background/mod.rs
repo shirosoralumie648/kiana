@@ -653,7 +653,7 @@ impl BackgroundTaskManager {
             return Err(BackgroundTaskError::NoRuntime);
         };
         // 仅“存在一个 LocalSet 句柄”不够：它可能来自不会被继续驱动的临时
-        // `LocalSet`。确认 driver 心跳仍在更新后才写 journal / 打开输出文件。
+        // `LocalSet`。等 driver 响应本次请求后才写 journal / 打开输出文件。
         if !crate::agent_session::session_local_driver_is_live().await {
             return Err(BackgroundTaskError::NoRuntime);
         }

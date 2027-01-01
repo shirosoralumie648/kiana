@@ -97,7 +97,6 @@ type LocalTask = Box<dyn FnOnce() -> futures::future::LocalBoxFuture<'static, ()
 struct LocalDriver {
     local: Rc<tokio::task::LocalSet>,
     sender: tokio::sync::mpsc::Sender<LocalTask>,
-    heartbeat: Rc<std::cell::Cell<Option<Instant>>>,
 }
 
 thread_local! {
@@ -105,9 +104,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-const BRIDGE_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(50);
-const BRIDGE_HEARTBEAT_FRESH: Duration = Duration::from_millis(300);
-const BRIDGE_HEARTBEAT_WAIT: Duration = Duration::from_millis(150);
+const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const BRIDGE_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 const BRIDGE_BLOCKING_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -153,44 +150,29 @@ pub(super) fn bridge_local() -> Option<Rc<tokio::task::LocalSet>> {
             return Some(Rc::clone(&driver.local));
         }
         let local = Rc::new(tokio::task::LocalSet::new());
-        let heartbeat = Rc::new(std::cell::Cell::new(None));
         let (sender, receiver) = tokio::sync::mpsc::channel(64);
         let guard = BridgeGuard(Rc::as_ptr(&local) as usize);
         // Tokio has no fallible spawn_local API. A host without a LocalSet can still run
         // immediate local callbacks through the bounded synchronous fallback.
         let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let local = Rc::clone(&local);
-            let heartbeat = Rc::clone(&heartbeat);
             tokio::task::spawn_local(async move {
                 let _guard = guard;
-                local.run_until(drive_local(receiver, heartbeat)).await;
+                local.run_until(drive_local(receiver)).await;
             });
         }));
         spawned.ok()?;
         *slot.borrow_mut() = Some(LocalDriver {
             local: Rc::clone(&local),
             sender,
-            heartbeat,
         });
         Some(local)
     })
 }
 
-async fn drive_local(
-    mut receiver: tokio::sync::mpsc::Receiver<LocalTask>,
-    heartbeat: Rc<std::cell::Cell<Option<Instant>>>,
-) {
-    let mut ticker = tokio::time::interval(BRIDGE_HEARTBEAT_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = ticker.tick() => heartbeat.set(Some(Instant::now())),
-            task = receiver.recv() => match task {
-                Some(task) => { tokio::task::spawn_local(task()); }
-                None => return,
-            },
-        }
+async fn drive_local(mut receiver: tokio::sync::mpsc::Receiver<LocalTask>) {
+    while let Some(task) = receiver.recv().await {
+        tokio::task::spawn_local(task());
     }
 }
 
@@ -200,26 +182,13 @@ pub(crate) fn session_local_set() -> Option<Rc<tokio::task::LocalSet>> {
 
 /// Background Work checks that its host is driving the bridge before creating journal entries.
 pub(crate) async fn session_local_driver_is_live() -> bool {
-    let Some(heartbeat) = LOCAL_DRIVER.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|driver| Rc::clone(&driver.heartbeat))
-    }) else {
-        return false;
-    };
-    let deadline = Instant::now() + BRIDGE_HEARTBEAT_WAIT;
-    loop {
-        if heartbeat
-            .get()
-            .is_some_and(|at| at.elapsed() <= BRIDGE_HEARTBEAT_FRESH)
-        {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    let bridge = SessionThreadBridge::bind();
+    // Never accept the synchronous fallback as proof that the host is polling.
+    bridge.sender.is_some()
+        && matches!(
+            tokio::time::timeout(BRIDGE_PROBE_TIMEOUT, bridge.dispatch(None, || async {})).await,
+            Ok(Ok(()))
+        )
 }
 
 /// Captured when wiring a session callback. The sender is safe to use on an agent worker thread.

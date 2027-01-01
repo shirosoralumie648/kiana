@@ -467,7 +467,7 @@ pub(crate) fn desk_attachment(
 mod brief;
 pub(crate) use brief::{desk_summary, local_brief};
 
-pub(crate) fn overview(root: &Path) -> Result<Value> {
+pub(crate) fn overview(root: &Path, english: bool) -> Result<Value> {
     let mut state = snapshot(root)?;
     let identity = load(root)
         .map_err(error)?
@@ -477,6 +477,7 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
     let rows = state.tickets.iter()
         .filter(|t| state.projects.get(&t.project) == Some(&t.binding))
         .map(|ticket| {
+            let waiting = dependencies::waiting_for(&state, ticket);
             let mut row = json!({
             "id": ticket.id, "project": ticket.project, "state": ticket.state,
             "delivery": ticket.delivery(&state),
@@ -486,13 +487,16 @@ pub(crate) fn overview(root: &Path) -> Result<Value> {
             "siteCheck":ticket.site_check, "assignment":ticket.assignment,
             "createdAtMs": ticket.created_at_ms, "after": ticket.after,
             "activity": state.activity.get(&ticket.id),
-            "updatedAtMs": ticket.updated_at_ms, "waitingFor": dependencies::waiting_for(&state, ticket),
+            "updatedAtMs": ticket.updated_at_ms, "waitingFor": waiting,
             "sourceProjects": sources::aliases(&state, ticket),
             "checks": ticket.acceptance_criteria,
             "coverage":coverage::for_ticket(&state,ticket),
             "canReviewDelivery":activity::can_review(&state,ticket),
             "opinions":ticket.opinions,
             });
+            if ticket.state == State::Queued && !ticket.outdated && !waiting.is_empty() {
+                row["waitingDetails"] = json!(waiting::explain(&state, &waiting, english, waiting::View::Card));
+            }
             if !ticket.origin.is_empty() {
                 row["origin"] = json!(ticket.origin);
             }

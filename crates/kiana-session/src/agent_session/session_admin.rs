@@ -6,7 +6,7 @@ use crate::requirements::{RequirementList, RequirementSource};
 
 /// Work's legacy parent walk can follow an empty ID, unlike get_branch. Preserve
 /// its exact behavior for imported histories containing such a key.
-fn focus_markers(manager: &SessionManager) -> impl Iterator<Item = &SessionEntry> {
+pub(super) fn focus_markers(manager: &SessionManager) -> impl Iterator<Item = &SessionEntry> {
     let legacy = manager.get_entry("").is_some();
     let cached = (!legacy).then(|| manager.current_branch_custom_entries().rev());
     let original = legacy.then(|| crate::work_context::work_branch_rev(manager));
@@ -537,7 +537,7 @@ impl Core {
             return;
         }
         self.with_session(|manager| {
-            let branch = manager.current_branch_shared();
+            let branch = manager.current_request_branch();
             let projection = manager.build_session_projection_shared();
             crate::requirements::insert_overlays(&mut context.messages, &branch, &projection);
         });
@@ -592,6 +592,52 @@ mod tests {
         ACTIVE_WORK_CUSTOM_TYPE, LEGACY_SCOPE_CUSTOM_TYPE, personal_home, scope_focus,
     };
     use kiana_session_core::session_manager::{CustomEntry, CustomEntryType};
+
+    #[test]
+    fn focus_queries_skip_long_message_tails_and_follow_branch_changes() {
+        use crate::subagent::WorkId;
+        use crate::work_context::focus_work_id;
+        use kiana_ai::types::{AssistantMessage, Message};
+
+        let mut manager = SessionManager::in_memory(".", None, None).unwrap();
+        let selected = manager
+            .append_custom_entry(
+                ACTIVE_WORK_CUSTOM_TYPE,
+                Some(serde_json::json!({"workId": "42", "workUid": "work-a"})),
+            )
+            .unwrap();
+        assert_eq!(
+            scope_focus(focus_markers(&manager)),
+            (Some(WorkId(42)), Some("work-a"), false)
+        );
+        for timestamp in 0..160 {
+            manager
+                .append_message(AgentMessage::Standard(Message::Assistant(
+                    AssistantMessage {
+                        timestamp,
+                        ..AssistantMessage::default()
+                    },
+                )))
+                .unwrap();
+        }
+        assert_eq!(crate::work_context::work_branch_rev(&manager).count(), 161);
+        assert_eq!(focus_markers(&manager).count(), 1);
+        let active = |m: &SessionManager| focus_markers(m).find_map(focus_work_id).flatten();
+        assert_eq!(active(&manager), Some(WorkId(42)));
+
+        let cleared = manager
+            .append_custom_entry(
+                ACTIVE_WORK_CUSTOM_TYPE,
+                Some(crate::work_context::focus_marker_data(None)),
+            )
+            .unwrap();
+        assert_eq!(active(&manager), None);
+        assert_eq!(scope_focus(focus_markers(&manager)), (None, None, false));
+        manager.branch(&selected).unwrap();
+        assert_eq!(active(&manager), Some(WorkId(42)));
+        manager.branch(&cleared).unwrap();
+        assert_eq!(active(&manager), None);
+    }
 
     #[test]
     fn focus_markers_keep_home_and_legacy_across_branch_changes_and_empty_ids() {

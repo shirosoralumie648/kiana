@@ -97,9 +97,9 @@ impl Core {
             return;
         }
         let core = Arc::downgrade(self);
-        let previous = self.agent.finish_turn();
+        let previous = self.agent.shared_finish_turn();
         self.agent
-            .set_finish_turn(Some(Arc::new(move |turn, signal| {
+            .set_shared_finish_turn(Some(Arc::new(move |turn, signal| {
                 let core = core.clone();
                 let previous = previous.clone();
                 Box::pin(async move {
@@ -446,7 +446,7 @@ impl Core {
             return None;
         }
         let projection = self.projection();
-        let branch = self.with_session(SessionManager::current_branch_shared);
+        let branch = self.with_session(SessionManager::current_request_branch);
         // A local estimate remains available to preflight. Until a fresh
         // usage sample arrives, the public stats must not present an old
         // provider reading (or its replacement estimate) as measured.

@@ -66,7 +66,7 @@ impl AgentSession {
     /// preferences. It never returns the profile, workspace or provider keys.
     pub fn desk_overview(&self) -> Result<JsonValue, String> {
         let root = self.client_desk()?;
-        portfolio::overview(&root)
+        portfolio::overview(&root, self.ui_uses_english())
     }
 
     /// Interactive profile prompts require a local desk and a nonempty report.
@@ -75,7 +75,7 @@ impl AgentSession {
         &self,
         only: Option<&str>,
     ) -> Result<(String, Option<String>), String> {
-        portfolio::local_brief(&self.client_desk()?, only, true)
+        portfolio::local_brief(&self.client_desk()?, only, true, self.ui_uses_english())
     }
 
     pub fn after_desk_brief(
@@ -103,7 +103,7 @@ impl AgentSession {
     }
 
     pub(crate) fn ticket_watch_command(&self, args: &[&str]) -> Result<String, String> {
-        portfolio::ticket_watch_command(&self.client_desk()?, args)
+        portfolio::watch_command(&self.client_desk()?, args, self.ui_uses_english())
     }
 
     pub(crate) fn pr_watch_command(&self, args: &[&str]) -> Result<String, String> {

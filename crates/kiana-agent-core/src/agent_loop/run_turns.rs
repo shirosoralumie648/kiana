@@ -23,6 +23,7 @@ use kiana_ai::models::calculate_cost;
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, Message, Model, StopReason, ToolResultMessage,
 };
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::request::{ResponseMode, stream_assistant_response};
@@ -33,6 +34,7 @@ use super::{
     fail_tool_calls_from_truncated_message, is_aborted, lock, model_level_to_ai, now_unix_ms,
     reasoning_or_off, sync_assistant_message,
 };
+use crate::agent::turn_hook::{RunConfig, SharedFinishTurnFn};
 use crate::budget::{BudgetStopReason, BudgetWarning, final_turn_instruction, usage_token_count};
 use crate::loop_guard::{LoopDetection, LoopGuardOutcome, tool_result_text};
 use crate::types::{
@@ -43,12 +45,13 @@ use crate::types::{
 pub(super) async fn run_loop(
     context: AgentContext,
     new_messages: &mut Vec<AgentMessage>,
-    config: AgentLoopConfig,
+    options: RunConfig,
     signal: Option<CancellationToken>,
     emit: RunEventSink,
     stream_fn: StreamFn,
     queues: RunQueues,
 ) -> Result<(), AgentLoopError> {
+    let config = options.settings;
     let control = RunControl::new(
         config
             .budget
@@ -64,6 +67,7 @@ pub(super) async fn run_loop(
         emit,
         stream_fn,
         queues,
+        finish: options.finish_turn,
         last_turn: None,
         pending_messages: Vec::new(),
         edit_reminder: EditReminder::default(),
@@ -86,7 +90,8 @@ struct Run<'a> {
     emit: RunEventSink,
     stream_fn: StreamFn,
     queues: RunQueues,
-    last_turn: Option<AgentTurnContext>,
+    finish: Option<SharedFinishTurnFn>,
+    last_turn: Option<Arc<AgentTurnContext>>,
     pending_messages: Vec<RunInput>,
     edit_reminder: EditReminder,
     cross_parameter_failures: CrossParameterFailures,
@@ -244,7 +249,7 @@ impl Run<'_> {
         let mut prepared_messages = Vec::new();
         if let Some(turn) = self.last_turn.take() {
             if let Some(prepare) = &self.config.prepare_next_turn
-                && let Some(update) = prepare(turn).await
+                && let Some(update) = prepare(Arc::unwrap_or_clone(turn)).await
             {
                 if let Some(context) = update.context {
                     self.context = context;
@@ -403,14 +408,14 @@ impl Run<'_> {
         message: AssistantMessage,
         tool_results: Vec<ToolResultMessage>,
     ) -> Option<AgentTurnDecision> {
-        let turn = AgentTurnContext {
+        let turn = Arc::new(AgentTurnContext {
             message: message.clone(),
             tool_results: tool_results.clone(),
             context: self.context.clone(),
             new_messages: self.new_messages.clone(),
-        };
-        self.last_turn = Some(turn.clone());
-        let decision = match &self.config.finish_turn {
+        });
+        self.last_turn = Some(Arc::clone(&turn));
+        let decision = match &self.finish {
             Some(finish) => finish(turn, self.control.signal.clone()).await,
             None => None,
         };

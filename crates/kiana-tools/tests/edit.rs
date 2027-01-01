@@ -1540,17 +1540,22 @@ proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config { cases: 32, rng_seed: proptest::test_runner::RngSeed::Fixed(518), ..proptest::test_runner::Config::default() })]
     #[test]
     fn edit_preserves_line_endings_and_failed_batch_preserves_file(
-        suffix in "[a-z]{1,20}", crlf in proptest::bool::ANY, trailing in proptest::bool::ANY,
+        suffix in "[a-z中🧪]{1,20}", crlf in proptest::bool::ANY, trailing in proptest::bool::ANY,
+        bom in proptest::bool::ANY, multiline in proptest::bool::ANY,
     ) {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let temp = TempDir::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let temp = TempDir::new().expect("temp");
         let path = temp.path().join("file.txt");
         let newline = if crlf { "\r\n" } else { "\n" };
         let ending = if trailing { newline } else { "" };
-        let original = format!("before{newline}tail {suffix}{ending}");
+        let prefix = if bom { "\u{feff}" } else { "" };
+        let original = format!("{prefix}before{newline}tail {suffix}{ending}");
         write(&path, &original);
-        runtime.block_on(edit(temp.path(), &path, vec![replace("before", "after")])).unwrap();
-        let changed = format!("after{newline}tail {suffix}{ending}");
+        let replacement = if multiline { "after\nadded" } else { "after" };
+        runtime.block_on(edit(temp.path(), &path, vec![replace("before", replacement)]))
+            .expect("replace first line");
+        let inserted = if multiline { format!("added{newline}") } else { String::new() };
+        let changed = format!("{prefix}after{newline}{inserted}tail {suffix}{ending}");
         proptest::prop_assert_eq!(read(&path), changed.clone());
         let result = runtime.block_on(edit(temp.path(), &path, vec![replace("after", "again"), replace("absent marker", "x")]));
         proptest::prop_assert!(result.is_err());

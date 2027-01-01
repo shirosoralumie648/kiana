@@ -40,6 +40,11 @@ def unique_fields(pairs):
 
 def inspect(runs_path, evidence_root, task, strategy, repeat):
     registry = json.loads(runs_path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    metadata, receipt = read_receipt(registry, evidence_root, task, strategy, repeat)
+    return {**metadata, **score(receipt)}
+
+
+def read_receipt(registry, evidence_root, task, strategy, repeat):
     if type(registry.get("version")) is not int or registry["version"] != 1 or not isinstance(registry.get("runs"), list):
         raise ValueError("invalid #495 run registry")
     rows = [r for r in registry["runs"] if (r.get("task"), r.get("strategy"), r.get("repeat")) == (task, strategy, repeat)]
@@ -76,8 +81,7 @@ def inspect(runs_path, evidence_root, task, strategy, repeat):
         "run": {"task": task, "strategy": strategy, "repeat": repeat, "runId": receipt["runId"]},
         "evidence": {"path": name, "sha256": digest, "digest": bundle["digest"],
                      "verified_by": "kiana work export --verify"},
-        **score(receipt),
-    }
+    }, receipt
 
 
 def index_records(receipt):

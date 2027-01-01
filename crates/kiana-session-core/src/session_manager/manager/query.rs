@@ -160,6 +160,19 @@ impl SessionManager {
         std::sync::Arc::clone(branch.get_or_insert_with(|| self.get_branch(None).into()))
     }
 
+    /// Share a request snapshot until the next write. When all request readers
+    /// have released it, a plain message append can grow the same allocation.
+    pub fn current_request_branch(&self) -> std::sync::Arc<Vec<SessionEntry>> {
+        let mut cache = self
+            .active_branch_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let branch = &mut cache.get_or_insert_default().request_entries;
+        std::sync::Arc::clone(
+            branch.get_or_insert_with(|| std::sync::Arc::new(self.get_branch(None))),
+        )
+    }
+
     /// Borrow the custom entries in `get_branch(None)` order, without copying the transcript.
     /// The first reader after a branch change indexes their IDs. Subsequent readers visit
     /// only custom entries, even when a long sequence of tool messages follows them.
@@ -288,15 +301,31 @@ impl SessionManager {
     }
 
     pub(super) fn update_projection_after_append(&mut self, appended_message_id: Option<&str>) {
-        *self
+        let appended = appended_message_id.and_then(|id| self.by_id.get(id));
+        let branch_cache = self
             .active_branch_cache
             .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // append_entry only passes a fresh message ID extending the selected leaf.
+        // It cannot change the marker index. Never modify a reader's snapshot.
+        if let Some(entry) = appended
+            && let Some(branch) = branch_cache.as_mut()
+            && let Some(entries) = branch
+                .request_entries
+                .as_mut()
+                .and_then(std::sync::Arc::get_mut)
+            && entries.last().map(SessionEntry::id) == entry.parent_id()
+        {
+            entries.push(entry.clone());
+            branch.entries = None;
+        } else {
+            *branch_cache = None;
+        }
         let cache = self
             .projection_cache
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = appended_message_id.and_then(|id| self.by_id.get(id))
+        if let Some(entry) = appended
             && let Some(projection) = cache.as_mut().and_then(std::sync::Arc::get_mut)
         {
             append_projected_message(projection, entry);

@@ -65,6 +65,16 @@ fn explicit_provider(
     Ok(Some(id))
 }
 
+/// Match the SDK's restore boundary, including a saved effort before the first prompt.
+pub(super) fn has_session_history(manager: &super::SessionManager) -> bool {
+    use kiana_session_core::session_manager::SessionEntry;
+    !manager.build_session_context().messages.is_empty()
+        || manager
+            .current_branch_shared()
+            .iter()
+            .any(|entry| matches!(entry, SessionEntry::ThinkingLevelChange(_)))
+}
+
 pub(super) async fn session_models(
     captures: &CreateRuntimeCaptures,
     runtime: &ModelRuntime,
@@ -310,6 +320,16 @@ fn apply_startup_model_guard(
     if has_existing_session || !built.scoped_models.is_empty() || built.model.is_some() {
         return;
     }
+    apply_saved_default(parsed, runtime, settings, app_mode, built);
+}
+
+fn apply_saved_default(
+    parsed: &Args,
+    runtime: &ModelRuntime,
+    settings: &SettingsManager,
+    app_mode: AppMode,
+    built: &mut BuiltSessionOptions,
+) {
     let (Some(provider), Some(model_id)) = (
         settings.get_default_provider(),
         settings.get_default_model(),
@@ -324,37 +344,49 @@ fn apply_startup_model_guard(
             .get_model_thinking_level(&provider, &model_id)
             .or(settings.get_default_thinking_level())
     });
-    let Some(resolved) =
-        resolve_configured_default_model(&provider, &model_id, requested, None, runtime, None)
-    else {
-        return;
-    };
-    match resolved.model {
-        Some(model) => {
-            let thinking = parsed.thinking.unwrap_or(resolved.thinking_level);
+    let interactive = app_mode == AppMode::Interactive;
+    let resolved = resolve_configured_default_model(
+        &provider,
+        &model_id,
+        requested,
+        None,
+        runtime,
+        Some(&settings.get_settings()),
+    );
+    let message = if let Some(resolved) = resolved {
+        if let Some(model) = resolved.model {
             built.model = Some(model);
-            built.thinking_level = Some(thinking);
+            built.thinking_level = Some(parsed.thinking.unwrap_or(resolved.thinking_level));
             if let Some(warning) = resolved.fallback_message {
                 push_warning_once(built, warning);
             }
+            return;
         }
-        None => {
-            let message = resolved.fallback_message.unwrap_or_else(|| {
-                missing_model_message(&provider, &model_id, &runtime.get_models(None))
-            });
-            built.model = None;
-            built.thinking_level = Some(ModelThinkingLevel::Off);
-            built.defer_model_selection = interactive;
-            let kind = if interactive {
-                DiagnosticKind::Warning
-            } else {
-                DiagnosticKind::Error
-            };
-            built
-                .diagnostics
-                .push(AgentSessionRuntimeDiagnostic::new(kind, message));
+        resolved.fallback_message.unwrap_or_else(|| {
+            missing_model_message(&provider, &model_id, &runtime.get_models(None))
+        })
+    } else {
+        if parsed.list_models.is_some() || parsed.serve || parsed.pm_web || app_mode == AppMode::Rpc
+        {
+            return;
         }
-    }
+        // Only echo identifiers from the bundled catalog. Settings can contain arbitrary text.
+        let label = kiana_ai::providers::all::get_builtin_model(&provider, &model_id)
+            .map(|model| format!(" {}/{} ", model.provider, model.id))
+            .unwrap_or_default();
+        format!("默认模型{label}的渠道尚未配置。请配置渠道，或用 --model 或 /model 选择其他模型。")
+    };
+    built.model = None;
+    built.thinking_level = Some(ModelThinkingLevel::Off);
+    built.defer_model_selection = interactive;
+    let kind = if interactive {
+        DiagnosticKind::Warning
+    } else {
+        DiagnosticKind::Error
+    };
+    built
+        .diagnostics
+        .push(AgentSessionRuntimeDiagnostic::new(kind, message));
 }
 
 /// Preserve whether a startup choice came from an explicit CLI selection.
@@ -364,3 +396,6 @@ pub(super) fn takeover_sources(parsed: &Args, thinking_from_model: bool) -> (boo
         parsed.thinking.is_some() || thinking_from_model,
     )
 }
+
+#[cfg(test)]
+mod tests;

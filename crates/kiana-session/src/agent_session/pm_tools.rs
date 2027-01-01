@@ -106,7 +106,7 @@ impl Core {
     fn inspection_scope(&self) -> Scope {
         self.with_session(|manager| {
             let (id, uid, _) =
-                crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager));
+                crate::work_context::scope_focus(super::session_admin::focus_markers(manager));
             Scope {
                 owner: manager.get_session_id().to_owned(),
                 id,

@@ -1065,3 +1065,62 @@ fn auto_reports_usage_errors_with_exit_two() {
     ops_support::code(&help, 0);
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: kiana work auto"));
 }
+
+#[test]
+fn auto_exports_the_same_isolated_receipt_after_confirmation_and_limit() {
+    let w = Workspace::new();
+    let (dir, id) = seed_offline_handoff(&w, 2, true);
+    let plan = run_long(&mut auto_command(&w, &dir, OFFLINE_GOAL, false));
+    ops_support::code(&plan, 1);
+    let stdout = String::from_utf8(plan.stdout).unwrap();
+    let run_id = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("运行编号："))
+        .unwrap();
+    let mut saved = auto_state(&dir);
+    saved["limitReached"] = json!(true);
+    fs::write(dir.join("state.json"), kiana_json::stringify(&saved)).unwrap();
+    let out = run_long(auto_command(&w, &dir, OFFLINE_GOAL, true).arg("--json"));
+    ops_support::code(&out, 3);
+    assert_eq!(ops_support::json_output(&out)["runId"], run_id);
+    let file = w.root().join("export.json");
+    let export = run_long(
+        w.command()
+            .args(["work", "export", run_id, "--state-dir"])
+            .arg(&dir)
+            .arg("--out")
+            .arg(&file),
+    );
+    ops_support::code(&export, 0);
+    let raw = fs::read_to_string(&file).unwrap();
+    assert!(!raw.contains(OFFLINE_GOAL));
+    assert!(!raw.contains("previous-launch"));
+    assert!(!raw.contains(dir.to_string_lossy().as_ref()));
+    let bundle = kiana_json::parse(&raw).unwrap();
+    assert_eq!(bundle["payload"]["tickets"][0]["id"], id);
+    assert_eq!(bundle["payload"]["attempts"], json!([]));
+    assert_eq!(bundle["payload"]["totals"]["usageStatus"], "unknown");
+    assert!(
+        bundle["payload"]["finalReport"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("上限")
+    );
+    let verify = run_long(w.command().args(["work", "export", "--verify"]).arg(&file));
+    ops_support::code(&verify, 0);
+    let personal = run_long(w.command().args(["work", "export", run_id]));
+    ops_support::code(&personal, 2);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let alias = w.root().join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let out = run_long(
+            w.command()
+                .args(["work", "export", run_id, "--state-dir"])
+                .arg(alias),
+        );
+        ops_support::code(&out, 2);
+    }
+}

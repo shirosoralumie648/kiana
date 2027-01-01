@@ -440,7 +440,7 @@ impl Core {
             return false;
         }
         let settings = self.compaction_settings(Some(model));
-        let branch = self.with_session(SessionManager::current_branch_shared);
+        let branch = self.with_session(SessionManager::current_request_branch);
         let (tokens, in_chain) = if scoped.status.is_filtered() {
             (
                 self.scoped_token_count(scoped, &branch),

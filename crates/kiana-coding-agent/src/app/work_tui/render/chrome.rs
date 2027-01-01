@@ -1,8 +1,26 @@
 //! Work retains the section and team controls inside the shared shell.
 use super::*;
 impl Ui {
+    pub(super) fn footer_status(&self) -> Vec<StatusItem> {
+        let mut status = footer::session_status(self.locale, &self.session);
+        let pending = progress::progress_counts(&self.progress_items()).needs;
+        // 进行中页的“需要你”计数已经放在页面标题里，底部不再重复一份。
+        if self.page == Page::Home || (pending > 0 && self.page != Page::Progress) {
+            status.push(StatusItem::new(
+                self.locale
+                    .format("native.needs", &[("count", &pending.to_string())]),
+                if pending > 0 { Peach } else { Hint },
+                "next",
+            ));
+        }
+        status
+    }
+
     pub(super) fn masthead(&self, w: usize, hits: &mut Hits<Target>) -> String {
         let t = self.theme;
+        if self.conversation_home() {
+            return self.conversation_heading(w, hits);
+        }
         let mut left = t.brand("Work");
         let brand = visible_width(&left);
         hits.row(0, 0, brand, pointer::tab(0));

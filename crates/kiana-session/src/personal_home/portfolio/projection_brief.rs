@@ -1,8 +1,8 @@
 //! Private report layout. Never use this full text for the model attachment.
 use super::*;
 
-pub(crate) fn desk_summary(root: &Path, only: Option<&str>) -> Result<String> {
-    Ok(local_brief(root, only, false)?.0)
+pub(crate) fn desk_summary(root: &Path, only: Option<&str>, english: bool) -> Result<String> {
+    Ok(local_brief(root, only, false, english)?.0)
 }
 
 /// An interactive report can offer presentation preferences after a real
@@ -11,6 +11,7 @@ pub(crate) fn local_brief(
     root: &Path,
     only: Option<&str>,
     interactive: bool,
+    english: bool,
 ) -> Result<(String, Option<String>)> {
     let mut state = snapshot(root)?;
     state.tickets.sort_by_key(priority);
@@ -117,13 +118,28 @@ pub(crate) fn local_brief(
                 }
             }
         } else if ticket.state == State::Queued && !ticket.outdated {
-            if let Some(hint) = take_hint(&state, ticket) {
-                lines.push(format!("  {hint}"));
-            } else {
-                let waiting = dependencies::waiting_for(&state, ticket);
-                lines.push(format!("  等待前置验收 {}", waiting.join(" · ")));
-            }
+            queued_lines(&mut lines, &state, ticket, english);
         }
     }
     Ok((lines.join("\n"), owner))
+}
+
+fn queued_lines(lines: &mut Vec<String>, state: &Portfolio, ticket: &Ticket, english: bool) {
+    if let Some(hint) = take_hint(state, ticket) {
+        lines.push(format!("  {hint}"));
+    } else {
+        let waiting = dependencies::waiting_for(state, ticket);
+        let label = if english {
+            "Waiting for acceptance"
+        } else {
+            "等待前置验收"
+        };
+        lines.push(format!("  {label} {}", waiting.join(" · ")));
+        lines.push(waiting::explain(
+            state,
+            &waiting,
+            english,
+            waiting::View::List,
+        ));
+    }
 }
