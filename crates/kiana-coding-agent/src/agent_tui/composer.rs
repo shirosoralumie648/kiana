@@ -108,9 +108,7 @@ impl Ui {
             return self.enqueue();
         }
         let text = self.draft.text.clone();
-        if self.reclaim_paths && (files::has_inline_mention(&text) || self.images.is_empty()) {
-            return Err("取回的消息曾引用路径图片，请移除 @ 路径并重新附图后发送。".into());
-        }
+        self.check_reclaimed_images(&text)?;
         if self.keep_text_path.as_ref() != Some(&text) && text.trim_start().starts_with('/')
             || matches!(text.split_whitespace().next(), Some(":work" | ":runtime"))
         {
@@ -145,6 +143,7 @@ impl Ui {
             self.keep_text_path = None;
             self.draft = Editor::default();
             self.recalled = None;
+            self.restore_displaced_after_send();
         }
         Ok(())
     }

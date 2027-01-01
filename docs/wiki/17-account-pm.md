@@ -49,8 +49,11 @@ flowchart TD
 
 ## 人工验收与返工
 
+回执接收时间与人工决定时间分开保存。回执接收时间不等同于执行完成时间；#773 的迟到更正和离线比较仍未实现。CLI 使用版本化只读请求读取服务端口径，旧服务不支持时报告未知；普通快照保持兼容。
+
 - `needs_review` 工单可由用户人工处理：`Action::Review` 带 `decision`（`accept` 或 `rework`）、可选的返工要求 `reason` 和确认标记 `confirmed`。云端由[账号对象](../../cloud/src/service/relay/pm.rs)从已认证账号和请求头 `X-Kiana-Device` 记录操作人、来源（`device`/`browser`）和设备；自托管记录服务器设备。决定和人工验收记录写入工单并追加到[时间线](../../cloud/src/service/relay/pm_history/timeline.rs)的 `manual_review` 事件。
-- 人工通过进入 `accepted_manual`（已验收（人工）），与自动通过的 `accepted` 区分；保留原回执和原因类别供审计。执行设备离线或已撤销时仍可人工通过，`manualReview.executorChecked` 为 `false`，并注明“执行结果未在设备上复查”。
+- 人工通过进入 `accepted_manual`（已验收（人工）），与自动通过的 `accepted` 区分；保留原回执和原因类别供审计。设备在线、离线或撤销时都可人工通过。当前没有绑定本次运行和产物的复查证据，`manualReview.executorChecked` 为 `false` 并注明证据缺失；旧版按设备在线状态记录的 `true` 不作为复查证据展示，原记录保留。
+- 设备推荐按回执的独立检查结果计分：人工收下或退回不把失败或未知改成通过，未知不计入样本。人工决定仍单独留在工单中。履历按回执接收时间排序；清空时已存在的工单（包括进行中、完成时间未知的执行）不再参与推荐，清空后新建的工单正常入样。旧快照没有可靠时间，旧工单不参与推荐。回执接收时间不是执行完成时间。
 - 人工退回把原单标为 `reworked`，原单的目标、验收条件、回执和记录不改写；[人工验收状态机](../../crates/kiana-pm-core/src/review.rs)生成子单 `pm-{请求编号}-0`，通过 `reworkOf` 关联原单，派回原设备（原设备未知时回到设备选择），并把原单回执和用户这句话按 [Work 返工交接](user/work-rework-handoff.md)的 `rework-handoff` 格式附在子单目标后。
 - 人工退回的理由按 Unicode 字符计数，最多 512 个字符；子单目标仍受 4096 字节上限约束。
 - 同一工单并发验收由账本单写者和 `needs_review` 且尚未人工处理的检查串行判定：先到的生效，后到的返回冲突，云端映射为 HTTP 409 `pm_state_changed`，网页和终端提示“该工单已处理或状态已变化”。网页提交同时带 `X-Kiana-Pm-Revision`，版本落后同样返回 409。

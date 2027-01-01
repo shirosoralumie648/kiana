@@ -1,6 +1,8 @@
 //! Branch-local restore UI. A delayed selection carries its original leaf
 //! and snapshot to the RPC owner. Never re-resolve by list index on submit.
+mod originals;
 use super::*;
+pub(super) use originals::{Originals, Recall};
 
 #[derive(Default)]
 pub(super) struct Restore {
@@ -161,16 +163,14 @@ impl Ui {
         self.may_restore()?;
         let mut request = self.point_request("restore_checkpoint");
         request["mode"] = json!(mode);
-        let result = rpc.call(request).await.map_err(|e| e.to_string())?;
+        let result = rpc.call(request.clone()).await.map_err(|e| e.to_string())?;
         self.close_picker();
         self.restore = Restore::default();
         if result["cancelled"] == true {
             return Err("回退已由扩展取消。".into());
         }
         self.queue.pause();
-        if result["conversation"] == true {
-            self.reset_conversation(self.scope());
-        }
+        self.restore_input(&request, &result);
         let conversation = if result["conversation"] == true {
             "对话已回退"
         } else {

@@ -182,7 +182,8 @@ mod tests {
                 .position(|h| *h == key)
                 .map(|idx| values[idx].to_string())
         };
-        let mut restored = Part::from_headers(&p.stream, 0, read).unwrap();
+        let mut restored = Part::from_headers(&p.stream, 0, read)
+            .expect("part zero must be recoverable from its own backup headers");
         assert_eq!(p.aad(), restored.aad());
         restored.complete = true;
         assert_ne!(p.aad(), restored.aad());

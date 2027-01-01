@@ -68,6 +68,57 @@ impl Supervisor {
                         .map_err(|e| e.to_string())?;
                 }
             }
+            WorkMessage::ApprovalPresenceQuery {
+                probe_id,
+                request_id,
+                instance_id,
+            } => {
+                use kiana_protocol::mesh_sync::relay::work::WorkApprovalPresence;
+                use kiana_server::daemon::dispatch_approvals::{self, ApprovalPresence};
+                if probe_id.is_empty()
+                    || probe_id.len() > 128
+                    || request_id.is_empty()
+                    || request_id.len() > 128
+                    || instance_id.is_empty()
+                    || instance_id.len() > 128
+                {
+                    return Ok(());
+                }
+                let presence = if let Some(active) = self.active.get(task_id)
+                    && active.expires > now_ms()
+                    && !active.invalid_cards.contains(&request_id)
+                    && let Some(card) = active.cards.iter().find(|card| {
+                        card.request_id == request_id
+                            && card.instance_id.as_deref() == Some(instance_id.as_str())
+                    }) {
+                    if card.expires_at <= now_ms() {
+                        WorkApprovalPresence::NotPending
+                    } else {
+                        match dispatch_approvals::verify_pending(&active.inbox, card).await {
+                            ApprovalPresence::Pending
+                                if card.expires_at > now_ms() && active.expires > now_ms() =>
+                            {
+                                WorkApprovalPresence::Pending
+                            }
+                            ApprovalPresence::Pending => WorkApprovalPresence::NotPending,
+                            ApprovalPresence::NotPending => WorkApprovalPresence::NotPending,
+                            ApprovalPresence::Unknown => WorkApprovalPresence::Unknown,
+                        }
+                    }
+                } else {
+                    WorkApprovalPresence::Unknown
+                };
+                stream(
+                    &self.socket,
+                    task_id,
+                    WorkMessage::ApprovalPresenceResult {
+                        probe_id,
+                        request_id,
+                        instance_id,
+                        presence,
+                    },
+                );
+            }
             WorkMessage::ApprovalDecisionV2 {
                 request_id,
                 instance_id,

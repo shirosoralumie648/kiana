@@ -556,3 +556,28 @@ async fn slash_picker_reaches_provider_setup_and_task_receipts_without_a_model()
         })
         .await;
 }
+
+#[tokio::test]
+async fn rpc_overload_cancels_and_joins_a_new_plan_approval_without_draining() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = kiana_test_support::temp::TempProject::new();
+            let mut ui = open_ui(root.project_dir()).await;
+            let (mut rpc, _reader) = in_process_rpc(&ui, root.project_dir());
+            ui.approve_plan();
+            let (cancel, job) = ui.approval.as_ref().unwrap().observe_job();
+            assert!(!cancel.is_cancelled() && !job.is_finished());
+            rpc.output.overload_for_test();
+            let error = ui.poll_updates(&mut rpc).await.unwrap_err();
+            assert!(error.to_string().contains("输出积压"));
+            // This is the same cleanup finish_open performs on poll errors.
+            tokio::time::timeout(Duration::from_secs(5), ui.finish_requests(&mut rpc))
+                .await
+                .expect("an overloaded terminal must not wait for another poll");
+            assert!(cancel.is_cancelled());
+            assert!(job.is_finished());
+            assert!(ui.approval.is_none());
+            assert!(!rpc.output.is_closed(), "frames remain queued");
+        })
+        .await;
+}

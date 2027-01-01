@@ -14,9 +14,11 @@
   <script defer src="/pm-kit.js"></script>
   <script defer src="/pm-rich.js"></script>
   <script defer src="/pm-cards.js"></script>
+  <script defer src="/pm-reminders.js"></script>
   <script defer src="/pm.js"></script>
   <script defer src="/pm-planner-hint.js"></script>
   <script defer src="/pm-conversation.js"></script>
+  <script defer src="/pm-handoff.js"></script>
   <link rel="stylesheet" href="/pm-details.css">
   <script defer src="/pm-push.js"></script>
   <link rel="stylesheet" href="/console.css">
@@ -42,6 +44,7 @@
   </section>
   <p id="notice" role="alert" hidden></p>
   <p id="delivery" role="status" hidden></p>
+  <section id="approval-reminders" aria-live="polite"></section>
   <main hidden>
     <section id="chat" aria-label="和管家对话">
       <div id="scroll">
@@ -86,6 +89,21 @@
         <div id="pm-draft-pending" role="status" hidden>上次提交未确认，可能已经建立工单。请先查看工单。去重记录有上限，查不到不代表未执行；超出保留范围重试可能重复派工。 <details id="pm-draft-pending-original" hidden><summary>查看上次提交的内容与范围</summary><pre id="pm-draft-pending-content"></pre></details> <button id="pm-draft-pending-retry" type="button" hidden>核对后重试原请求</button> <button id="pm-draft-pending-continue" type="button">已核对，另发新请求</button></div>
         <div id="pm-completions" aria-label="项目补全"></div>
         <div><button type="button" id="pm-stop" hidden>停止规划</button> <span id="pm-phase" role="status"></span></div>
+        <details id="pm-handoff">
+          <summary>将这份草稿交给另一台已登录的浏览器</summary>
+          <p>仅主动选择的文字会以明文暂存在账号云数据库，30 分钟后不可领取；到期清理每 15 分钟尝试，故障时可能延迟。可在这里撤销。接收不等于发送，发送前须重新核对项目、设备和权限。</p>
+          <label>接收浏览器 <select id="pm-handoff-target"></select></label>
+          <button type="button" id="pm-handoff-offer">核对并交接当前草稿</button>
+          <button type="button" id="pm-handoff-refresh">刷新交接</button>
+          <button type="button" id="pm-handoff-resolve">核对此前提交后解除交接限制</button>
+          <button type="button" id="pm-handoff-resume" hidden>恢复交接文字</button>
+          <p id="pm-handoff-status" role="status"></p>
+          <div id="pm-handoff-list"></div>
+          <button type="button" id="pm-handoff-restore" hidden>恢复本机原稿</button>
+          <button type="button" id="pm-handoff-restore-received" hidden>查看已撤销的交接文字</button>
+          <button type="button" id="pm-handoff-forget-received" hidden>删除已保存的交接文字</button>
+          <button type="button" id="pm-handoff-detach" hidden>保留文字并解除失效交接</button>
+        </details>
         <label id="pm-draft-label"><input id="pm-draft" type="checkbox"> 本次浏览器会话保留未发送草稿</label>
         <div class="foot" id="mode">任务由你授权的设备执行</div>
       </div>

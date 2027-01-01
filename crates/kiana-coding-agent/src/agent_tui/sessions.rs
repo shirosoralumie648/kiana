@@ -17,6 +17,8 @@ pub(super) struct Inputs {
     rejected_steering: VecDeque<turn::SteerDraft>,
     reclaim_paths: bool,
     recovered_steer: bool,
+    rewind_recall: rewind::Recall,
+    keep_text_path: Option<String>,
 }
 
 #[derive(Default)]
@@ -42,6 +44,7 @@ impl Sessions {
                 || !input.queue.is_empty()
                 || !input.rejected_steering.is_empty()
                 || input.recovered_steer
+                || input.rewind_recall.has_data()
                 || input
                     .stash
                     .as_ref()
@@ -53,7 +56,10 @@ impl Sessions {
         self.drafts
             .values()
             .fold((0usize, 0usize), |(count, bytes), input| {
+                let (held_count, held_bytes) = input.rewind_recall.steer_usage();
+                let bytes = bytes.saturating_add(held_bytes);
                 let count = count
+                    .saturating_add(held_count)
                     .saturating_add(input.rejected_steering.len())
                     .saturating_add(usize::from(input.recovered_steer));
                 let bytes = input
@@ -122,6 +128,7 @@ impl Ui {
             || !self.queue.is_empty()
             || !self.rejected_steering.is_empty()
             || self.recovered_steer
+            || self.originals.recall.has_data()
         {
             self.queue.pause();
             self.sessions.drafts.insert(
@@ -135,6 +142,8 @@ impl Ui {
                     rejected_steering: std::mem::take(&mut self.rejected_steering),
                     reclaim_paths: std::mem::take(&mut self.reclaim_paths),
                     recovered_steer: std::mem::take(&mut self.recovered_steer),
+                    rewind_recall: std::mem::take(&mut self.originals.recall),
+                    keep_text_path: self.keep_text_path.take(),
                 },
             );
         }
@@ -148,6 +157,8 @@ impl Ui {
         self.rejected_steering = inputs.rejected_steering;
         self.reclaim_paths = inputs.reclaim_paths;
         self.recovered_steer = inputs.recovered_steer;
+        self.originals.recall = inputs.rewind_recall;
+        self.keep_text_path = inputs.keep_text_path;
         self.background.reset_conversation();
         self.feed = Feed::load(&self.session, self.work);
         self.history = self.feed.history();

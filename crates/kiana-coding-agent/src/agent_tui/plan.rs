@@ -15,6 +15,11 @@ pub(super) struct Approval {
 }
 
 impl Approval {
+    #[cfg(test)]
+    pub(super) fn observe_job(&self) -> (CancellationToken, tokio::task::AbortHandle) {
+        (self.cancel.clone(), self.job.abort_handle())
+    }
+
     pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
         Some(now + Duration::from_millis(25))
     }

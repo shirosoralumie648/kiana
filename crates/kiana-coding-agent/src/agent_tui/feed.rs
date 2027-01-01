@@ -163,8 +163,10 @@ impl Feed {
         let mut tools = Events::default();
         tools.start(&session.session_id(), "history");
         let mut length_row = None;
-        for e in session.foreground_entries() {
-            if let kiana_session_core::session_manager::SessionEntry::ModelChange(change) = &e {
+        let entries = session.foreground_entries();
+        let mut history = history::Segments::new(&entries);
+        for (index, e) in entries.iter().enumerate() {
+            if let kiana_session_core::session_manager::SessionEntry::ModelChange(change) = e {
                 feed.model_list
                     .remember(format!("{}/{}", change.provider, change.model_id));
                 continue;
@@ -176,6 +178,9 @@ impl Feed {
             let body = content(&value);
             if value["role"] == "system" {
                 continue;
+            }
+            if !work {
+                history.observe(&mut feed, index, &body);
             }
             let previous_length = length_row.take();
             match value["role"].as_str() {
@@ -223,6 +228,7 @@ impl Feed {
                         &mut tools,
                         json!({
                             "type":"tool_execution_end", "toolCallId":value["toolCallId"],
+                            "durationMs":value["durationMs"].as_f64().filter(|ms| !work && *ms >= 0.0),
                             "isError":value["isError"], "result": {"content":value["content"],"details":value["details"]}
                         }),
                     );
@@ -230,38 +236,10 @@ impl Feed {
                 _ => {}
             }
         }
+        history.finish(&mut feed, entries.len());
         feed.groups.current = None;
         feed.turn = TurnState::default();
         feed
-    }
-    fn history_nested_calls(&mut self, events: &mut Events, value: &Value) {
-        let calls = value["nestedCalls"]["calls"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for call in calls {
-            let args = if call["arguments"].is_object() {
-                call["arguments"].clone()
-            } else {
-                json!({})
-            };
-            self.history_tool(
-                events,
-                json!({
-                    "type":"tool_execution_start", "toolName":call["name"],
-                    "toolCallId":call["id"], "args":args,
-                    "parentToolCallId":value["toolCallId"],
-                }),
-            );
-            self.history_tool(
-                events,
-                json!({
-                    "type":"tool_execution_end", "toolCallId":call["id"],
-                    "isError":call["status"] != "ok", "durationMs":call["durationMs"],
-                    "result": {"content":[{"type":"text","text":call["error"].as_str().unwrap_or_default()}],"details":{}},
-                }),
-            );
-        }
     }
 
     // Replay only tool start/end metadata through the normal projection.

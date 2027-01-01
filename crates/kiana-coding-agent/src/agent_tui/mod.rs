@@ -161,6 +161,7 @@ struct Ui {
     goal: goal::State,
     restart_draft: bool,
     restore: rewind::Restore,
+    originals: rewind::Originals,
     picker: Option<Picker>,
     picker_rows: Vec<Choice>,
     review: memory_review::Review,
@@ -273,6 +274,7 @@ impl Ui {
             goal: Default::default(),
             restart_draft: false,
             restore: Default::default(),
+            originals: Default::default(),
             picker: None,
             picker_rows: Vec::new(),
             review: Default::default(),
@@ -412,7 +414,7 @@ impl Ui {
     async fn poll_updates(&mut self, rpc: &mut Rpc) -> io::Result<bool> {
         let mut dirty = self.expire_key();
         for _ in 0..128 {
-            let Ok(packet) = rpc.output.try_recv() else {
+            let Some(packet) = rpc.output.try_recv()? else {
                 break;
             };
             self.receive(rpc, packet).await?;

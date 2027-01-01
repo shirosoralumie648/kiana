@@ -8,14 +8,21 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 fn round_trip(line: &str) -> StreamEvent {
-    let decoded: StreamEvent = serde_json::from_str(line).unwrap();
-    let encoded = serialize_json_line(&serde_json::to_value(&decoded).unwrap());
-    assert_eq!(
-        serde_json::from_str::<Value>(&encoded).unwrap(),
-        serde_json::from_str::<Value>(line).unwrap()
+    let decoded: StreamEvent = serde_json::from_str(line)
+        .unwrap_or_else(|_| panic!("input line must decode to StreamEvent"));
+    let encoded = serialize_json_line(
+        &serde_json::to_value(&decoded)
+            .unwrap_or_else(|_| panic!("decoded StreamEvent must serialize to JSON")),
     );
     assert_eq!(
-        serde_json::from_str::<StreamEvent>(&encoded).unwrap(),
+        serde_json::from_str::<Value>(&encoded)
+            .unwrap_or_else(|_| panic!("encoded event line must be valid JSON")),
+        serde_json::from_str::<Value>(line)
+            .unwrap_or_else(|_| panic!("input event line must be valid JSON"))
+    );
+    assert_eq!(
+        serde_json::from_str::<StreamEvent>(&encoded)
+            .unwrap_or_else(|_| panic!("encoded line must decode back to StreamEvent")),
         decoded
     );
     decoded
@@ -180,14 +187,14 @@ fn handshake_and_cancellation_events_carry_session_context_and_request_id() {
         serde_json::from_str::<StreamEvent>(
             r#"{"type":"control_cancel_request","requestId":"req_0","queryId":"q"}"#
         )
-        .unwrap(),
+        .expect("cancellation events must accept requestId and queryId"),
         canonical
     );
     assert_eq!(
         serde_json::from_str::<StreamEvent>(
             r#"{"type":"control_cancel_request","request_id":"req_0","requestId":"ignored","queryId":"q"}"#
         )
-        .unwrap(),
+        .expect("cancellation events may carry both canonical and aliased request IDs"),
         canonical
     );
 }

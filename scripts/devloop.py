@@ -157,8 +157,12 @@ def fork_point(root=ROOT):
 
 def changed_files(root=ROOT, base=None):
     """Files changed since this work left dev or next, plus staged, unstaged and new ones."""
+    return changed_files_since(root, base or fork_point(root))
+
+
+def changed_files_since(root, base):
+    """An empty resolved base means no shared ancestor was found."""
     names = set()
-    base = base or fork_point(root)
     if base:
         names.update(git("diff", "--name-only", base, "HEAD", root=root).splitlines())
     names.update(git("diff", "--name-only", "HEAD", root=root).splitlines())

@@ -139,6 +139,7 @@ test('console browser shell, overview, preferences and expiry', {
   await page.goto(base + '/overview');
   await page.getByText('3 / 100',{exact:true}).waitFor();
   await page.getByRole('link',{name:'Approvals · 1'}).waitFor();
+  assert.equal(await page.locator('.console-status').textContent(),'Connected');
   assert.equal(await page.locator('#overview-expiry').isVisible(),false);
   const failureCard = page.locator('.console-card').filter({hasText:'Recent failed requests'});
   const failedLink = new URL(await failureCard.locator('a').getAttribute('href'),base);
@@ -272,10 +273,15 @@ test('console browser shell, overview, preferences and expiry', {
   assert.ok(unreachable.has('/api/auth/status'));
   assert.deepEqual(await cachedUrls(),['/offline.html']);
   transportUnavailable = false;
+  await page.getByRole('link',{name:'打开工作台 · Reopen console'}).click();
+  await page.getByRole('link',{name:'审批 · 1'}).waitFor();
+  assert.equal(await page.locator('.console-status').textContent(),'已连接');
+  assert.deepEqual(await cachedUrls(),['/offline.html']);
   loggedIn = false;
   await page.goto(base + '/overview?period=7d#retain');
   const login = page.getByRole('link',{name:'登录 Kiana'});
   await login.waitFor();
+  await page.locator('.console-status').filter({hasText:/^登录已过期，请重新登录。$/u}).waitFor();
   assert.equal(new URL(await login.getAttribute('href'),base).searchParams.get('return'),'/overview?period=7d#retain');
   assert.deepEqual(errors,[]);
 });

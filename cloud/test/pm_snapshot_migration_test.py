@@ -39,5 +39,24 @@ class SnapshotMigration(unittest.TestCase):
         self.assertEqual(db.execute("SELECT payload FROM pm_console_snapshots_v2 WHERE desk='a'").fetchone(), ("later",))
 
 
+class SnapshotV4Migration(unittest.TestCase):
+    def test_older_writers_and_stale_v4_writers_are_fenced(self):
+        db = sqlite3.connect(":memory:")
+        for name in ("0015_pm_archive.sql", "0030_pm_snapshot_v2.sql", "0031_pm_snapshot_v3.sql", "0033_pm_snapshot_v4.sql"):
+            db.executescript((CLOUD / "migrations" / name).read_text())
+        db.execute("INSERT INTO pm_console_snapshots VALUES ('a',1,4,'v1')")
+        db.execute("INSERT INTO pm_console_snapshots_v3 VALUES ('a',3,5,'v3',4)")
+        db.execute("INSERT INTO pm_console_snapshots_v4 VALUES ('a',4,6,'v4',5)")
+        self.assertEqual(db.execute("SELECT payload FROM pm_console_snapshots_v3 WHERE desk='a'").fetchone(), ("v3",))
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("UPDATE pm_console_snapshots_v3 SET payload='stale' WHERE desk='a'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("DELETE FROM pm_console_snapshots_v3 WHERE desk='a'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO pm_console_snapshots_v4 VALUES ('a',4,7,'stale',5) ON CONFLICT(desk) DO UPDATE SET payload=excluded.payload")
+        db.execute("INSERT INTO pm_console_snapshots_v4 VALUES ('a',4,7,'new',6) ON CONFLICT(desk) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,legacy_revision=excluded.legacy_revision")
+        self.assertEqual(db.execute("SELECT payload FROM pm_console_snapshots_v4 WHERE desk='a'").fetchone(), ("new",))
+
+
 if __name__ == "__main__":
     unittest.main()
