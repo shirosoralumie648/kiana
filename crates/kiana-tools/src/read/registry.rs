@@ -63,6 +63,14 @@ impl ReadStateRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Inspect a baseline without creating a scope or changing the compaction owner.
+    pub(crate) fn existing_scope(&self, scope_id: &str) -> Option<Arc<ReadScope>> {
+        if normalize(scope_id) == DEFAULT_SCOPE {
+            return Some(Arc::clone(&self.default));
+        }
+        self.lock().named.get(scope_id).cloned()
+    }
+
     /// Access a scope, creating an empty baseline on first use.
     pub fn scope(&self, scope_id: &str) -> Arc<ReadScope> {
         if normalize(scope_id) == DEFAULT_SCOPE {

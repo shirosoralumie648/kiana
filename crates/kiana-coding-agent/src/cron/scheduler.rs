@@ -16,8 +16,8 @@
 //! 2. 对每个 job：
 //!    - `pending_slot` 存在：查同 `(job_id, slot)` 的 execution。
 //!      - 有 active execution 且 owner 存活 → 跳过（别的进程在跑）；
-//!      - 有 active execution 且 owner 已死 → unknown，清 pending、推进调度，**不重派**；
-//!      - 有任何终态 execution → 清 pending、推进调度（崩溃在 dispatch 之后、清 pending 之前）；
+//!      - 有 active execution 且 owner 已死 → unknown，保留待复核，**不重派**；
+//!      - 明确未派发的退还记录不计作已执行。其余终态按证据结算，冲突时保留槽位；
 //!      - 没有任何 execution（崩在持久化 pending 之后、写 execution 之前）→ 在 grace 内
 //!        claim 并 dispatch **恰好一次**，超过 grace 记 `missed`；
 //!    - 没有 pending 且 `next_run_at <= now`：
@@ -42,7 +42,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -60,6 +59,7 @@ mod lifecycle;
 mod local;
 mod maintenance;
 mod missed;
+mod shutdown;
 
 /// missed 原因：扫描时已超宽限，或扫描时尚在宽限内、排队等待后被拖过截止时间。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +177,8 @@ pub struct CronScheduler<S: CronStore> {
     owner: ProcessFingerprint,
     config: CronConfig,
     dispatcher: Arc<dyn JobDispatcher>,
-    counter: AtomicU64,
+    takeover: bool,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     local_offset: Arc<dyn Fn() -> Option<FixedOffset> + Send + Sync>,
 }
@@ -195,7 +196,8 @@ impl<S: CronStore> CronScheduler<S> {
             owner,
             config,
             dispatcher,
-            counter: AtomicU64::new(0),
+            takeover: false,
+            shutdown: None,
             clock: Arc::new(now_secs),
             local_offset: Arc::new(|| FixedOffset::parse("Local")),
         }
@@ -229,8 +231,7 @@ impl<S: CronStore> CronScheduler<S> {
         &self.config
     }
 
-    /// 执行一次 tick。
-    pub async fn tick(&self, now: i64) -> Result<TickReport, CronError> {
+    fn check_store(&self) -> Result<(), CronError> {
         if !self.store.supports_atomic_execution_updates()
             || !self.store.supports_fenced_execution_start()
         {
@@ -243,6 +244,12 @@ impl<S: CronStore> CronScheduler<S> {
             }
             .into());
         }
+        Ok(())
+    }
+
+    /// 执行一次 tick。
+    pub async fn tick(&self, now: i64) -> Result<TickReport, CronError> {
+        self.check_store()?;
         let jobs = self.store.run_async(|store| store.list_jobs()).await?;
         let mut report = TickReport::default();
         report
@@ -258,6 +265,9 @@ impl<S: CronStore> CronScheduler<S> {
             .map_err(|e| Self::tick_error(e.into(), &report.warnings))?;
         report.unknown = unknown;
         for job in jobs {
+            if self.stopping() {
+                break;
+            }
             if !job.enabled {
                 self.classify_disabled_job(&job)
                     .await
@@ -341,6 +351,9 @@ impl<S: CronStore> CronScheduler<S> {
             if due > now {
                 continue;
             }
+            if !self.can_dispatch(&job, &mut report) {
+                continue;
+            }
             self.dispatch_due(job, compiled, due, now, &mut report)
                 .await
                 .map_err(|e| Self::tick_error(e, &report.warnings))?;
@@ -410,6 +423,9 @@ impl<S: CronStore> CronScheduler<S> {
             policy.pending_catch_up = catch_up;
         }
         updated.pending_slot = Some(slot);
+        if self.stopping() {
+            return Ok(());
+        }
         updated.pending_owner = Some(self.owner.clone());
         let Some(updated) = self.compare_and_swap_job(updated).await? else {
             report.skipped.push(job.id);
@@ -427,7 +443,11 @@ impl<S: CronStore> CronScheduler<S> {
         report: &mut TickReport,
         recovered: bool,
     ) -> Result<(), CronError> {
-        let execution_id = self.execution_id(&job.id, slot, now);
+        if self.stopping() {
+            self.release_pending_owner(&job.id, slot).await?;
+            return Ok(());
+        }
+        let execution_id = Self::execution_id();
         let started = self
             .start_execution(job, slot, now, execution_id.clone())
             .await;
@@ -463,6 +483,10 @@ impl<S: CronStore> CronScheduler<S> {
         };
         if execution.status != ExecutionStatus::Running || execution.owner != self.owner {
             report.skipped.push(job.id.clone());
+            return Ok(());
+        }
+        if self.stopping() {
+            self.return_undispatched(job, execution, report).await?;
             return Ok(());
         }
         report.dispatched.push(job.id.clone());
@@ -552,9 +576,9 @@ impl<S: CronStore> CronScheduler<S> {
         Some(now.saturating_add(delay))
     }
 
-    fn execution_id(&self, job_id: &str, slot: i64, now: i64) -> String {
-        let counter = self.counter.fetch_add(1, Ordering::Relaxed);
-        format!("{job_id}-{slot}-{now}-{counter}")
+    // 同一槽位可能在同一秒被另一进程接手。ID 只标识一次尝试，认领仍由账本原子校验。
+    fn execution_id() -> String {
+        uuid::Uuid::new_v4().to_string()
     }
 }
 
@@ -562,5 +586,7 @@ impl<S: CronStore> CronScheduler<S> {
 mod catch_up_tests;
 #[cfg(test)]
 mod settlement_tests;
+#[cfg(test)]
+mod shutdown_tests;
 #[cfg(test)]
 mod tests;

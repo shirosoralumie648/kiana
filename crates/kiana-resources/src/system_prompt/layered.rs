@@ -106,16 +106,15 @@ pub fn build_personal_desk_system_prompt(
     input: &BuildSystemPromptOptions,
     focused: bool,
 ) -> Result<LayeredSystemPrompt, InvalidSystemPromptSectionName> {
-    build_layered(
-        PromptMode::WorkMasterPm,
-        input,
-        false,
-        if focused {
-            super::clarification::select(templates::PERSONAL_FOCUS)
-        } else {
-            super::clarification::select(templates::PERSONAL_DESK)
-        },
-    )
+    let contract: std::borrow::Cow<'static, str> = if focused {
+        super::clarification::select(templates::PERSONAL_FOCUS).into()
+    } else {
+        const DESK_DIRECTORY_INTRO: &str = "勿复述目录，问答和小修改直接处理。";
+        let desk = super::clarification::select(templates::PERSONAL_DESK);
+        let directory = super::pmp::desk_directory();
+        format!("{desk}\n\n{DESK_DIRECTORY_INTRO}\n{directory}").into()
+    };
+    build_layered(PromptMode::WorkMasterPm, input, false, &contract)
 }
 
 fn build_layered(

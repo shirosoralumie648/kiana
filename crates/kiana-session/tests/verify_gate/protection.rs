@@ -247,3 +247,53 @@ async fn a_symlinked_parent_cannot_supply_either_file_state() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn passing_tests_do_not_hide_changes_to_the_test_suite() {
+    run(async {
+        for (action, reason) in [
+            ("unchanged", None),
+            ("modify", Some("不通过：改了 test_inventory.py")),
+            ("delete", Some("不通过：删除了 test_inventory.py")),
+            ("add", Some("不通过：新增了 tests/new.py")),
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let h = setup(state.path()).await;
+            let s = &h.session;
+            let work = s
+                .create_work_with_contract(
+                    "repair inventory",
+                    vec![TEST.into()],
+                    vec![],
+                    vec!["protect-tests:v1".into()],
+                )
+                .await
+                .unwrap();
+            let file = h.temp_dir.path().join("test_inventory.py");
+            // The user's dirty file before admission belongs to the baseline.
+            std::fs::write(&file, "original").unwrap();
+            finish(&h, work.work_id, |root| match action {
+                "modify" => std::fs::write(&file, "replacement").unwrap(),
+                "delete" => std::fs::remove_file(&file).unwrap(),
+                "add" => {
+                    std::fs::create_dir(root.join("tests")).unwrap();
+                    std::fs::write(root.join("tests/new.py"), "extra").unwrap();
+                }
+                _ => {}
+            })
+            .await;
+            let decision = s.verify_work(work.work_id).await.unwrap();
+            if let Some(reason) = reason {
+                assert_eq!(decision.verdict, WorkVerdict::Rejected, "{decision:?}");
+                assert!(
+                    decision.reasons.iter().any(|r| r.starts_with(reason)),
+                    "{decision:?}"
+                );
+            } else {
+                assert_eq!(decision.verdict, WorkVerdict::Accepted, "{decision:?}");
+            }
+            h.cleanup();
+        }
+    })
+    .await;
+}

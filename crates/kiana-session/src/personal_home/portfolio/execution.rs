@@ -15,7 +15,10 @@ pub use decision::{
     ProjectQuestion, answer_decision, answer_decision_with_sources, review_decision,
 };
 use record::{begin_run, record, record_after_run};
-pub use reply::{HandoffReplyUnavailable, ProjectReply, project_handoff_reply, project_reply};
+pub use reply::{
+    HandoffChange, HandoffReplyUnavailable, ProjectReply, TerminalHandoff, project_handoff_reply,
+    project_reply, terminal_handoff,
+};
 
 fn project(session: &AgentSession) -> Result<(PathBuf, PathBuf)> {
     session.with_session_manager_mut(|manager| {
@@ -397,9 +400,7 @@ async fn execute_claimed(
         run_in_background: false,
         resumable: false,
     };
-    // Persist the intended identity before invoking the planner. If the
-    // process dies after begin_work, the next owner can still prove which
-    // Run was ours without guessing from the Work's latest successful tip.
+    // Pin this Run before planning so crash recovery never guesses from a later tip.
     let reserved = ticket
         .reserved_run_id
         .as_deref()
@@ -471,8 +472,7 @@ async fn execute_claimed(
     }
     let status = persisted?;
     let undelivered = status == State::Queued;
-    // The optional, local answer is never proof of delivery. If its write
-    // fails, still commit the independent verdict and do not retry execution.
+    // The optional local answer is never proof of delivery.
     if matches!(status, State::Accepted | State::NeedsReview | State::Failed)
         && let Some(text) = reply
     {

@@ -30,6 +30,7 @@ impl Ui {
             deadline,
             self.interruption.as_ref().and_then(|p| p.deadline()),
         );
+        deadline = earliest(deadline, self.review_deadline(now));
         deadline = earliest(deadline, self.goal.next_deadline(now));
         deadline = earliest(deadline, self.approvals.next_deadline(now));
         deadline = earliest(deadline, self.ultra.next_deadline(now));

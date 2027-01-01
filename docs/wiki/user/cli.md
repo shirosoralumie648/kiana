@@ -32,7 +32,7 @@ kiana work --web --project-dir .   # 授权本次链接接单、答复规划问�
 kiana work take <派工编号> --source-dir ../billing  # 从当前项目接单，核对账单项目的直接前置验收版本
 kiana work portfolio --json             # 查看目标、前置关系和回执
 kiana work portfolio gallery --json     # 只看已登记的 gallery，也可以换成完整派工编号
-kiana work result <派工编号>            # 在原项目读取已验收的执行者答复，输出 JSON
+kiana work result <派工编号>            # 在原项目读取执行者答复，未验收时 JSON 标有 accepted: false
 kiana work report gallery --json        # 在原目录核对工作区与已验收版本，更新本机核对记录
 kiana work decision <派工编号>          # 在原项目查看待答复的规划问题与本次编号
 kiana --app work                        # 打开当前项目的 PM 或继续原来的 Work
@@ -682,6 +682,12 @@ kiana skill lint [路径…]
 检查技能目录：混进来的 `.git`/缓存/编译产物、指向不存在文件的 Markdown 链接、未被引用的参考文件、重复的大素材、过长正文和重复目录（如 `reference/` 与 `references/`）。路径可以是技能目录、技能根目录或某个 `SKILL.md`；不指定路径时检查存在的 `<agentDir>/skills` 和 `<cwd>/.kiana/skills`。
 
 没有问题时输出 `已检查 N 个技能，没有发现问题。` 并退出 `0`；发现问题时逐条列出类别、技能名、相对路径和说明并退出 `1`；未知子命令、未知选项或显式路径不存在时退出 `2`。安装和更新技能包时也会自动列出同样的问题。详见 [Skills 与扩展](skills-and-extensions.md#技能体检kiana-skill-lint)。
+
+### `kiana protocol assistants`
+
+查看 Codex CLI、Claude Code、Gemini CLI 的同名文件候选。命令只检查 `PATH` 中的绝对目录，跳过当前工作目录及其子目录。Codex 和 Claude 的 ACP 适配器单独列出。Unix 要求普通文件带执行位，Windows 检查 `.exe`、`.cmd` 和 `.bat`。未发现只表示在检查范围内没有找到匹配项。
+
+清单只显示固定名称和检查结果。Kiana 不启动这些程序，不读取第三方配置或凭据，也不会授予权限。版本、登录状态和 ACP 兼容性均未核实，用量未知。当前还不能向这些候选派活。
 
 ### `kiana protocol migrate`
 

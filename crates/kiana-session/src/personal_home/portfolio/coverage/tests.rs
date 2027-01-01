@@ -269,3 +269,154 @@ fn for_ticket_compares_origin_sentences_after_queueing() {
     assert_eq!(rows[2].requirement, "顺便检查 README");
     assert_eq!(rows[2].status, Status::Uncovered);
 }
+
+#[test]
+fn repeated_suite_requests_keep_one_row_per_sentence_and_bind_the_actual_check() {
+    let criteria = vec![
+        "file:inventory.py exists".into(),
+        "tests_passed:pytest -q".into(),
+    ];
+    let quote = Quote {
+        at_ms: 1,
+        source: "entry".into(),
+        text: "让测试通过，修完跑一遍 pytest。".into(),
+        excerpt: None,
+    };
+    let rows = preview(
+        "让测试通过。修完跑一遍 pytest",
+        &[quote],
+        &criteria,
+        None,
+        None,
+    );
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row.check_number == Some(2) && row.status == Status::Pending)
+    );
+    let leaves = [
+        CheckResult {
+            family: AcceptanceFamily::FileExists,
+            status: AcceptanceStatus::Passed,
+        },
+        CheckResult {
+            family: AcceptanceFamily::TestsPassed,
+            status: AcceptanceStatus::Failed,
+        },
+    ];
+    let rows = compare(
+        "跑一遍 pytest",
+        &[],
+        &criteria,
+        None,
+        None,
+        Evidence {
+            stale: false,
+            preview: false,
+            accepted: false,
+            leaves: &leaves,
+            findings: &[],
+        },
+    );
+    assert_eq!(rows[0].status, Status::Failed);
+}
+
+#[test]
+fn an_ambiguous_or_narrower_test_run_is_not_suite_coverage() {
+    for command in [
+        "pytest test_one.py",
+        "pytest -k unit",
+        "pytest || true",
+        "echo pytest",
+        "npm test",
+    ] {
+        let checks = vec![format!("tests_passed:{command}")];
+        assert_eq!(
+            preview("跑一遍 pytest", &[], &checks, None, None)[0].check_number,
+            None,
+            "{command}"
+        );
+    }
+    let mut checks = vec!["tests_passed:pytest".into()];
+    for text in [
+        "不要运行 pytest",
+        "修完跑一遍 pytest -q",
+        "文档里写运行 pytest",
+        "改前运行 pytest",
+        "4 条测试全部通过",
+    ] {
+        assert_eq!(
+            preview(text, &[], &checks, None, None)[0].check_number,
+            None,
+            "{text}"
+        );
+    }
+    assert_eq!(
+        preview("跑一遍 pytest", &[], &checks, None, None)[0].check_number,
+        Some(1)
+    );
+    checks.push("tests_passed:npm test".into());
+    assert_eq!(
+        preview("让测试通过", &[], &checks, None, None)[0].check_number,
+        None
+    );
+}
+
+#[test]
+fn identical_fields_in_distinct_sources_keep_their_own_file_targets() {
+    let criteria = vec![
+        r#"file:a.json json-exact:{"ready":true}"#.into(),
+        "file:b.json exists".into(),
+    ];
+    let quote = Quote {
+        at_ms: 1,
+        source: "entry".into(),
+        text: "生成 b.json，ready 必须为 true".into(),
+        excerpt: None,
+    };
+    let rows = preview(
+        "生成 a.json，ready 必须为 true",
+        &[quote],
+        &criteria,
+        None,
+        None,
+    );
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1].check_number, Some(1));
+    assert_eq!(rows[3].status, Status::Uncovered);
+    let rows = preview(
+        "生成 a.json，生成 b.json，ready 必须为 true",
+        &[],
+        &criteria,
+        None,
+        None,
+    );
+    assert_eq!(rows[2].status, Status::Uncovered);
+    let rows = preview(
+        "生成 a.json，ready 必须为 true。生成 b.json，ready 必须为 true",
+        &[],
+        &criteria,
+        None,
+        None,
+    );
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1].status, Status::Uncovered);
+    assert_eq!(rows[3].status, Status::Uncovered);
+}
+
+#[test]
+fn the_same_sentence_in_a_punctuated_deliverable_is_counted_once() {
+    let proposal = super::super::plan::Proposal::parse(serde_json::json!({
+        "project":"demo", "objective":"修完跑一遍 pytest。", "deliverable":"修完跑一遍 pytest。",
+        "out_of_scope":[], "acceptanceCriteria":["tests_passed:pytest"]
+    }), "修完跑一遍 pytest").unwrap();
+    let rows = preview(
+        &proposal.objective,
+        &[],
+        &proposal.acceptance_criteria,
+        None,
+        Some(&proposal.delivery),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].check_number, Some(1));
+}

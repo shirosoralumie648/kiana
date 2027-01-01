@@ -1,5 +1,6 @@
 //! Cron execution recovery and delivery bookkeeping.
 
+use super::shutdown::{Reservation, reservation};
 use super::*;
 
 impl<S: CronStore> CronScheduler<S> {
@@ -117,12 +118,12 @@ impl<S: CronStore> CronScheduler<S> {
         };
         let store = &self.store;
         let executions = store.run_async(|store| store.list_executions()).await?;
-        let existing = executions
-            .iter()
-            .filter(|execution| execution.job_id == job.id && execution.slot == slot)
-            .max_by_key(|execution| execution.claimed_at);
+        let existing = reservation(&executions, &job, slot, report);
+        if matches!(existing, Reservation::Review) {
+            return Ok(());
+        }
 
-        if let Some(existing) = existing {
+        if let Reservation::Recorded(existing) = existing {
             let mut execution = existing.clone();
             let mut final_status = execution.status;
             if execution.status.is_active() {
@@ -217,6 +218,9 @@ impl<S: CronStore> CronScheduler<S> {
             report.skipped.push(job.id);
             return Ok(());
         }
+        if !self.can_dispatch(&job, report) {
+            return Ok(());
+        }
         if self.enforce_stop_conditions(&job, now, report).await? {
             return Ok(());
         }
@@ -246,6 +250,9 @@ impl<S: CronStore> CronScheduler<S> {
                 policy.next_original = updated.next_run_at;
             }
         }
+        if self.stopping() {
+            return Ok(());
+        }
         updated.pending_owner = Some(self.owner.clone());
         let Some(updated) = self.compare_and_swap_job(updated).await? else {
             report.skipped.push(job.id);
@@ -264,12 +271,10 @@ impl<S: CronStore> CronScheduler<S> {
         let Some(slot) = job.pending_slot else {
             return Ok(false);
         };
-        let Some(execution) = executions
-            .iter()
-            .filter(|execution| execution.job_id == job.id && execution.slot == slot)
-            .max_by_key(|execution| execution.claimed_at)
-        else {
-            return Ok(false);
+        let execution = match reservation(executions, job, slot, report) {
+            Reservation::Review => return Ok(true),
+            Reservation::Unstarted => return Ok(false),
+            Reservation::Recorded(existing) => existing,
         };
         if !execution.status.is_terminal() {
             return Ok(false);

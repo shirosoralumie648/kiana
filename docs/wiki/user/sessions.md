@@ -535,13 +535,11 @@ The task continues after this turn; its terminal status is delivered to this ses
 - 终态通知先写入 durable journal；下一轮 run 开始时以 `kiana.background-task` 自定义消息注入
   父会话。通知正文末尾附上输出文件最后 2 KiB 的输出尾部（`content` 仍是字符串，`details` 新增
   `outputTail`）。若进程在“取走通知、写入 canonical 条目”之间退出，下次会话启动的 sweep 会重放；
-  按 `task_id:terminal_seq` 去重，属于 at-least-once 投递。普通交互会话不会因后台任务完成自动
-  开启新一轮 run，通知在下一次用户输入开始的 run 中注入。
+  按 `task_id:terminal_seq` 去重，属于 at-least-once 投递。本地交互 Agent 在命令完成时显示状态和用时，默认等下次输入再把结果交给模型。可在 [后台命令设置](background-tasks.md#终端里的后台命令) 开启限次自动处理。
 - 进程崩溃后**没有进程收养/重跑**：生产构造没有配置 resumer，下次 sweep 会把仍在 Running
   的记录终止为 `interrupted/process_lost`。恢复尝试计数上限默认 3，仅在配置了 resumer 时
   才会真正重跑。
-- `/tasks` 当前只列出后台任务（TUI 和 `-p` 文本模式都是列表，TUI 尚未接入查看输出或停止任务的
-  交互面板）；未启用时输出 `Background tasks are not enabled for this session.`；
+- `/tasks` 列出后台任务和停止入口，`/tasks closeout` 查看完整收尾清单，`/tasks closeout cancel <任务ID>` 停止单项任务；未启用时输出 `Background tasks are not enabled for this session.`；
   若还有子代理隔离副本未放进项目，`/tasks` 会在列表后追加「未放进项目的隔离副本」段落（含占用空间和编号），
   并支持 `/tasks diff <编号>`、`/tasks apply <编号>`（可多个编号或 `--all`，可加 `--check "<命令>"`）与
   `/tasks discard <编号>` 来预览、合回或丢弃子代理保留副本，详见[子代理](subagents.md#工作区隔离与清理)；
@@ -639,8 +637,7 @@ settings 的层级、项目信任与写入方式见 [设置（settings）](setti
 - continuity 的分项开关通过 settings `continuity` 或 `KIANA_CONTINUITY_*` 设置。
 - 代码恢复依赖 continuity 在写工具执行前创建的快照。先用 `/rewind` 确认对应轮次是否可恢复代码。
 - **后台任务入口需要 continuity**：本地交互终端和 `--serve` 默认启用，`-p`、SDK 或显式
-  `continuity: false` / `continuity.background: false` 时关闭。启用后 `/tasks` 只列出后台任务
-  （TUI 取消面板未接入），查看、等待和停止用模型工具 `background_task` / `cancel_background_task`
+  `continuity: false` / `continuity.background: false` 时关闭。启用后 `/tasks` 列出后台任务，`/tasks closeout cancel <任务ID>` 可停止任务，查看、等待和停止用模型工具 `background_task` / `cancel_background_task`
   或宿主 API；未启用时调用 `bash` 的 `background: true` 会报 continuity 必需。终态通知可以在下次
   启动时重放，但运行中的任务崩溃后不会被收养或重跑。
 - **会话文件迁移会重写原文件**：v1/v2 → v3 自动迁移前保留最多 5 个 `.bak-*` 备份，更旧的备份会删除；重要历史仍应另行归档。

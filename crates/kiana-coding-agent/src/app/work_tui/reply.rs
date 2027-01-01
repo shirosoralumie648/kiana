@@ -114,6 +114,41 @@ impl Ui {
         self.go(Page::Document("后台任务收尾".into(), text));
         Ok(())
     }
+    /// 仅在本人按发送键时检查，排队重放和自动发送不走这个入口。
+    pub(super) fn submit_typed_agenda(
+        &mut self,
+        input: &str,
+        confirmed: Option<&kiana_session::personal_home::AgendaPreview>,
+    ) -> Result<bool> {
+        use kiana_session::personal_home::AgendaSubmission;
+        if self.page == Page::Home
+            && !self.queue.is_editing()
+            && input.len() <= 16_384
+            && self.pending.is_none()
+            && !self.client.busy()
+            && self
+                .drafts
+                .get(&self.draft_key())
+                .is_some_and(|draft| draft.directly_typed() && draft.text.trim() == input)
+            && let Some(owner) = self.reminders.owner.as_deref()
+            && let Some(result) = self
+                .session
+                .submit_typed_agenda(owner, input, confirmed)
+                .map_err(|e| e.to_string())?
+        {
+            match result {
+                AgendaSubmission::Confirm(preview) => self.form = Some(Form::agenda(preview)),
+                AgendaSubmission::Saved(receipt) => {
+                    self.clear_home_draft();
+                    self.after_work_operation("agenda");
+                    self.go(Page::Document("个人安排".into(), receipt));
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(super) fn send_home(&mut self, text: &str, addressed: bool, queue: bool) -> Result<()> {
         // Match AgentSession::prompt_at_desk before reserving a turn or discarding the draft.
         if text.len() > 16_384 {
@@ -386,34 +421,41 @@ mod tests {
         queue.sent();
         assert_eq!(queue.next_for_test("s").unwrap().as_deref(), Some("C2"));
     }
-    #[tokio::test(flavor = "current_thread")]
-    async fn enter_saves_recalled_item_through_work_keys() {
+    async fn desk_ui(dir: &std::path::Path) -> Ui {
         use kiana_config::settings::SettingsManager;
         use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
         use kiana_session::workspace_home::{self, WorkspaceHome};
-        let dir = tempfile::tempdir().unwrap();
-        let root = workspace_home::root(dir.path(), None);
+        let root = workspace_home::root(dir, None);
         let desk = kiana_session::personal_home::prepare_desk(&root).unwrap();
         let home = WorkspaceHome::prepare(&root, &desk).unwrap();
         let cwd = desk.to_string_lossy().into_owned();
+        let session = create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(cwd.clone()),
+            agent_dir: Some(dir.join("agent").to_string_lossy().into_owned()),
+            settings_manager: Some(SettingsManager::in_memory(Default::default())),
+            session_manager: Some(home.open(&cwd).unwrap()),
+            no_tools: Some(NoTools::All),
+            memory_enabled_override: Some(false),
+            skip_default_model_discovery: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .session;
+        session.work_engine().open_pm_home().unwrap();
+        assert!(session.on_pm_home());
+        Ui::new(session, projects::Local::new(None)).unwrap()
+    }
+
+    mod agenda;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn enter_saves_recalled_item_through_work_keys() {
+        let dir = tempfile::tempdir().unwrap();
         tokio::task::LocalSet::new()
             .run_until(async {
-                let session = create_agent_session(CreateAgentSessionOptions {
-                    cwd: Some(cwd.clone()),
-                    agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
-                    settings_manager: Some(SettingsManager::in_memory(Default::default())),
-                    session_manager: Some(home.open(&cwd).unwrap()),
-                    no_tools: Some(NoTools::All),
-                    memory_enabled_override: Some(false),
-                    skip_default_model_discovery: true,
-                    ..Default::default()
-                })
-                .await
-                .unwrap()
-                .session;
-                session.work_engine().open_pm_home().unwrap();
-                assert!(session.on_pm_home());
-                let mut ui = Ui::new(session.clone(), projects::Local::new(None)).unwrap();
+                let mut ui = desk_ui(dir.path()).await;
+                let session = ui.session.clone();
                 ui.queue.push(&session, "A").unwrap();
                 ui.queue.push(&session, "B").unwrap();
                 ui.compose_action(Action::Take(1)).unwrap();

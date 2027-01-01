@@ -269,9 +269,13 @@ pub(super) async fn run_with_follow_up(
 ) {
     let ack_root = root.to_path_buf();
     let ack_id = ticket.id.clone();
-    let inbox = Arc::new(FollowUpInbox::new().with_ack(move |origin_len| {
+    let mut inbox = FollowUpInbox::new().with_ack(move |origin_len| {
         write_ack(&ack_root, &ack_id, origin_len);
-    }));
+    });
+    if cfg!(unix) && ticket.device.is_none() && request.final_submission {
+        inbox.writes = Some(std::sync::Mutex::new(Vec::new()));
+    }
+    let inbox = Arc::new(inbox);
     let cancel = session.lifetime();
     let watcher = watch(
         root.to_path_buf(),
@@ -290,6 +294,20 @@ pub(super) async fn run_with_follow_up(
     .await;
     watcher.stop().await;
     let delivered = inbox.delivered();
+    if let Some(notes) = &inbox.writes
+        && result.as_ref().is_ok_and(|(report, _)| {
+            report.details["persisted"] == true
+                && report.details["runId"].as_str() == ticket.reserved_run_id.as_deref()
+        })
+    {
+        let notes = std::mem::take(&mut *notes.lock().unwrap_or_else(|p| p.into_inner()));
+        if session
+            .with_session_manager_mut(|manager| writes::append(root, manager, notes))
+            .is_err()
+        {
+            session.record_continuity_diagnostic("Local write history unavailable.".into());
+        }
+    }
     match result {
         Ok((result, reply)) => (Ok(result), reply, delivered),
         Err(error) => (Err(error), None, delivered),

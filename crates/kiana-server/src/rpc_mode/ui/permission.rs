@@ -10,6 +10,7 @@ impl RpcUiContext {
         &self,
         request: PermissionCardRequest,
         opts: Option<ExtensionUIDialogOptions>,
+        local_edit_id: Option<String>,
     ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
         let Some(send) = self.send_dialog.as_ref() else {
             return request.present_via_select(self, opts);
@@ -41,7 +42,7 @@ impl RpcUiContext {
                         reason: Some(APPROVAL_UI_UNAVAILABLE_REASON.to_owned()),
                     },
                     |id| {
-                        send(&json!({
+                        let mut packet = json!({
                             "type":"extension_ui_request", "method":"permission_card", "id":id,
                             "worker":self.worker, "allowSession":session,
                             "allowProject":project,
@@ -49,7 +50,16 @@ impl RpcUiContext {
                             "args":request.args, "cwd":request.cwd,
                             "decisionReason":request.decision_reason, "dangerous":request.dangerous,
                             "readDirectory":read_dir_value, "readMentioned":read_mentioned,
-                        }))
+                        });
+                        if !self.worker
+                            && request.builtin
+                            && request.tool_name == "edit"
+                            && let Some(id) = local_edit_id.as_deref()
+                            && !id.is_empty()
+                        {
+                            packet["localEditPreviewId"] = json!(id);
+                        }
+                        send(&packet)
                     },
                     move |response| scoped_decision(response, session, project, read_dir),
                 )
@@ -104,8 +114,7 @@ fn decision(response: &Value) -> PermissionCardChoice {
         Some("Reject") => {
             let reason = response["reason"]
                 .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
             PermissionCardChoice::Reject { reason }
         }
@@ -119,6 +128,41 @@ mod tests {
     use kiana_ext_api::ui::{
         APPROVAL_PROMPT_CANCELLED_REASON, APPROVAL_UI_UNAVAILABLE_REASON, PermissionScopeKind,
     };
+
+    #[tokio::test]
+    async fn edit_preview_id_is_private_and_never_taken_from_the_tool_arguments() {
+        for (worker, builtin, local_id, expected) in [
+            (false, true, Some("live"), Some("live")),
+            (false, true, None, None),
+            (false, false, Some("live"), None),
+            (true, true, Some("live"), None),
+        ] {
+            let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let ui = RpcUiContext::new(
+                Arc::new(|_| panic!("unexpected legacy select")),
+                Default::default(),
+                Some(Arc::new(move |packet| sender.send(packet.clone()).is_ok())),
+            );
+            let ui = if worker { ui.worker() } else { ui };
+            let request = PermissionCardRequest {
+                tool_name: "edit".into(),
+                builtin,
+                args: json!({"path":"notes.md","localEditPreviewId":"forged"}),
+                cwd: "/work".into(),
+                decision_reason: "Edit requires confirmation".into(),
+                dangerous: false,
+                always_scopes: vec![],
+                read_directory: None,
+                read_mentioned: false,
+            };
+            let mut prompt =
+                ui.permission_card_with_edit_preview(request, local_id.map(str::to_owned));
+            assert!(futures::poll!(&mut prompt).is_pending());
+            let packet = received.try_recv().unwrap();
+            assert_eq!(packet["localEditPreviewId"].as_str(), expected);
+            assert_eq!(packet["args"]["localEditPreviewId"], "forged");
+        }
+    }
 
     #[test]
     fn session_scope_requires_a_live_offer() {
@@ -206,7 +250,7 @@ mod tests {
         }
         assert!(
             matches!(decision(&json!({"value":"Reject","reason":"  请先测试  "})),
-            PermissionCardChoice::Reject {reason:Some(s)} if s=="请先测试")
+            PermissionCardChoice::Reject {reason:Some(s)} if s=="  请先测试  ")
         );
         assert!(matches!(
             decision(&json!({"value":"Allow once"})),

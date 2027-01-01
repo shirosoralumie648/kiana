@@ -282,14 +282,14 @@ pub(crate) fn verify_persisted_work(
     (verification, executions, unattested_shell)
 }
 
-type AuthenticatedEvidence<'a> = (
+pub(crate) type AuthenticatedEvidence<'a> = (
     &'a ReceiptContext,
     &'a VerifyingKey,
     Option<JsonValue>,
     Option<JsonValue>,
 );
 
-fn authenticate_evidence<'a>(
+pub(crate) fn authenticate_evidence<'a>(
     evidence: &WorkEvidence,
     result: &'a WorkResult,
     key: Option<&'a VerifyingKey>,

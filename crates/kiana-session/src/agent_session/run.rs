@@ -225,38 +225,7 @@ impl Core {
             *lock(&self.last_context_error) = Some(error.clone());
             return Err(AgentSessionError::ContextScope(error));
         }
-        let Some(model) = self.current_model() else {
-            return Err(AgentSessionError::NoModelSelected);
-        };
-        // TS: `hasConfiguredAuth(p) || (await checkAuth(p)) !== undefined` —— 短路求值，
-        // 且 checkAuth 的 rejection 会原样 reject prompt()（不能当成“未配置”）。
-        let configured = if self.account_bound {
-            self.model_runtime
-                .validate_account_model(&model)
-                .map_err(|error| AgentSessionError::other(error.message))?;
-            true
-        } else if self.model_runtime.has_configured_auth(&model.provider) {
-            true
-        } else {
-            match self
-                .model_runtime
-                .check_auth(&model.provider, Default::default())
-                .await
-            {
-                Ok(check) => check.is_some(),
-                Err(error) => return Err(AgentSessionError::other(error.message)),
-            }
-        };
-        if !configured {
-            if self.model_runtime.is_using_oauth(&model.provider) {
-                return Err(AgentSessionError::AuthenticationFailed {
-                    provider: model.provider,
-                });
-            }
-            return Err(AgentSessionError::NoApiKey {
-                provider: model.provider,
-            });
-        }
+        self.check_prompt_model().await?;
         ensure_replay_session()?;
         self.prepare_run_owner().await?;
         self.wait_for_prompt_delivery(new_turn).await;

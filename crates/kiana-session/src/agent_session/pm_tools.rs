@@ -19,6 +19,7 @@ mod board;
 mod delivery;
 mod receipts;
 
+pub(super) const GUIDE: &str = "desk_guide";
 const HANDOFF: &str = "dispatch_project";
 const SOURCE: &str = "peek_source";
 const ARTIFACT: &str = "peek_artifact";
@@ -27,7 +28,10 @@ const CONTEXT: &str = "propose_context_edit";
 const EDIT: &str = "edit_workbench";
 
 pub(super) fn is_pm_tool(name: &str) -> bool {
-    matches!(name, SOURCE | ARTIFACT | EDIT | CONTEXT | VERIFY | HANDOFF)
+    matches!(
+        name,
+        SOURCE | ARTIFACT | EDIT | CONTEXT | VERIFY | HANDOFF | GUIDE
+    )
 }
 
 pub(super) fn worker_tool(name: &str, managed: bool) -> bool {
@@ -137,6 +141,7 @@ impl Core {
             expose(VERIFY);
             if self.at_personal_desk() {
                 expose(HANDOFF);
+                expose(GUIDE);
             }
         }
         if active("read") {
@@ -290,11 +295,11 @@ impl Core {
         if expected != name {
             return Err("The admitted PM tool changed.".into());
         }
-        if name == HANDOFF {
-            return self.propose_desk_dispatch(args);
-        }
-        if name == SOURCE {
-            return self.peek_source(args);
+        match name {
+            GUIDE => return self.select_desk_guide(args),
+            HANDOFF => return self.propose_desk_dispatch(args),
+            SOURCE => return self.peek_source(args),
+            _ => {}
         }
         if name == ARTIFACT
             && args["receipt_id"]
@@ -470,6 +475,7 @@ impl Core {
     pub(super) fn pm_tool_definitions(&self) -> Vec<(String, ToolDefinition)> {
         let checks = json!({"type":"array","description":"Required. Supply acceptanceCriteria. Use agreed checks only. Paths are relative to the registered project root, without its alias. Examples: file:inventory.py exists; file:report.txt non-empty; file:result.json json-valid; file:result.json json-exact:{\"ok\":true}; file:report.csv csv-columns:[\"id\",\"name\"]; file_written:inventory.py; tests_passed:pytest -q; run_answered:non_empty. When the user requests tests, include tests_passed: followed by the actual requested command. Test checks require recorded execution evidence; an answer alone is not evidence. run_answered only checks for a non-empty answer and does not establish that work was completed. Never include secrets.","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One agreed deterministic check, up to 512 characters."}});
         let tools = [
+            super::personal_pm::guide_definition(),
             (
                 HANDOFF,
                 "Use the exact project alias. For remote_draft or personal memory turns, prepare one draft for user review. For local projects follow the tool result. A dispatch card requires a separate user confirmation before queueing. Never claim work has started. Use after only for local prerequisites. Separate execution and acceptance are required.",

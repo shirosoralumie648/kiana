@@ -189,16 +189,22 @@ class ChineseCompaction(agent.Terminal):
         self.send("/autocompact", "25600 tokens")
         self.send("/autocompact 50%", "16000 tokens")
         self.send("/autocompact 500k", "28800 tokens")
-        self.send("/settings", "模型 · 默认模型")
-        # Move one named row at a time, so a new setting fails here and not later.
-        self.key("\x1b[A", "命令结束后让模型继续")
-        self.key("\x1b[A", "隐私 · 匿名使用数据")
-        self.key("\x1b[A", "上下文 · 自动压缩")
-        self.key("\x1b[C", "关闭")
+        settings = self.root / "agent" / "settings.json"
+        telemetry = json.loads(settings.read_text()).get("telemetry")
+        self.send("/settings", "› 模型 · 默认模型")
+        # All rows can be visible together. Wait for the selection marker before toggling.
+        self.key("\x1b[A", "› 后台测试和编译完成后继续")
+        self.key("\x1b[A", "› 命令结束后让模型继续")
+        self.key("\x1b[A", "› 隐私 · 匿名使用数据")
+        self.key("\x1b[A", "› 上下文 · 自动压缩")
+        view = self.key("\x1b[C", "› 上下文 · 自动压缩")
+        self.assertRegex(view, r"› 上下文 · 自动压缩\s+已设为默认 · 关闭")
         self.key("\x1b", "描述任务")
         self.send("/autocompact", "自动压缩已关闭")
         self.send("/autocompact on", "自动压缩已开启")
-        cfg = json.loads((self.root / "agent" / "settings.json").read_text())["compaction"]
+        saved = json.loads(settings.read_text())
+        self.assertEqual(saved.get("telemetry"), telemetry)
+        cfg = saved["compaction"]
         self.assertTrue(cfg["enabled"])
         self.assertEqual(cfg["trigger"], "500000")
         self.assertFalse(self.requests)

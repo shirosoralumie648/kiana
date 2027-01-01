@@ -116,6 +116,7 @@ fn current_message_returns_the_users_message_id_and_timestamp_before_the_anchor(
         query: query.map(std::sync::Arc::from),
         steering: vec![],
         attachment: None,
+        guide: None,
         proposal: None,
         device: None,
     };

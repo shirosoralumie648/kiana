@@ -14,6 +14,8 @@ use std::{
     path::Path,
 };
 
+mod tests_scope;
+pub(crate) const TEST_FILES: &str = "protect-tests:v1";
 const PREFIX: &str = "protect-file:";
 const LIMIT: u64 = 1024 * 1024;
 const MAX_PROTECTED: usize = 16;
@@ -23,6 +25,8 @@ const MAX_PROTECTED: usize = 16;
 enum FileState {
     Absent,
     Present(Digest),
+    // Older snapshots have no test tree. Never reconstruct it after admission.
+    TestsV1(BTreeMap<String, Digest>),
     Unknown,
 }
 
@@ -85,8 +89,11 @@ fn observe(root: Option<&WorkspaceRoot>, path: &str) -> FileState {
 pub(crate) fn prepare(goal: &GoalContract, cwd: &Path) -> Result<Option<Protection>, String> {
     let mut files = BTreeMap::new();
     for (id, item) in goal.must_not() {
-        if let Some(path) = item.text().strip_prefix(PREFIX) {
+        let target = item.text().strip_prefix(PREFIX);
+        if let Some(path) = target {
             clause(path)?;
+        }
+        if let Some(path) = target.or_else(|| (item.text() == TEST_FILES).then_some(TEST_FILES)) {
             files.insert(
                 id.clone(),
                 Baseline {
@@ -119,8 +126,17 @@ impl Protection {
         let root = (project(cwd) == self.project)
             .then(|| WorkspaceRoot::open(cwd).ok())
             .flatten();
+        let mut remaining = MAX_PROTECTED - self.files.len().min(MAX_PROTECTED);
         for file in self.files.values_mut() {
-            file.state = observe(root.as_ref(), &file.path);
+            file.state = if file.path == TEST_FILES {
+                let state = tests_scope::observe(cwd, root.as_ref(), remaining + 1);
+                if let FileState::TestsV1(files) = &state {
+                    remaining = remaining.saturating_sub(files.len().saturating_sub(1));
+                }
+                state
+            } else {
+                observe(root.as_ref(), &file.path)
+            };
         }
     }
 }
@@ -216,6 +232,7 @@ fn compare(before: Option<&FileState>, after: FileState) -> Outcome {
         (Some(Absent), Present(_)) => Outcome::Created,
         (Some(Present(_)), Absent) => Outcome::Deleted,
         (Some(Present(a)), Present(b)) if a != &b => Outcome::Changed,
+        (Some(TestsV1(_)), _) | (_, TestsV1(_)) => Outcome::Unavailable,
         _ => Outcome::Unchanged,
     }
 }
@@ -242,8 +259,15 @@ pub(crate) fn verify(control: &WorkControl, report: &mut CheckWorkReport, curren
         })
         .and_then(|dir| WorkspaceRoot::open(dir).ok());
     for (id, item) in goal.must_not() {
+        let mut violation = None;
         let outcome = if goal.revision().0 != control.intent_revision {
             Outcome::Stale
+        } else if item.text() == TEST_FILES {
+            let before = check(control, id, TEST_FILES, item.introduced_at.0);
+            let (result, detail) =
+                tests_scope::compare(before, report.workdir.as_deref(), root.as_ref());
+            violation = detail;
+            result
         } else if let Some(path) = item.text().strip_prefix(PREFIX) {
             let before = check(control, id, path, item.introduced_at.0);
             let after = if before.is_some() {
@@ -267,7 +291,10 @@ pub(crate) fn verify(control: &WorkControl, report: &mut CheckWorkReport, curren
             control.intent_revision,
             item.text()
         );
-        let detail = format!("{criterion} · {why}");
+        let detail = match violation {
+            Some(summary) => format!("{summary} · {criterion}"),
+            None => format!("{criterion} · {why}"),
+        };
         if status != "holds" {
             report
                 .failures

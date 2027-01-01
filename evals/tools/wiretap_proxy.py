@@ -160,10 +160,13 @@ def parse_sse_events(raw_bytes: bytes) -> dict[str, Any]:
     text = raw_bytes.decode("utf-8", errors="replace")
     events: list[dict[str, Any]] = []
     current_event_name: str | None = None
+    has_error = False
     data_lines: list[str] = []
 
     def flush() -> None:
-        nonlocal current_event_name, data_lines
+        nonlocal current_event_name, data_lines, has_error
+        if current_event_name in ("error", "response.failed"):
+            has_error = True
         if not data_lines:
             current_event_name = None
             return
@@ -208,6 +211,9 @@ def parse_sse_events(raw_bytes: bytes) -> dict[str, Any]:
         if not isinstance(ev, dict):
             continue
         ev_type = ev.get("type") or ev.get("_sse_event")
+        if (ev_type in ("error", "response.failed") or ev.get("event") == "error"
+                or ev.get("error") is not None):
+            has_error = True
 
         # Anthropic Messages SSE format
         if ev_type == "message_start":
@@ -321,6 +327,7 @@ def parse_sse_events(raw_bytes: bytes) -> dict[str, Any]:
         "text_chars": text_chars,
         "thinking_chars": thinking_chars,
         "sse_event_count": len(events),
+        **({"error": True} if has_error else {}),
     }
 
 

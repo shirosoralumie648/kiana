@@ -31,16 +31,20 @@ def run_hook_mock(branch, items, fast_status=precheck.PASS, done=None, commits=N
     lines = [f"refs/heads/{branch} {'b' * 40} refs/heads/{branch} {ZERO_SHA}"]
     results = []
 
+    def fake_git(command, *args, **kwargs):
+        return "d" * 40 if command == "rev-parse" else "crates/kiana-core/src/lib.rs\n"
+
     def fake_execute(picked, root):
         results.extend(item["tier"] for item, _ in picked)
-        return [{"status": fast_status, "name": p[0]["name"]} for p in picked]
+        return [{"status": fast_status, "tree": "d" * 40, "name": p[0]["name"]} for p in picked]
 
     stderr = io.StringIO()
     with mock.patch.object(precheck, "pushed_commits", return_value=[(branch, "b" * 40, commits)]), \
             mock.patch.object(precheck.gate_status, "stable_problems", return_value=[]), \
             mock.patch.object(precheck.gate_status, "push_problems", return_value=[]) as push_problems, \
             mock.patch.object(precheck.commit_record, "check_commit", return_value=[]), \
-            mock.patch.object(precheck.devloop, "git", return_value="crates/kiana-core/src/lib.rs\n"), \
+            mock.patch.object(precheck.devloop, "git", side_effect=fake_git), \
+            mock.patch.object(precheck, "check_root", return_value=contextlib.nullcontext(Path("/nonexistent"))), \
             mock.patch.object(precheck, "needed", return_value=[(it, ["crates/kiana-core/src/lib.rs"]) for it in items]), \
             mock.patch.object(precheck, "load_receipts", return_value=[]), \
             mock.patch.object(precheck, "already_done", side_effect=lambda item, blobs, receipts: done and done(item)), \
@@ -148,18 +152,37 @@ class RealBareRemotePush(unittest.TestCase):
         self.git("init", "-q", "--bare", str(self.remote), cwd=self.top)
         self.git("init", "-q", "-b", "dev", str(self.root), cwd=self.top)
         self.git("remote", "add", "origin", str(self.remote), cwd=self.root)
-        # commit_record 只检查包含 scripts/commit_record.py 的提交；放个占位文件让提交说明检查真的生效。
-        self.write("scripts/commit_record.py", "# 夹具占位：让 commit_record 检查这些提交。\n")
-        # 造 60 个历史提交：新建共享分支若误把全仓历史当新增，列表里就会多出这 60 个提交。
-        self.history = []
-        for index in range(60):
-            self.write("history.txt", f"history {index}\n")
-            self.commit(f"历史 {index}\n\n跑过：夹具\n没试：无\n")
-            self.history.append(self.rev("HEAD"))
+        self.history = self.import_history()
         self.write("crates/kiana-core/src/lib.rs", "pub fn base() {}\n")
         self.dev_old = self.commit(GOOD_MSG)
         self.git("push", "-q", "--no-verify", "origin", "dev", cwd=self.root)
         self.git("push", "-q", "--no-verify", "origin", f"{self.dev_old}:refs/heads/release/v0.2", cwd=self.root)
+
+    def import_history(self):
+        """每例独立写入 60 个真实提交，防止新分支误把整段历史当新增。"""
+        stream = []
+        for index in range(60):
+            stream.append(f"commit refs/heads/dev\ncommitter t <t@example.com> {1700000000 + index} +0000\n")
+            stream.append(f"data <<END\n历史 {index}\n\n跑过：夹具\n没试：无\nEND\n")
+            if index == 0:
+                # commit_record 只检查包含该脚本的提交，后续提交都继承此文件。
+                stream.append("M 100644 inline scripts/commit_record.py\ndata <<END\n"
+                              "# 夹具占位：让 commit_record 检查这些提交。\nEND\n")
+            stream.append(f"M 100644 inline history.txt\ndata <<END\nhistory {index}\nEND\n\n")
+        stream.append("done\n")
+        subprocess.run(["git", "fast-import", "--quiet", "--done"], cwd=self.root, env=self.env,
+                       input="".join(stream).encode("utf-8"), check=True)
+        self.git("read-tree", "HEAD")
+        self.git("checkout-index", "--all")
+        history = self.git("rev-list", "--reverse", "HEAD").splitlines()
+        self.assertEqual(len(history), 60)
+        subjects = self.git("log", "--first-parent", "--reverse", "--format=%s").splitlines()
+        self.assertEqual(subjects, [f"历史 {i}" for i in range(60)])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("show", f"{history[0]}:history.txt"), "history 0\n")
+        self.assertEqual(self.git("show", "HEAD:history.txt"), "history 59\n")
+        self.assertTrue((self.root / "scripts/commit_record.py").is_file())
+        return history
 
     def git(self, *args, cwd=None):
         done = subprocess.run(["git", *args], cwd=cwd or self.root, env=self.env, capture_output=True,
@@ -185,7 +208,8 @@ class RealBareRemotePush(unittest.TestCase):
 
         def fake_execute(picked, root):
             executed.extend(item["tier"] for item, _ in picked)
-            return [{"status": precheck.PASS, "name": item["name"]} for item, _ in picked]
+            tree = self.rev(f"{line.split()[1]}^{{tree}}")
+            return [{"status": precheck.PASS, "tree": tree, "name": item["name"]} for item, _ in picked]
 
         checks = needed or (lambda names, root: [
             (fast_item(), ["crates/kiana-core/src/lib.rs"]),
@@ -194,7 +218,7 @@ class RealBareRemotePush(unittest.TestCase):
         stderr = io.StringIO()
         with mock.patch.object(precheck.gate_status, "stable_problems", return_value=[]), \
                 mock.patch.object(precheck.gate_status, "push_problems", side_effect=lambda *a: pushed_calls.append(a) or []), \
-                mock.patch.object(precheck, "needed", side_effect=checks), \
+                mock.patch.object(precheck, "needed", side_effect=lambda names, root, tip: checks(names, root)), \
                 mock.patch.object(precheck, "load_receipts", return_value=[]), \
                 mock.patch.object(precheck, "already_done", return_value=None), \
                 mock.patch.object(precheck, "worktree_blobs", return_value={}), \

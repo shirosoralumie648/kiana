@@ -9,7 +9,7 @@
 
 ## 独立工作台与项目执行的边界
 
-`kiana work desk` 进入独立目录。`kiana work desk --web` 在同一会话上挂载[本机网页](../../crates/kiana-server/src/daemon/desk.rs)。浏览器使用受限的对话、设置和项目操作接口。查看答复时只传对话版本、委派编号与 Run，不能指定路径或会话。可选的[接单适配器](../../crates/kiana-coding-agent/src/work_cli/batch/browser.rs)保留启动时选定的目录。Personal PM 的工具不能调用这个适配器。用户确认后，[批量执行器](../../crates/kiana-coding-agent/src/work_cli/batch.rs)按依赖在本机启动普通项目进程。每个进程用[本地账本](../../crates/kiana-session/src/personal_home/portfolio/execution.rs)核对、认领和裁决。自动回执只含摘要。原项目回应的规划问题和[执行者答复](user/personal-desk-web.md#查看执行者答复)只能从已授权的网页单独请求或从原项目查看。
+`kiana work desk` 进入独立目录。`kiana work desk --web` 在同一会话上挂载[本机网页](../../crates/kiana-server/src/daemon/desk.rs)。浏览器使用受限的对话、设置和项目操作接口。查看答复时只传对话版本、委派编号与 Run，不能指定路径或会话。可选的[接单适配器](../../crates/kiana-coding-agent/src/work_cli/batch/browser.rs)保留启动时选定的目录。Personal PM 的工具不能调用这个适配器。用户确认后，[批量执行器](../../crates/kiana-coding-agent/src/work_cli/batch.rs)按依赖在本机启动普通项目进程。每个进程用[本地账本](../../crates/kiana-session/src/personal_home/portfolio/execution.rs)核对、认领和裁决。自动回执只含摘要。原项目回应的规划问题可从已授权的网页单独请求或从原项目查看。[执行者答复](user/agent-and-work.md#查看执行者答复)也可在独立终端工作台打开工单后按当前本机登记只读查询。网页仍需授权目录且限已验收答复。
 
 [团队模块](../../crates/kiana-session/src/personal_home/team/mod.rs)拥有分工、流程和任务状态。CLI 命令、[原生 TUI](../../crates/kiana-coding-agent/src/app/work_tui/mod.rs)和[网页](../../crates/kiana-server/src/daemon/desk/work.rs)调用同一套动作。打开终端里的 `/web` 时，两个视图共享 [DeskClient](../../crates/kiana-server/src/daemon/desk/local.rs) 中的对话状态和 Office。项目工单只通过已有的项目组合授权和验收。[数据流与恢复约定](16-work-teams.md)列出各层责任。
 

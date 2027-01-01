@@ -55,7 +55,9 @@ impl Evidence<'_> {
     fn prohibition(&self, number: usize, text: &str) -> Row {
         let id = format!("must-not-{number}");
         let finding = self.findings.iter().find(|f| f.clause_id.as_str() == id);
-        let protected = text.strip_prefix("protect-file:");
+        let protected = text.strip_prefix("protect-file:").or_else(|| {
+            (text == crate::work_d0::control::protection::TEST_FILES).then_some("测试文件")
+        });
         let (status, why) = if self.stale {
             (Status::Stale, reason(Status::Stale, text))
         } else if self.preview && protected.is_some() {
@@ -141,7 +143,18 @@ fn reason(status: Status, requirement: &str) -> &'static str {
     }
 }
 
-fn sentence_clauses<'a>(text: &'a str, clauses: &mut Vec<(&'a str, bool)>) {
+struct Clause<'a> {
+    text: &'a str,
+    file: Option<&'a str>,
+    negative: bool,
+}
+
+fn sentence_clauses<'a>(text: &'a str, file: Option<&'a str>, clauses: &mut Vec<Clause<'a>>) {
+    let positive = |text| Clause {
+        text,
+        file,
+        negative: false,
+    };
     for sentence in text.split(['\n', '。', '；', ';', '，']) {
         let sentence = sentence.trim().trim_start_matches("追加要求：").trim();
         if sentence.is_empty() {
@@ -154,9 +167,9 @@ fn sentence_clauses<'a>(text: &'a str, clauses: &mut Vec<(&'a str, bool)>) {
                 .iter()
                 .any(|p| sentence.contains(p))
         {
-            clauses.extend(sentence.split('、').map(|s| (s, false)));
+            clauses.extend(sentence.split('、').map(positive));
         } else {
-            clauses.push((sentence, false));
+            clauses.push(positive(sentence));
         }
     }
 }
@@ -169,50 +182,65 @@ fn compare(
     delivery: Option<&super::plan::Delivery>,
     evidence: Evidence<'_>,
 ) -> Vec<Row> {
-    let implicit = matching::mentioned_json(objective).or_else(|| {
-        origin
-            .iter()
-            .find_map(|quote| matching::mentioned_json(&quote.text))
-    });
+    let sources = std::iter::once(objective)
+        .chain(origin.iter().map(|quote| quote.text.as_str()))
+        .chain(delivery.map(|d| d.deliverable.as_str()));
+    let context = sources.clone().collect::<Vec<_>>().join("\n");
+    let shared = matching::mentioned_json(&context);
     let mut clauses = Vec::new();
-    sentence_clauses(objective, &mut clauses);
-    for quote in origin {
-        sentence_clauses(&quote.text, &mut clauses);
+    for source in sources {
+        let file = matching::mentioned_json(source).or(shared);
+        sentence_clauses(source, file, &mut clauses);
     }
-    if let Some(d) = delivery
-        && !clauses.iter().any(|(s, _)| *s == d.deliverable)
-    {
-        clauses.push((&d.deliverable, false));
-    }
+    let mut seen = std::collections::BTreeSet::new();
+    clauses.retain(|c| {
+        (c.file.is_none() && matching::implicit_field(c.text))
+            || seen.insert((c.text.trim(), c.file))
+    });
+    // The charter and all prohibitions are frozen independently, including duplicates.
+    let negative = |text| Clause {
+        text,
+        file: None,
+        negative: true,
+    };
     if let Some(c) = charter {
-        clauses.extend(c.constraints.iter().map(|s| (s.as_str(), false)));
-        clauses.extend(c.must_not.iter().map(|s| (s.as_str(), true)));
+        clauses.extend(c.constraints.iter().map(|text| Clause {
+            text,
+            file: matching::mentioned_json(text).or(shared),
+            negative: false,
+        }));
+        clauses.extend(c.must_not.iter().map(|s| negative(s)));
     }
-    // Mirror ticket_contract and GoalContract::from_work_spec exactly.
     if let Some(d) = delivery {
-        clauses.extend(d.out_of_scope.iter().map(|s| (s.as_str(), true)));
+        clauses.extend(d.out_of_scope.iter().map(|s| negative(s)));
     }
     let mut clause_number = 0;
     let omitted = clauses.len() > 32;
     let mut rows: Vec<_> = clauses
         .into_iter()
         .take(32)
-        .map(|(text, negative)| {
-            if negative {
-                clause_number += 1;
-                return evidence.prohibition(clause_number, text);
-            }
-            let matched = matching::find(text, checks, implicit);
-            let status = evidence.status(matched);
-            Row {
-                requirement: text.to_string(),
-                clause: None,
-                status,
-                label: status.label(),
-                reason: reason(status, text),
-                check_number: matched.map(|(i, _)| i + 1),
-            }
-        })
+        .map(
+            |Clause {
+                 text,
+                 file,
+                 negative,
+             }| {
+                if negative {
+                    clause_number += 1;
+                    return evidence.prohibition(clause_number, text);
+                }
+                let matched = matching::find(text, checks, file);
+                let status = evidence.status(matched);
+                Row {
+                    requirement: text.to_string(),
+                    clause: None,
+                    status,
+                    label: status.label(),
+                    reason: reason(status, text),
+                    check_number: matched.map(|(i, _)| i + 1),
+                }
+            },
+        )
         .collect();
     if omitted {
         rows.push(Row {

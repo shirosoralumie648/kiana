@@ -10,6 +10,40 @@ use serde_json::{Value, json};
 
 const CONTEXT_LINES: usize = 2;
 
+pub(super) fn prepare_input(
+    name: &str,
+    original: &Value,
+    live_edit: bool,
+) -> (Value, Option<Value>) {
+    // The scheduler emits raw input before the tool normalizes provider
+    // aliases. Match the same canonical arguments used by the policy hook.
+    let mut args = original.clone();
+    let prepared = match name {
+        "edit" => kiana_tools::edit::prepare_edit_arguments(&mut args),
+        "apply_patch" => kiana_tools::prepare_apply_patch_arguments(&mut args),
+        _ => None,
+    };
+    let args = prepared.unwrap_or(args);
+    // tool_execution_start precedes policy, hooks and the read gate. Wait for
+    // an authenticated approval request before opening an edit target.
+
+    let pending_edit = (live_edit
+        && args["path"].as_str().is_some_and(|path| !path.is_empty())
+        && args["edits"].as_array().is_some_and(|edits| {
+            !edits.is_empty()
+                && edits
+                    .iter()
+                    .all(|edit| edit["oldText"].is_string() && edit["newText"].is_string())
+        }))
+    .then(|| original.clone());
+    let args = if live_edit && pending_edit.is_none() {
+        original.clone()
+    } else {
+        args
+    };
+    (args, pending_edit)
+}
+
 pub(super) fn shell_command<'a>(name: &str, args: &'a Value) -> Option<&'a str> {
     match name.to_ascii_lowercase().as_str() {
         "bash" | "shell" | "powershell" => {
@@ -133,7 +167,9 @@ pub(super) fn file_changes(name: &str, args: &Value, cwd: &str) -> Option<Value>
                         None,
                     ),
                     kiana_tools::FileEditOutcome::Rejected(rejection) => {
-                        (None, Some(format!("匹配失败：{}", rejection.message())))
+                        let reason =
+                            kiana_tools::edit::preflight::EditBlock::from(&rejection.error);
+                        (None, Some(format!("匹配失败：{reason}")))
                     }
                 },
                 Err(error) => (None, Some(error)),

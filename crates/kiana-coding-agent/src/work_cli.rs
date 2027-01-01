@@ -66,7 +66,7 @@ const HELP: &str = "Usage: kiana work [command]
   dispatch <alias> <objective> --accept <criterion> [--accept ...] [--after <handoff-id> ...]
   cancel <handoff-id>            Cancel a queued handoff
   reconcile <handoff-id>         Refresh the receipt without running the task
-  result <handoff-id>            Read the accepted worker's local reply as JSON
+  result <handoff-id>            Read this project's worker reply, including unaccepted results
   decision <handoff-id>          Show a project-local planning question as JSON
   decision <handoff-id> --reply-stdin <key>   Resume planning with a one-line answer
   take <handoff-id>              Run a reviewed brief in this project

@@ -102,12 +102,16 @@ impl WorkResult {
         // ADR-009：`RequirePassed` 把 `Unverified` 也视为失败；
         // `AllowUnverified` 保留旧行为供兼容宿主显式选择。
         if matches!(terminal, WorkTerminal::Success { .. })
-            && acceptance
-                .as_ref()
-                .is_some_and(|report| request.acceptance_policy.rejects(report.status))
+            && let Some(report) = &acceptance
+            && request.acceptance_policy.rejects(report.status)
         {
             terminal = WorkTerminal::Failed {
-                error: "acceptance criteria failed".to_string(),
+                error: if report.status == AcceptanceStatus::Unverified {
+                    "acceptance criteria unverified"
+                } else {
+                    "acceptance criteria failed"
+                }
+                .to_owned(),
                 stop_reason: outcome
                     .terminal
                     .stop_reason

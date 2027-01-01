@@ -40,6 +40,7 @@
 //! - diff/patch 基于 LF 归一化、去掉 BOM 的文本，不反映原始文件的行尾/BOM 字节。
 
 mod encoding_io;
+pub mod preflight;
 mod result;
 
 use std::path::Path;
@@ -542,29 +543,15 @@ impl ToolDefinitionExecute for EditExecute {
                 // 读记录检查与本次实际读取之间文件可能被外部改写：只 touch（内容哈希
                 // 相同）直接放行；别处变了但目标段在旧基线和当前内容里仍唯一且一致时
                 // 保留外部改动继续改；目标段本身变了才拒绝。
-                let mut external_changed = false;
-                if let Some(record) = &gate.record
-                    && fingerprint_bytes(&buffer) != record.content_hash
-                {
-                    let Some(baseline) = gate.content.as_deref() else {
-                        return Err(multi_edit_error(MultiEditError::FileChanged {
-                            path: path.clone(),
-                            reason: "content hash changed while the edit was starting".to_string(),
-                        }));
-                    };
-                    if !crate::index::multi_edit::targets_unchanged_in_external_change(
-                        baseline,
-                        &normalized_content,
-                        &edits,
-                    ) {
-                        return Err(multi_edit_error(MultiEditError::FileChanged {
-                            path: path.clone(),
-                            reason: "content changed inside the edit target since it was read"
-                                .to_string(),
-                        }));
-                    }
-                    external_changed = true;
-                }
+                let external_changed = preflight::external_change(
+                    &path,
+                    buffer_hash,
+                    gate.record.as_ref(),
+                    gate.content.as_deref(),
+                    &normalized_content,
+                    &edits,
+                )
+                .map_err(multi_edit_error)?;
                 // 新引擎先校验全部 edit（逐 edit 记录策略与真实行号），任一失败都不返回
                 // 可写内容——因此「任一失败该文件零落盘」由类型保证，而不是靠调用顺序。
                 let plan = match plan_file_edits(&path, &normalized_content, &edits) {

@@ -300,7 +300,7 @@ impl Ui {
         if self.feed.extension_update(&packet) {
             return Ok(());
         }
-        if self.background_notice_seen(&packet) {
+        if !self.background_event(&packet) && self.background_notice_seen(&packet) {
             let _ = self.feed.hook_notification(&packet);
         }
         let _ = self.feed.fallback_switched(&packet);
@@ -372,6 +372,9 @@ impl Ui {
                     );
                     if msg["params"]["turn"]["status"] != "completed" {
                         self.queue.pause();
+                    }
+                    if self.stopped_by_reject || msg["params"]["turn"]["status"] != "completed" {
+                        self.background.disable();
                     }
                     if self.stopped_by_reject {
                         self.stopped_by_reject = false;

@@ -32,6 +32,7 @@ pub mod verify;
 pub mod work;
 pub mod work_graph;
 pub mod work_store;
+pub(crate) mod write_proof;
 pub mod yield_tool;
 
 pub use canonical_tool::{
