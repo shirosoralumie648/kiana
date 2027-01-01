@@ -60,20 +60,34 @@ pub(super) async fn capture(case: &Case) -> Result<TranscriptContext, String> {
             .map_err(|e| e.to_string())?;
         engine.focus(a.work_id).await.map_err(|e| e.to_string())?;
     }
-    let observed = Arc::new(Mutex::new(None));
-    let slot = observed.clone();
-    faux.set_responses(vec![FauxResponseStep::message_factory(move |input| {
-        *slot.lock().unwrap() = Some(input.context);
-        async { faux_assistant_message("recorded", Default::default()) }
-    })]);
+    let observed = observe_requests(&faux);
     session
         .prompt(case.ask.clone(), Default::default())
         .await
         .map_err(|e| e.to_string())?;
     session.dispose();
+    captured_context(&observed)
+}
+
+fn observe_requests(faux: &FauxProviderHandle) -> Arc<Mutex<Option<TranscriptContext>>> {
+    let observed = Arc::new(Mutex::new(None));
+    let slot = observed.clone();
+    faux.set_responses(vec![FauxResponseStep::message_factory(move |input| {
+        // The callback cannot return an error. Leave poison set for captured_context.
+        if let Ok(mut request) = slot.lock() {
+            *request = Some(input.context);
+        }
+        async { faux_assistant_message("recorded", Default::default()) }
+    })]);
+    observed
+}
+
+fn captured_context(
+    observed: &Mutex<Option<TranscriptContext>>,
+) -> Result<TranscriptContext, String> {
     observed
         .lock()
-        .unwrap()
+        .map_err(|_| "provider request capture lock poisoned".to_string())?
         .take()
         .ok_or_else(|| "no provider request captured".into())
 }
@@ -182,21 +196,12 @@ pub(super) async fn capture_correction(case: &CorrectionCase) -> Result<Correcti
             .await
             .map_err(|e| e.to_string())?;
     }
-    let observed = Arc::new(Mutex::new(None));
-    let slot = observed.clone();
-    faux.set_responses(vec![FauxResponseStep::message_factory(move |input| {
-        *slot.lock().unwrap() = Some(input.context);
-        async { faux_assistant_message("recorded", Default::default()) }
-    })]);
+    let observed = observe_requests(&faux);
     session
         .prompt(case.ask.clone(), Default::default())
         .await
         .map_err(|e| e.to_string())?;
-    let projection = observed
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| "no provider request captured".to_string())?;
+    let projection = captured_context(&observed)?;
     let uid = engine
         .active_work_uid()
         .await
@@ -243,4 +248,32 @@ fn fixture_settings() -> Result<SettingsManager, String> {
     }
 
     Ok(settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_distinguishes_missing_request_from_poisoned_record() {
+        let observed = Mutex::new(Some(TranscriptContext::default()));
+        assert_eq!(
+            captured_context(&observed),
+            Ok(TranscriptContext::default())
+        );
+        assert_eq!(
+            captured_context(&observed),
+            Err("no provider request captured".to_string())
+        );
+        let result = std::panic::catch_unwind(|| {
+            let mut record = observed.lock().expect("healthy before simulated panic");
+            *record = Some(TranscriptContext::default());
+            panic!("interrupted writer");
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            captured_context(&observed),
+            Err("provider request capture lock poisoned".to_string())
+        );
+    }
 }

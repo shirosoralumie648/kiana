@@ -69,10 +69,57 @@ pub(super) fn completed_pending(t: &Value, extra: Option<&Extra>) -> bool {
         && ticket_ready(t)
 }
 
+// This status only comes from the host's current, correlated receipt.
+pub(super) fn manual_pending(t: &Value, extra: Option<&Extra>) -> bool {
+    let p = &t["receipt"]["progress"];
+    let checks = check_results(t);
+    state(t) == "needs_review"
+        && ticket_ready(t)
+        && !unavailable(t, extra)
+        && !rejected(t, extra)
+        && t["receipt"]["lifecycle"] == "submitted"
+        && t["receipt"]["runId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && t["receipt"]["evidence"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+        && p["toolCalls"].as_u64().is_some_and(|count| count > 0)
+        && p["workspaceRevision"].is_string()
+        && p["execution"]["status"] == "completed"
+        && p["workerStatus"] == "success"
+        && p["checks"] == "passed"
+        && !checks.is_empty()
+        && checks.iter().all(|(_, status)| status == "passed")
+        && requirements(t).iter().any(|row| row.status == "manual")
+        && p["prohibitions"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| row["outcome"] == "manual")
+                && rows
+                    .iter()
+                    .all(|row| matches!(row["outcome"].as_str(), Some("manual" | "unchanged")))
+        })
+        && stop_reason(t, extra).is_none()
+        && blocker(t).is_none()
+        && extra
+            .and_then(|e| e.terminal.as_ref())
+            .is_none_or(|terminal| terminal.status == "success")
+}
+
 pub(super) fn conclusion(t: &Value, extra: Option<&Extra>) -> String {
+    let verdict = verdict(t, extra);
+    if let Some(notice) = token_stop_notice(t, extra) {
+        return format!("{notice}\n{verdict}");
+    }
+    verdict
+}
+
+fn verdict(t: &Value, extra: Option<&Extra>) -> String {
     if unavailable(t, extra) {
         let prior = match state(t) {
-            "accepted_manual" => "已人工确认收下",
+            "accepted_manual" if t["activity"]["deskConfirmation"].is_object() => {
+                "由你确认收下，项目尚未验收"
+            }
+            "accepted_manual" => "已有旧的人工收下记录",
             _ if t["receipt"]["lifecycle"] == "rejected" => "项目已拒绝本次交付",
             "accepted" => "该次交付已通过验收",
             "failed" => "工单失败",
@@ -92,10 +139,17 @@ pub(super) fn conclusion(t: &Value, extra: Option<&Extra>) -> String {
                 "做成了：自动检查通过。".into()
             }
         }
-        "accepted_manual" => "已人工确认收下，自动验收结果请看下方记录。".into(),
+        "accepted_manual" if t["activity"]["deskConfirmation"].is_object() => {
+            "已人工确认收下。由你确认，项目尚未验收，后续依赖仍需等待。".into()
+        }
+        "accepted_manual" => "旧记录显示已人工确认收下，无法核对项目验收。".into(),
         "queued" => format!("还没开始：{reason}。"),
         "running" => "还在做：助手正在执行，暂时没有最终结论。".into(),
         "cancelled" => "已取消：这件事没有交付。".into(),
+        "needs_review" if manual_pending(t, extra) => t["delivery"]
+            .as_str()
+            .unwrap_or("已执行完，禁止事项请你核对。")
+            .to_owned(),
         "needs_review" if completed_pending(t, extra) => {
             "助手已执行完，自动验收尚无法确认，需要你核对。".into()
         }
@@ -193,6 +247,9 @@ fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
         return format!("自动检查没有通过：{check}");
     }
     if let Some(stop) = stop_reason(t, extra) {
+        if stop == "token_capped" {
+            return "助手提前停止，尚未确认交付".into();
+        }
         return stop_reason_reason(&stop);
     }
     if rejected(t, extra) {
@@ -217,7 +274,7 @@ fn human_reason(t: &Value, extra: Option<&Extra>) -> String {
     if files > 0 {
         let missing = uncovered(t);
         if !missing.is_empty() {
-            return format!("改了 {files} 个文件，还有 {} 项要求尚未确认", missing.len());
+            return format!("改了 {files} 个文件，还有要求尚未确认");
         }
         if state == "needs_review" {
             if checks_passed(t, extra) {
@@ -268,7 +325,12 @@ pub(super) fn changed_text(t: &Value, extra: Option<&Extra>) -> Vec<String> {
                 .as_ref()
                 .is_some_and(|terminal| terminal.status != "success")
                 || matches!(state, "failed" | "needs_review");
-            if interrupted {
+            if stop_reason(t, Some(extra)).as_deref() == Some("token_capped") {
+                lines.push(format!(
+                    "已保存 {} 条工具记录（{summary}）。",
+                    extra.steps.len()
+                ));
+            } else if interrupted {
                 lines.push(format!(
                     "做到了哪一步，已保存：共 {} 步（{summary}）。",
                     extra.steps.len()
@@ -345,13 +407,27 @@ pub(super) fn verified_lines(t: &Value) -> Vec<String> {
             .join("、");
         lines.push(format!("自动检查：{list}。"));
     }
+    let manual = requirements
+        .iter()
+        .filter(|row| row.status == "manual")
+        .map(|row| row.requirement)
+        .collect::<Vec<_>>();
+    if !manual.is_empty() {
+        lines.push(format!("请你核对：{}。", manual.join("、")));
+    }
+    for row in requirements
+        .iter()
+        .filter(|row| row.status == "user_confirmed")
+    {
+        lines.push(format!("由你确认：{}。", row.requirement));
+    }
     let missing = requirements
         .iter()
         .filter(|row| matches!(row.status, "uncovered" | "unavailable" | "pending"))
         .map(|row| row.requirement.to_owned())
         .collect::<Vec<_>>();
     if !missing.is_empty() {
-        lines.push(format!("没有自动检查：{}。", missing.join("、")));
+        lines.push(format!("尚未确认的要求：{}。", missing.join("、")));
     }
     let failed = requirements
         .iter()
@@ -394,10 +470,7 @@ pub(super) fn risks(t: &Value, extra: Option<&Extra>) -> Vec<String> {
     }
     let missing = uncovered(t);
     if !missing.is_empty() {
-        risks.push(format!(
-            "有 {} 项要求没有自动检查，需要你确认。",
-            missing.len()
-        ));
+        risks.push("还有要求尚未确认，请对照任务书核对。".into());
     }
     let o = ops(t);
     if o.failed > 0 {
@@ -456,13 +529,20 @@ pub(super) fn next_text(t: &Value, extra: Option<&Extra>, risks: &[String]) -> S
         "cancelled" => "这件事已经取消，不用你处理。".into(),
         "needs_review" | "failed" => {
             if outdated(t) {
-                "先前约定已经失效。按 Enter 重新核对派工卡；不需要继续可按 D 标成完成。\n管家推荐：先重新核对派工卡。".into()
+                "先前约定已经失效。按 Enter 重新核对派工卡。\n管家推荐：先重新核对派工卡。".into()
             } else if unavailable(t, extra) {
                 "请检查项目登记和执行进程，再重新打开详情。".into()
             } else if assignment {
-                "这张工单由团队分工执行。按 R 回到原团队分工处理（会重新执行该步骤，不会只补没做的部分），按 S 也可回到原分工换人；按 L 看记录，按 D 标成完成。\n管家推荐：按 R 回到原分工处理。".into()
+                "这张工单由团队分工执行。按 R 回到原团队分工处理（会重新执行该步骤，不会只补没做的部分），按 S 也可回到原分工换人；按 L 看记录。\n管家推荐：按 R 回到原分工处理。".into()
+            } else if manual_pending(t, extra) && super::offers_confirmation(t) {
+                "按 L 查看执行记录。按 D 核对并收下，只在个人工作台记为由你确认，项目仍未验收。"
+                    .into()
+            } else if manual_pending(t, extra) {
+                "按 L 查看执行记录，请核对原始要求和执行证据，此单无法在个人工作台确认收下。".into()
             } else if completed_pending(t, extra) {
                 "按 L 核对答复、改动和检查结果，再判断是否需要补充验证。".into()
+            } else if stop_reason(t, extra).as_deref() == Some("token_capped") {
+                "按 L 核对已保存的改动和检查结果。按 R 会从原目标重新派工，已有改动不会自动撤销，请先核对预算和可能重复的操作。".into()
             } else if state == "failed"
                 || t["receipt"]["progress"]["workerStatus"] == "failed"
                 || extra
@@ -477,9 +557,9 @@ pub(super) fn next_text(t: &Value, extra: Option<&Extra>, risks: &[String]) -> S
                 || first_failed_check(t).is_some()
                 || !risks.is_empty()
             {
-                "按 L 看记录核对改动和检查结果：没问题按 D 标成完成；需要重做按 R 重试或按 S 换人。按 R 重试会新开一张派工卡，从原目标重新执行，已经做好的部分也会重做，工作区里已有的改动不会自动撤销。\n管家推荐：先按 L 看记录。".into()
+                "按 L 看记录核对改动和检查结果。需要重做按 R 重试或按 S 换人。按 R 重试会新开一张派工卡，从原目标重新执行，已经做好的部分也会重做，工作区里已有的改动不会自动撤销。\n管家推荐：先按 L 看记录。".into()
             } else {
-                "按 L 看完整记录后决定：没问题按 D 标成完成；需要重做按 R 重试或按 S 换人。按 R 重试会新开一张派工卡，从原目标重新执行，已经做好的部分也会重做，工作区里已有的改动不会自动撤销。\n管家推荐：先按 L 看记录。".into()
+                "按 L 看完整记录后决定。需要重做按 R 重试或按 S 换人。按 R 重试会新开一张派工卡，从原目标重新执行，已经做好的部分也会重做，工作区里已有的改动不会自动撤销。\n管家推荐：先按 L 看记录。".into()
             }
         }
         _ => "按 L 看记录，再按 Esc 返回。".into(),

@@ -129,3 +129,6 @@ name = "catalog"
 
 [[test]]
 name = "streaming_tool_arguments_memory"
+
+[lints]
+workspace = true

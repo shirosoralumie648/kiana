@@ -26,6 +26,11 @@ pub(crate) fn project_route(goal: &str, checks: &[String]) -> bool {
     engagement::classify("", goal, checks, true, false, false, false).is_project()
 }
 
+/// A new handoff always targets a fresh Work with a general-purpose worker.
+pub(crate) fn handoff_project_route(description: &str, prompt: &str, checks: &[String]) -> bool {
+    engagement::classify(description, prompt, checks, true, true, false, false).is_project()
+}
+
 pub use delegation::run_delegation;
 pub(crate) use delegation::{run_delegation_and_reply, run_delegation_with_options};
 pub use sub_pm::SubPmPackage;

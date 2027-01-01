@@ -104,3 +104,6 @@ name = "output_guard"
 
 [[test]]
 name = "install_scripts"
+
+[lints]
+workspace = true

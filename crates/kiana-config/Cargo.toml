@@ -68,3 +68,6 @@ name = "suite_settings"
 
 [[test]]
 name = "config_watch"
+
+[lints]
+workspace = true

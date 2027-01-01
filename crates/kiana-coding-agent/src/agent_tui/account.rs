@@ -371,16 +371,10 @@ impl Ui {
         if self.account.flow.is_some() {
             return self.poll_authorization().await;
         }
-        if !self
-            .account
-            .validation
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-        {
+        let Some(job) = self.account.validation.take_if(|job| job.is_finished()) else {
             return false;
-        }
-        let validation = self.account.validation.take().unwrap().await;
-        self.notice = match validation {
+        };
+        self.notice = match job.await {
             Ok(Ok(secret)) => self.save_provider(secret).await.err().unwrap_or_default(),
             Ok(Err(error)) => format!("{error} 未保存密钥。"),
             Err(_) => "校验密钥已中断。".into(),

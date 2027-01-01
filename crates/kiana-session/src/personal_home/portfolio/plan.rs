@@ -4,6 +4,9 @@ use super::*;
 use kiana_pm_core::WorkProposal;
 use serde_json::{Value, json};
 
+mod scope;
+pub(super) const SCOPE_VERSION: u32 = 13;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Shape {
@@ -18,6 +21,9 @@ enum Shape {
 pub(crate) struct Delivery {
     pub deliverable: String,
     pub out_of_scope: Vec<String>,
+    // Absent on legacy tickets: the original list remains binding in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) user_exclusions: Option<Vec<String>>,
     pub sources: Vec<String>,
     shape: Shape,
     explanation: String,
@@ -255,9 +261,24 @@ impl Delivery {
             explanation
                 .push_str(" 宿主按单项建议直接执行，整组可并行，因为目标位于不同的登记项目。");
         }
+        let mut out_of_scope = fields.out_of_scope;
+        for item in &mut out_of_scope {
+            let clean = kiana_core::redact::redact(item, &[]);
+            if item.len() > 512 || item.chars().any(char::is_control) {
+                return Err("每个排除项限 512 字节单行文本。".into());
+            }
+            if clean != *item
+                && (item.trim_start().starts_with("protect-file:")
+                    || clean.trim_start().starts_with("protect-file:"))
+            {
+                return Err("保护路径含需隐藏的内容，请改用不含敏感信息的项目相对路径。".into());
+            }
+            *item = clean;
+        }
         let result = Self {
             deliverable: fields.deliverable,
-            out_of_scope: fields.out_of_scope,
+            out_of_scope,
+            user_exclusions: None,
             sources: fields.sources,
             shape,
             explanation,
@@ -275,6 +296,10 @@ impl Delivery {
             && line(&self.explanation)
             && self.out_of_scope.len() <= 8
             && self.sources.len() <= 8
+            && self
+                .user_exclusions
+                .as_ref()
+                .is_none_or(|items| items.len() <= 8 && items.iter().all(|s| line(s)))
             && self
                 .out_of_scope
                 .iter()
@@ -311,7 +336,7 @@ pub(crate) fn schema(checks: &Value) -> Value {
         "project":{"type":"string","minLength":1,"maxLength":40,"description":"Registered local project alias that owns this work."},
         "objective":{"type":"string","minLength":1,"maxLength":4096,"description":"What to achieve, stated as a clear outcome."},
         "deliverable":{"type":"string","minLength":1,"maxLength":512,"description":"Concrete output form or artifact."},
-        "out_of_scope":{"type":"array","description":"Things explicitly not included; may be an empty array.","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One excluded item."}},
+        "out_of_scope":{"type":"array","description":"Use [] unless needed. Do not repeat credentials. The host extracts explicit user exclusions. Extra prose is guidance only. protect-file:relative/path freezes a mandatory file check. Never invent protected paths or add the project alias. The host recognizes explicit requests to leave tests unchanged.","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One excluded item."}},
         "sources":{"type":"array","description":"Optional reference sources; they grant no access or execution.","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":512,"description":"One reference source."}},
         "acceptanceCriteria":checks
     }});

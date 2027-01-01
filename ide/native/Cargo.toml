@@ -26,3 +26,13 @@ napi-build = "=2.7.0"
 
 [profile.release]
 strip = "debuginfo"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+print_stdout = "deny"
+
+[lints]
+workspace = true

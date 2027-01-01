@@ -38,6 +38,7 @@
 | R30 | 工作流第三方动作固定到提交号，`needs` 指向存在的任务，不新增 `pull_request_target`；`cloud-preview` 只认同仓库 PR 并保留可信基线检查 | `.github/workflows/*` | `scripts/check_workflows.py` `scripts/test_check_workflows.py` | 推送前、CI |
 | R31 | 提交标题写用户能看到的变化，纯内部改动写“内部整理，用户看不到变化”；超过 300 行或碰到权限、沙箱、数据格式、计费的提交，由另一个 Agent 按 `.kiana/agents/reviewer.md` 核对，提交说明写 `审过：<提交号>`，改过要重看 | `**` | `scripts/commit_record.py`；标题部分靠人看 | 推送前 |
 | R32 | 测试文件不超过 2000 行，已超的旧文件列在 `.config/test-length-ratchet.json` 里只许变短 | `crates/*/tests/**/*.rs` `crates/*/src/**/tests.rs` | `scripts/check_architecture.py --check-test-length` | 推送前、CI |
+| R33 | 根工作区、cloud 和 ide/native 的成员必须继承各自的五条 Clippy 禁令 | `**/Cargo.toml` | `scripts/check_workspace_lints.py` `scripts/check_dev_rules.py` `scripts/land_next.py` | 推送前、CI |
 
 ## 规则怎么来，怎么走
 

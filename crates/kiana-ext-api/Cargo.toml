@@ -34,3 +34,6 @@ pretty_assertions = { workspace = true }
 
 [[test]]
 name = "suite"
+
+[lints]
+workspace = true

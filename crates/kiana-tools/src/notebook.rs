@@ -39,11 +39,14 @@ pub fn read_notebook(bytes: &[u8]) -> Result<Vec<UserContentBlock>, ToolOperatio
         if index > 0 {
             text.push('\n');
         }
-        write!(text, "<cell id=\"{id}\">").unwrap();
+        write!(text, "<cell id=\"{id}\">")
+            .expect("formatting strings and indices into a String cannot fail");
         if cell_type != "code" {
-            write!(text, "<cell_type>{cell_type}</cell_type>").unwrap();
+            write!(text, "<cell_type>{cell_type}</cell_type>")
+                .expect("formatting strings and indices into a String cannot fail");
         } else if language != "python" {
-            write!(text, "<language>{language}</language>").unwrap();
+            write!(text, "<language>{language}</language>")
+                .expect("formatting strings and indices into a String cannot fail");
         }
         text.push_str(&multiline(&cell["source"], ""));
         text.push_str("</cell>");
@@ -64,7 +67,7 @@ pub fn read_notebook(bytes: &[u8]) -> Result<Vec<UserContentBlock>, ToolOperatio
                         text,
                         "\nOutputs are too large to include. Use jq '.cells[{index}].outputs' on the notebook file."
                     )
-                    .unwrap();
+                    .expect("formatting strings and indices into a String cannot fail");
                     break;
                 }
                 if !output_text.is_empty() {

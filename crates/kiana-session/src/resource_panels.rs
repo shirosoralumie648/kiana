@@ -72,7 +72,8 @@ fn label(text: &str) -> String {
     let text = text
         .rsplit_once('@')
         .filter(|(head, _)| {
-            head.contains("://") && !head.split_once("://").unwrap().1.contains('/')
+            head.split_once("://")
+                .is_some_and(|(_, authority)| !authority.contains('/'))
         })
         .map_or(text, |(_, tail)| tail);
     redact(text, &[])

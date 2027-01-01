@@ -92,3 +92,6 @@ name = "product_e2e"
 
 [[test]]
 name = "sdk_real_binary_e2e"
+
+[lints]
+workspace = true

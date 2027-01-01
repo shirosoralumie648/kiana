@@ -245,6 +245,20 @@ class Hooks(Repo):
         self.assertIn("scripts/precheck.py", stopped.stderr)
         self.assertTrue((self.root / "scripts/precheck.py").exists())
 
+    def test_empty_field_is_stopped_by_the_real_commit_and_push_checks(self):
+        message = "修复示例\n\n跑过：夹具通过\n反证：\n没试：其他平台"
+        self.write("a.txt", "好")
+        stopped = self.commit(message, ok=False)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertIn("反证", stopped.stderr)
+        tree = self.run_git("write-tree").stdout.strip()
+        tip = self.run_git("commit-tree", tree, "-p", "HEAD", "-m", message).stdout.strip()
+        pushed = self.run_git("push", "origin", f"{tip}:refs/heads/task/record", ok=False)
+        self.assertNotEqual(pushed.returncode, 0)
+        self.assertIn("反证", pushed.stderr)
+        self.commit(message.replace("反证：", "反证：修改前报错"))
+        self.run_git("push", "origin", "HEAD:refs/heads/task/record")
+
     def test_missing_scripts_stop_modern_commits_and_mixed_push_but_allow_deletion(self):
         self.run_git("push", "-q", "origin", "HEAD:refs/heads/obsolete")
         (self.root / "scripts/commit_record.py").unlink()
@@ -440,6 +454,57 @@ class CommitRecord(unittest.TestCase):
         self.assertEqual(self.check(GOOD), "")
         self.assertEqual(self.check("Add a switch\n\nRan: cargo test, 3 passed\nNot tried: macOS\n"), "")
         self.assertEqual(self.check("Merge branch 'x'"), "")
+
+    def test_fields_cannot_borrow_values_from_following_lines(self):
+        for newline in ("\n", "\r\n", "\r"):
+            for field, label in (("跑过", "跑过"), ("Ran", "跑过"), ("Not tried", "没试"),
+                                 ("反证", "反证"), ("Broken by hand", "反证"), ("Reviewed", "审过"), ("放宽", "放宽")):
+                with self.subTest(newline=newline, field=field):
+                    valid = {"跑过": "Ran: ok", "没试": "没试：无", "反证": "反证：修改前失败"}
+                    valid.pop(label, None)
+                    body = newline.join(["修复输入", "", f"  {field} ： \t　", "abcdef0 用户同意 2027-01-01", *valid.values()])
+                    self.assertIn(label, self.check(body, lines=301, reviewed=True, weaker=["改动"]))
+            valid = newline.join(["修复输入", "", "Ran: ok", "没试：无", "Broken by hand: failed before"])
+            self.assertEqual(self.check(valid), "")
+
+    def test_repeated_fields_must_each_have_content(self):
+        for duplicate in ("跑过：", "Not tried: ", "反证：", "审过：", "Loosens:", "Parts:"):
+            for body in (duplicate + "\n" + GOOD.split("\n", 1)[1], GOOD + duplicate + "\n"):
+                with self.subTest(duplicate=duplicate, body=body):
+                    self.assertTrue(self.check("变更\n" + body))
+        self.assertIn("还在跑", self.check(GOOD + "Ran: still running\n"))
+        self.assertEqual(self.check(GOOD + "Ran: second test passed\n"), "")
+
+    def test_parts_accept_real_multiline_lists_but_not_a_new_field_or_trailer(self):
+        base = GOOD + "审过：abcdef0\n"
+        for value in ("", " \n", "\n没试：无", "\n  Ran: ok", "\nRefs #302", "\nFixes-red: verify",
+                      "\nSigned-off-by: Example", "\nParts: valid", "\n#302", "\nowner/repo#302",
+                      "\r\nRefs owner/repo#302", "\nCloses #302", "\nhttps://github.com/owner/repo/issues/302"):
+            self.assertIn("分块", self.check(base + "分块：" + value, lines=1001, reviewed=True), value)
+        for value in ("a and b", "\n\n1. 界面测试通过\n2. 持久化测试通过", "\r\n  - a: ok\r\n  - b: ok"):
+            self.assertEqual(self.check(base + "Parts:" + value, lines=1001, reviewed=True), "")
+
+    def test_only_one_review_reference_per_line_even_for_small_commits(self):
+        for note in ("审过：bad", "审过：bad\nReviewed: typo", "审过：abcdef0, aaaaaaa",
+                     "Reviewed: abcdef0，aaaaaaa", "审过：abcdef0\r\n审过：bad"):
+            with self.subTest(note=note):
+                self.assertIn("审过", self.check(GOOD + note, reviewed=True))
+        self.assertEqual(self.check(GOOD + "审过：abcdef0（独立核对）\nReviewed: 1234567", reviewed=True), "")
+
+    def test_every_supplied_review_must_cover_the_same_tree(self):
+        body = GOOD + "审过：abcdef0\nReviewed: aaaaaaa\n"
+        with mock.patch.object(devloop, "git", side_effect=["first", "checked", "second", "different"]):
+            self.assertFalse(commit_record.reviewed_ok(body, "checked", ROOT))
+        with mock.patch.object(devloop, "git", side_effect=["first", "checked", "second", "checked"]):
+            self.assertTrue(commit_record.reviewed_ok(body, "checked", ROOT))
+        self.assertIn("审过", self.check(body + "Reviewed: missing sha\n", lines=301, reviewed=True))
+
+    def test_daily_review_counts_only_filled_record_fields(self):
+        for body, wanted in (("跑过：\n没试：无", False), ("Ran: ok\r\nNot tried: \r\nRefs #302", False),
+                             ("跑过：\nRan: ok\n没试：无", False), ("Ran: fine\r\nNot tried: none", True)):
+            log = f"abcdef01\x002026-12-30T12:00:00Z\x00标题\n\n{body}\x01"
+            with mock.patch.object(devloop, "git", side_effect=[log, ""]):
+                self.assertEqual(daily_review.commits(["HEAD"], ROOT)[0]["recorded"], wanted)
 
     def test_fix_needs_proof(self):
         self.assertIn("反证", self.check("fix: 修好开关" + GOOD[10:]))

@@ -193,6 +193,56 @@ fn comparison_requires_complete_sources_and_no_work_only_obligations() {
 }
 
 #[test]
+fn comparison_distinguishes_user_exclusions_from_manager_guidance() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = home.path();
+    link(root, project.path(), "gallery").unwrap();
+    let view = DeskView {
+        scope: projection::desk_scope(root, "gallery"),
+        facts: false,
+        topic: None,
+        review: false,
+    };
+    let draft = |user: &str, exclusions: &[&str]| {
+        let mut proposal = plan::Proposal::parse(
+            json!({
+                "project":"gallery", "objective":"核对说明", "deliverable":"报告",
+                "out_of_scope":exclusions, "acceptanceCriteria":["file:README.md exists"]
+            }),
+            user,
+        )
+        .unwrap();
+        proposal
+            .attach_quote(origin::capture(1, "message", user, "核对说明").unwrap())
+            .unwrap();
+        proposal
+    };
+    let eligible = |p: &plan::Proposal| {
+        DispatchCard::proposal(root, p, "draft", &view)
+            .unwrap()
+            .allows_comparison()
+    };
+    let plain = "请交给 gallery 核对说明";
+    assert!(eligible(&draft(plain, &[])));
+    let mut guidance = draft(plain, &["不要提交代码"]);
+    assert!(eligible(&guidance));
+    guidance.delivery.user_exclusions = None;
+    assert!(!eligible(&guidance));
+    for rule in ["protect-file:README.md", "protect-tests:v1"] {
+        assert!(!eligible(&draft(plain, &[rule])));
+    }
+    for user in ["核对说明，别加无关功能", "核对说明，不要改测试文件"] {
+        let mut protected = draft(user, &[]);
+        assert!(!eligible(&protected));
+        // Even a superficially empty contract cannot drop a quoted restriction.
+        protected.delivery.user_exclusions = Some(Vec::new());
+        assert!(!eligible(&protected));
+    }
+    assert!(projection::snapshot(root).unwrap().tickets.is_empty());
+}
+
+#[test]
 fn desk_recheck_preserves_only_the_same_drafts_item_identities() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -529,6 +579,47 @@ fn change_summary_counts_only_builtin_successes_without_private_arguments() {
 }
 
 #[test]
+fn budget_preview_distinguishes_the_work_pool_from_the_first_assignment() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    link(home.path(), project.path(), "photos").unwrap();
+    let id = enqueue(
+        home.path(),
+        "photos",
+        "修改字段",
+        vec!["file:a exists".into()],
+    )
+    .unwrap();
+    let mut card = DispatchCard::existing(home.path(), &id, None).unwrap();
+    let direct = card.budget_summary("auto", 16_000, "无额外限制");
+    assert!(direct.contains("直接派给助手，上限 16000 token"));
+    assert!(direct.contains("工单总上限 16000 token · 10 轮"));
+    assert!(direct.contains("会话共享限制 · 无额外限制"));
+    let forced = card.budget_summary("project", 20_000, "7000 token");
+    assert!(forced.contains("规划和执行共享 20000 token"));
+    assert!(forced.contains("工单总上限 20000 token"));
+    assert!(forced.contains("会话共享限制 · 7000 token"));
+
+    // The quoted request influences the delegation but not the Work pool.
+    let follow = DispatchCard::existing(home.path(), &id, Some("改成多阶段交付")).unwrap();
+    let preview = follow.budget_summary("auto", 16_000, "无额外限制");
+    assert!(preview.contains("规划和执行共享 16000 token"));
+    assert!(preview.contains("工单总上限 16000 token"));
+
+    card.ticket = None;
+    card.draft = Some("fixture".into());
+    card.add_check("file:b exists").unwrap();
+    card.add_check("file:c exists").unwrap();
+    let auto = card.budget_summary("auto", 16_000, "无额外限制");
+    assert!(auto.contains("规划和执行共享 16000 token"));
+    assert!(auto.contains("工单总上限 64000 token · 40 轮"));
+    assert!(
+        card.budget_summary("direct", 16_000, "无额外限制")
+            .contains("直接派给助手，上限 64000 token")
+    );
+}
+
+#[test]
 fn queued_follow_up_appends_only_the_new_quote_and_rejects_a_stale_card() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -588,6 +679,10 @@ fn running_follow_up_appends_only_and_does_not_launch() {
     .unwrap();
     let before = projection::snapshot(root).unwrap().tickets[0].clone();
     let card = DispatchCard::existing(root, &id, Some("继续处理边界情况")).unwrap();
+    assert_eq!(
+        card.budget_summary("auto", 16_000, "无额外限制"),
+        "只追加要求，沿用执行中的预算，不增加额度。"
+    );
     let confirmed = card.confirm(root, None, true).unwrap();
     assert_eq!(confirmed.id, id);
     assert!(confirmed.review_key.is_none());

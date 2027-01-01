@@ -1,9 +1,50 @@
 //! 子助手轮数上限与带停止原因的失败终态。
 
 use super::super::result::SubagentStopReason;
+use super::super::work::WorkExecutionEvidence;
 use super::{DEFAULT_MAX_TURNS, Ordering, SubagentRuntime, SubagentTerminalState};
 
 impl SubagentRuntime {
+    /// 只有独立额度先写入终态时才保存这次执行的计数。会话共享额度另行判断。
+    pub(super) fn sync_budget(&self) -> bool {
+        let mut evidence = self
+            .token_budget_stop
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (total, snapshot) = {
+            let usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+            (usage.billable_tokens(), usage.snapshot())
+        };
+        let current = self.budget.used();
+        if total > current {
+            self.budget.consume(total - current);
+        }
+        if !self.budget.is_exhausted() {
+            return false;
+        }
+        let used = self.budget.used();
+        let step = self.turns_used();
+        let state = SubagentTerminalState::failed("token budget exhausted")
+            .with_stop_reason(SubagentStopReason::TokenCapped)
+            .with_usage(snapshot);
+        if !self.try_set_terminal(state) {
+            return false;
+        }
+        if step > 0
+            && let Some(limit) = self.budget.limit().filter(|limit| *limit > 0)
+        {
+            *evidence = Some(WorkExecutionEvidence::TokenBudget { limit, used, step });
+        }
+        true
+    }
+
+    pub(crate) fn token_budget_stop(&self) -> Option<WorkExecutionEvidence> {
+        *self
+            .token_budget_stop
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     /// 有效 `maxTurns` 上限：定义里没写时用默认 30 轮。
     pub fn max_turns(&self) -> Option<u32> {
         Some(self.definition.max_turns.unwrap_or(DEFAULT_MAX_TURNS))

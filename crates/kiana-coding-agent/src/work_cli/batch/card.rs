@@ -32,7 +32,7 @@ fn limits(settings: &SettingsManager, mode: Option<PermissionMode>) -> DispatchP
         engagement: engagement.policy.as_str().into(),
         project_pm_budget: engagement.project_pm_budget,
         budget: if caps.is_empty() {
-            "未设置会话上限".into()
+            "无额外限制".into()
         } else {
             caps.join(" · ")
         },

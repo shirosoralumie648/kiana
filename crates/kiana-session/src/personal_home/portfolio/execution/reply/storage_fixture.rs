@@ -67,9 +67,7 @@ fn recorded_edit(
             .unwrap();
     let mut context =
         crate::receipt::ReceiptContext::for_session(&session.session_id(), "worker", project);
-    context.work_uid = Some(uid.to_owned());
-    context.work_id = Some(request.work_id.0);
-    context.run_id = Some(request.run_id.0.clone());
+    context.bind_work(uid, request.work_id.0, &request.run_id.0);
     let mut calls = ReceiptAccumulator::new();
     calls.observe_tool_started_with_origin(
         "edit-1".into(),
@@ -93,6 +91,37 @@ fn recorded_edit(
             .collect(),
         calls.scopes,
     )
+}
+
+fn local_request(
+    ticket: &Ticket,
+    work_id: WorkId,
+    project: &Path,
+    policy: WorkAcceptancePolicy,
+) -> WorkRequest {
+    WorkRequest {
+        protocol: WORK_PROTOCOL_VERSION,
+        work_id,
+        run_id: RunId::new(ticket.reserved_run_id.clone().unwrap()),
+        plan_id: None,
+        profile: "general-purpose".into(),
+        prompt: ticket.objective.clone(),
+        mode: WorkMode::Task,
+        approval: WorkApproval::Headless,
+        recovery: WorkRecovery::Fail,
+        acceptance_policy: policy,
+        acceptance_criteria: ticket.acceptance_criteria.clone(),
+        workdir: Some(project.to_string_lossy().into_owned()),
+        isolation: None,
+        depth: 1,
+        max_turns: None,
+        token_budget: None,
+        timeout_seconds: None,
+        max_calls: None,
+        read_only: false,
+        resumable: false,
+        profile_hash: None,
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -120,29 +149,7 @@ async fn real_work_reply_survives_reopen_and_rejects_wrong_receipt() {
             Ok(claimed)
         }).unwrap();
         let header = session.work_engine().create("复用现有字段", checks.clone()).await.unwrap();
-        let request = WorkRequest {
-            protocol: WORK_PROTOCOL_VERSION,
-            work_id: header.work_id,
-            run_id: RunId::new(claimed.reserved_run_id.clone().unwrap()),
-            plan_id: None,
-            profile: "general-purpose".into(),
-            prompt: "复用现有字段".into(),
-            mode: WorkMode::Task,
-            approval: WorkApproval::Headless,
-            recovery: WorkRecovery::Fail,
-            acceptance_policy: WorkAcceptancePolicy::ReportOnly,
-            acceptance_criteria: checks,
-            workdir: Some(project_dir.path().to_string_lossy().into_owned()),
-            isolation: None,
-            depth: 1,
-            max_turns: None,
-            token_budget: None,
-            timeout_seconds: None,
-            max_calls: None,
-            read_only: false,
-            resumable: false,
-            profile_hash: None,
-        };
+        let request = local_request(&claimed,header.work_id,project_dir.path(),WorkAcceptancePolicy::ReportOnly);
         let store = session.durable_work_store().unwrap();
         store.begin_run(WorkRecord::new(request.clone(), session.session_id(), None, None, 1)).await.unwrap();
         let raw = format!("固定合成答复：尚未决定。\nopinion-report: [{{\"id\":\"{opinion_id}\",\"decision\":\"pending\"}}]");
@@ -198,6 +205,7 @@ async fn check_independent_desk(base: &Path, state: &Path, project: &Path, id: &
         .join("session.jsonl");
     let previous = std::fs::read(&journal).unwrap();
     std::fs::write(project.join("report.txt"), "later change").unwrap();
+    assert!(DeskConfirmation::review(&personal, id).await.is_err());
     let handoff = terminal_handoff(&personal, id).await.unwrap();
     assert_eq!(handoff.state, State::NeedsReview);
     assert_eq!(handoff.reply.unwrap().text, raw);
@@ -325,6 +333,16 @@ fn check_migrated_run(session: &AgentSession, work: &WorkHeader, receipt: &Recei
         legacy: Some(work.clone()),
     };
     assert!(projected(&record, &owner, receipt).is_some());
+    assert!(confirmation::same_submission(&record));
+    record
+        .current
+        .as_mut()
+        .unwrap()
+        .run_terminal
+        .as_mut()
+        .unwrap()
+        .outcome = RunTerminalOutcome::Failed;
+    assert!(!confirmation::same_submission(&record));
     record
         .current
         .as_mut()
@@ -446,3 +464,5 @@ fn check_write_history(session: &AgentSession, base: &Path, project: &Path, work
     writes::retire(local.parent().unwrap()).unwrap();
     assert!(!local.exists());
 }
+
+mod confirmation_tests;

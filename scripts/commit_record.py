@@ -18,11 +18,13 @@ import sys
 
 import devloop
 
-RAN = re.compile(r"^\s*(?:跑过|Ran)\s*[:：]\s*(\S.*)$", re.M | re.I)
-NOT_TRIED = re.compile(r"^\s*(?:没试|Not tried)\s*[:：]\s*(\S.*)$", re.M | re.I)
-PROOF = re.compile(r"^\s*(?:反证|Broken by hand)\s*[:：]\s*(\S.*)$", re.M | re.I)
-PARTS = re.compile(r"^\s*(?:分块|Parts)\s*[:：]", re.M | re.I)
-LOOSENS = re.compile(r"^\s*(?:放宽|Loosens)\s*[:：]\s*(\S.*)$", re.M | re.I)
+FIELD_NAMES = {"跑过": "ran", "没试": "not tried", "反证": "broken by hand",
+               "分块": "parts", "审过": "reviewed", "放宽": "loosens"}
+LABELS = {alias: name for name, english in FIELD_NAMES.items() for alias in (name, english)}
+TRAILER = re.compile(
+    r"^(?:[a-z][a-z0-9-]*-[a-z0-9-]+\s*[:：]|"
+    r"(?:(?:refs?|close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*[:：]?\s*)?"
+    r"(?:(?:[\w.-]+/[\w.-]+)?#\d+|https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+)\b)", re.I)
 FIX_TITLE = re.compile(r"^(?:fix|修)|\bfix(?:es|ed)?\b|修复|修好", re.I)
 VAGUE = re.compile(r"应该没(?:有)?问题|应该能过|还在跑|should (?:be fine|pass)|still running", re.I)
 # The words GitHub closes an issue for once the commit reaches the default branch.
@@ -64,7 +66,7 @@ REVIEW_PATHS = (
     "crates/kiana-agent-core/src/budget.rs",
     "crates/kiana-agent-core/src/budget/**",
 )
-REVIEW = re.compile(r"^\s*(?:审过|Reviewed)\s*[:：]\s*([0-9a-f]{7,40})\b", re.M | re.I)
+REVIEW = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 # Added lines that make a check weaker. Each needs a reason, who agreed, and an end date.
 WEAKENS = (
     (("**/*.rs",), re.compile(r"^\s*#\[ignore\b"), "跳过测试 #[ignore]"),
@@ -114,45 +116,80 @@ def needs_review(files, lines):
     return lines > REVIEW_LINES or any(devloop.matches(f, REVIEW_PATHS) for f in files)
 
 
+def record_fields(message):
+    """Collect each occurrence in the body, including blank values. Only Parts may continue below its label."""
+    fields = {name: [] for name in FIELD_NAMES}
+    waiting = False
+    for raw in message.splitlines()[1:]:
+        line = raw.strip()
+        if not line:
+            continue
+        header = re.match(r"([^:：]+)[:：](.*)", line)
+        name = LABELS.get(header[1].strip().lower()) if header else None
+        if name:
+            value = header[2].strip()
+            fields[name].append(value)
+            waiting = name == "分块" and not value
+        elif waiting:
+            if not TRAILER.match(line):
+                fields["分块"][-1] = line
+            waiting = False
+    return fields
+
+
+def has_record(message):
+    fields = record_fields(message)
+    return all(fields[name] and all(fields[name]) for name in ("跑过", "没试"))
+
+
+def review_refs(fields):
+    return [match[0] for value in fields["审过"]
+            if (match := REVIEW.match(value)) and not REVIEW.search(value, match.end())]
+
+
 def reviewed_ok(message, tree, root):
     """有“审过：<sha>”时，看它指的提交的 tree 是否和这次一样；一样才算看过同一份内容。"""
-    found = REVIEW.search(message)
-    if not found:
+    refs = review_refs(record_fields(message))
+    if not refs:
         return None
-    ref = found[1]
-    if not devloop.git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", root=root, check=False).strip():
-        return False
-    return devloop.git("rev-parse", f"{ref}^{{tree}}", root=root, check=False).strip() == tree
+    for ref in refs:
+        if not devloop.git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", root=root, check=False).strip():
+            return False
+        if devloop.git("rev-parse", f"{ref}^{{tree}}", root=root, check=False).strip() != tree:
+            return False
+    return True
 
 
 def problems(message, lines=0, weaker=(), files=(), reviewed=None):
     if message.startswith(AUTOMATIC):
         return []
-    title, _, body = message.partition("\n")
-    out = []
-    ran, untried = RAN.search(body), NOT_TRIED.search(body)
+    title = message.splitlines()[0] if message else ""
+    fields = record_fields(message)
+    out = [f"“{name}”不能为空。请填入内容或去掉多余的空字段。" for name, values in fields.items() if "" in values]
+    ran, untried = fields["跑过"], fields["没试"]
     if not ran:
         out.append("缺“跑过：”。写命令和结果；没跑就写“跑过：没跑，原因……”")
-    elif VAGUE.search(ran[1]):
+    elif any(VAGUE.search(value) for value in ran):
         out.append("“跑过”里只写已经跑完的结果，不写“应该没问题”或“还在跑”")
     if not untried:
         out.append("缺“没试：”。写哪些情况没有验证；都试过就写“没试：无”")
-    elif VAGUE.search(untried[1]):
+    elif any(VAGUE.search(value) for value in untried):
         out.append("“没试”里只写没验证的情况，不写“应该没问题”或“还在跑”")
-    if FIX_TITLE.search(title) and not PROOF.search(body):
+    if FIX_TITLE.search(title) and not fields["反证"]:
         out.append("这是在修问题，缺“反证：”。写撤掉修复后哪个测试失败；做不到就写原因")
-    if lines > LARGE and not PARTS.search(body):
+    if lines > LARGE and not fields["分块"]:
         out.append(f"新增 {lines} 行，缺“分块：”。写分成哪几块，每块怎么验证。能拆成几个提交更好")
-    reviewed_line = REVIEW.search(body)
-    if needs_review(files, lines) and not reviewed_line:
+    refs = review_refs(fields)
+    if len(refs) != len(fields["审过"]):
+        out.append("每行“审过”都要以被核对的提交号开头，多个提交号请分行填写。")
+    if needs_review(files, lines) and not refs:
         out.append("改动超过 300 行或碰到权限、沙箱、数据格式、计费，缺“审过：”。由另一个 Agent 按 "
                    ".kiana/agents/reviewer.md 核对后，写“审过：<被核对的提交号>”；之后又改过要重看")
-    elif reviewed_line and reviewed is False:
+    elif refs and reviewed is False:
         out.append("“审过：<sha>”里的提交找不到，或内容和这次提交对不上。之后改过就要重新核对，写上被核对的最新提交")
     if weaker:
-        given = LOOSENS.search(body)
-        days = [d for d in map(devloop.valid_day, re.findall(r"\d{4}-\d{2}-\d{2}", given[1])) if d] if given else []
-        if not days or "同意" not in given[1]:
+        given = fields["放宽"]
+        if not given or any(not dates(text) or "同意" not in text for text in given):
             out.append(f"放宽了检查（{'、'.join(weaker)}），缺“放宽：原因；谁同意；到期 YYYY-MM-DD”")
     out += [f"说明里有{label}，请去掉" for pattern, label in PRIVATE if pattern.search(message)]
     return out
@@ -167,10 +204,13 @@ def still_marked(message, root, *where):
             for n in sorted(done & devloop.unfinished_issues(pages))]
 
 
+def dates(text):
+    return [day for day in map(devloop.valid_day, re.findall(r"\d{4}-\d{2}-\d{2}", text)) if day]
+
+
 def expired_loosening(message, today=None):
-    given = LOOSENS.search(message)
-    days = [d for d in map(devloop.valid_day, re.findall(r"\d{4}-\d{2}-\d{2}", given[1])) if d] if given else []
-    return bool(days) and max(days) < (today or date.today())
+    return any((days := dates(text)) and max(days) < (today or date.today())
+               for text in record_fields(message)["放宽"])
 
 
 def born_with_rules(commit, root):
