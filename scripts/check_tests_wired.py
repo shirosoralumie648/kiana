@@ -23,7 +23,7 @@ ALONE = {
     "kiana-ai/build_script": "目录更新流程单独跑它",
     "kiana-ai/streaming_tool_arguments_memory": "换掉了整个程序的内存分配器来计数",
     "kiana-coding-agent/product_e2e": "起真程序走完整流程，方便单独跑",
-    "kiana-coding-agent/install_scripts": "三个系统的 CI 单独跑",
+    "kiana-core/install_scripts": "三个系统的 CI 单独跑",
     "kiana-coding-agent/sdk_real_binary_e2e": "只在带 Python 和 Node 的任务里跑",
     "kiana-sandbox/seatbelt_live": "macOS 的 CI 单独跑",
     "kiana-config/config_watch": "数整个进程里还没被认领的内部写入",

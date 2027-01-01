@@ -406,6 +406,8 @@ python3 -B scripts/check_terminal_leaks.py cargo test --locked --workspace
 | `account-mesh-tests` | `cloud/test/` 的测试，分 4 份。`account-mesh` 留着编译、控制台和打包检查 |
 | `check-windows`、`test-windows` | Clippy 一台，测试和安装脚本一台 |
 
+安装包检查（`ide.yml`）慢在给自己的代码做最高优化，缓存帮不上：依赖全部命中缓存时，Intel Mac 编主程序仍要 36 分钟。所以平时用低优化编译，只有 `release.yml` 调用时才用完整优化。安装脚本的测试放在 `kiana-core` 里，Windows 和 Mac 不用为它编整个主程序。
+
 脚本测试怎么分由 [`ci_parts.py`](../../scripts/ci_parts.py) 决定，按里面写的每个文件耗时排匀。新加的测试文件不用登记，会自动分进某一份。某一份明显变慢时，更新那张耗时表。
 
 检查用的编译缓存只在推送 `dev` 时保存，PR 只读。另外 `next` 的编译在推送 `next` 时存一份，发布构建每个平台存一份。仓库一共只有 10 GB，超了就删最久没用的，所以每晚检查、性能测试和真模型测试不存缓存。缓存的名字也算进任务里所有 `CARGO_` 开头的变量，共用一份缓存的任务要设得一样。

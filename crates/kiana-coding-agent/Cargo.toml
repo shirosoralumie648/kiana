@@ -88,9 +88,6 @@ name = "suite_cli"
 name = "suite_terminal"
 
 [[test]]
-name = "install_scripts"
-
-[[test]]
 name = "product_e2e"
 
 [[test]]
