@@ -527,7 +527,14 @@ fn result_success_and_error_exit_codes_for_json_and_json_result() {
                 );
                 assert_eq!(result["num_turns"], u64::from(stop.is_some()));
                 assert_eq!(result["total_cost_usd"], 0);
-                assert!(output.errors().is_empty());
+                if mode == PrintOutputMode::JsonResult && stop == Some(StopReason::Length) {
+                    assert_eq!(
+                        output.errors(),
+                        ["Response was truncated: the model reached its output token limit."]
+                    );
+                } else {
+                    assert!(output.errors().is_empty());
+                }
             }
 
             let denial = PermissionDenial {
