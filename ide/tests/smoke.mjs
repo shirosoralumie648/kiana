@@ -45,6 +45,22 @@ async function findPanel(page, selector) {
     40000,
   );
 }
+async function clickSend(frame, options) {
+  try {
+    await frame.locator('#send').click(options);
+  } catch (error) {
+    const state = await frame
+      .evaluate(() => ({
+        ready: !!current.ready,
+        busy: !!current.busy,
+        conversationId: current.conversationId || '',
+        prompt: document.querySelector('#prompt').value,
+      }))
+      .catch(() => null);
+    console.log('Kiana send failed', state);
+    throw error;
+  }
+}
 try {
   const product = JSON.parse(
     readFileSync(join(install, 'usr/share/kiana-ide/resources/app/product.json'), 'utf8'),
@@ -92,7 +108,7 @@ try {
   await panel.getByText('进行中', { exact: true }).first().waitFor({ timeout: 4500 });
   const send = async (text) => {
     await chat.locator('#prompt').fill(text);
-    await chat.locator('#send').click({ timeout: 5000 });
+    await clickSend(chat, { timeout: 5000 });
   };
   await send('Update the first and last lines of note.txt');
   const approve = chat.getByRole('button', { name: '允许一次', exact: true });
@@ -236,7 +252,7 @@ try {
   );
   await recovered.locator('#connection.ready').waitFor({ timeout: 16000 });
   await recovered.locator('#prompt').fill('Confirm the resumed conversation');
-  await recovered.locator('#send').click();
+  await clickSend(recovered);
   await recovered
     .locator('#messages')
     .getByText('Local Work complete', { exact: true })
