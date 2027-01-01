@@ -150,7 +150,7 @@ mod pending_queue;
 mod run;
 pub(crate) mod turn_hook;
 pub use turn_hook::SharedFinishTurnFn;
-use turn_hook::{FinishTurn, RunConfig};
+use turn_hook::{FinishTurn, HookContext, HookContexts, RunConfig};
 
 use listener::ListenerEntry;
 pub use listener::{AgentListener, AgentPersistenceListener, Subscription};
@@ -615,6 +615,7 @@ struct AgentConfig {
     on_provider_stream_event: Option<OnProviderStreamEventFn>,
     before_tool_call: Option<BeforeToolCallFn>,
     after_tool_call: Option<AfterToolCallFn>,
+    hook_contexts: HookContexts,
     finish_turn: Option<FinishTurn>,
     prepare_request: Option<PrepareRequestFn>,
     prepare_next_turn: Option<AgentPrepareNextTurnFn>,
@@ -713,6 +714,7 @@ impl Agent {
                     on_payload_async: options.on_payload_async,
                     on_response: options.on_response,
                     on_provider_stream_event: options.on_provider_stream_event,
+                    hook_contexts: HookContexts::default(),
                     before_tool_call: options.before_tool_call,
                     after_tool_call: options.after_tool_call,
                     finish_turn: options.finish_turn.map(FinishTurn::Owned),
@@ -989,7 +991,9 @@ impl Agent {
 
     /// `beforeToolCall = f`。
     pub fn set_before_tool_call(&self, before_tool_call: Option<BeforeToolCallFn>) {
-        lock(&self.inner.config).before_tool_call = before_tool_call;
+        let mut config = lock(&self.inner.config);
+        config.before_tool_call = before_tool_call;
+        config.hook_contexts.before = HookContext::Full;
     }
 
     /// `afterToolCall`。
@@ -999,7 +1003,9 @@ impl Agent {
 
     /// `afterToolCall = f`。
     pub fn set_after_tool_call(&self, after_tool_call: Option<AfterToolCallFn>) {
-        lock(&self.inner.config).after_tool_call = after_tool_call;
+        let mut config = lock(&self.inner.config);
+        config.after_tool_call = after_tool_call;
+        config.hook_contexts.after = HookContext::Full;
     }
 
     /// `finishTurn`。
@@ -1035,7 +1041,9 @@ impl Agent {
 
     /// `prepareRequest = f`。
     pub fn set_prepare_request(&self, prepare_request: Option<PrepareRequestFn>) {
-        lock(&self.inner.config).prepare_request = prepare_request;
+        let mut config = lock(&self.inner.config);
+        config.prepare_request = prepare_request;
+        config.hook_contexts.prepare = HookContext::Full;
     }
 
     /// `prepareNextTurn`（旧形态）。
@@ -1736,6 +1744,7 @@ impl Agent {
         };
         RunConfig {
             settings,
+            hook_contexts: config.hook_contexts,
             finish_turn: config.finish_turn.map(FinishTurn::into_shared),
         }
     }

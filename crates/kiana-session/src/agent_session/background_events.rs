@@ -2,7 +2,6 @@
 //! Agent each have their own scope even when no Work is selected.
 
 use super::*;
-use kiana_agent_core::types::{PrepareRequestContext, PrepareRequestFn};
 
 fn append_background_output_tail(content: &mut String, output_path: &str) -> Option<String> {
     let output_tail = crate::background::read_output_tail(output_path, 2048);
@@ -48,28 +47,17 @@ impl Core {
             return;
         }
 
-        let previous = self.agent.prepare_request();
         let runtime = Arc::downgrade(&self.hook_runtime);
-        let prepare: PrepareRequestFn = Arc::new(move |request: PrepareRequestContext, signal| {
-            let previous = previous.clone();
-            let runtime = runtime.clone();
-            Box::pin(async move {
-                let mut update = previous?(request, signal.clone()).await?;
-                if let Some(context) = &mut update.context
-                    && !signal.as_ref().is_some_and(CancellationToken::is_cancelled)
-                    && let Some(runtime) = runtime.upgrade()
-                {
-                    context.messages.extend(
-                        runtime
-                            .take_rewakes(usize::MAX)
-                            .into_iter()
-                            .map(|(_, message)| message.to_agent_message()),
-                    );
-                }
-                Some(update)
-            })
+        self.agent.on_prepared_context(move |context| {
+            if let Some(runtime) = runtime.upgrade() {
+                context.messages.extend(
+                    runtime
+                        .take_rewakes(usize::MAX)
+                        .into_iter()
+                        .map(|(_, message)| message.to_agent_message()),
+                );
+            }
         });
-        self.agent.set_prepare_request(Some(prepare));
 
         let runtime = Arc::clone(&self.hook_runtime);
         let weak = lock(&self.self_ref).clone();
