@@ -88,7 +88,7 @@ use crate::api::simple_options::{
     build_base_options, clamp_max_tokens_to_context, clamp_thinking_budget_to_answer_room,
     resolve_sampling_params, thinking_budget_for_model_level,
 };
-use crate::api::transform_messages::{NormalizeToolCallIdFn, transform_messages_with};
+use crate::api::transform_messages::{NormalizeToolCallIdFn, request::for_encoding};
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::{HttpRequest, json_body};
@@ -1563,11 +1563,22 @@ fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+fn messages_for_encoding<'a>(
+    context: &'a TranscriptContext,
+    compat: &ResolvedOpenAICompletionsCompat,
+) -> std::borrow::Cow<'a, [crate::types::Message]> {
+    if compat.supports_mid_convo_system_messages {
+        std::borrow::Cow::Borrowed(&context.as_context().messages)
+    } else {
+        std::borrow::Cow::Owned(resolve_transcript(context, Some(false)).0.messages)
+    }
+}
+
 /// `convertMessages(model, context, compat, options?)`（导出）。
 ///
 /// 把内部消息模型翻译成 Chat Completions 的 `messages[]`。流程：
 /// 1. `resolve_transcript` 归一化（provider 不支持中途 system 消息时折到首条）；
-/// 2. `transform_messages_with` 做跨 provider 的消息变换，其中 tool call id 经
+/// 2. `for_encoding` 借用无需修改的消息，或按完整规则跨 provider 变换，其中 tool call id 经
 ///    `normalize_tool_call_id` 清洗（含 `|` 的 id 重组并截断到 40 个 UTF-16 码元）；
 /// 3. 逐条按角色转换；连续的 toolResult 在同一个内层循环里处理（每条输出一条
 ///    `role:"tool"`），其中的图片汇总后另起一条 user 消息；
@@ -1581,8 +1592,7 @@ pub fn convert_messages(
     compat: &ResolvedOpenAICompletionsCompat,
     options: Option<&ConvertCompletionsMessagesOptions>,
 ) -> Result<Vec<Value>, AiError> {
-    let normalized = resolve_transcript(context, Some(compat.supports_mid_convo_system_messages));
-    let source_messages = &normalized.as_context().messages;
+    let source_messages = messages_for_encoding(context, compat);
 
     // 工具调用 id 归一化（TS 的同名内部函数）：
     // - 形如 `<callId>|<itemId>` 的 id（Responses 风格）先分别清洗再拼接；超过 40 个
@@ -1615,7 +1625,7 @@ pub fn convert_messages(
     };
     let callback: &NormalizeToolCallIdFn =
         &move |id: &str, _model: &Model, _source: &AssistantMessage| normalize_tool_call_id(id);
-    let transformed = transform_messages_with(source_messages, model, Some(callback));
+    let transformed = for_encoding(&source_messages, model, Some(callback));
 
     let tool_support =
         if compat.supports_mid_convo_system_messages && compat.supports_mid_convo_tool_additions {
@@ -1623,7 +1633,7 @@ pub fn convert_messages(
         } else {
             TranscriptToolSupport::None
         };
-    let transcript_tools = resolve_transcript_tools(source_messages, tool_support);
+    let transcript_tools = resolve_transcript_tools(&source_messages, tool_support);
     // 推理模型且 compat 支持 developer role 时，所有 system 提示都改用 `developer`；
     // 否则用 `system`。该选择对整条会话一致，不逐条切换。
     let instruction_role = if model.reasoning == Some(true) && compat.supports_developer_role {
@@ -3151,10 +3161,9 @@ pub fn stream(
     let mut options = options.into();
     let stream = AssistantMessageEventStream::new();
     let model = model.clone();
-    let context = context.clone();
-    // 在同步阶段按 compat 折叠中途 system 消息，后台任务拿到的是已归一化的 context。
+    // 归一化会返回独立的请求副本，后台任务直接接收这份副本。
     let normalized_context = resolve_transcript(
-        &context,
+        context,
         Some(get_compat(&model).supports_mid_convo_system_messages),
     );
     let signal = options.base.signal.clone();
