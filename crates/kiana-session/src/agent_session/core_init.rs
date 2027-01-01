@@ -723,7 +723,7 @@ impl Core {
             return Some(uid);
         }
         self.with_session(|manager| {
-            crate::work_context::work_branch_rev(manager).find_map(|entry| {
+            super::session_admin::focus_markers(manager).find_map(|entry| {
                 (crate::work_context::focus_work_id(entry) == Some(Some(work_id)))
                     .then(|| crate::work_context::focus_work_uid(entry).map(str::to_owned))
                     .flatten()
@@ -735,7 +735,7 @@ impl Core {
     pub(super) fn active_work_run_id(&self) -> Option<String> {
         let (work_id, uid, legacy) = self.with_session(|manager| {
             let (work_id, uid, legacy) =
-                crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager));
+                crate::work_context::scope_focus(super::session_admin::focus_markers(manager));
             (work_id, uid.map(str::to_owned), legacy)
         });
         if legacy {
@@ -876,7 +876,7 @@ impl Core {
     /// 标记是 custom entry：不进入 LLM 上下文，只用于把历史片段归属到 Work。
     pub(super) fn active_work_id(&self) -> Option<crate::subagent::WorkId> {
         self.with_session(|manager| {
-            crate::work_context::work_branch_rev(manager)
+            super::session_admin::focus_markers(manager)
                 .find_map(crate::work_context::focus_work_id)
                 .flatten()
         })
