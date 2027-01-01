@@ -75,7 +75,11 @@ async fn replay_session(root: &std::path::Path) -> AgentSession {
         .await
         .unwrap()
         .session;
-    assert!(session.model().is_none());
+    // AgentState carries a placeholder until setup. Check the same selection as the UI.
+    assert!(
+        session.selected_model().is_none(),
+        "history replay unexpectedly selected a model"
+    );
     session
 }
 
