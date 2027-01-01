@@ -484,6 +484,8 @@
     "native.dispatch.actions": "Dispatch card actions",
     "native.dispatch.discard": "Discard",
     "native.dispatch.send": "Send to account channel",
+    "native.dispatch.followup_title": "Follow-up   /   Task in progress",
+    "native.dispatch.send_followup": "Send to current assistant",
     "native.dispatch.add": "Add to list",
     "native.dispatch.queue": "Queue only",
     "native.dispatch.wait": "Queue and wait",
