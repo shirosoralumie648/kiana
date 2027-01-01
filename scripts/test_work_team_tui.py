@@ -577,11 +577,16 @@ class Desk(unittest.TestCase):
 
     def test_dispatch_navigation_reopen_and_discard_never_start_work(self):
         self.linked_desk()
-        self.key("\x1bOQ", "暂无进行中的工作")
+        pending = self.key("\x1bOQ", "派工卡待核对")
+        self.assertIn("在做 0", pending)
+        self.key("\r", "请用 /dispatch 重新核对当前草稿")
+        self.assertEqual(self.tickets(), [])
+        self.assertEqual(len(self.requests), 2)
         self.key("\x1bOP", "私人管家")
         self.key("/dispatch", "Enter 执行")
         self.key("\r", "执行权限与预算")
         self.key("\x1b", "没有启动执行")
+        self.key("\x1bOQ", "暂无进行中的工作")
         self.assertEqual(self.tickets(), [])
         self.quit()
         self.start()
