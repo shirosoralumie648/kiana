@@ -245,7 +245,7 @@ function actionKey(value){
 async function send(action){
   if(!usable()||busy||!ready)return false;
   if(action.type==='message'&&globalThis.pmHandoff?.busy()){
-    globalThis.warn?.('请先展开草稿交接，刷新并核对领取、撤销或发送状态。');
+    globalThis.warn?.(pmText('请先展开草稿交接，刷新并核对领取、撤销或发送状态。','Open draft handoff, refresh and check whether the draft was picked up, revoked or sent.'));
     return false;
   }
   const key=actionKey(action);
@@ -410,7 +410,7 @@ $('#composer').onsubmit=e=>{
   const text=input.value.trim();
   if(!text||busy)return;
   if(draftPending&&!retrySelected)return warn(pmText('上次提交未确认，请先核对工单并选择处理方式。','The previous submission is unconfirmed. Check tickets and choose how to proceed.'));
-  if(globalThis.pmHandoff?.requestHeader()&&(!options.project||!options.device))return warn('请在派工选项中选择项目和设备并核对权限。');
+  if(globalThis.pmHandoff?.requestHeader()&&(!options.project||!options.device))return warn(pmText('请在派工选项中选择项目和设备并核对权限。','Choose a project and device in dispatch settings and review the permissions.'));
   if(draftReview){draftReviewNotice();return warn(pmText('请先打开派工选项并核对恢复的草稿范围。','Review the restored draft scope before sending.'));}
   if(options.device&&!view?.devices.some(d=>d.id===options.device&&d.online&&d.ceiling.projects.includes(options.project)))return warn(pmText('所选设备或项目不可用，请重新核对范围。','The selected device or project is unavailable. Review the scope.'));
   if(new TextEncoder().encode(text).length>4096)return warn('消息超过 4096 字节，请缩短后发送。');
