@@ -81,7 +81,7 @@ node --test desktop/test/*.js
 
 运行脚本测试时指定 `KIANA_TEST_BIN` 为刚构建的 `kiana` 的绝对路径。发布清单检查需要 Python 3.11 及以上的 `tomllib`。Linux 代码修复对照测试还依赖 `bwrap` 和 `/usr/bin/pytest-3`，Ubuntu 可通过 `bubblewrap` 和 `python3-pytest` 安装。若测试报告有跳过项，请先看缺失的前置条件。Python SDK 单独按最低支持版本 3.10 测试。
 
-CI 的 `sdk-real-binary` 在与 Linux 发布包相同的 Ubuntu 22.04 镜像上运行，脚本套件使用 Python 3.12。更换镜像时，先用普通用户执行下面的检查。若出现 `Failed RTM_NEWADDR`，隔离环境连回环接口都未能建立，修复任务尚未运行。请检查主机是否允许在独立网络命名空间中配置回环接口，或换到支持该操作的环境。保留 `--unshare-net`，避免让测试中的代码使用主机网络。
+CI 的 `sdk-real-binary` 和 `real-binary-scripts` 在与 Linux 发布包相同的 Ubuntu 22.04 镜像上运行，脚本套件使用 Python 3.12。更换镜像时，先用普通用户执行下面的检查。若出现 `Failed RTM_NEWADDR`，隔离环境连回环接口都未能建立，修复任务尚未运行。请检查主机是否允许在独立网络命名空间中配置回环接口，或换到支持该操作的环境。保留 `--unshare-net`，避免让测试中的代码使用主机网络。
 
 ```bash
 bwrap --unshare-net --unshare-pid --unshare-ipc --die-with-parent \
@@ -488,7 +488,7 @@ python3 -B evals/tools/wiretap_proxy.py serve \
 
 [`evals/tools/proxy_key_trial.py`](../../evals/tools/proxy_key_trial.py) 的 `ProxyKeyTrial` 继承 [`native_work.py`](../../evals/tools/native_work.py) 的 `DockerTrial` 开启配合模式：容器内对应产品的 `ANTHROPIC_AUTH_TOKEN`（Kiana、Claude Code）或 `OPENAI_API_KEY`（Codex）通过 `--env KEY=eval-proxy-injected` 设为字面占位值（即使宿主机有同名真密钥也不会传进容器），也不要求宿主 runner 环境必须设置该密钥。`native_work.py` 的字节被消融预登记固定（`ablation/registration.json` 的 `common_native_work_sha256`，`register.py` 会核对仓库内文件），所以占位密钥模式放在子类里，不改动 `DockerTrial`；默认 `DockerTrial` 保持原行为（宿主必须提供真密钥并透传变量名），`run_native_switch.py`、`run_engineering_calibration.py`、`probe_efforts.py` 等现有调用不用改。要让容器内 `env` 无真密钥，调用方需改用 `ProxyKeyTrial(...)` 并把 `base_url` 指向上述带 `--inject-auth-env` 的本地 wiretap 代理。若上游网关本身已有鉴权注入而不需要 wiretap 转发，也可以直接让容器走网关并用 `ProxyKeyTrial`（占位值仅用于让客户端不因空 key 报错，鉴权由网关侧处理）。
 
-很多测试遇到缺少的工具会打印 `skipping` 然后返回，结果算通过。Linux 的 `verify` 装好 `fd`、`ripgrep`、`bubblewrap`、Poppler 和 `sshd`，再用 [check_quiet_skips.py](../../scripts/check_quiet_skips.py) 从通过的测试的输出里找这类情况。没有写进 [quiet_skips.txt](../../scripts/quiet_skips.txt) 的会让任务变红。
+很多测试遇到缺少的工具会打印 `skipping` 然后返回，结果算通过。Linux 的 `verify-tests` 装好 `fd`、`ripgrep`、`bubblewrap`、Poppler 和 `sshd`，再用 [check_quiet_skips.py](../../scripts/check_quiet_skips.py) 从通过的测试的输出里找这类情况。没有写进 [quiet_skips.txt](../../scripts/quiet_skips.txt) 的会让任务变红。
 
 ## 长任务评测档（short / task）
 
@@ -652,7 +652,7 @@ python3 scripts/check_i18n_catalog.py
 
 `scripts/check_architecture.py --check-ratchet` 同时按 crate 数公开的 `Result<_, String>` 函数：上限存在 `.config/result-string-ratchet.json`，未登记的 crate 上限是 0，只许变少；超限时报出 crate、`path:line 函数名`、当前值和上限，`--json` 报告带按 crate 的 `result_string_counts` 和 `result_string_limits`。`--update-ratchet` 会在两个检查都无错时把 `.config/arch-ratchet.json` 和这份上限一起收紧。
 
-[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify` 任务先构建 `kiana-env`，设置 `KIANA_ENV_DAEMON`，再用 `--profile ci --test-threads 4` 分别跑 `--workspace --lib`（30 个 crate）和 `--tests`（29 个 crate，`kiana-test-support` 没有 `tests/` 目标）。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
+[门禁工作流](../../.github/workflows/gate-check.yml)的 `verify-tests` 任务先构建测试要启动的程序，设置 `KIANA_ENV_DAEMON`，再用 `--workspace --tests --profile ci --test-threads 4` 跑 30 个 crate 的单元和集成测试，[分 4 台机器](10-engineering-operations.md#长任务分到几台机器)，每台加 `--partition slice:第几份/4`。复现 CI 时从该任务复制完整的命令、环境变量和平台准备步骤。
 
 ## 性能基准
 
@@ -812,7 +812,7 @@ cargo run --locked --offline -p kiana-session-core --example switch_cost -- --co
 
 ### 后续构建如何计数
 
-[门禁工作流](../../.github/workflows/gate-check.yml)在运行工作区 `--tests` 前清除上一次库测试的报告，结束后把本轮 JUnit XML 保存为 `verify-evidence` 中的 `evidence/CI/nextest.xml`。用[仓库配置](../../.config/nextest.toml)复现时，`ci` 配置需要支持 [JUnit 跳过项](https://nexte.st/docs/machine-readable/junit/)的 cargo-nextest 0.9.143 或更新版本。
+[门禁工作流](../../.github/workflows/gate-check.yml)把 4 份 `--tests` 的 JUnit XML 用 [`ci_parts.py merge`](../../scripts/ci_parts.py) 合成 `verify-evidence` 中的 `evidence/CI/nextest.xml`。缺一份、清单不一样，或有测试没有正好跑一次，都会停在这一步。用[仓库配置](../../.config/nextest.toml)复现时，`ci` 配置需要支持 [JUnit 跳过项](https://nexte.st/docs/machine-readable/junit/)的 cargo-nextest 0.9.143 或更新版本。
 
 | 字段 | 统计口径 |
 | --- | --- |
@@ -820,9 +820,9 @@ cargo run --locked --offline -p kiana-session-core --example switch_cost -- --co
 | `counts.flaky` | 通过项中曾经失败、重试后通过的用例数，已包含在 `passed` 中 |
 | `counts.skipped` | 报告中带 `<skipped>` 的用例数 |
 | `counts.failed` | 通过记录必须为 0。报告中出现失败或错误时停止写入通过记录 |
-| `duration_ms` | 主测试组报告中的运行时间，单位为毫秒。编译、其他测试和任务排队另计 |
+| `duration_ms` | 4 份主测试组报告的运行时间之和，单位为毫秒。编译、其他测试和任务排队另计 |
 
-库测试和端到端测试与主测试组有重合，各自保留日志。Windows、macOS、文档、SDK 和脚本检查分别看对应任务。[发布检查器](../../scripts/release_ci.py)在分支验证和标签发布时都先检查 G0 的来源、提交、文件树和证据摘要，再按报告重算上表字段。报告缺失、未执行任何用例、统计不一致都会阻止发布。
+库测试和端到端测试都在主测试组里，只跑一次。Windows、macOS、文档、SDK 和脚本检查分别看对应任务。[发布检查器](../../scripts/release_ci.py)在分支验证和标签发布时都先检查 G0 的来源、提交、文件树和证据摘要，再按报告重算上表字段。报告缺失、未执行任何用例、统计不一致都会阻止发布。
 
 ### 2026-12-13 本机历史记录
 

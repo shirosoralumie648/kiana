@@ -308,8 +308,8 @@ class RetryJobs(unittest.TestCase):
     """绿色任务里重试才过的测试，只有跑 nextest 带重试的任务才去读日志。"""
 
     JOBS = [
-        dict(id=1, name="verify", conclusion="success", steps=[]),
-        dict(id=2, name="check-windows", conclusion="success", steps=[]),
+        dict(id=1, name="verify-tests (3)", conclusion="success", steps=[]),
+        dict(id=2, name="test-windows", conclusion="success", steps=[]),
         dict(id=3, name="verify-seatbelt-macos", conclusion="success", steps=[]),
         dict(id=4, name="sdk-real-binary", conclusion="success", steps=[]),
         dict(id=5, name="desktop", conclusion="success", steps=[]),
@@ -345,6 +345,26 @@ class RetryJobs(unittest.TestCase):
         self.assertEqual(read, [1, 2, 3, 4])
         self.assertNotIn(5, read)
         self.assertNotIn(6, read)
+
+    def test_the_job_that_joins_the_parts_is_not_a_problem_of_its_own(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/gate-check.yml").read_text(encoding="utf-8")
+        verify = workflow.split("\n  verify:\n")[1].split("\n  check-windows:\n")[0]
+        self.assertIn(f"    needs: [changes, {', '.join(gate_status.JOINED_JOBS)}]\n", verify)
+        self.assertTrue(verify.split("    steps:\n", 1)[1].startswith(f"      - name: {gate_status.JOIN_STEP}\n"))
+        part = dict(id=1, name="verify-tests (2)", conclusion="cancelled", steps=[])
+        join = dict(id=2, name="verify", conclusion="failure", steps=[dict(name=gate_status.JOIN_STEP, conclusion="failure")])
+        merge = dict(join, steps=[dict(name="Join the test reports", conclusion="failure")])
+        broken = dict(part, conclusion="failure", steps=[dict(name="Workspace tests", conclusion="failure")])
+        for jobs, state, names in (([part, join], "未知", []), ([broken, join], "红", ["verify-tests (2)"]),
+                                   ([merge], "红", ["verify"])):
+            run = dict(id=7, conclusion="failure", status="completed", head_sha="c" * 40, created_at="", html_url="")
+
+            def api(path, method="GET", data=None, raw=False):
+                return {"workflow_runs": [run]} if "/workflows/" in path else {"jobs": jobs} if "/jobs?" in path else ""
+
+            with self.subTest(names=names), mock.patch.object(gate_status, "api", api):
+                found = gate_status.read_workflow("dev", "gate-check.yml")
+                self.assertEqual((found["state"], [job["job"] for job in found.get("jobs", [])]), (state, names))
 
 
 class RetriedThreshold(unittest.TestCase):

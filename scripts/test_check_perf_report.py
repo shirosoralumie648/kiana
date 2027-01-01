@@ -502,7 +502,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("ref: ${{ inputs.ref || 'dev' }}", measure)
         self.assertIn("persist-credentials: false", measure)
         self.assertIn('toolchain: "1.99.1"', measure)
-        self.assertIn("shared-key: kiana-perf", measure)
+        self.assertNotIn("rust-cache", measure, "夜里的缓存会把白天每个 PR 要用的挤掉")
         self.assertIn("u3_terminal::compiled_binary_startup_latency --ignored --nocapture", measure)
         self.assertIn("--bench alt_screen_bench", measure)
         self.assertIn("alt_screen_large_transcript_bench:: --ignored --nocapture", measure)

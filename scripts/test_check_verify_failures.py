@@ -1,4 +1,4 @@
-"""verify 的两份 nextest 日志只统计最终结果。"""
+"""nextest 日志只统计最终结果。"""
 
 from pathlib import Path
 import tempfile
@@ -44,22 +44,17 @@ class VerifyFailures(unittest.TestCase):
         self.assertIn("共失败 2 条", partial)
         self.assertIn("未分类 1 条", partial)
 
-    def test_separate_logs_even_when_one_is_missing(self):
+    def test_a_missing_log_is_unknown_not_zero(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "nextest.log").write_text(
-                "ABRT [ 0.1s] (1/1) suite test\nSummary [ 1.0s] 1 test run: 0 passed, 1 failed, 0 skipped\n"
-            )
-            unit, integration = report(root)
-            self.assertIn("未知", unit)
-            self.assertIn("SIGABRT 崩溃 1 条", integration)
+            log = Path(directory) / "nextest-1.log"
+            self.assertIn("未知", report(log))
+            log.write_text("ABRT [ 0.1s] (1/1) suite test\nSummary [ 1.0s] 1 test run: 0 passed, 1 failed, 0 skipped\n")
+            self.assertIn("SIGABRT 崩溃 1 条", report(log))
 
-    def test_verify_reports_after_both_test_steps_even_on_failure(self):
+    def test_every_part_reports_its_own_failures(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/gate-check.yml").read_text()
-        verify = workflow.split("\n  verify:\n")[1].split("\n  check-windows:\n")[0]
-        step = next(step for step in verify.split("\n      - name: ") if "scripts/verify_failures.py" in step)
-        self.assertIn("!cancelled()", step)
-        for name in ("workspace_lib", "workspace"):
-            self.assertIn(f"steps.{name}.outcome == 'failure'", step)
+        tests = workflow.split("\n  verify-tests:\n")[1].split("\n  verify:\n")[0]
+        step = next(step for step in tests.split("\n      - name: ") if "scripts/verify_failures.py" in step)
+        self.assertIn("!cancelled() && steps.workspace.outcome == 'failure'", step)
         self.assertIn('tee -a "$GITHUB_STEP_SUMMARY"', step)
-        self.assertLess(verify.index('exit "$integration_status"'), verify.index(step))
+        self.assertLess(tests.index('exit "$tests_status"'), tests.index(step))

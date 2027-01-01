@@ -8,32 +8,26 @@ fn ci_sandbox_gate_workflow_runs_sandbox_tests() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let workflow = fs::read_to_string(repo.join(".github/workflows/gate-check.yml"))
         .expect("read gate workflow");
-    let (_, verify) = workflow
-        .split_once("\n  verify:\n")
-        .expect("Linux verify job");
-    let (linux, macos) = verify
+    let (linux, macos) = workflow
         .split_once("\n  verify-seatbelt-macos:\n")
         .expect("macOS Seatbelt job");
     let (linux_steps, verify_record) = linux
+        .split_once("\n  verify-tests:\n")
+        .expect("Linux test job")
+        .1
         .split_once("VERIFY_COMMAND:")
         .expect("recorded Linux verification command");
 
     let nextest = "cargo nextest run --locked";
     let live = format!("{nextest} -p kiana-sandbox --test seatbelt_live");
-    let linux_live = format!("{live} --no-tests=pass");
     let crates = "-p kiana-sandbox -p kiana-config";
     for (section, name) in [
         (linux_steps, "Linux steps"),
         (verify_record, "VERIFY_COMMAND"),
     ] {
-        let (_, packages) = section
-            .split_once(&format!("{nextest} --tests "))
-            .unwrap_or_else(|| panic!("{name} must run the locked integration tests"));
-        let (packages, _) = packages.split_once("--profile").expect("nextest profile");
-        assert!(packages.contains(crates), "{name} must test both crates");
         assert!(
-            section.contains(&linux_live),
-            "{name} must allow zero live tests"
+            section.contains(&format!("{nextest} --workspace --tests ")),
+            "{name} must run the locked tests of every crate"
         );
     }
     for expected in [

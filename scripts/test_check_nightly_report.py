@@ -807,13 +807,14 @@ class WorkflowTests(unittest.TestCase):
     def test_windows_and_macos_run_same_clippy_as_linux(self):
         text = (WORKFLOWS / "gate-check.yml").read_text(encoding="utf-8")
         command = "cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings"
-        for job, key in (("check-windows", "kiana-windows"), ("verify-seatbelt-macos", "kiana-macos")):
+        for job, key, tests in (("check-windows", "kiana-windows", "test-windows"),
+                                ("verify-seatbelt-macos", "kiana-macos", "verify-seatbelt-macos")):
             body = self.job(text, job)
             self.assertIn('toolchain: "1.99.1"', body)
             self.assertIn("components: clippy", body)
             self.assertIn(f"shared-key: {key}", body)
             self.assertIn(f"run: {command}", body)
-            self.assertLess(body.index(f"run: {command}"), body.index("cargo nextest run"))
+            self.assertIn("cargo nextest run", self.job(text, tests))
 
     def test_nightly_workflow_contract(self):
         text = (WORKFLOWS / "nightly.yml").read_text(encoding="utf-8")
@@ -884,7 +885,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("persist-credentials: false", snapshots)
         self.assertIn('python-version: "3.12"', snapshots)
         self.assertIn('toolchain: "1.99.1"', snapshots)
-        self.assertIn("shared-key: kiana-nightly-snapshots", snapshots)
+        self.assertNotIn("rust-cache", text, "夜里的缓存会把白天每个 PR 要用的挤掉")
         self.assertIn("cargo build --locked -p kiana-env", snapshots)
         self.assertIn("cargo build --locked -p kiana-codemode --example worker_process_exit", snapshots)
         self.assertIn("KIANA_ENV_DAEMON", snapshots)
