@@ -141,6 +141,24 @@ async fn submit(base: &Path, state: &Path, project: &Path) -> String {
     id
 }
 
+#[test]
+fn only_legacy_or_explicitly_shared_requests_can_confirm_in_the_original_project() {
+    use crate::subagent::IsolationMode::{CowClone, Shared, Worktree};
+    use confirmation::original_checkout;
+
+    let project = Path::new("gallery");
+    assert!(original_checkout(None, None, project));
+    for mode in [None, Some(Shared)] {
+        assert!(original_checkout(mode, Some("gallery"), project));
+        assert!(!original_checkout(mode, Some("elsewhere"), project));
+    }
+    assert!(!original_checkout(Some(Shared), None, project));
+    for mode in [Worktree, CowClone] {
+        assert!(!original_checkout(Some(mode), Some("gallery"), project));
+        assert!(!original_checkout(Some(mode), None, project));
+    }
+}
+
 fn check_required_evidence(result: &WorkResult) {
     use crate::subagent::ReviewGateSummary;
     assert!(confirmation::complete_evidence(result));
