@@ -2,7 +2,7 @@
 """Measure idle CPU and per-step Kiana overhead after 160 tool calls.
 
 The test drives the real Agent TUI through a POSIX PTY and a loopback-only
-streaming model. It is discovered automatically by the `sdk-real-binary` job
+streaming model. It is discovered automatically by the `real-binary-scripts` job
 and accepts `KIANA_TEST_BIN`; it does not use any external service.
 """
 from __future__ import annotations

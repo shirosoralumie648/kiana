@@ -384,7 +384,13 @@ function renderQueue(s) {
   if (!box) return;
   const list = Array.isArray(s.queue) ? s.queue : [];
   const paused = s.queuePaused || '';
-  const sig = JSON.stringify([list, paused]);
+  const owner = {
+    scope: s.scope,
+    mode: s.mode,
+    conversationId: s.conversationId,
+    queueRevision: s.queueRevision,
+  };
+  const sig = JSON.stringify([list, paused, owner]);
   if (box.dataset.sig === sig) return;
   box.dataset.sig = sig;
   box.hidden = list.length === 0 && !paused;
@@ -396,7 +402,7 @@ function renderQueue(s) {
     const text = item.text || (item.images ? item.images + ' 张图片' : '');
     row.append(el('span', '排队 ' + (i + 1) + '：' + text, 'queue-text'));
     for (const [label, action] of [
-      ['编辑', () => post('queueEdit', { id: item.id })],
+      ['编辑', () => post('queueEdit', { ...owner, id: item.id })],
       ['↑', () => post('queueMove', { id: item.id, delta: -1 })],
       ['↓', () => post('queueMove', { id: item.id, delta: 1 })],
       ['删除', () => post('queueDelete', { id: item.id })],
@@ -409,7 +415,7 @@ function renderQueue(s) {
     box.append(row);
   }
   if (paused && list.length) {
-    const resume = button('继续排队', () => post('queueResume'));
+    const resume = button('继续排队', () => post('queueResume', { ...owner, id: list[0].id }));
     resume.type = 'button';
     box.append(resume);
   }
@@ -667,7 +673,14 @@ function submitQueue() {
   const text = $('prompt').value;
   const tags = currentTags();
   if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return;
-  post('queue', { text, tags });
+  if (!current.conversationId || !current.queueRevision) return;
+  post('queue', {
+    mode: current.mode,
+    text,
+    tags,
+    conversationId: current.conversationId,
+    queueRevision: current.queueRevision,
+  });
   clearSent();
 }
 function clearSent() {
@@ -705,6 +718,7 @@ function render(id, data, create) {
 // A message the Host did not run comes back to the input box once, in front of
 // anything typed since.
 const returned = new Map();
+const returnedEdits = new Map();
 function putBack(s) {
   const key = draftKey(s);
   if (!s.unsent || returned.get(key) === s.unsent.id) return;
@@ -1191,12 +1205,23 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('message', ({ data }) => {
   if (data.action === 'state') update(data);
   if (data.action === 'settings') settings(true);
-  if (data.scope !== current.scope) return;
-  if (data.action === 'returnDraft') {
+  // A delivered edit can arrive after the user has left its project or switched to Work.
+  const lateEdit =
+    data.action === 'queueEdit' &&
+    data.mode === 'agent' &&
+    data.conversationId &&
+    (data.scope !== current.scope ||
+      current.mode !== 'agent' ||
+      data.conversationId !== current.conversationId ||
+      data.queueRevision !== current.queueRevision ||
+      !current.ready);
+  if (data.scope !== current.scope && !lateEdit) return;
+  if (data.action === 'returnDraft' || lateEdit) {
     const target = { scope: data.scope, mode: data.mode, conversationId: data.conversationId };
     const key = draftKey(target);
-    if (returned.get(key) !== data.id) {
-      returned.set(key, data.id);
+    const seen = lateEdit ? returnedEdits : returned;
+    if (seen.get(key) !== data.id) {
+      seen.set(key, data.id);
       const typed = key === draftKey(current) ? $('prompt').value : drafts.get(key) || '';
       const value =
         typed.trim() && typed.trim() !== data.text.trim() ? data.text + '\n\n' + typed : data.text;
@@ -1207,8 +1232,13 @@ window.addEventListener('message', ({ data }) => {
         for (const tag of data.tags) if (!tags.some((item) => item.id === tag.id)) tags.push(tag);
         tagsByDraft.set(key, tags);
       }
-      updateSend();
+      if (key === draftKey(current)) {
+        renderTags();
+        updateEstimate();
+        updateSend();
+      }
     }
+    return;
   }
   if (data.action === 'focusWorkTicket' && typeof data.id === 'string') {
     if (data.workEpoch !== current.workEpoch) return;
@@ -1224,6 +1254,12 @@ window.addEventListener('message', ({ data }) => {
     if (data.focus) $('prompt').focus();
   }
   if (data.action === 'queueEdit') {
+    if (
+      current.mode !== 'agent' ||
+      data.conversationId !== current.conversationId ||
+      data.queueRevision !== current.queueRevision
+    )
+      return;
     const old = $('prompt').value;
     const next = data.text || '';
     const keepOld = old.trim() && old.trim() !== next.trim();

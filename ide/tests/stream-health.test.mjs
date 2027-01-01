@@ -195,6 +195,36 @@ test('silent stream is checked once and only stream activity restores health', a
   streams.at(-1).close();
   await flush();
   assert.equal(lost, 4);
+
+  // A replacement stream for the same session still needs its own first event.
+  t.mock.timers.tick(250);
+  await flush();
+  send();
+  await flush();
+  assert.equal(host.ready, true);
+  holdAbortedStream = true;
+  const old = streams.at(-1);
+  const replacing = host.resync((id) => id === 's');
+  assert.equal(host.ready, false);
+  old.enqueue(new TextEncoder().encode('data: {"kind":"event","type":"message.delta","seq":9}\n\n'));
+  await flush();
+  assert.equal(frames, 0);
+  assert.notEqual(streams.at(-1), old);
+  assert.equal(host.ready, false);
+  holdAbortedStream = false;
+  send();
+  await flush();
+  assert.equal(await replacing, true);
+  assert.equal(host.ready, true);
+
+  const silent = host.resync((id) => id === 's');
+  await flush();
+  assert.equal(host.ready, false);
+  t.mock.timers.tick(300);
+  await flush();
+  assert.equal(await silent, false);
+  assert.equal(host.ready, false);
+  assert.equal(lost, 5);
   await host.stop();
   t.mock.timers.tick(250);
   await flush();

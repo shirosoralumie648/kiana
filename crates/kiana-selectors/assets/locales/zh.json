@@ -465,6 +465,8 @@
     "native.dispatch.actions": "派工卡操作",
     "native.dispatch.discard": "放弃",
     "native.dispatch.send": "确认发到账号频道",
+    "native.dispatch.followup_title": "追加要求   /   任务执行中",
+    "native.dispatch.send_followup": "发给当前助手",
     "native.dispatch.add": "确认加入清单",
     "native.dispatch.queue": "仅入队",
     "native.dispatch.wait": "入队等待",

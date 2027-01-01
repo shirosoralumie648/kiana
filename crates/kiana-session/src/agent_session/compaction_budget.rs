@@ -428,37 +428,7 @@ impl AgentSession {
 }
 
 impl Core {
-    pub(super) fn exceeds_compaction_threshold(
-        &self,
-        model: &Model,
-        projection: &SessionProjection,
-    ) -> bool {
-        let context_window = model.context_window.unwrap_or(0);
-        if context_window == 0 {
-            return false;
-        }
-        let settings = self.compaction_settings(Some(model));
-        let branch = self.with_session(SessionManager::current_branch_shared);
-        // Applied 下按当前 Work 的视图估算：其它 Work 的片段不会推高阈值。
-        let (tokens, in_chain) = match self.resolve_scope_sync(projection) {
-            Ok(mut scope) if scope.status.is_filtered() => {
-                self.select_desk_history(projection, &mut scope);
-                (
-                    self.scoped_token_count(&scope, &branch),
-                    tool_chain(&scope.messages),
-                )
-            }
-            Ok(_) => (
-                estimate_projected_context_tokens(projection, &branch).tokens,
-                tool_chain(&projection.messages),
-            ),
-            Err(_) => return false,
-        };
-        self.compaction_threshold_reached(tokens, in_chain, context_window, &settings)
-    }
-
-    /// 与 [`Self::exceeds_compaction_threshold`] 相同，但复用同一请求里已经算好的
-    /// `scoped`，避免重复解析 Work 作用域。
+    /// 使用当前请求已经选好的历史判断阈值，避免重复解析 Work 作用域。
     pub(super) fn exceeds_compaction_threshold_with_scoped(
         &self,
         model: &Model,

@@ -878,6 +878,9 @@ export class Host {
   private initializing = false;
   private syncEpoch = 0;
   private resyncController: AbortController | undefined;
+  private pendingResync:
+    | { accepts: (session: string) => boolean; finish: (ok: boolean) => void }
+    | undefined;
   constructor(
     readonly bin: string,
     readonly root: string,
@@ -1246,9 +1249,26 @@ export class Host {
   // A cursor belongs to one session. History, approval state and turn fences
   // always come from the latest snapshot, never inferred from cached text.
   /** 切换会话后重新订阅，让事件流跟上新的 session_id。 */
-  resync() {
+  resync(accepts: (session: string) => boolean): Promise<boolean> {
+    const previous = this.resyncController;
+    if (!this.ready || !previous || this.pendingResync) return Promise.resolve(false);
     this.syncEpoch++;
-    this.resyncController?.abort();
+    this.synced = false;
+    return new Promise((resolve) => {
+      // Include the time waiting for subscription headers in the switch deadline.
+      const timer = setTimeout(() => {
+        finish(false);
+        this.resyncController?.abort();
+      }, 45000);
+      const finish = (ok: boolean) => {
+        if (this.pendingResync?.finish !== finish) return;
+        clearTimeout(timer);
+        this.pendingResync = undefined;
+        resolve(ok);
+      };
+      this.pendingResync = { accepts, finish };
+      previous.abort();
+    });
   }
 
   async watch(
@@ -1262,10 +1282,10 @@ export class Host {
     let delay = 250;
     while (!signal.aborted) {
       this.syncEpoch++;
+      const pending = this.pendingResync;
       const resync = new AbortController();
       this.resyncController = resync;
       const streamSignal = AbortSignal.any([signal, resync.signal]);
-      let interrupted = false;
       let healthRecovery = false;
       try {
         this.link = validatedEndpoint(await this.supervisor.endpoint());
@@ -1286,6 +1306,7 @@ export class Host {
         if (!project) throw new HostError('E_NOT_FOUND');
         this.space = encodeURIComponent(project.space_id);
         const view = await this.snapshot();
+        if (pending && !pending.accepts(view.session_id)) throw new HostError('E_CONFLICT');
         const state = new this.native.Foreground();
         state.install(JSON.stringify(view));
         const since =
@@ -1364,7 +1385,7 @@ export class Host {
           // Wait for stream activity and compare its cursor to the snapshot.
           void this.snapshot()
             .then((current) => {
-              if (!closed && checking && generation === checkGeneration) {
+              if (!closed && !streamSignal.aborted && checking && generation === checkGeneration) {
                 checkedView = current;
                 finishCheck();
               }
@@ -1378,6 +1399,7 @@ export class Host {
           }, heartbeat);
         };
         try {
+          if (streamSignal.aborted) throw new HostError('E_UNAVAILABLE');
           this.synced = true;
           this.initializing = true;
           let initialTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1439,10 +1461,13 @@ export class Host {
                 cursor = { session: view.session_id, seq: watermark.watermark_seq };
                 frame(event, cursor);
               }
+              if (streamSignal.aborted) break;
               activity(event.type !== 'server.heartbeat');
+              if (this.ready) pending?.finish(true);
             }
           }
         } finally {
+          this.synced = false;
           this.initializing = false;
           closed = true;
           if (timer) clearTimeout(timer);
@@ -1452,12 +1477,13 @@ export class Host {
         // Reconnect with a full snapshot on gaps, a changed endpoint, a
         // malformed stream, or a stale cursor. Never retry a mutation.
         cursor = undefined;
-        interrupted = resync.signal.aborted && !signal.aborted && !healthRecovery;
       } finally {
+        pending?.finish(false);
         if (this.resyncController === resync) this.resyncController = undefined;
       }
-      if (interrupted) {
-        // 主动切换会话：保留 ready 和当前连接，立刻用新会话重新订阅。
+      if (resync.signal.aborted && !signal.aborted && !healthRecovery) {
+        // 主动切换会话时立即重订阅，直到目标流的首帧到达才重新就绪。
+        cursor = undefined;
         delay = 250;
         continue;
       }
@@ -1472,6 +1498,10 @@ export class Host {
   }
 
   async restart() {
+    if (this.pendingResync) {
+      this.pendingResync.finish(false);
+      this.resyncController?.abort();
+    }
     this.syncEpoch++;
     this.synced = false;
     await this.supervisor.stop();
@@ -1479,6 +1509,7 @@ export class Host {
   }
 
   async stop() {
+    this.pendingResync?.finish(false);
     this.syncEpoch++;
     this.lifetime.abort();
     this.synced = false;

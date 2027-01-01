@@ -118,9 +118,11 @@ def only_waited(run_id: str) -> bool:
     """True when GitHub gave up finding a machine for every job that did not pass.
 
     A newer push cancels waiting jobs too, and they look the same. Only GitHub's own note tells them apart.
+    A job that only joins the others fails with them, and runs again with them.
     """
     jobs = api(f"actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]
-    bad = [job for job in jobs if job["conclusion"] not in (None, "success", "skipped", "neutral")]
+    bad = [job for job in jobs if job["conclusion"] not in (None, "success", "skipped", "neutral")
+           and gate_status.failed_steps(job) != [gate_status.JOIN_STEP]]
     return bool(bad) and all(
         not job["steps"] and any(NO_MACHINE in (note["message"] or "")
                                  for note in api(f"check-runs/{job['id']}/annotations?per_page=20"))

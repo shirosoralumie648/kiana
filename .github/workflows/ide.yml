@@ -100,6 +100,7 @@ jobs:
             ide/native -> target
           # C objects built on newer runners can require newer glibc symbols.
           shared-key: kiana-ide-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
       - name: Install Linux runtime and test libraries
         if: runner.os == 'Linux'
         run: |

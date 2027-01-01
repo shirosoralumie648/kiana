@@ -1,7 +1,8 @@
-"""从 verify 保存的 nextest 日志分别汇报 SIGABRT 和普通失败。"""
+"""从 nextest 日志分别汇报 SIGABRT 和普通失败：verify_failures.py 日志文件"""
 
 from pathlib import Path
 import re
+import sys
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ")
@@ -37,16 +38,13 @@ def summarize(lines):
     return f"共失败 {total} 条，{counts}"
 
 
-def report(root):
-    for label, name in (("单元测试", "nextest-lib.log"), ("集成测试", "nextest.log")):
-        try:
-            with (root / name).open(encoding="utf-8", errors="replace") as lines:
-                result = summarize(lines)
-        except OSError:
-            result = f"失败总数未知，无法读取 {name}"
-        yield f"- {label}：{result}"
+def report(log):
+    try:
+        with log.open(encoding="utf-8", errors="replace") as lines:
+            return summarize(lines)
+    except OSError:
+        return f"失败总数未知，无法读取 {log.name}"
 
 
 if __name__ == "__main__":
-    for row in report(Path("artifacts/gates/kiana-v1/evidence/CI")):
-        print(row)
+    print(report(Path(sys.argv[1])))

@@ -22,7 +22,7 @@ ALONE = {
     "kiana-ai/catalog": "目录更新流程单独跑它",
     "kiana-ai/build_script": "目录更新流程单独跑它",
     "kiana-ai/streaming_tool_arguments_memory": "换掉了整个程序的内存分配器来计数",
-    "kiana-coding-agent/product_e2e": "CI 单独跑，限制并发",
+    "kiana-coding-agent/product_e2e": "起真程序走完整流程，方便单独跑",
     "kiana-coding-agent/install_scripts": "三个系统的 CI 单独跑",
     "kiana-coding-agent/sdk_real_binary_e2e": "只在带 Python 和 Node 的任务里跑",
     "kiana-sandbox/seatbelt_live": "macOS 的 CI 单独跑",
@@ -36,16 +36,16 @@ ALONE = {
     "kiana-session-core/export_html_package_override": "改整个进程的安装目录",
     "kiana-tui/uninitialized_theme": "要在整个进程还没设过主题时跑",
 }
-# 测试文件、跑它的工作流、工作流里的那条命令。{dir} 是文件所在的目录。
+# 测试文件、跑它的工作流、工作流里的那条命令。{dir} 是文件所在的目录。ci_parts.py 把一组文件分给几台机器，不漏不重。
 RUNS = (
-    ("scripts/test_*.py", "gate-check.yml", "unittest discover -s scripts -p 'test_*.py'"),
-    ("scripts/test_*.mjs", "gate-check.yml", "scripts/test_*.mjs"),
+    ("scripts/test_*.py", "gate-check.yml", "ci_parts.py pick 'scripts/test_*.py'"),
+    ("scripts/test_*.mjs", "gate-check.yml", "ci_parts.py pick 'scripts/test_*.mjs'"),
     ("scripts/catalog_refresh/test_*.py", "cloud.yml", "scripts/catalog_refresh/test_catalog.py"),
     ("evals/tools/test_*.py", "gate-check.yml", "unittest discover -s evals/tools -p 'test_*.py'"),
     ("evals/suites/**/test_*.py", "gate-check.yml", "{dir}"),
     ("crates/kiana-evals/docker/*.test.mjs", "gate-check.yml", "crates/kiana-evals/docker/*.test.mjs"),
     ("cloud/test/*_test.py", "gate-check.yml", "unittest discover -s cloud/test -p '*_test.py'"),
-    ("cloud/test/*.test.mjs", "cloud.yml", "npm test"),
+    ("cloud/test/*.test.mjs", "cloud.yml", "ci_parts.py pick 'cloud/test/*.test.mjs'"),
     ("ide/tests/*.test.mjs", "ide.yml", "npm test"),
     ("desktop/test/*.test.js", "gate-check.yml", "npm --prefix desktop test"),
     ("sdks/python/tests/test_*.py", "gate-check.yml", "unittest discover -s tests"),

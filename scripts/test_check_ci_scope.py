@@ -181,7 +181,9 @@ class Workflows(unittest.TestCase):
             self.assertIn(f"scripts/ci_scope.py {name}\n", jobs["changes"])
             for job, body in jobs.items():
                 with self.subTest(workflow=name, job=job):
-                    skips = "    needs: changes\n    if: needs.changes.outputs.full == 'true'" in body
+                    # verify joins its parts, so it also waits for them and runs when one of them failed.
+                    skips = bool(re.search(r"(?m)^    needs: (?:changes|\[changes, .+\])\n"
+                                           r"    if: (?:\$\{\{ !cancelled\(\) && )?needs\.changes\.outputs\.full == 'true'", body))
                     self.assertEqual(skips, job not in always)
                     if skips:
                         used = set(re.findall(r"scripts/[\w./-]+", body))
@@ -211,63 +213,61 @@ class Workflows(unittest.TestCase):
         compile_step = next(step for step in steps if "cargo check" in step)
         only = "if: github.event_name == 'pull_request' && steps.scope.outputs.full == 'true'"
         self.assertIn(only, compile_step)
-        # Only code that does not compile stops the other jobs. verify reports format and clippy findings
+        # Only code that does not compile stops the other jobs. verify-lint reports format and clippy findings
         # next to the test results, so one round shows them all.
         self.assertEqual(re.findall(r"cargo (\w+)", compile_step.split("run:", 1)[1]), ["check"])
-        for command in re.findall(r"run: (cargo check .+)", compile_step):
-            self.assertIn(command, jobs["verify"])
+        check = "cargo check --locked --workspace --all-targets --keep-going"
+        self.assertIn(check, compile_step)
+        self.assertIn(check, jobs["verify-lint"])
         for command in ("cargo fmt --all --check", "cargo clippy --locked --workspace"):
-            self.assertIn(command, jobs["verify"])
+            self.assertIn(command, jobs["verify-lint"])
         self.assertEqual(steps.index(compile_step), len(steps) - 1)
 
-    def test_platform_tests_follow_compile_even_after_clippy_failure(self):
+    def test_a_clippy_finding_does_not_stop_the_platform_tests(self):
         jobs = self.jobs("gate-check.yml")
-        for job, prefix, first_test in (("check-windows", "windows", "Build kiana-env daemon"),
-                                        ("verify-seatbelt-macos", "macos", "Run live Seatbelt tests")):
-            steps = jobs[job].split("\n      - ")
-            compile_step = next(step for step in steps if "name: Compile workspace binaries" in step)
-            clippy = next(step for step in steps if "name: Run workspace clippy" in step)
-            first = next(step for step in steps if "name: " + first_test in step)
-            self.assertLess(steps.index(compile_step), steps.index(clippy))
-            self.assertIn("-- -D warnings", clippy)
-            for step in (clippy, first):
-                self.assertIn(f"steps.{prefix}_compile.outcome == 'success'", step)
-                self.assertIn("!cancelled()", step)
-                self.assertNotIn("continue-on-error", step)
-        sdk = jobs["sdk-real-binary"]
-        self.assertIn("-r scripts/ssh_fixture_requirements.txt", sdk)
-        self.assertIn("python3 -c 'import paramiko'", sdk)
-        self.assertIn("command -v ssh-keygen", sdk)
-        self.assertLess(sdk.index("Install the Linux SSH fixture dependencies"),
-                        sdk.index("Build the Kiana CLI for SDK tests"))
+        self.assertIn("-- -D warnings", jobs["check-windows"])
+        self.assertIn("    needs: changes\n", jobs["test-windows"])
+        steps = jobs["verify-seatbelt-macos"].split("\n      - ")
+        compile_step = next(step for step in steps if "name: Compile workspace binaries" in step)
+        clippy = next(step for step in steps if "name: Run workspace clippy" in step)
+        first = next(step for step in steps if "name: Run live Seatbelt tests" in step)
+        self.assertLess(steps.index(compile_step), steps.index(clippy))
+        self.assertIn("-- -D warnings", clippy)
+        for step in (clippy, first):
+            self.assertIn("steps.macos_compile.outcome == 'success'", step)
+            self.assertIn("!cancelled()", step)
+        for job in ("check-windows", "test-windows", "verify-seatbelt-macos"):
+            self.assertNotIn("continue-on-error", jobs[job])
+        scripts = jobs["real-binary-scripts"]
+        self.assertIn("-r scripts/ssh_fixture_requirements.txt", scripts)
+        self.assertIn("python3 -c 'import paramiko'", scripts)
+        self.assertIn("command -v ssh-keygen", scripts)
+        self.assertLess(scripts.index("Install the Linux SSH fixture dependencies"), scripts.index("Build the Kiana CLI"))
 
-    def test_workspace_integration_reports_after_unit_failure_without_certification(self):
-        verify = self.jobs("gate-check.yml")["verify"]
-        steps = verify.split("\n      - ")
-        unit = next(step for step in steps if 'name: Workspace unit tests' in step)
-        integration = next(step for step in steps if 'name: Workspace integration tests' in step)
-        certification = next(step for step in steps if 'name: Write a CI-bound gate record' in step)
-        self.assertIn("id: workspace_lib", unit)
-        when = (
-            "if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.compile.outcome == 'success' "
-            "&& steps.test_programs.outcome == 'success' && (steps.workspace_lib.outcome == 'success' "
-            "|| steps.workspace_lib.outcome == 'failure') }}"
-        )
-        self.assertIn(when, integration)
-        self.assertEqual(len(re.findall(r"^        if:", integration, re.M)), 1)
-        self.assertIn("evidence/CI/nextest-lib.xml", integration)
-        self.assertNotIn("continue-on-error:", unit + integration + certification)
-        self.assertNotIn("\n        if:", certification)
-
-    def test_protocol_snapshot_diagnostics_only_follow_failed_integration(self):
-        verify = self.jobs("gate-check.yml")["verify"]
-        steps = verify.split("\n      - ")
+    def test_protocol_snapshot_diagnostics_only_follow_failed_tests(self):
+        steps = self.jobs("gate-check.yml")["verify-tests"].split("\n      - ")
         diagnostic = next(step for step in steps if 'name: Collect pending protocol snapshots' in step)
         self.assertIn("if: ${{ !cancelled() && steps.workspace.outcome == 'failure' }}", diagnostic)
         self.assertIn("INSTA_UPDATE: new", diagnostic)
         self.assertIn("for name in protocol_schema_snapshot typescript_types_snapshot;", diagnostic)
         self.assertIn('exit "$snapshot_status"', diagnostic)
         self.assertNotIn("continue-on-error:", diagnostic)
+
+    def test_jobs_that_share_a_cache_can_find_it_and_only_dev_saves_it(self):
+        """The cache name also covers every CARGO_* variable of the job. One more of them and nothing is ever found."""
+        for name in ("gate-check.yml", "cloud.yml", "ide.yml"):
+            variables = {}
+            for job, body in self.jobs(name).items():
+                found = re.search(r"Swatinem/rust-cache@.*\n(?:          .*\n|        with:\n)+", body)
+                if not found:
+                    continue
+                with self.subTest(workflow=name, job=job):
+                    save = re.search(r"save-if: (.+)", found[0])
+                    self.assertTrue(save and (save[1] == '"false"' or "github.ref == 'refs/heads/dev'" in save[1]))
+                    key = re.search(r"shared-key: (.+)", found[0])[1]
+                    head = body.split("    steps:\n", 1)[0]
+                    mine = sorted(re.findall(r"^      ((?:CARGO|RUST|CC|CFLAGS|CXX|CMAKE)\w*: .+)", head, re.M))
+                    self.assertEqual(variables.setdefault(key, mine), mine)
 
     def test_every_listed_file_exists_and_can_be_skipped(self):
         names = devloop.git("ls-files", root=devloop.ROOT).splitlines()

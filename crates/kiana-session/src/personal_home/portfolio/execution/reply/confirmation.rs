@@ -1,5 +1,6 @@
 //! Explicit local desk confirmation. This never calls a Work acceptance API.
 use super::*;
+use crate::subagent::IsolationMode;
 use crate::subagent::result::sha256_json;
 use crate::work_ops::{CheckWorkOutcome, CheckWorkReport};
 use serde_json::{Value, json};
@@ -56,6 +57,20 @@ pub(super) fn same_submission(record: &WorkEngineRecord) -> bool {
                             .is_some_and(|run| run.run_id == terminal.run_id)
                 })
         })
+}
+
+pub(super) fn original_checkout(
+    mode: Option<IsolationMode>,
+    workdir: Option<&str>,
+    project: &Path,
+) -> bool {
+    // Current local runs explicitly record Shared and the project directory.
+    // Older requests may omit both. The acceptance report must always match.
+    match (mode, workdir) {
+        (None, None) => true,
+        (None | Some(IsolationMode::Shared), Some(dir)) => Path::new(dir) == project,
+        _ => false,
+    }
 }
 
 pub(super) fn complete_evidence(terminal: &WorkResult) -> bool {
@@ -134,12 +149,7 @@ async fn inspect(
                 || work.control.acceptance.proof.is_some()
                 || report.policy != run.request.acceptance_policy
                 || !report.report.unchecked.is_empty()
-                || run.request.isolation.is_some()
-                || run
-                    .request
-                    .workdir
-                    .as_deref()
-                    .is_some_and(|dir| Path::new(dir) != path)
+                || !original_checkout(run.request.isolation, run.request.workdir.as_deref(), path)
                 || terminal.terminal.status() != "success"
                 || terminal.execution != Some(WorkExecutionEvidence::Completed)
                 || terminal.isolation.is_some()

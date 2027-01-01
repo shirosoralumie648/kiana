@@ -97,6 +97,10 @@ Work 账本按 Run 记录执行事实，并独立保存验收结果。记录新�
 
 Rust 源码中直接构造 `kiana_ai::types::Usage` 或 `SessionStatsTokens` 完整结构体的调用方需补 `cache_read_evidence: None` 或使用默认字段展开；新字段为可选，缺省代表历史未知。旧 JSON 可由新版读取，新字段在缺省时不写出；旧版读取新证据的保留能力取决于客户端，不应交替写入。会话 v3 升级 v4 前备份原件。协议流中的用量仍由 SDK 以通用 JSON 承载；独立 headless 结果差分不提供证据。
 
+## Rust 检查点错误兼容
+
+`master` 和 `dev` 的 `3f4462d3d` 尚无 `CheckpointError::RestoreRecovery`。直接依赖 `next` 源码的 Rust 调用方构造该变体时，将原来的 `PathBuf` 和 `String` 分别写成 `path: path.into()` 和 `reason: reason.into()`。按值匹配后得到 `Box<Path>` 和 `Box<str>`，可用 `path.into_path_buf()` 和 `reason.into_string()` 取回原类型。`recovery` 仍是 `PathBuf`。已发布的 `RewindError::Rollback` 两个字段类型不变。三个 SDK 均未导出该检查点错误，协议和存盘格式不变。
+
 ## Rust 测试与评测代码兼容
 
 直接依赖仓库源码的 Rust 调用方，构造 `kiana_ai::providers::mock::MockStep::Respond` 时需传入 `Box::new(response)`，按值匹配后用 `*response` 取出 `MockResponse`。`MockTrajectory::push(response)` 和 `MockStep::from(response)` 仍接收原值。该类型未通过三个 SDK 导出，协议和存盘格式不变。
