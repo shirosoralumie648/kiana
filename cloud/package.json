@@ -15,11 +15,11 @@
     "test": "node --test --test-concurrency=1 test/*.test.mjs"
   },
   "devDependencies": {
-    "axe-core": "4.11.1",
-    "playwright": "1.65.2",
+    "axe-core": "4.14.1",
+    "playwright": "1.66.1",
     "pngjs": "7.0.0",
-    "typescript": "5.9.3",
-    "wrangler": "4.176.0",
+    "typescript": "7.1.2",
+    "wrangler": "4.177.0",
     "ws": "8.23.4"
   }
 }
