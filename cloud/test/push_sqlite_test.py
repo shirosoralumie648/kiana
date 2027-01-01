@@ -962,12 +962,56 @@ class PushDigestSqlTest(unittest.TestCase):
                 def arrival(rev, name):
                     item = json.dumps([{"kind": "approval", "ticketId": name, "requestId": name}])
                     return conn.execute(sql, ("approval", "approval", 120000, rev, 30100, item, name, "desk-a", 100, rev, 100)).fetchall()
-                self.assertEqual(len(arrival(1, "B")), 1)
+                queued = arrival(1, "B")
+                self.assertEqual(len(queued), 1)
+                self.assertIsNone(queued[0]["endpoint"])
                 self.assertEqual(conn.execute("SELECT inflight_ready FROM " + table).fetchone()[0], 0)
                 conn.execute("UPDATE " + table + " SET inflight_retry=1,inflight_id=NULL")
-                self.assertEqual(len(arrival(2, "C")), 1)
+                ready = arrival(2, "C")
+                self.assertEqual(len(ready), 1)
+                self.assertTrue(ready[0]["endpoint"])
                 self.assertEqual(conn.execute("SELECT inflight_ready FROM " + table).fetchone()[0], 1)
                 conn.close()
+
+    def test_busy_browser_gets_one_wake_after_ack_for_immediate_arrival(self):
+        for table in ("pm_push", "pm_push_device"):
+            for kind in ("approval", "accepted"):
+                with self.subTest(table=table, kind=kind):
+                    conn = database()
+                    self.addCleanup(conn.close)
+                    add_account(conn, "acct-a")
+                    busy = dict(inflight_id="claim", inflight_version="v", inflight_body='{"items":[]}',
+                                inflight_ready=0, inflight_until=30100, revision=1)
+                    endpoint = "https://push.example/mobile"
+                    trusted = "1" if table == "pm_push_device" else "0"
+                    if table == "pm_push":
+                        add_legacy(conn, "sid", "desk-a", endpoint, 1000000, **busy)
+                    else:
+                        add_device(conn, "sid", "11111111-1111-4111-8111-111111111111",
+                                   "acct-a", "desk-a", endpoint, 1000000, **busy)
+                    item = {"kind": kind, "ticketId": "B"}
+                    if kind == "approval":
+                        item.update(requestId="ask", instanceId="second")
+                        sql = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event=?,urgent=?,urgent_until=?,revision=?"),
+                                   table, trusted, waiting=waiting_items())
+                        args = (kind, kind, 120101, 2, 30101, json.dumps([item]), "B", "desk-a", 101, 2, 101)
+                    else:
+                        sql = fill(sql_of(PUSH / "notify.rs", "UPDATE {} SET event='accepted',revision=?"),
+                                   table, trusted, waiting=waiting_items("?4"))
+                        args = (2, 1, 30101, json.dumps([item]), "B", "desk-a", 101, 2, 101, 101)
+                    queued = conn.execute(sql, args).fetchone()
+                    self.assertIsNone(queued["endpoint"])
+                    row = conn.execute("SELECT items,inflight_id,inflight_until FROM " + table).fetchone()
+                    self.assertEqual((json.loads(row["items"]), row["inflight_id"], row["inflight_until"]),
+                                     ([item], "claim", 30100))
+                    retry = fill(sql_of(PUSH / "digest.rs", "UPDATE {} SET inflight_until=?+min("), table, trusted)
+                    due = (105, "desk-a", 105, 105, 105)
+                    self.assertEqual(conn.execute(retry, due).fetchall(), [])
+                    ack = ("sid", "desk-a", "claim", 104, "v", 0, "[]", 0, 0)
+                    self.assertIsNotNone(conn.execute(ack_items(table), ack).fetchone())
+                    self.assertEqual([r["endpoint"] for r in conn.execute(retry, due)], [endpoint])
+                    self.assertEqual(conn.execute(retry, due).fetchall(), [])
+                    self.assertEqual(json.loads(conn.execute("SELECT items FROM " + table).fetchone()[0]), [item])
 
     def test_inflight_body_update_requires_current_version(self):
         conn = database()
