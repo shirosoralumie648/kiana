@@ -142,7 +142,12 @@ fn resolve_scope_applies_focus_and_excludes_other_work() {
         .entries
         .retain(|entry| !format!("{:?}", entry.source_entry).contains("alpha"));
     let scoped = resolve_scope(&trimmed, &manager.get_entries(), &input).expect("trimmed scope");
-    let history = projection::scoped_history(&manager.get_entries(), &scoped);
+    let branch = manager.get_entries();
+    let history = projection::scoped_history(&branch, &scoped);
+    assert!(!history.is_empty());
+    for &entry in &history {
+        assert!(branch.iter().any(|original| std::ptr::eq(original, entry)));
+    }
     let text = format!("{history:?}");
     assert!(text.contains("alpha"));
     assert!(!text.contains("bravo"));

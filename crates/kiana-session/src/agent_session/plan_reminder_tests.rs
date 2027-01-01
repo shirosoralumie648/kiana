@@ -42,7 +42,7 @@ fn original_scoped_history_keeps_pause_across_projection_truncation_and_work_swi
         plan_id: Some("a".into()),
         ..Default::default()
     };
-    assert_eq!(branch_relevance(&history, &plan, &[]), Relevance::Paused);
+    assert_eq!(branch_relevance(history, &plan, &[]), Relevance::Paused);
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn without_a_plan_id_only_the_scoped_fallback_determines_relevance() {
         branch_relevance(&manager.get_branch(None), &plan, &fallback),
         Relevance::Paused
     );
-    assert_eq!(branch_relevance(&[], &plan, &fallback), Relevance::Paused);
+    assert_eq!(branch_relevance([], &plan, &fallback), Relevance::Paused);
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn paused_work_plan_survives_a_real_checkpoint_and_reopen() {
         ..Default::default()
     };
     assert_eq!(
-        branch_relevance(&history, &plan, &scope.messages),
+        branch_relevance(history, &plan, &scope.messages),
         Relevance::Paused
     );
 }

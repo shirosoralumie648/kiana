@@ -59,10 +59,11 @@
 //!   （`raw_stop_reason = "loopDetected"`）且带 tool call 的 assistant：它的真实或合成
 //!   toolResult 已经留在历史里，必须保留这条调用才能成对重放，用户回复“继续”后请求才不会
 //!   出现孤立 toolResult。
-//! - 函数返回全新的 `Vec<Message>`，不修改入参；所有变换都是 clone 后改写。
+//! - 公开函数返回新列表。只读编码器对无需修改的历史可直接借用原消息。
 
 mod images;
 mod interrupted;
+pub(super) mod request;
 pub use self::images::{downgrade_unsupported_images, replace_images_with_placeholder};
 
 use self::interrupted::{
@@ -70,9 +71,8 @@ use self::interrupted::{
     should_skip_tool_result,
 };
 
-use std::collections::HashMap;
-
 use serde_json::Value;
+use std::collections::HashMap;
 
 use crate::cache_engineering::{normalize_reasoning_for_model_switch, same_reasoning_model};
 use crate::types::{
@@ -561,8 +561,8 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    mod encoding;
     use super::*;
-    use crate::types::Model;
     use serde_json::Value;
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/api-shared/transform_messages.json");

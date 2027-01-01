@@ -225,11 +225,7 @@ enum EntryOwner<'a> {
 
 fn history_owners(
     history: &[SessionEntry],
-) -> (
-    std::collections::HashMap<String, EntryOwner<'_>>,
-    bool,
-    bool,
-) {
+) -> (std::collections::HashMap<&str, EntryOwner<'_>>, bool, bool) {
     let mut owners = std::collections::HashMap::new();
     let mut current: Option<FocusIdentity<'_>> = None;
     let mut marker_found = false;
@@ -254,7 +250,7 @@ fn history_owners(
         } else {
             EntryOwner::Unfocused
         };
-        owners.insert(entry.id().to_string(), owner);
+        owners.insert(entry.id(), owner);
     }
     (owners, marker_found, separate_agent_history)
 }
@@ -275,12 +271,12 @@ fn belongs(
 }
 
 /// Original branch entries authorized for this scope, including entries covered by a checkpoint.
-pub(crate) fn scoped_history(
-    history: &[SessionEntry],
+pub(crate) fn scoped_history<'a>(
+    history: &'a [SessionEntry],
     scope: &ScopedProjection,
-) -> Vec<SessionEntry> {
+) -> Vec<&'a SessionEntry> {
     let active = match scope.status {
-        ScopeStatus::LegacyChat | ScopeStatus::Degraded => return history.to_vec(),
+        ScopeStatus::LegacyChat | ScopeStatus::Degraded => return history.iter().collect(),
         ScopeStatus::PersonalHome => Some(FocusIdentity::Home),
         ScopeStatus::Unfocused => None,
         ScopeStatus::Applied => scope
@@ -292,7 +288,6 @@ pub(crate) fn scoped_history(
     history
         .iter()
         .filter(|entry| belongs(owners.get(entry.id()).copied(), active, separate))
-        .cloned()
         .collect()
 }
 
@@ -337,8 +332,8 @@ fn scope_projection_for_focus(
         if projected.messages.is_empty() {
             continue;
         }
-        let entry_id = projected.source_entry.id().to_string();
-        if covered.contains(entry_id.as_str()) {
+        let entry_id = projected.source_entry.id();
+        if covered.contains(entry_id) {
             excluded_entries = excluded_entries.saturating_add(1);
             continue;
         }
@@ -349,11 +344,11 @@ fn scope_projection_for_focus(
         }
         // The legacy set_active_work API shared a pre-focus baseline. Product
         // navigation assigns that baseline to the original Agent conversation.
-        let owner = owners.get(&entry_id).copied();
+        let owner = owners.get(entry_id).copied();
         let include = belongs(owner, active, separate_agent_history);
         if include {
             messages.extend(projected.messages.iter().cloned());
-            included_entry_ids.push(entry_id);
+            included_entry_ids.push(entry_id.to_owned());
         } else {
             excluded_entries = excluded_entries.saturating_add(1);
         }

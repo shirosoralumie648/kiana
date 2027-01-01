@@ -22,7 +22,10 @@ pub(in crate::agent_session) enum Relevance {
     Unknown,
 }
 
-fn relevance(messages: &[AgentMessage], initially_active: bool) -> Relevance {
+fn relevance<'a>(
+    messages: impl IntoIterator<Item = &'a AgentMessage>,
+    initially_active: bool,
+) -> Relevance {
     let mut state = if initially_active {
         Relevance::Active
     } else {
@@ -60,27 +63,25 @@ fn relevance(messages: &[AgentMessage], initially_active: bool) -> Relevance {
 }
 
 /// Replay only messages after this plan's first persisted generation.
-pub(in crate::agent_session) fn branch_relevance(
-    branch: &[SessionEntry],
+pub(in crate::agent_session) fn branch_relevance<'a>(
+    branch: impl IntoIterator<Item = &'a SessionEntry>,
     plan: &SessionPlanState,
     fallback: &[AgentMessage],
 ) -> Relevance {
-    let start = plan.plan_id.as_deref().and_then(|id| branch.iter().position(|entry| {
+    let mut branch = branch.into_iter();
+    let found = plan.plan_id.as_deref().is_some_and(|id| branch.any(|entry| {
         matches!(entry, SessionEntry::Custom(custom)
             if custom.custom_type == "kiana.plan.state"
                 && custom.data.as_ref().and_then(|data| data.get("planId")).and_then(|id| id.as_str()) == Some(id))
     }));
-    let Some(start) = start else {
+    if !found {
         return relevance(fallback, false);
-    };
-    let messages = branch[start + 1..]
-        .iter()
-        .filter_map(|entry| match entry {
-            SessionEntry::Message(entry) => Some(entry.message.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    relevance(&messages, true)
+    }
+    let messages = branch.filter_map(|entry| match entry {
+        SessionEntry::Message(entry) => Some(&entry.message),
+        _ => None,
+    });
+    relevance(messages, true)
 }
 
 /// 连续多少次请求或工具调用没有更新计划后，发一次中途提醒。
