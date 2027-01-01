@@ -225,6 +225,7 @@ export class Project {
   private switching = false;
   private sessionUncertain = false;
   private restoreChecked = false;
+  private restoringDraft: { from: string; to: string } | undefined;
   // 每次主动切会话递增；旧的 watch 回调看到 generation 变了就不再用过期快照覆盖。
   private sessionGeneration = 0;
   private refreshWait: Promise<void> | undefined;
@@ -604,11 +605,18 @@ export class Project {
     const active = this.store.active;
     if (!host?.ready || !active || active === this.snapshot?.session_id) return;
     if (!findConversation(this.store, active)) return;
-    const switched = await this.selectConversation(active);
-    if (!switched && this.snapshot?.session_id) {
-      this.store.active = this.snapshot.session_id;
-      await this.persistStore();
-      this.render();
+    // The first Host session can be temporary. Only this automatic switch
+    // should carry text typed while the saved tab was being restored.
+    this.restoringDraft = { from: this.snapshot?.session_id ?? '', to: active };
+    try {
+      const switched = await this.selectConversation(active);
+      if (!switched && this.snapshot?.session_id) {
+        this.store.active = this.snapshot.session_id;
+        await this.persistStore();
+        this.render();
+      }
+    } finally {
+      this.restoringDraft = undefined;
     }
   }
 
@@ -3301,6 +3309,8 @@ export class Project {
       scope: this.scope,
       projects: this.panel.projects,
       conversationId,
+      restoreDraftFrom:
+        agent && this.restoringDraft?.to === conversationId ? this.restoringDraft.from : undefined,
       conversationTitle: activeRecord?.title ?? DEFAULT_TITLE,
       activeConversation: this.store.active,
       conversationTabs: tabs,
