@@ -239,6 +239,8 @@ async fn running_reply_only_appends_after_a_full_review_and_never_launches() {
             ui.key("\r").await.unwrap();
             let screen = ui.render(80, 24, false);
             assert!(screen.contains("另一个任务") && screen.contains("留言"));
+            assert!(screen.contains("任务执行中") && screen.contains("发给当前助手"));
+            assert!(!screen.contains("尚未启动") && !screen.contains("账号频道"));
             assert!(ui.card_painted);
             let auth = ui.local.executor.take();
             assert!(ui.key("\r").await.is_err());

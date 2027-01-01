@@ -728,9 +728,15 @@ test('a confirmed prohibition stays open when all listed checks passed but need 
   await assert.rejects(cli('take',initial.id));
   const after = await ticket();
   assert.equal(after.state,'needs_review');
+  assert.equal(after.receipt.lifecycle,'submitted');
   assert.equal(after.receipt.progress.checks,'passed');
-  const clause = after.coverage.find(row=>row.clause?.startsWith('must-not-1'));
-  assert.equal(clause.status,'unavailable');
+  assert.equal(after.receipt.progress.prohibitions.length,1);
+  const [finding] = after.receipt.progress.prohibitions;
+  assert.equal(finding.clauseId,'must-not-1');
+  assert.equal(finding.outcome,'manual');
+  const clause = after.coverage.find(row=>row.clause===`must-not-1 · 意图 v${finding.intent}`);
+  assert.equal(clause.requirement,'禁止事项 · 禁止公开分享');
+  assert.equal(clause.status,'manual');
+  assert.equal(clause.label,'请你核对');
   assert.match(clause.reason,/独立复核/);
-  assert.equal(after.receipt.progress.prohibitions[0].outcome,'manual');
 });

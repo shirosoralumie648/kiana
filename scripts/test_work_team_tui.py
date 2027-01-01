@@ -577,17 +577,57 @@ class Desk(unittest.TestCase):
 
     def test_dispatch_navigation_reopen_and_discard_never_start_work(self):
         self.linked_desk()
-        self.key("\x1bOQ", "暂无进行中的工作")
+        pending = self.key("\x1bOQ", "派工卡待核对")
+        self.assertIn("在做 0", pending)
+        self.key("\r", "请用 /dispatch 重新核对当前草稿")
+        self.assertEqual(self.tickets(), [])
+        self.assertEqual(len(self.requests), 2)
         self.key("\x1bOP", "私人管家")
         self.key("/dispatch", "Enter 执行")
         self.key("\r", "执行权限与预算")
         self.key("\x1b", "没有启动执行")
+        self.key("\x1bOQ", "暂无进行中的工作")
         self.assertEqual(self.tickets(), [])
         self.quit()
         self.start()
         self.key("\x1bOQ", "暂无进行中的工作")
         self.assertEqual(self.tickets(), [])
         self.assertEqual(len(self.requests), 2)
+
+    def test_personal_confirmation_from_a_shared_project_keeps_dependents_waiting(self):
+        self.setup_site()
+        policy = "不向外部发布本次结果"
+        check = "file:guide.txt exists"
+        self.site_cli("charter", "gallery", "--revision", "1", "--goal", "长期维护相册", "--must-not", policy)
+        self.site_cli("dispatch", "gallery", "撰写项目说明", "--accept", check)
+        task, = self.tickets()
+        self.site_cli("dispatch", "gallery", "核对交付", "--accept", check, "--after", task["id"])
+        self.server.ask_started = threading.Event()
+        self.server.approval_actions = [("write", {"path": "guide.txt", "content": "VERIFIED\n"})]
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.site_cli("take", task["id"], "--permission-mode", "default", "--allow", "Write(./guide.txt)")
+        self.assertEqual((self.site / "guide.txt").read_text(), "VERIFIED\n")
+        before = next(row for row in self.tickets() if row["id"] == task["id"])
+        self.assertEqual(before["state"], "needs_review")
+        self.assertEqual(before["receipt"]["lifecycle"], "submitted")
+        self.assertEqual(before["receipt"]["progress"]["checks"], "passed")
+        requests = len(self.requests)
+        self.quit()
+        self.start()
+        self.size(55, 164)
+        self.key("\x1bOQ", "待你看")
+        self.key("\r", "D 核对并收下")
+        review = self.key("d", "依赖此工单的任务不会放行")
+        for label in ("工具记录中的文件改动", "guide.txt", check, policy):
+            self.assertIn(label, review)
+        self.key("\r", "项目尚未验收，后续依赖仍需等待")
+        rows = self.tickets()
+        confirmed = next(row for row in rows if row["id"] == task["id"])
+        dependent = next(row for row in rows if row["id"] != task["id"])
+        self.assertEqual(confirmed["state"], "accepted_manual")
+        self.assertEqual(confirmed["receipt"], before["receipt"])
+        self.assertEqual(dependent["waitingFor"], [task["id"]])
+        self.assertEqual(len(self.requests), requests)
 
     def test_f6_site_preview_clarification_and_private_reply(self):
         self.setup_site(question=True)

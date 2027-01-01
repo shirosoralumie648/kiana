@@ -302,6 +302,9 @@ impl Ui {
         match &self.page {
             Page::Progress => progress::progress_title(self.locale, &self.progress_items()),
             Page::ProgressPreview(_) => "任务预览".into(),
+            Page::Dispatch if matches!(&self.card, Some(dispatch::Review::Running(_))) => {
+                self.locale.text("native.dispatch.followup_title")
+            }
             Page::Dispatch => "派工卡   /   尚未启动".into(),
             Page::Ticket(_) => "工单详情   /   交接卡".into(),
             Page::Tasks => format!(

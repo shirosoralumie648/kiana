@@ -98,14 +98,15 @@ fn tail(text: &str) -> String {
 }
 
 fn planning_prompt(goal: &str) -> String {
+    // The desk records this message as a quote on every ticket. Describe
+    // planner fields positively, on separate lines from the unmodified goal:
+    // prohibitions in the quote become binding delivery requirements.
     format!(
-        "请用 dispatch_project 工具把下面这个目标拆成派工单并排队。项目别名是 work-auto，每张单的 project 都填 work-auto。\n\n\
-         目标：{goal}\n\n\
-         要求：\n\
-         1. 每张单只做一件能独立验收的事，写清 objective（做什么）、deliverable（交付形式）、out_of_scope（不做什么，可空数组）。\n\
-         2. 每张单给 1 到 8 条能自动检查的 acceptanceCriteria，比如 file:<相对路径> exists、file:<相对路径> non-empty、file:<相对路径> json-valid。\n\
-         3. 有前后关系的单，在 after 里填前面那张单的 36 位编号（dispatch_project 的返回里能拿到）；没有依赖的单不要填 after。\n\
-         4. 不要填 parallel、shape、device、candidate_projects。\n\
-         5. 只排队，不要自己动手做单里的活；排完所有单后，用一两句话总结并停止。"
+        "管家用 dispatch_project 把目标拆成独立验收的工单并排队。每张单只填写以下字段：\n\
+         1. project 固定为 work-auto，objective 写一件事，deliverable 写交付形式，out_of_scope 列出范围外的工作（可为空数组）。\n\
+         2. acceptanceCriteria 给 1 到 8 条自动检查，如 file:<相对路径> exists、file:<相对路径> non-empty、file:<相对路径> json-valid。\n\
+         3. 仅有依赖时填写 after，引用 dispatch_project 返回的前置工单的 36 位编号。其余字段全部省略。\n\
+         管家排完所有单后用一两句话总结并停止。执行工作由接单助手负责。\n\n\
+         用户目标：\n{goal}"
     )
 }
