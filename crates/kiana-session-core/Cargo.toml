@@ -28,7 +28,7 @@ tempfile = { workspace = true }
 sha2 = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-tokio = { version = "=1.54.1", features = ["macros", "rt", "sync", "time", "io-util"] }
+tokio = { version = "=1.55.0", features = ["macros", "rt", "sync", "time", "io-util"] }
 uuid = { workspace = true, features = ["js"] }
 
 [target.'cfg(windows)'.dependencies]

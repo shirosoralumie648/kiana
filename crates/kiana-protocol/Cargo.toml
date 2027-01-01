@@ -16,13 +16,13 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 # Keep both pins minimal for WASM portability. Workspace features enable
 # native Tokio facilities and UUID generation.
-tokio = { version = "=1.54.1", features = ["io-util"] }
-uuid = { version = "=1.29.0", features = ["serde"] }
+tokio = { version = "=1.55.0", features = ["io-util"] }
+uuid = { version = "=1.30.0", features = ["serde"] }
 
 [dev-dependencies]
 insta = { workspace = true }
 tempfile = { workspace = true }
-tokio = { version = "=1.54.1", features = ["macros", "rt"] }
+tokio = { version = "=1.55.0", features = ["macros", "rt"] }
 
 [[test]]
 name = "suite"
