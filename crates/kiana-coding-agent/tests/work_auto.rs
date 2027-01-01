@@ -911,12 +911,8 @@ async fn auto_without_unattended_stops_at_the_confirmation_step() {
         .mount(&server)
         .await;
 
-    let out = run_long(&mut auto_command(
-        &w,
-        &state_dir,
-        "做出 one.txt 和 two.txt",
-        false,
-    ));
+    let goal = "做出 one.txt 和 two.txt，别加无关功能。不要改测试文件";
+    let out = run_long(&mut auto_command(&w, &state_dir, goal, false));
     ops_support::code(&out, 1);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -935,6 +931,22 @@ async fn auto_without_unattended_stops_at_the_confirmation_step() {
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
     assert!(!w.cwd.join("one.txt").exists());
+    // Validate the queued contract, not just the model's proposal. Both
+    // tickets inherit the user's exclusions, including ones the model omitted.
+    let profile = state_dir.join("profile");
+    let root = kiana_session::workspace_home::root(
+        &profile.join("agent"),
+        Some(&profile.join("sessions")),
+    );
+    let plan = kiana_session::personal_home::portfolio::inspect(&root).unwrap();
+    let tickets = plan["tickets"].as_array().unwrap();
+    assert_eq!(tickets.len(), 2);
+    for ticket in tickets {
+        assert_eq!(
+            ticket["deliverySpec"]["userExclusions"],
+            json!(["别加无关功能", "不要改测试文件"])
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
