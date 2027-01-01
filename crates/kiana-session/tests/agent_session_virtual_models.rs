@@ -525,6 +525,10 @@ fn routes_the_compact_and_retry_after_context_overflow_as_a_retry() {
         let failed = requests[1].failed.as_ref().expect("failed");
         assert_eq!(failed.model.id, "large");
         assert_eq!(failed.message.stop_reason, StopReason::Error);
+        assert_eq!(
+            routed.dispatched().last().map(String::as_str),
+            Some("faux/large:high")
+        );
     });
 }
 
