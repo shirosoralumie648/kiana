@@ -400,6 +400,37 @@ class Hooks(Repo):
         stopped = self.commit(GOOD, ok=False)
         self.assertIn("审过", stopped.stderr)
 
+    def test_a_moved_file_is_not_a_new_skipped_test(self):
+        for folder in ("crates/a/tests", "crates/b/tests"):
+            (self.root / folder).mkdir(parents=True)
+        body = "#[test]\n#[ignore]\nfn slow() {}\n"
+        self.write("crates/a/tests/x.rs", body)
+        self.assertIn("放宽了检查", self.commit(GOOD, ok=False).stderr)
+        self.commit(GOOD + "放宽：太慢；用户同意；到期 2099-01-01\n")
+        self.run_git("mv", "crates/a/tests/x.rs", "crates/b/tests/x.rs")
+        self.commit(GOOD)
+        self.assertEqual(commit_record.check_commit("HEAD", self.root), [])
+        # One changed line makes it a new file again.
+        self.run_git("mv", "crates/b/tests/x.rs", "crates/a/tests/x.rs")
+        self.write("crates/a/tests/x.rs", body + "// now\n")
+        self.assertIn("放宽了检查", self.commit(GOOD, ok=False).stderr)
+
+    def test_a_loosened_check_that_moves_in_from_an_unwatched_place_still_counts(self):
+        (self.root / "parked").mkdir()
+        (self.root / ".github/workflows").mkdir(parents=True, exist_ok=True)
+        moves = (("parked/x.rs.txt", "x.rs", "#[ignore]\nfn slow() {}\n"),
+                 ("parked/ci.yml", ".github/workflows/late.yml", "    continue-on-error: true\n"),
+                 ("parked/deny.txt", "deny.toml", '    { id = "RUSTSEC-2020-0001" },\n'))
+        for parked, _, body in moves:
+            self.write(parked, body)
+        self.commit(GOOD)
+        for parked, place, _ in moves:
+            with self.subTest(place=place):
+                self.run_git("mv", "-f", parked, place)
+                self.assertIn("放宽了检查", self.commit(GOOD, ok=False).stderr)
+                self.run_git("commit", "--no-verify", "-q", "-m", GOOD)
+                self.assertIn("放宽了检查", "\n".join(commit_record.check_commit("HEAD", self.root)))
+
 
 class CommitRecord(unittest.TestCase):
     def check(self, message, **more):

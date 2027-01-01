@@ -77,6 +77,10 @@ LIMITS = (
     ((".config/nextest.toml",), re.compile(r"^\s*(retries)\s*=\s*(\d+)"), "调高了重试次数"),
     (("scripts/check_architecture.py", "scripts/check_dev_rules.py"), re.compile(r"^(MAX_\w+)\s*=\s*([\d_]+)"), "调高了上限"),
 )
+# A file that only moved, without one changed byte, adds no line. Git sees only the paths below, so a file that moves in
+# from anywhere else still counts as new.
+MOVED = "--find-renames=100%"
+WATCHED = sorted({f":(glob){path}" for paths, *_ in (*WEAKENS, *LIMITS) for path in paths})
 
 
 def added(numstat):
@@ -178,13 +182,13 @@ def check_commit(commit, root=devloop.ROOT):
     if not born_with_rules(commit, root):
         return []
 
-    def show(*how):
-        return devloop.git("show", "--format=", *how, commit, root=root)
+    def show(*how, paths=()):
+        return devloop.git("show", "--format=", *how, commit, "--", *paths, root=root)
 
     message = devloop.git("log", "-1", "--format=%B", commit, root=root)
     files = [f for f in devloop.git("show", "--format=", "--name-only", "--no-renames", commit, root=root).splitlines() if f]
     tree = devloop.git("rev-parse", f"{commit}^{{tree}}", root=root).strip()
-    return (problems(message, added(show("--numstat", "--no-renames")), weakened(show("--unified=0", "--no-renames")),
+    return (problems(message, added(show("--numstat", "--no-renames")), weakened(show("--unified=0", MOVED, paths=WATCHED)),
                      files=files, reviewed=reviewed_ok(message, tree, root))
             + still_marked(message, root, commit))
 
@@ -203,7 +207,7 @@ def main():
         return devloop.git("diff", "--cached", "--no-renames", *how, root=Path.cwd())
 
     tree = devloop.git("write-tree", root=Path.cwd()).strip()
-    wrong = problems(message, added(staged("--numstat")), weakened(staged("--unified=0")),
+    wrong = problems(message, added(staged("--numstat")), weakened(staged("--unified=0", MOVED, "--", *WATCHED)),
                      files=[f for f in staged("--name-only").splitlines() if f],
                      reviewed=reviewed_ok(message, tree, Path.cwd()))
     wrong += still_marked(message, Path.cwd(), "--cached")
