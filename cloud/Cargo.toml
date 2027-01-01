@@ -19,12 +19,12 @@ kiana-json = { path = "../crates/kiana-json" }
 kiana-protocol = { path = "../crates/kiana-protocol" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
-base64 = "=0.22.1"
-sha2 = "=0.11.1"
+base64 = "=0.23.1"
+sha2 = "=0.11.3"
 chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 chrono-tz = "=0.10.4"
-uuid = { version = "=1.29.0", features = ["v4", "js"] }
-getrandom = { version = "=0.4.3", features = ["wasm_js"] }
+uuid = { version = "=1.30.0", features = ["v4", "js"] }
+getrandom = { version = "=0.4.4", features = ["wasm_js"] }
 url = "=2.5.9"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -48,7 +48,7 @@ wasm-opt = false
 kiana-json = { path = "../crates/kiana-json" }
 chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
