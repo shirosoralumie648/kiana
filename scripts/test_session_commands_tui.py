@@ -11,6 +11,15 @@ DOWN = "\x1b[B"
 ESC = "\x1b"
 
 
+def check_restored_input(terminal, prompt):
+    # Editing at the cursor proves the text is in the composer, even if an
+    # identical prompt is still visible in the transcript. Do not resend it.
+    before = len(terminal.requests)
+    terminal.key("\x1b[200~_EDIT\x1b[201~", prompt + "_EDIT")
+    terminal.key("\x15", "描述任务")
+    terminal.assertEqual(len(terminal.requests), before)
+
+
 class EditModel(agent.Model):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -57,8 +66,13 @@ class Restore(Mouse):
         self.assertEqual(len(self.requests), 3)
 
     def check_conversation(self, retained):
+        if not retained:
+            check_restored_input(self, "CHECK_WRITE")
         self.send("AFTER_RESTORE", "确认完成")
-        self.assertEqual("CHECK_WRITE" in json.dumps(self.requests[-1]["messages"]), retained)
+        messages = self.requests[-1]["messages"]
+        self.assertEqual(agent.current_turn(messages)[0], "AFTER_RESTORE")
+        self.assertEqual("CHECK_WRITE" in json.dumps(messages), retained)
+        self.assertEqual("APPROVAL_SENTINEL" in json.dumps(messages), retained)
         self.quit()
 
     def test_undo_the_last_edit_and_branch(self):
@@ -71,6 +85,7 @@ class Restore(Mouse):
         self.edit()
         self.send("/undo", "已恢复 1 个文件")
         self.assertEqual(self.path.read_text(), "BEFORE")
+        check_restored_input(self, "CHECK_WRITE")
         self.quit()
         self.args = ["--app", "agent", "-c"]
         agent.Terminal.launch_agent(self)
@@ -248,6 +263,7 @@ class RewindFlow(Mouse):
         self.write_price("1")
         self.assertEqual(self.price.read_text(), "total = 1\n")
         self.send("/undo", "已恢复 1 个文件")
+        check_restored_input(self, "WRITE_1")
         self.assertEqual(self.price.read_text(), "total = 0\n")
         self.quit()
         self.reopen()
@@ -275,6 +291,7 @@ class RewindFlow(Mouse):
         Mouse.launch_agent(self)
         self.write_price("1")
         self.send("/undo", "已恢复 1 个文件")
+        check_restored_input(self, "WRITE_1")
         self.assertEqual(self.price.read_text(), "total = 0\n")
         self.quit()
 
@@ -296,6 +313,7 @@ class RewindFlow(Mouse):
         self.key("\r", "描述任务")
         self.send("/undo", "这一轮没有代码快照")
         self.key(DOWN + "\r", "对话已回退")
+        check_restored_input(self, "READ_CONVERSATION")
         self.assertEqual(self.price.read_text(), "total = 0\n")
         self.quit()
 
@@ -315,6 +333,7 @@ class RewindFlow(Mouse):
             view = self.send("/undo", "已保留原文件备份")
             self.assertIn("已恢复 1 个文件", view)
             self.assert_recovery_copy(view, original)
+            check_restored_input(self, f"WRITE_{int(expected) + 1}")
             self.assertEqual(self.price.read_text(), f"total = {expected}\n" + appended)
         original = self.price.read_text()
         view = self.send("/redo", "已保留原文件备份")
@@ -344,6 +363,7 @@ class RewindFlow(Mouse):
         self.assertIn("第 1 行冲突", view)
         self.assertIn("Agent 的改动仍保留", view)
         self.assertIn("第 3 行", view)
+        check_restored_input(self, "WRITE_CONFLICT")
         self.quit()
 
 
@@ -397,6 +417,7 @@ class ShellUndoRestore(Mouse):
         self.assertTrue(self.check.is_file())
         self.assertEqual(self.check.read_text(), "print('ok')\n")
         self.assertFalse(self.renamed.exists())
+        check_restored_input(self, "CHECK_RENAME")
         self.send("/redo", "已撤回上次撤销")
         self.assertFalse(self.check.exists())
         self.assertTrue(self.renamed.is_file())
@@ -409,6 +430,7 @@ class ShellUndoRestore(Mouse):
         self.assertIn("renamed.py", view)
         self.assertEqual(self.renamed.read_text(), "USER_EDIT_CONTENT\n")
         self.assertFalse(self.check.exists())
+        check_restored_input(self, "CHECK_RENAME")
         self.quit()
 
 
@@ -433,6 +455,7 @@ class RemoveUndoRestore(ShellUndoRestore):
         self.assertFalse(self.check.exists())
         self.send("/undo", "已恢复 1 个文件")
         self.assertEqual(self.check.read_text(), "print('ok')\n")
+        check_restored_input(self, "CHECK_REMOVE")
         self.send("/redo", "已撤回上次撤销")
         self.assertFalse(self.check.exists())
         self.quit()
