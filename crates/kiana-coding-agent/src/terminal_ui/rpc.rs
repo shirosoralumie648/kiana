@@ -1,13 +1,11 @@
 //! In-process Kiana RPC shared by interactive clients. Only a selected
 //! compatibility client needs an external transport.
-use futures::future::BoxFuture;
+mod output;
 use kiana_ai::types::ImageContent;
-use kiana_server::RawStdout;
 use kiana_session::agent_session_runtime::AgentSessionRuntime;
 use serde_json::{Value, json};
 use std::{io, sync::Arc};
 use tokio::io::{AsyncWriteExt, DuplexStream};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -21,51 +19,10 @@ pub(crate) struct Launch {
     pub inline: bool,
 }
 
-struct Output {
-    sender: mpsc::UnboundedSender<Value>,
-    mcp_recovery_commands: bool,
-    wake: Arc<tokio::sync::watch::Sender<u64>>,
-}
-
-fn bump(wake: &tokio::sync::watch::Sender<u64>) {
-    wake.send_modify(|generation| *generation = generation.wrapping_add(1));
-}
-
-impl Drop for Output {
-    fn drop(&mut self) {
-        bump(&self.wake);
-    }
-}
-
-impl RawStdout for Output {
-    fn structured_permissions(&self) -> bool {
-        true
-    }
-    fn supports_mcp_recovery_commands(&self) -> bool {
-        self.mcp_recovery_commands
-    }
-    fn write_raw(&self, text: &str) {
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let packet =
-                serde_json::from_str(line).unwrap_or_else(|_| json!({"type":"invalid_frame"}));
-            let _ = self.sender.send(packet);
-        }
-        bump(&self.wake);
-    }
-    fn wait_for_backpressure(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
-    }
-    fn flush(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
-    }
-    fn take_over(&self) {}
-}
-
 pub(crate) struct Rpc {
     runtime: std::rc::Rc<AgentSessionRuntime>,
     input: DuplexStream,
-    pub(crate) output: mpsc::UnboundedReceiver<Value>,
-    wake: Arc<tokio::sync::watch::Sender<u64>>,
+    pub(crate) output: output::Packets,
 }
 
 impl Rpc {
@@ -93,15 +50,9 @@ impl Rpc {
     pub(crate) fn detached_for_test(
         runtime: std::rc::Rc<kiana_session::agent_session_runtime::AgentSessionRuntime>,
     ) -> Self {
-        let (input, reader) = tokio::io::duplex(64 * 1024);
+        let (rpc, reader) = Self::duplex_for_test(runtime);
         std::mem::forget(reader);
-        let (_sender, output) = mpsc::unbounded_channel();
-        Self {
-            runtime,
-            input,
-            output,
-            wake: Arc::new(tokio::sync::watch::channel(0u64).0),
-        }
+        rpc
     }
 
     #[cfg(test)]
@@ -109,26 +60,24 @@ impl Rpc {
         runtime: std::rc::Rc<kiana_session::agent_session_runtime::AgentSessionRuntime>,
     ) -> (Self, DuplexStream) {
         let (input, reader) = tokio::io::duplex(64 * 1024);
-        let (_sender, output) = mpsc::unbounded_channel();
+        let (_sender, output) =
+            output::channel(false, CancellationToken::new(), CancellationToken::new());
         (
             Self {
                 runtime,
                 input,
                 output,
-                wake: Arc::new(tokio::sync::watch::channel(0u64).0),
             },
             reader,
         )
     }
 
     pub(crate) fn subscribe_wake(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.wake.subscribe()
+        self.output.subscribe_wake()
     }
 
     pub(crate) async fn send(&mut self, value: &Value) -> io::Result<()> {
-        let mut bytes = kiana_json::stringify_native(value).into_bytes();
-        bytes.push(b'\n');
-        self.input.write_all(&bytes).await
+        send_request(&mut self.input, &self.output.input_closed, value).await
     }
 
     // 这里独占回复队列，遇到扩展交互会回送取消。只在启动或回合之间调用。
@@ -199,10 +148,41 @@ async fn run_desk(mut rpc: Rpc, desk: impl Future<Output = Result<(), String>>) 
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "RawStdout::write_raw 是同步回调，协议帧不能 try_send 丢弃也不能 await，因此输出队列保留无界通道；接收端由终端/外部兼容客户端任务持续消费，服务端 transport 写出后会 await wait_for_backpressure，但同步 raw 写入可能领先于背压，客户端长时间不读时帧会在内存排队，剩余风险已列入遗留项"
-)]
+async fn send_request(
+    input: &mut DuplexStream,
+    closed: &CancellationToken,
+    value: &Value,
+) -> io::Result<()> {
+    let mut bytes = kiana_json::stringify_native(value).into_bytes();
+    // The server detaches its reader at this boundary. Never leave the
+    // client writing the rest of a rejected line while shutdown flushes.
+    if bytes.len() > kiana_session_core::work_protocol::framing::MAX_LINE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "终端 RPC 请求超过 8 MiB。",
+        ));
+    }
+    bytes.push(b'\n');
+    tokio::select! {
+        biased;
+        () = closed.cancelled() => Err(io::Error::new(io::ErrorKind::BrokenPipe, "终端 RPC 已停止读取请求。")),
+        result = input.write_all(&bytes) => result,
+    }
+}
+
+async fn serve_external(
+    overload: &CancellationToken,
+    client: impl Future<Output = io::Result<i32>>,
+) -> io::Result<i32> {
+    // The external client may itself be blocked on a socket write.
+    tokio::select! {
+        biased;
+        () = overload.cancelled() => {}
+        result = client => if !overload.is_cancelled() { return result; }
+    }
+    Err(output::overload_error())
+}
+
 pub(crate) async fn run(
     runtime: AgentSessionRuntime,
     opts: Launch,
@@ -210,8 +190,7 @@ pub(crate) async fn run(
     screen: Option<super::Screen>,
 ) -> io::Result<i32> {
     let (input, reader) = tokio::io::duplex(64 * 1024);
-    let (sender, output) = mpsc::unbounded_channel();
-    let wake = Arc::new(tokio::sync::watch::channel(0u64).0);
+    let overload = CancellationToken::new();
     let stop = CancellationToken::new();
     let runtime = std::rc::Rc::new(runtime);
     let session = runtime.session();
@@ -219,14 +198,11 @@ pub(crate) async fn run(
     let stop_watch = CancellationToken::new();
     let watch_guard = stop_watch.clone().drop_guard();
     super::signals::watch(&session, stop_watch);
+    let (sender, output) = output::channel(!opts.work && !external, stop.clone(), overload.clone());
     let runner = tokio::task::spawn_local(kiana_server::rpc_mode::run_rpc_mode_with_io(
         runtime.clone(),
         reader,
-        Arc::new(Output {
-            sender,
-            mcp_recovery_commands: !opts.work && !external,
-            wake: Arc::clone(&wake),
-        }),
+        Arc::new(sender),
         None,
         stop.clone(),
         false,
@@ -235,13 +211,14 @@ pub(crate) async fn run(
         input,
         output,
         runtime,
-        wake,
     };
     // An external client is an explicit compatibility choice only. Its
     // installation, environment and startup cannot affect a normal launch.
     let result = if external {
-        crate::codex_ui::launch(&session, rpc, opts).await
+        serve_external(&overload, crate::codex_ui::launch(&session, rpc, opts)).await
     } else {
+        // Native clients must run finish_open, including cancellation and
+        // joining of plan approvals. Never drop the UI future on overload.
         use crate::agent_tui::{self, Exit};
         match agent_tui::open(session.clone(), &mut rpc, opts, desk.is_some(), screen).await {
             Ok(Exit::Desk) => match desk {
@@ -253,8 +230,15 @@ pub(crate) async fn run(
         }
     };
     drop(watch_guard);
+    if overload.is_cancelled() {
+        session.request_abort();
+        session.abort_bash();
+    }
     super::signals::settle(&session).await;
     stop.cancel();
     let exit_code = runner.await.map_err(io::Error::other)?;
+    if overload.is_cancelled() {
+        return Err(output::overload_error());
+    }
     result.map(|status| if status == 0 { exit_code } else { status })
 }

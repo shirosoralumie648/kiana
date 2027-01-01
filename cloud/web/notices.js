@@ -1,7 +1,7 @@
 const get = id => document.getElementById(id);
 const category = {action:'需要处理',billing:'账单',security:'安全',progress:'任务进展',product:'产品公告'};
 const channel = {inbox:'站内',email:'邮件',push:'推送'};
-const resultText = {accepted:'已受理',temporary:'暂时失败',rejected:'投递被拒绝',disabled:'已关闭',
+const resultText = {already_read:'已读，无需发送',accepted:'已受理',temporary:'暂时失败',rejected:'投递被拒绝',disabled:'已关闭',
   not_configured:'未配置',no_target:'无可用接收地址',expired:'通知已过期'};
 const targets = {
   invitation:['有新的邀请','/overview'], billing_due:['有账单需要处理','/usage'],
@@ -205,8 +205,24 @@ async function settings() {
     });
     return form;
   }));
+  get('notice-unread').elements.enabled.checked=Boolean(data.unreadProgressEmail);
   quietForm.elements.start.value=formatMinute(data.quiet?.start);
   quietForm.elements.end.value=formatMinute(data.quiet?.end);
+  quietForm.elements.mode.value=data.quiet?.timezone ? 'local' : 'fixed';
+  quietForm.elements.offset.value=data.quiet?.offset ?? -new Date().getTimezoneOffset();
+  quietForm.elements.timezone.value=data.quiet?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? '';
+  const quietDate = stamp => {
+    const zone=data.quiet?.timezone;
+    const offset=data.quiet?.offset ?? 0;
+    const shifted=zone ? stamp : stamp+offset*60_000;
+    return new Date(shifted).toLocaleString('zh-CN',{timeZone:zone || 'UTC'})+
+      (zone ? '（'+zone+'）' : '（UTC '+(offset>=0?'+':'')+offset+' 分钟）');
+  };
+  try {
+    get('notice-quiet-next').textContent=data.quiet?.timeError ? '无法计算所选地区的时间，请检查设置。' :
+      data.quiet?.nextStart ? '下次开始：'+quietDate(data.quiet.nextStart)+'；下次结束：'+quietDate(data.quiet.nextEnd) : '';
+  } catch { get('notice-quiet-next').textContent='此浏览器无法显示所选地区时间，请检查设置。'; }
+
   get('notice-emails').replaceChildren(...data.emails.map(row=>{
     const state=row.blockedReason==='complaint'?'投诉后已停发，请更换邮箱':
       row.blockedReason==='bounce'?'退信后已停发，请更换邮箱':
@@ -228,9 +244,22 @@ async function settings() {
   get('notice-delivery').replaceChildren(...data.delivery.map(row=>make('li',
     category[row.category]+' · '+channel[row.channel]+' · '+(resultText[row.result]??'处理完成')+' · '+date(row.at))));
 }
+get('notice-unread').onsubmit=safely(async()=>{
+  await api('/settings','PUT',{unread_progress_email:get('notice-unread').elements.enabled.checked});
+  status.textContent='进展邮件设置已保存。';
+});
 quietForm.onsubmit=safely(async()=>{
-  await api('/settings','PUT',{start:minute(quietForm.elements.start.value),end:minute(quietForm.elements.end.value),
-    offset:-new Date().getTimezoneOffset()});
+  const mode=quietForm.elements.mode.value;
+  const timezone=quietForm.elements.timezone.value.trim();
+  if (mode==='local') {
+    try { if (!timezone) throw Error(); new Intl.DateTimeFormat('zh-CN',{timeZone:timezone}); }
+    catch { throw Error('无法识别所选地区，请填写有效的 IANA 地区名称。'); }
+  }
+  try {
+    await api('/settings','PUT',{start:minute(quietForm.elements.start.value),end:minute(quietForm.elements.end.value),
+      offset:Number(quietForm.elements.offset.value),mode,...(mode==='local'?{timezone}:{})});
+  } catch { throw Error('免打扰设置未保存，请检查时间、偏移和地区后重试。'); }
+  await settings();
   status.textContent='免打扰设置已保存。';
 });
 get('notice-add-email').onsubmit=safely(async()=>{

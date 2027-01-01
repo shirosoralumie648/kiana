@@ -120,6 +120,7 @@ impl Ui {
             Picker::Skills => items = self.skill_rows(),
             Picker::Resources => items = self.manager.rows(),
             Picker::History => {
+                items.extend(self.rewound_choice());
                 for (i, text) in self.history.iter().enumerate().rev() {
                     items.push(Choice::new(i.to_string(), text, ""));
                 }
@@ -195,6 +196,8 @@ impl Ui {
             let name = self.selected_skill(entry)?.name.clone();
             self.pick(Picker::Actions);
             self.query = Editor::new(format!("skill:{name} "));
+        } else if kind == Picker::History && entry.id == "rewound" {
+            return self.pick_rewound();
         } else if let Ok(i) = entry.id.parse::<usize>()
             && let Some(text) = self.history.get(i).cloned()
         {

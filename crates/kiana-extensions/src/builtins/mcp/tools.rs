@@ -107,7 +107,7 @@ pub use kiana_core::mcp_servers::READ_MCP_RESOURCE_TOOL;
 use crate::builtins::mcp::config::McpExposure;
 use crate::builtins::mcp::metadata::{is_invisible, limit_mcp_metadata, sanitize_mcp_text};
 
-mod conversion;
+pub(super) mod conversion;
 pub(super) mod effects;
 mod execution;
 mod output;

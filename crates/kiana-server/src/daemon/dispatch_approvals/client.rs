@@ -9,6 +9,7 @@ use tokio::net::TcpStream;
 async fn request(
     endpoint: &ApprovalEndpoint,
     decision: Option<(ApprovalDecide, WorkApproval)>,
+    verify: Option<&WorkApproval>,
 ) -> Option<Value> {
     let addr = SocketAddr::from(([127, 0, 0, 1], endpoint.port));
     let stream = TcpStream::connect(addr).await.ok()?;
@@ -28,6 +29,7 @@ async fn request(
             }))
             .into_bytes(),
         ),
+        None if verify.is_some() => (Method::POST, "/verify", kiana_json::stringify_native(&json!(verify?)).into_bytes()),
         None => (Method::GET, "/events/latest", vec![]),
     };
     let request = Request::builder()
@@ -60,7 +62,7 @@ fn current(card: &WorkApproval, endpoint: &ApprovalEndpoint) -> bool {
 
 async fn read(endpoint: ApprovalEndpoint) -> Vec<WorkApproval> {
     let Ok(Some(page)) =
-        tokio::time::timeout(Duration::from_millis(400), request(&endpoint, None)).await
+        tokio::time::timeout(Duration::from_millis(400), request(&endpoint, None, None)).await
     else {
         return vec![];
     };
@@ -89,6 +91,39 @@ pub async fn pending(inbox: &ApprovalInbox) -> Vec<WorkApproval> {
     let mut cards: Vec<_> = pages.into_iter().flatten().collect();
     cards.sort_by(|a, b| (a.expires_at, &a.request_id).cmp(&(b.expires_at, &b.request_id)));
     cards
+}
+
+/// A successful owner query distinguishes a matching live instance from a
+/// resolved or replaced one. Missing endpoints and failed queries are unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPresence {
+    Pending,
+    NotPending,
+    Unknown,
+}
+
+pub async fn verify_pending(inbox: &ApprovalInbox, card: &WorkApproval) -> ApprovalPresence {
+    if card.instance_id.as_deref().is_none_or(str::is_empty) {
+        return ApprovalPresence::Unknown;
+    }
+    if card.expires_at <= now_ms() {
+        return ApprovalPresence::NotPending;
+    }
+    let inbox = inbox.clone();
+    let Ok(endpoints) = tokio::task::spawn_blocking(move || inbox.endpoints()).await else {
+        return ApprovalPresence::Unknown;
+    };
+    let Some(endpoint) = endpoints.iter().find(|endpoint| current(card, endpoint)) else {
+        return ApprovalPresence::Unknown;
+    };
+    let Ok(Some(response)) =
+        tokio::time::timeout(Duration::from_secs(2), request(endpoint, None, Some(card))).await
+    else {
+        return ApprovalPresence::Unknown;
+    };
+    serde_json::from_value(response.get("state").cloned().unwrap_or(Value::Null))
+        .unwrap_or(ApprovalPresence::Unknown)
 }
 
 /// Respond only to a previously displayed card. A second client racing
@@ -140,7 +175,7 @@ pub async fn decide(
     }
     let response = tokio::time::timeout(
         Duration::from_secs(3),
-        request(endpoint, Some((params, card.clone()))),
+        request(endpoint, Some((params, card.clone())), None),
     )
     .await
     .map_err(|_| UNAVAILABLE)?

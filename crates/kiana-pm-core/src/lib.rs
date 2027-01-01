@@ -319,6 +319,12 @@ pub struct Ticket {
     pub ticket_id: Option<String>,
     pub approvals: Vec<WorkApproval>,
     pub receipt: Option<Value>,
+    /// Time the current receipt was received, not the time of a later decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_received_at: Option<u64>,
+    /// Execution existed when history was cleared, or its old timing is unknown.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub history_excluded: bool,
     /// 固定失败原因类别，例如 `model_auth_failed`；不保存上游原始报错。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
@@ -467,6 +473,16 @@ impl Desk {
                 let mut view = json!(t);
                 if let Some(map) = view.as_object_mut() {
                     map.remove("answered");
+                    // Internal persistence metadata is not part of the client snapshot.
+                    map.remove("receiptReceivedAt");
+                    map.remove("historyExcluded");
+                }
+                // Historical true values meant only that the device was online.
+                // Keep the persisted record intact, but do not present that as evidence.
+                if t.manual_review.is_some() {
+                    view["manualReview"]["executorChecked"] = json!(false);
+                    view["manualReview"]["executorNote"] =
+                        json!("没有本次运行及产物的设备复查证据");
                 }
                 if t.state == State::Queued && t.device.is_none() {
                     view["choices"] = json!(t.choices(devices));

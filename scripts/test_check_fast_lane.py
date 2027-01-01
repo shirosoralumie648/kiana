@@ -64,3 +64,34 @@ class FastLaneWiring(unittest.TestCase):
         self.assertTrue(all(r["tree"] == "tree" for r in results))
         self.assertEqual([line.strip()[0] for line in lines[:4]], ["✓", "✓", "–", "✗"])
         save.assert_called_once_with(results, ROOT)
+
+    def test_summary_never_infers_a_tree_from_partial_or_mixed_receipts(self):
+        private = "/private/path"
+        bound = dict(tree="a" * 64, status=precheck.PASS, name=private, run=[private])
+        skipped = dict(status=precheck.SKIPPED)
+        for second in [skipped, dict(skipped, tree="b" * 64), dict(skipped, tree=private)]:
+            self.assertEqual(precheck.fast_summary([bound, second], 1, private),
+                             "快检回执 python3 scripts/precheck.py --fast scope=changes base=unknown "
+                             "tree=unbound pass=1 fail=0 skipped=1 seconds=1")
+        self.assertIn("tree=" + "a" * 64, precheck.fast_summary([bound], 1, "none"))
+
+    def test_manual_fast_checks_resolve_a_missing_base_only_once(self):
+        with mock.patch.object(precheck.devloop, "fork_point", return_value="") as fork, \
+                mock.patch.object(precheck.devloop, "git", return_value=""):
+            self.assertEqual(precheck.fast_scope(ROOT, [], None), ([], "none"))
+            fork.assert_called_once_with(ROOT)
+
+    def test_summary_stays_unbound_if_tree_changes_during_fast_checks(self):
+        picked = [(dict(name="test", run=["test"], tier=precheck.FAST), [])]
+        result = dict(status=precheck.SKIPPED, seconds=0, output="missing tool")
+        with mock.patch.object(precheck, "checked_tree", side_effect=["a" * 40, "b" * 40]), \
+                mock.patch.object(precheck, "run_one", return_value=result), \
+                mock.patch.object(precheck, "save_receipt"):
+            results = precheck.execute(picked, ROOT, say=lambda _: None)
+        self.assertIn("tree=unbound pass=0 fail=0 skipped=1", precheck.fast_summary(results, 0, "none"))
+
+    def test_manual_fast_summary_omits_a_moving_base(self):
+        with mock.patch.object(precheck.devloop, "git", side_effect=["a" * 40, "b" * 40]), \
+                mock.patch.object(precheck.devloop, "changed_files", return_value=["f"]) as changed:
+            self.assertEqual(precheck.fast_scope(ROOT, [], "topic"), (["f"], "unknown"))
+            changed.assert_called_once_with(ROOT, "topic")

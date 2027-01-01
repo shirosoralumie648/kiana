@@ -383,7 +383,7 @@ async fn load_replays_nested_script_calls_as_numbered_steps() {
                 }),
                 is_error: false,
                 timestamp: 2,
-                duration_ms: None,
+                duration_ms: Some(3019.0),
             };
             session.with_session_manager_mut(|m| {
                 m.append_message(AgentMessage::Standard(Message::Assistant(assistant)))
@@ -393,6 +393,7 @@ async fn load_replays_nested_script_calls_as_numbered_steps() {
             });
             let mut feed = Feed::load(&session, false);
             feed.set_tools(ToolDisplay::Detailed);
+            assert!(feed.tool_items().any(|item| item["durationMs"] == 3019.0));
             for (locale, first, second) in [
                 (Locale::Chinese, "脚本第 1 步", "脚本第 2 步"),
                 (Locale::English, "Script step 1", "Script step 2"),
@@ -453,3 +454,5 @@ fn failed_shell_shows_reported_denial_in_collapsed_view() {
         "{rendered}"
     );
 }
+
+mod replay;

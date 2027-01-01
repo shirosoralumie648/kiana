@@ -458,6 +458,8 @@ function approval(task,card) {
   const box=node('div',undefined,'ask-box approval-card');
   box.dataset.approval=card.requestId;
   box.dataset.task=task.taskId;
+  box.tabIndex=-1;
+  box.setAttribute('aria-label',pmText('审批请求 ','Approval request ')+card.requestId);
   box.dataset.expires=String(card.expiresAt);
   box.append(...approvalBrief(task,card));
   const actions=node('div',undefined,'actions approval-actions');
@@ -484,6 +486,7 @@ function approval(task,card) {
     actions.append(allow);
   }
   box.append(actions);
+  if(card.instanceId && typeof reminderControls==='function') box.append(reminderControls(task,card));
   if(!card.allowOnce&&!card.allowTicket) box.append(fact(pmText("信息不完整，请在执行设备上核对。","Incomplete details — check on the executor device.")));
   box.append(approvalTech(task,card));
   if(Number(card.expiresAt)<=Date.now()) for(const item of box.querySelectorAll('button')) item.disabled=true;
@@ -492,10 +495,22 @@ function approval(task,card) {
 function approvalQueueBlock() {
   const queue=approvalQueue(view).filter(item=>approvalState(item.card,view)==='active');
   if(!queue.length) return null;
-  const current=queue[0];
+  const current=queue.find(item=>typeof reminderTarget!=='undefined' && reminderTarget && item.task.taskId===reminderTarget.taskId && item.card.requestId===reminderTarget.requestId && item.card.instanceId===reminderTarget.instanceId)||queue[0];
   const block=node('section',undefined,'approval-queue');
   block.id='approval-queue';
-  block.append(node('strong',pmText("待审批 ","Waiting for approval ")+'1/'+queue.length,'queue-head'));
+  const index=queue.indexOf(current);
+  block.append(node('strong',pmText("待审批 ","Waiting for approval ")+(index+1)+'/'+queue.length,'queue-head'));
+  if(queue.length>1){
+    const move=offset=>{const selected=queue[(index+offset+queue.length)%queue.length];
+      reminderTarget={taskId:selected.task.taskId,requestId:selected.card.requestId,instanceId:selected.card.instanceId};renderCards();};
+    const previous=button(pmText('上一条审批','Previous approval'),()=>move(-1));
+    const next=button(pmText('下一条审批','Next approval'),()=>move(1));
+    if(typeof focusIdentity==='function'){
+      focusIdentity(previous,current.task.taskId,'reminder:previous',current.card.requestId,current.card.instanceId);
+      focusIdentity(next,current.task.taskId,'reminder:next',current.card.requestId,current.card.instanceId);
+    }
+    block.append(previous,next);
+  }
   block.append(node('p',pmText("处理完自动到下一个。","The next one follows automatically."),'muted'));
   block.append(approval(current.task,current.card));
   return block;

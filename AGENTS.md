@@ -1,6 +1,6 @@
 # Kiana 开发规则
 
-给所有在这个仓库里干活的 Agent 和人。工作区包含 30 个 crate，产品和架构说明在 [Wiki](docs/wiki/00-README.md)。文档和代码不一致时，以代码、协议格式、迁移和 CI 为准。
+工作区包含 30 个 crate，产品和架构见 [Wiki](docs/wiki/00-README.md)。文档和代码不一致时，以代码、协议格式、迁移和 CI 为准。
 
 ## 开工
 
@@ -14,8 +14,8 @@
 
 ## 分支
 
-- `next`：改动先到这里。从 `origin/next` 拉 `fix/…` 等分支，提 PR 到 `next`，不用草稿。CI 只编译，编过自动合。
-- `dev`：攒够一批再[切分支提 PR](docs/wiki/10-engineering-operations.md#一批一批进-dev)，跑全部检查，走一遍功能，问过用户再合。
+- `next`：从 `origin/next` 拉分支，向 `next` 提非草稿 PR。CI 只编译，编过自动合。
+- `dev`：派工前跑 `python3 scripts/gate_status.py --batch-plan`，约 10 条[切一批](docs/wiki/10-engineering-operations.md#一批一批进-dev)。验收时暂停普通派工。全检、走通、问过用户再合。
 - `master`：用户现在能下载到的版本，默认分支。不直接改，发布功能版时自动前进到 `dev` 上全绿的提交。
 - `release/v版本号`：大版本用，只修问题。先合回 `dev` 再发布。功能版的由 CI 建和删，不要碰。
 

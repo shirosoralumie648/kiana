@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kiana_config::keybindings::KeybindingsManager;
+use kiana_core::atomic_file::{AtomicWriteMode, write_atomic};
 use kiana_selectors::components::session_selector::{
     SessionSelectorComponent, SessionSelectorOptions, SessionsLoader,
 };
@@ -48,13 +49,15 @@ async fn expect(selector: &mut SessionSelectorComponent, text: &str) -> String {
 
 #[tokio::test]
 async fn session_browser_preserves_search_scope_path_sort_and_custom_preview() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory =
+        tempfile::tempdir().expect("create a directory for the session preview transcript");
     let path = directory.path().join("second.jsonl");
-    std::fs::write(
+    write_atomic(
         &path,
-        r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"中文预览内容"}]}}"#,
+        r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"中文预览内容"}]}}"#.as_bytes(),
+        AtomicWriteMode::Private,
     )
-    .unwrap();
+    .expect("write the assistant message used in the Chinese preview");
     let path = path.to_string_lossy().into_owned();
     let current = loader(vec![
         session("first.jsonl".into(), None, "First transcript"),
@@ -126,11 +129,14 @@ async fn session_browser_preserves_search_scope_path_sort_and_custom_preview() {
 
 #[tokio::test]
 async fn session_browser_renames_and_guards_delete_confirmation() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory =
+        tempfile::tempdir().expect("create a directory for the session deletion checks");
     let active = directory.path().join("active.jsonl");
     let candidate = directory.path().join("candidate.jsonl");
-    std::fs::write(&active, "").unwrap();
-    std::fs::write(&candidate, "").unwrap();
+    write_atomic(&active, b"", AtomicWriteMode::Private)
+        .expect("create the active session protected from deletion");
+    write_atomic(&candidate, b"", AtomicWriteMode::Private)
+        .expect("create the candidate session for deletion and rename");
     let active_path = active.to_string_lossy().into_owned();
     let candidate_path = candidate.to_string_lossy().into_owned();
     let sessions = loader(vec![
@@ -208,13 +214,26 @@ async fn threaded_sessions_order_by_latest_activity_in_each_branch() {
     );
 
     let tree = expect(&mut view, "Recent child").await;
-    let root_position = tree.find("Old parent").unwrap();
-    let child_position = tree.find("└ Recent child").unwrap();
-    let other_position = tree.find("Other branch").unwrap();
+    let root_position = tree
+        .find("Old parent")
+        .expect("the threaded view should show the parent session");
+    let child_position = tree
+        .find("└ Recent child")
+        .expect("the recent child should appear with a branch marker");
+    let other_position = tree
+        .find("Other branch")
+        .expect("the threaded view should include the unrelated branch");
     assert!(root_position < child_position && child_position < other_position);
     view.handle_input("\x13");
     let recent = expect(&mut view, "Other branch").await;
-    assert!(recent.find("Recent child").unwrap() < recent.find("Old parent").unwrap());
+    assert!(
+        recent
+            .find("Recent child")
+            .expect("the recent view should include the child session")
+            < recent
+                .find("Old parent")
+                .expect("the recent view should include the older parent")
+    );
 }
 
 #[tokio::test]
@@ -227,13 +246,13 @@ async fn switching_scope_cancels_a_pending_scan_and_ignores_its_progress() {
             let signal = signal.expect("scope has cancellation");
             observed
                 .lock()
-                .unwrap()
+                .expect("the scan observer mutex should be unpoisoned")
                 .take()
-                .unwrap()
+                .expect("only the first scan should take the cancellation signal sender")
                 .send(signal.clone())
-                .unwrap();
+                .expect("the test should still be waiting for the scan cancellation signal");
             signal.cancelled().await;
-            callback.unwrap()(
+            callback.expect("the cancelled scan needs a progress callback to report stale results")(
                 1,
                 1,
                 Some(vec![session("stale.jsonl".into(), Some("Stale"), "Stale")]),
@@ -262,8 +281,8 @@ async fn switching_scope_cancels_a_pending_scan_and_ignores_its_progress() {
 
     let signal = tokio::time::timeout(Duration::from_secs(5), signal)
         .await
-        .unwrap()
-        .unwrap();
+        .expect("the initial scan should start within five seconds")
+        .expect("the loader should send its cancellation signal before dropping the sender");
     view.handle_input("\t");
     assert!(signal.is_aborted());
     assert!(!expect(&mut view, "Other scope").await.contains("Stale"));

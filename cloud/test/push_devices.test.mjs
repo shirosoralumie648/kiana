@@ -115,7 +115,7 @@ test('trusted push device survives expired login and stops on revoke', {timeout:
     data:{projects:['docs'],capabilities:['filesystem'],allowWrite:false,allowNetwork:false}});
   const socket=await f.connect(executor);
   const approve=async(id,ticket,request)=>{
-    const res=await f.send('/api/pm',{...browser,data:{id,action:{type:'message',text:'@docs 核对 readme'}}});
+    const res=await f.send('/api/pm',{...browser,data:{id,action:{type:'message',text:'@docs 请检查 README.md 是否存在'}}});
     assert.equal(res.status,200);
     const taskId=(await socket.read('task_dispatch')).taskId;
     socket.send({type:'stream_chunk',taskId,content:JSON.stringify({

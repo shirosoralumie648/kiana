@@ -43,6 +43,15 @@ test('account PM isolates state, prompts for ambiguous devices, binds and consum
   assert.equal(JSON.parse((await y.read('stream_chunk')).content).type,'task_ack');
   const fresh=await (await f.send('/api/pm',{token:a.token})).json();
   assert.equal(fresh.tickets[0].state,'accepted');
+  assert.equal(fresh.tickets[0].receiptReceivedAt,undefined);
+  const historyResponse=await f.send('/api/pm',{token:a.token,headers:{'X-Kiana-Pm-History-Version':'1'}});
+  assert.equal(historyResponse.status,200);
+  const history=await historyResponse.json();
+  assert.equal(history.version,1);
+  assert.equal(history.outcomes.length,1);
+  assert.equal(history.outcomes[0].passed,true);
+  assert.deepEqual(history.retainedManualAcceptances,[]);
+  assert.equal((await f.send('/api/pm',{token:a.token,headers:{'X-Kiana-Pm-History-Version':'2'}})).status,400);
   assert.equal(fresh.conversation[0].text,command.action.text);
   const stranger=await f.browser(99);
   assert.equal((await (await f.send('/api/pm',stranger)).json()).tickets.length,0);
