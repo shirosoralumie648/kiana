@@ -2,8 +2,8 @@
 //! share the snapshot retained for prepare_next_turn.
 use super::{AgentLoopConfig, Arc, BoxFuture, CancellationToken, FinishTurnFn};
 use crate::types::{
-    AfterToolCallFn, AgentContext, AgentTurnContext, AgentTurnDecision, BeforeToolCallFn,
-    PrepareRequestFn,
+    AfterToolCallFn, AgentContext, AgentLoopTurnUpdate, AgentMessage, AgentTurnContext,
+    AgentTurnDecision, BeforeToolCallFn, PrepareRequestFn,
 };
 
 /// Read the completed turn without copying the history for the next turn.
@@ -67,9 +67,26 @@ pub(crate) struct HookContexts {
     pub(crate) prepare: HookContext,
     pub(crate) before: HookContext,
     pub(crate) after: HookContext,
+    pub(crate) finish: HookContext,
+    pub(super) next: HookContext,
 }
 
 impl super::Agent {
+    /// The session reads only this turn's assistant and tool results, then
+    /// rebuilds history from the active Work. Opt in only when neither callback
+    /// forwards to a host. Replacing a callback restores its ordinary input.
+    pub fn set_context_free_turn_hooks(
+        &self,
+        finish: SharedFinishTurnFn,
+        next: super::AgentPrepareNextTurnWithContextFn,
+    ) {
+        let mut config = super::lock(&self.inner.config);
+        config.finish_turn = Some(FinishTurn::Shared(finish));
+        config.prepare_next_turn_with_context = Some(next);
+        config.hook_contexts.finish = HookContext::Empty;
+        config.hook_contexts.next = HookContext::Empty;
+    }
+
     /// Append material to a prepared request, keeping the installed hook's
     /// input policy. Never run the callback while holding the agent lock.
     pub fn on_prepared_context(&self, append: impl Fn(&mut AgentContext) + Send + Sync + 'static) {
@@ -110,20 +127,39 @@ impl super::Agent {
             prepare: HookContext::Empty,
             before: HookContext::Empty,
             after: HookContext::Empty,
+            ..config.hook_contexts
         };
     }
 }
+
+// TurnEnd and steering may replace the prepare hook. Supply a borrowed view
+// until the currently installed hook has been read. The returned future owns
+// everything it needs so neither a lock nor a run borrow crosses an await.
+pub(crate) type PrepareTurn = Arc<
+    dyn Fn(
+            AgentTurnContext,
+            &AgentContext,
+            &[AgentMessage],
+        ) -> BoxFuture<'static, Option<AgentLoopTurnUpdate>>
+        + Send
+        + Sync,
+>;
 
 /// Capture the finish hook together with all other settings at run start.
 pub(crate) struct RunConfig {
     pub(crate) settings: AgentLoopConfig,
     pub(crate) hook_contexts: HookContexts,
     pub(crate) finish_turn: Option<SharedFinishTurnFn>,
+    pub(crate) prepare_turn: Option<PrepareTurn>,
 }
 
 impl From<AgentLoopConfig> for RunConfig {
     fn from(mut settings: AgentLoopConfig) -> Self {
         Self {
+            prepare_turn: settings.prepare_next_turn.take().map(|prepare| {
+                Arc::new(move |turn, _: &AgentContext, _: &[AgentMessage]| prepare(turn))
+                    as PrepareTurn
+            }),
             finish_turn: settings
                 .finish_turn
                 .take()
