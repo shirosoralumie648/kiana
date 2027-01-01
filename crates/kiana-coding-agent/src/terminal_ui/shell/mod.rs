@@ -143,6 +143,10 @@ impl Link {
         format!("这是 {destination} 的命令，按 Enter 切到 {destination} 执行 {name}，Esc 取消")
     }
 
+    pub(crate) fn confirming(&self) -> bool {
+        self.state.borrow().transfer.is_some()
+    }
+
     /// Only the immediately following Enter confirms. Any intervening
     /// key, pointer action or tab switch invalidates this command.
     pub(crate) fn confirm(&self, key: &str) -> bool {

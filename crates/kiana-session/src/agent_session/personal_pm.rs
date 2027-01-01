@@ -354,7 +354,7 @@ impl AgentSession {
             .core
             .with_session(crate::personal_home::portfolio::desk_root)
             .ok_or("请使用 kiana work desk 打开跨项目工作台。")?;
-        crate::personal_home::portfolio::desk_summary(&root, only)
+        crate::personal_home::portfolio::desk_summary(&root, only, self.ui_uses_english())
     }
 
     /// This is a local user command, never exposed as a model tool.

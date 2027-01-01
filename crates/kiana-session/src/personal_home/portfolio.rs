@@ -62,6 +62,7 @@ mod auto;
 pub use auto::{apply_boundary, rework};
 mod pr_watch;
 mod ticket_watch;
+mod waiting;
 pub(crate) use execution::decision;
 pub use execution::{
     DeskConfirmation, HandoffChange, HandoffReplyUnavailable, ProjectQuestion, ProjectReply,
@@ -80,6 +81,7 @@ pub(crate) use projection::{
 pub(crate) use projection::{desk_summary, local_brief, overview};
 pub use projection::{inspect, inspect_filtered};
 pub(crate) use ticket_watch::refresh_ticket_unlocks;
+pub(crate) use ticket_watch::watch_command;
 pub use ticket_watch::{
     TicketAcceptedVersion, TicketUnlockGroup, TicketUnlockNotice, poll_ticket_unlocks,
     review_ticket_unlock, ticket_watch_command, watch_ticket,

@@ -458,6 +458,19 @@ python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入
 
 普通题和更正题都会在最终提问前注册一次[采集回调](../../crates/kiana-evals/src/context_trial/capture.rs)，只记录该回调收到的第一个请求。未采集到请求时返回 `no provider request captured`。采集锁中毒时返回 `provider request capture lock poisoned`，不使用可能失效的记录。
 
+### 固定种子的读写属性测试
+
+#518 的三类读写测试复用种子 518。排查失败时保留最小输入，在同一个测试文件补固定用例。
+
+| 用例 | 每次生成 | 检查 |
+| --- | ---: | --- |
+| `streaming_json::complete_object_is_independent_of_chunk_boundaries` | 64 | 在每个 UTF-8 字符边界取前缀预览，补齐后与一次读取的对象比较，包含转义和多字节字符 |
+| `session_manager_file_operations::persisted_messages_round_trip_and_bad_line_is_isolated` | 32 | 存盘重开后比较全部消息，再插入连续坏行，检查无末尾换行或末行截断时能读回有效消息，原文件内容不变 |
+| `edit::edit_preserves_line_endings_and_failed_batch_preserves_file` | 32 | 单行和多行替换保留 BOM、LF 或 CRLF 及末尾换行状态，批量匹配失败后文件内容不变 |
+| `apply_patch::patch_write_failure_restores_updated_and_added_files` | 32 | 复用文件操作夹具，在第三个文件写入时注入错误，比较回滚前后的完整文件集合和内容 |
+
+查耗时用进 `dev` 的 GitHub 检查产物 `evidence/CI/nextest.xml`，按上表用例名记录同一轮的 `testcase` 的 `time`（秒）并求和。缺项、跳过或失败时保留未验证状态。`next` 只编译。权限判断、夜间模糊测试和四类合计一分钟的目标仍待验证。
+
 ### Wiretap 缓存前缀检查与容器密钥隔离
 
 [`evals/tools/wiretap_proxy.py`](../../evals/tools/wiretap_proxy.py) 的前缀检查比较相邻请求的 `(system_hash, tools_hash, [message_hashes])`（口径修正见 #511），`analyze_trial_dir` 把断点写进 `wiretap_summary.json` 的 `kv_breaks` 与 `turns[].prefix_status`，`triage_engine.py` 再把 `system`、`tools` 或 `messages[i]` 变化归为 `C3_KV_CACHE_BUST`。当前规则：

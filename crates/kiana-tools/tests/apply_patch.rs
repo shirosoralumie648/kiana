@@ -824,3 +824,49 @@ async fn apply_patch_rejects_placeholder_additions_atomically() {
     .expect_err("zh placeholder must fail");
     assert_eq!(fs::read(&other).unwrap(), b"x = 1\n");
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 32,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(518),
+        ..proptest::test_runner::Config::default()
+    })]
+    #[test]
+    fn patch_write_failure_restores_updated_and_added_files(
+        text in "[a-z中🧪]{1,20}", crlf in proptest::bool::ANY, trailing in proptest::bool::ANY,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().canonicalize().expect("canonical temp");
+        let newline = if crlf { "\r\n" } else { "\n" };
+        let ending = if trailing { newline } else { "" };
+        let original = format!("{text}{newline}tail{ending}");
+        let before = BTreeMap::from([(root.join("a.txt"), original)]);
+        let operations = Arc::new(FailingOperations {
+            files: Mutex::new(before.clone()),
+            fail_write: root.join("c.txt"),
+            fail_create_dir: None,
+        });
+        let tool = definition(temp.path(), Some(ApplyPatchToolOptions {
+            operations: Some(operations.clone()),
+            ..ApplyPatchToolOptions::default()
+        }));
+        let patch = format!("*** Begin Patch\n\
+                             *** Update File: a.txt\n\
+                             @@\n\
+                             -{text}\n\
+                             +changed {text}\n\
+                             *** Add File: b.txt\n\
+                             +{text}\n\
+                             *** Add File: c.txt\n\
+                             +last\n\
+                             *** End Patch\n");
+        let error = runtime.block_on(execute(
+            &tool, json!({ "patch": patch }), &TestContext::new(temp.path()),
+        )).expect_err("third write fails");
+        proptest::prop_assert!(error.message.contains("disk full"), "{}", error.message);
+        proptest::prop_assert!(!error.message.contains("rollback failed"), "{}", error.message);
+        let after = operations.files.lock().expect("lock");
+        proptest::prop_assert_eq!(&*after, &before);
+    }
+}

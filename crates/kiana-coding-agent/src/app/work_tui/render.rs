@@ -10,6 +10,7 @@ use crate::terminal_ui::{
 use kiana_tui::text::visible_width;
 mod body;
 mod chrome;
+mod conversation_home;
 mod dispatch;
 mod home;
 mod preview;
@@ -289,12 +290,15 @@ impl Ui {
         if !editing && self.page == Page::Dispatch {
             return super::dispatch::draw_hints(self.card_hints(), self.locale, t, (w, y), hits);
         }
-        let mut hints = if editing {
+        let mut hints = if !editing && self.conversation_home() && self.pending.is_none() {
+            self.conversation_shortcuts()
+        } else if editing {
             Shortcut::from_row(keys)
         } else {
             self.primary_shortcuts(mouse_enabled)
                 .unwrap_or_else(|| Shortcut::from_row(keys))
         };
+        self.add_scrollback_hint(&mut hints);
         if let Some(i) = hints.iter().position(Shortcut::is_escape) {
             let escape = hints.remove(i);
             hints.insert(0, escape);
@@ -318,7 +322,9 @@ impl Ui {
         }
         let display_status =
             !editing && !matches!(self.page, Page::Ticket(_) | Page::Run(_) | Page::Site(_));
-        let status = if display_status {
+        let status = if display_status && self.conversation_home() {
+            footer::session_status(self.locale, &self.session)
+        } else if display_status {
             self.footer_status()
         } else {
             vec![]
@@ -371,21 +377,6 @@ impl Ui {
             shortcuts.insert(1, Shortcut::new("Ctrl+\\", self.locale.text(label)));
         }
         Some(shortcuts)
-    }
-
-    fn footer_status(&self) -> Vec<StatusItem> {
-        let mut status = footer::session_status(self.locale, &self.session);
-        let pending = progress::progress_counts(&self.progress_items()).needs;
-        // 进行中页的“需要你”计数已经放在页面标题里，底部不再重复一份。
-        if self.page == Page::Home || (pending > 0 && self.page != Page::Progress) {
-            status.push(StatusItem::new(
-                self.locale
-                    .format("native.needs", &[("count", &pending.to_string())]),
-                if pending > 0 { Peach } else { Hint },
-                "next",
-            ));
-        }
-        status
     }
 
     fn alert(&self, w: usize) -> Option<String> {
@@ -511,7 +502,10 @@ impl Ui {
         if let Some(frame) = self.ultra.frame(t, cols, rows, &mut self.hits, Target::Key) {
             return frame;
         }
-        let inset = if cols < 33 {
+        let simple = self.conversation_home();
+        let inset = if simple && cols > 95 {
+            (cols - 91) / 2
+        } else if cols < 33 {
             0
         } else if cols < 78 {
             1
@@ -524,10 +518,10 @@ impl Ui {
         if rows > 5 {
             lines.push(self.masthead(w, &mut hits));
         }
-        if rows > 8 {
+        if rows > 8 && !simple {
             lines.push(self.tabs(w, &mut hits, lines.len()))
         }
-        if rows >= 13 {
+        if rows >= 13 && !simple {
             lines.push(t.rule(w))
         }
         let modal = self.cmd.is_some() || self.search.is_some();
@@ -595,28 +589,4 @@ impl Ui {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::terminal_ui::locale::Locale;
-
-    #[test]
-    fn work_title_prefers_pending_and_can_be_disabled() {
-        assert_eq!(
-            Locale::Chinese.work_title(true, 2, true, 3).as_deref(),
-            Some("Kiana · 需要你 2")
-        );
-        assert_eq!(
-            Locale::Chinese.work_title(true, 0, true, 2).as_deref(),
-            Some("Kiana · 在做 · 2 分钟")
-        );
-        assert_eq!(
-            Locale::Chinese.work_title(true, 0, false, 0).as_deref(),
-            Some("Kiana · 做完了")
-        );
-        assert_eq!(Locale::Chinese.work_title(false, 2, true, 3), None);
-        assert_eq!(
-            Locale::English.work_title(true, 1, false, 0).as_deref(),
-            Some("Kiana · Needs you 1")
-        );
-    }
-}
+mod tests;

@@ -177,3 +177,39 @@ fn stale_revision_or_disabled_reminder_clears_the_banner() {
         assert!(shown.is_none());
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn reminder_and_reply_error_remain_visible_in_both_work_homes() {
+    use kiana_config::settings::{FingerprintExpectation, SettingsScope};
+    let dir = tempfile::tempdir().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut ui = reply::tests::desk_ui(dir.path()).await;
+            let settings = ui.session.settings_manager();
+            ui.reminders.shown = Some((Instant::now(), "待办提醒 #7 · 交报告".into()));
+            ui.reminders.reply_failed = true;
+            for enabled in [false, true] {
+                settings
+                    .set_value(
+                        SettingsScope::Global,
+                        "work.conversationHome",
+                        enabled.into(),
+                        &FingerprintExpectation::Any,
+                    )
+                    .unwrap();
+                for (cols, rows) in [(80, 24), (120, 36)] {
+                    let screen = ui.render(cols, rows, false);
+                    assert!(
+                        screen.contains("待办提醒 #7"),
+                        "home={enabled}, {cols}x{rows}"
+                    );
+                    assert!(
+                        screen.contains("回信记录读取失败"),
+                        "home={enabled}, {cols}x{rows}"
+                    );
+                }
+            }
+            ui.session.dispose();
+        })
+        .await;
+}

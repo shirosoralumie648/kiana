@@ -178,7 +178,7 @@ pub(super) async fn create_runtime_factory(
                 &captures,
                 &model_runtime,
                 &settings_manager,
-                !session_manager.build_session_context().messages.is_empty(),
+                models::has_session_history(&session_manager),
             )
             .await?,
             None,

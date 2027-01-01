@@ -10,11 +10,21 @@ impl Ui {
         !self.busy()
     }
 
-    pub(super) fn next_deadline(
+    pub(super) async fn poll_notices(&mut self, area: Option<(usize, usize)>) -> bool {
+        let Some((cols, rows)) = area else {
+            return false;
+        };
+        let visible = cols >= 24 && rows > 8;
+        let reminders = visible && self.poll_reminders().await;
+        reminders | self.poll_home_notices(visible && rows >= 12).await
+    }
+
+    pub(super) fn notice_deadline(
         &self,
         now: Instant,
-        (cols, rows): (usize, usize),
+        area: Option<(usize, usize)>,
     ) -> Option<Instant> {
+        let (cols, rows) = area?;
         let visible = cols >= 24 && rows > 8;
         let base_open = !self.quit
             && !self.approvals.active()
@@ -34,11 +44,15 @@ impl Ui {
             self.reminders
                 .next_deadline(now, reminders_active, visible && !self.quit);
         deadline = earliest(deadline, self.unlocks.next_deadline(now, unlocks_active));
-        deadline = earliest(
+        earliest(
             deadline,
             self.pr_watches
                 .deadline(now, self.pr_watches_active(visible && rows >= 12)),
-        );
+        )
+    }
+
+    fn next_deadline(&self, now: Instant, area: Option<(usize, usize)>) -> Option<Instant> {
+        let mut deadline = self.notice_deadline(now, area);
         if let Some(at) = self.quit_confirmation {
             deadline = earliest(deadline, Some(at + Duration::from_secs(2)));
         }
@@ -87,7 +101,10 @@ pub(super) async fn idle_wait(
 ) {
     let now = Instant::now();
     let deadline = earliest(
-        earliest(screen.next_deadline(), ui.next_deadline(now, screen.size())),
+        earliest(
+            screen.next_deadline(),
+            ui.next_deadline(now, screen.visible_size()),
+        ),
         Some(next),
     );
     if idle.is_none() && ui.idle_for_metrics() {

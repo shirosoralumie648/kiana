@@ -28,10 +28,9 @@ mod handoff;
 mod progress;
 mod projects;
 mod render;
+mod scrollback;
 mod source;
-use crate::terminal_ui::wait::Wakes;
-use crate::terminal_ui::{Editor, Screen, style::Theme};
-use crate::terminal_ui::{matches_key, model_catalog};
+use crate::terminal_ui::{Editor, Screen, matches_key, model_catalog, style::Theme, wait::Wakes};
 use forms::Form;
 use kiana_session::{agent_session::AgentSession, personal_home::team::*, readonly_commands};
 use serde_json::Value;
@@ -130,6 +129,7 @@ struct Item {
 struct Ui {
     nav: crate::terminal_ui::shell::Navigation,
     locale: crate::terminal_ui::locale::Locale,
+    fullscreen: bool,
     controls: Option<crate::agent_tui::Controls>,
     help: Option<crate::terminal_ui::help::Help>,
     suspended_controls: Option<crate::agent_tui::Controls>,
@@ -205,6 +205,7 @@ impl Ui {
         Ok(Self {
             nav: Default::default(),
             locale: Default::default(),
+            fullscreen: false,
             controls: None,
             help: None,
             suspended_controls: None,
@@ -363,10 +364,8 @@ impl Ui {
         Ok(true)
     }
 
-    async fn poll_updates(&mut self, (cols, rows): (usize, usize)) -> bool {
-        let visible = cols >= 24 && rows > 8;
-        let mut draw = visible && self.poll_reminders().await;
-        draw |= self.poll_home_notices(visible && rows >= 12).await;
+    async fn poll_updates(&mut self, area: Option<(usize, usize)>) -> bool {
+        let mut draw = self.poll_notices(area).await;
         if self
             .quit_confirmation
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
@@ -494,10 +493,13 @@ async fn handle_work_inputs(
                 if let Target::Key("\x1c") = target {
                     ui.message = screen.select_text();
                     Ok(())
+                } else if let Target::Key("\x1d") = target {
+                    return ui.scrollback(screen);
                 } else {
                     Box::pin(ui.pointer(target, x, p.gesture)).await
                 }
             }
+            Input::Key(key) if ui.scrollback_key(&key) => return ui.scrollback(screen),
             Input::Key(key) => {
                 stale = true;
                 ui.message.clear();
@@ -526,6 +528,7 @@ pub(super) async fn open(
     mut screen: Screen,
 ) -> Result<()> {
     let mut ui = Ui::new(session.clone(), projects::Local::new(executor))?;
+    ui.fullscreen = screen.fullscreen();
     let office = ui.office.clone();
     let stop = CancellationToken::new();
     let _guard = stop.clone().drop_guard();
@@ -556,13 +559,13 @@ pub(super) async fn open(
             break;
         }
         stall_monitor.beat("work_poll");
-        draw |= ui.poll_updates(screen.size()).await;
+        draw |= ui.poll_updates(screen.visible_size()).await;
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(850);
             draw |= ui.refresh_due();
         }
         stall_monitor.beat("work_draw");
-        if (draw || screen.repaint_requested()) && !ui.quit {
+        if (draw || screen.repaint_requested()) && !ui.quit && !screen.in_scrollback() {
             ui.draw_screen(&mut screen);
             draw = false;
         }

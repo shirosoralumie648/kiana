@@ -21,6 +21,7 @@ import termios
 import threading
 import time
 import unittest
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -297,6 +298,27 @@ class RuntimePerformance(unittest.TestCase):
         self.assertIsNotNone(latest_match, view)
         first = float(first_match.group(1))
         latest = float(latest_match.group(1))
+        medians = re.search(
+            r"中位数（共\s*(\d+)\s*步）\s*前 20 步\s+([0-9]+\.[0-9]+)\s*ms"
+            r"\s*·\s*后 20 步\s+([0-9]+\.[0-9]+)\s*ms",
+            view,
+        )
+        self.assertIsNotNone(medians, view)
+        self.assertEqual(int(medians.group(1)), STEPS)
+        first_median, last_median = map(Decimal, medians.groups()[1:])
+        print(
+            f"{STEPS} 步自身耗时：首次 {first:.1f} ms，最新 {latest:.1f} ms，"
+            f"前 20 步中位数 {first_median} ms，后 20 步中位数 {last_median} ms，"
+            f"中位数增幅 {last_median - first_median} ms，"
+            f"空闲 CPU 进程 {idle_cpu:.2f}%，/status {status_idle:.1f}%",
+            flush=True,
+        )
+        self.assertLessEqual(
+            last_median - first_median,
+            Decimal(str(STEP_GROWTH_LIMIT_MS)),
+            f"后 20 步中位数 {last_median} ms 相对前 20 步 {first_median} ms "
+            f"增加超过 {STEP_GROWTH_LIMIT_MS:.0f} ms",
+        )
         self.assertLessEqual(
             latest - first,
             STEP_GROWTH_LIMIT_MS,

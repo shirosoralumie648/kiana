@@ -479,6 +479,7 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 
 | 设置 | 类型与默认值 | 当前作用 |
 | --- | --- | --- |
+| `work.conversationHome` | bool，`false` | 开启 Work 单栏对话首页，重开 Work 后生效 |
 | `work.context.compiler` | `off` / `shadow` / `on`，`shadow` | Work 上下文编译器关闭、只观察或启用 |
 | `work.context.edits` | `off` / `shadow` / `enforce`，`off` | 不改记录、只显示建议差异，或在可逆记录下应用验证后的提案 |
 | `work.context.manager.enabled`、`work.context.manager.model` | bool、string，`false`、未设置 | 启用附加的上下文整理模型，需给出精确 `provider/model` |

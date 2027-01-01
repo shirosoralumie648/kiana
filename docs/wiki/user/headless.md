@@ -188,6 +188,8 @@ JSON 作为文本写入 stdout，退出 `0`。无参默认等同 `status`。读�
 
 ### 无人值守跑一组 Work（kiana work auto）
 
+用输出中的运行编号和原状态目录执行 `kiana work export <runId> --state-dir <状态目录>`，可取回[脱敏回执](../reference/work-run-receipt.md#自动派工)。
+
 `kiana work auto --goal <目标> --project <目录> --max-cost <美元> --max-time <时长> --unattended` 用一条命令把一句目标跑成一组已验收的 Work：管家拆单（带依赖）→ 按依赖派工 → 独立验收 → 不合格退回（附原因，每单最多 `--max-rework` 次，默认 2）→ 全部通过或到上限停下 → 写最终汇报。
 
 - 只在明确加 `--unattended` 时才派工。不加时只拆单并打印确认步骤，退出 `1`，不派任何单。

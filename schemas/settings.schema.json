@@ -1125,6 +1125,9 @@
               }
             }
           }
+        },
+        "conversationHome": {
+          "type": "boolean"
         }
       },
       "description": "Work 上下文编译模式。"

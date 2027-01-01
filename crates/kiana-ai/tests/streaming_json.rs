@@ -997,16 +997,38 @@ proptest::proptest! {
     #[test]
     fn complete_object_is_independent_of_chunk_boundaries(
         value in "[a-zA-Z0-9 ]{0,40}", number in 0u16..1000,
-        chunk_size in 1usize..16,
+        chunk_size in 1usize..16, escaped in proptest::bool::ANY,
     ) {
-        let document = format!("{{\"text\":\"{value}\",\"number\":{number},\"nested\":[true,null]}}");
+        let text = if escaped { format!("{value}中🧪\"\\\n") } else { value };
+        let expected = serde_json::json!({
+            "text": text,
+            "number": number, "nested": [true, null],
+        });
+        let document = kiana_json::js_object::stringify(&expected);
         let mut whole = StreamingJsonParser::new();
         whole.append(&document);
+        let complete = whole.snapshot();
+        proptest::prop_assert_eq!(complete.as_ref(), Some(&expected));
         let mut fragmented = StreamingJsonParser::new();
-        for chunk in document.as_bytes().chunks(chunk_size) {
-            fragmented.append(std::str::from_utf8(chunk).unwrap());
+        for chunk in chunk_pieces(&document, chunk_size) {
+            fragmented.append(&chunk);
         }
-        proptest::prop_assert_eq!(fragmented.snapshot(), whole.snapshot());
-        proptest::prop_assert_eq!(whole.snapshot(), Some(serde_json::json!({"text": value, "number": number, "nested": [true, null]})));
+        proptest::prop_assert_eq!(fragmented.snapshot(), complete);
+
+        // 在每个合法的 &str 切点先取预览，再补齐余下内容，包括转义符后面。
+        for (cut, _) in document.char_indices() {
+            let (prefix, rest) = document.split_at(cut);
+            let preview = kiana_ai::utils::json_parse::parse_streaming_json(Some(prefix));
+            proptest::prop_assert!(preview.is_object(), "prefix {:?}", prefix);
+            let mut parser = StreamingJsonParser::new();
+            parser.append(prefix);
+            proptest::prop_assert_eq!(parser.snapshot().is_some(), !prefix.is_empty());
+            parser.append(rest);
+            let actual = parser.snapshot();
+            proptest::prop_assert_eq!(actual.as_ref(), Some(&expected), "cut {}", cut);
+        }
+        proptest::prop_assert_eq!(
+            kiana_ai::utils::json_parse::parse_streaming_json(Some(&document)), expected
+        );
     }
 }

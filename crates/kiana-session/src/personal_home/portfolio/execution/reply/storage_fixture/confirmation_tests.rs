@@ -201,16 +201,7 @@ async fn explicit_confirmation_is_bound_to_the_review_and_never_unlocks_dependen
                 .unwrap()
                 .join("session.jsonl");
             let previous = std::fs::read(&journal).unwrap();
-            let before = projection::overview(&base).unwrap();
-            assert_eq!(
-                before["tickets"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|row| row["id"] == id)
-                    .unwrap()["canReviewDelivery"],
-                true
-            );
+            let follower = watch_before_confirmation(&base, &id);
             let preview = DeskConfirmation::review(&personal, &id).await.unwrap();
             assert!(
                 preview.text().contains("别加无关功能") && preview.text().contains("项目仍未验收")
@@ -265,6 +256,7 @@ async fn explicit_confirmation_is_bound_to_the_review_and_never_unlocks_dependen
                 dependencies::waiting_for(&saved, &saved.tickets[1]),
                 vec![id.clone()]
             );
+            assert_waiting_after_refresh(&base, &id, &follower);
             let rows = json!(coverage::for_ticket(&saved, ticket));
             assert!(
                 rows.as_array()
@@ -338,7 +330,66 @@ fn old_reserved_status_survives_upgrade_without_fabricating_a_confirmation() {
             .contains("旧的人工收下记录")
     );
     assert!(!saved.tickets[0].desk_confirmed(&saved));
+    let reason = waiting::explain(
+        &saved,
+        std::slice::from_ref(&id),
+        false,
+        waiting::View::List,
+    );
+    assert!(reason.contains("人工记录无法核实") && !reason.contains("由你"));
     let activity = json!(saved.activity.get(&id).unwrap());
     assert_eq!(activity["legacyManual"], true);
     assert!(activity["deskConfirmation"].is_null());
+}
+
+fn assert_waiting_after_refresh(base: &Path, id: &str, follower: &str) {
+    for (english, expected) in [
+        (false, "由你在个人工作台收下，项目尚未验收"),
+        (
+            true,
+            "You accepted this on your desk. Project acceptance is still pending.",
+        ),
+    ] {
+        let snapshot = projection::overview(base, english).unwrap();
+        let row = snapshot["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == follower)
+            .unwrap();
+        assert_eq!(row["waitingFor"], json!([id]));
+        assert!(row["takeHint"].is_null());
+        let text = row["waitingDetails"].as_str().unwrap();
+        assert!(text.contains(expected) && !text.contains(id));
+        let brief = desk_summary(base, Some(follower), english).unwrap();
+        let watches = watch_command(base, &["watches"], english).unwrap();
+        for report in [brief, watches] {
+            assert!(report.contains(&format!("{id} · {expected}")));
+            assert!(report.contains("/work portfolio") && !report.contains("kiana work take"));
+        }
+    }
+    assert!(poll_ticket_unlocks(base, None).unwrap().is_empty());
+    assert!(DispatchCard::existing(base, follower, None).is_err());
+    assert!(review_ticket_unlock(base, follower, "stale").is_err());
+}
+
+fn watch_before_confirmation(base: &Path, id: &str) -> String {
+    let follower = projection::snapshot(base).unwrap().tickets[1].id.clone();
+    watch_ticket(base, &follower, true).unwrap();
+    let before = projection::overview(base, false).unwrap();
+    assert!(
+        !ticket_watch_command(base, &["watches"])
+            .unwrap()
+            .contains("由你")
+    );
+    assert_eq!(
+        before["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap()["canReviewDelivery"],
+        true
+    );
+    follower
 }

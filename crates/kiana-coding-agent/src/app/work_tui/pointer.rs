@@ -14,6 +14,11 @@ pub(super) enum Target {
     Block(usize),
     Menu(usize),
     Item(String),
+    HomeProgress {
+        key: String,
+        slot: usize,
+        narrow: bool,
+    },
     Unlocked(String, String),
     PrWatch(String),
     BriefAnswer(usize),
@@ -40,11 +45,13 @@ pub(super) fn tab(i: usize) -> Target {
 
 pub(super) fn shortcut(key: &str) -> Option<Target> {
     Some(match key {
+        "Alt+2" => Target::Command("progress"),
         "Space" => Target::Key(" "),
         "F6" => tab(5),
         "F7" => tab(6),
         "F8" | "?" => Target::Command("help"),
         "F9" => Target::Command("next"),
+        "Ctrl+]" => Target::Key("\x1d"),
         "@" => Target::Key("@"),
         "/stop" => Target::Prepare("/stop"),
         "/refine" => Target::Prepare("/refine"),
@@ -130,6 +137,29 @@ impl Ui {
         self.max_offset = usize::MAX;
     }
 
+    fn open_home_progress(&mut self, key: String, slot: usize, narrow: bool) -> Result<()> {
+        if self.conversation_home()
+            && self.form.is_none()
+            && self.cmd.is_none()
+            && self.search.is_none()
+            && self.find.is_none()
+            && !self.approvals.active()
+            && self.controls.is_none()
+            && self.help.is_none()
+            && !self.ultra.visible()
+            && key != "pending-card"
+            && self
+                .home_progress(narrow)
+                .get(slot)
+                .is_some_and(|item| item.key == key)
+        {
+            self.go(Page::Progress);
+            self.select_item(key.clone());
+            self.open_progress(&key)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn pointer(
         &mut self,
         target: Target,
@@ -170,6 +200,9 @@ impl Ui {
             Ticket(id, action) => {
                 self.go(Page::Ticket(id.clone()));
                 self.ticket_action(&id, action).await?;
+            }
+            HomeProgress { key, slot, narrow } => {
+                return self.open_home_progress(key, slot, narrow);
             }
             Item(key) => {
                 if self.find.is_some() {

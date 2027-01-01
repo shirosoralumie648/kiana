@@ -53,6 +53,7 @@ struct Device {
     last: String,
     on_exit: String,
     inline: bool,
+    in_scrollback: bool,
     focused: bool,
     mouse: Capture,
     locale: Option<Locale>,
@@ -95,6 +96,7 @@ impl Device {
             last: String::new(),
             on_exit: String::new(),
             inline,
+            in_scrollback: false,
             title: None,
             title_mux: Multiplexer::detect(),
             title_saved: false,
@@ -120,6 +122,15 @@ impl Device {
             if matches!(data.as_str(), "\x1b[I" | "\x1b[O") {
                 self.focused = data == "\x1b[I";
                 continue;
+            }
+            if self.in_scrollback {
+                // Stray mouse packets must not restore capture or click the
+                // hidden page. A return key consumes the entire input batch.
+                if data.starts_with("\x1b[<") || data.starts_with("\x1b[M") {
+                    continue;
+                }
+                inputs.push(Input::Key(data));
+                break;
             }
             if let Some(input) = self.mouse.decode(data) {
                 if let Input::Capture(on) = input {
@@ -148,6 +159,36 @@ impl Device {
         self.mouse.enabled = false;
         self.term.write(mouse::OFF);
         mouse::notice(false).into()
+    }
+    /// Temporarily expose cleaned text on the terminal's main screen.
+    pub(crate) fn scrollback(&mut self, text: &str) -> bool {
+        if self.inline || self.in_scrollback {
+            return false;
+        }
+        self.mouse.cancel();
+        self.in_scrollback = true;
+        self.term.write("\x1b[?1049l");
+        if self.mouse.enabled {
+            self.term.write(mouse::OFF);
+        }
+        let body = super::clean(text).replace('\n', "\r\n");
+        self.term.write(&body);
+        if !body.ends_with("\r\n") {
+            self.term.write("\r\n");
+        }
+        self.last.clear();
+        true
+    }
+    pub(crate) fn resume_scrollback(&mut self) {
+        if !self.in_scrollback {
+            return;
+        }
+        self.in_scrollback = false;
+        self.term.write("\x1b[0m\x1b[?1049h\x1b[2J\x1b[H");
+        if self.mouse.enabled {
+            self.term.write(mouse::ON);
+        }
+        self.last.clear();
     }
     pub(crate) fn eof(&self) -> bool {
         self.term.stdin_eof()
@@ -185,6 +226,9 @@ impl Device {
         self.title = next;
     }
     pub(crate) fn show(&mut self, frame: String) -> bool {
+        if self.in_scrollback {
+            self.resume_scrollback();
+        }
         if frame == self.last {
             return false;
         }
@@ -363,15 +407,25 @@ impl Screen {
         }
     }
     pub(crate) fn poll(&mut self) -> (bool, Vec<Input>) {
-        let Some(link) = &self.link else {
-            return self.device.borrow_mut().poll();
-        };
-        if !link.active() {
+        if !self.active() {
             return (false, Vec::new());
         }
         let mut device = self.device.borrow_mut();
-        let size = device.size();
         let (resized, events) = device.poll();
+        if device.in_scrollback {
+            if let Some(event) = events.first() {
+                device.resume_scrollback();
+                if let Some(link) = &self.link {
+                    link.handle(event);
+                }
+                return (true, Vec::new());
+            }
+            return (false, Vec::new());
+        }
+        let Some(link) = &self.link else {
+            return (resized, events);
+        };
+        let size = device.size();
         let mut keys = Vec::new();
         for input in events {
             if !link.active() || link.handle(&input) {
@@ -426,6 +480,21 @@ impl Screen {
     pub(crate) fn select_text(&mut self) -> String {
         self.device.borrow_mut().select_text()
     }
+    pub(crate) fn fullscreen(&self) -> bool {
+        !self.device.borrow().inline
+    }
+    pub(crate) fn scrollback(&mut self, text: &str) {
+        if self.active() {
+            self.device.borrow_mut().scrollback(text);
+        }
+    }
+    /// Hidden views have no surface to present one-shot notifications.
+    pub(crate) fn visible_size(&self) -> Option<(usize, usize)> {
+        (self.active() && !self.in_scrollback()).then(|| self.size())
+    }
+    pub(crate) fn in_scrollback(&self) -> bool {
+        self.active() && self.device.borrow().in_scrollback
+    }
     pub(crate) fn eof(&self) -> bool {
         super::signals::requested()
             || self.link.as_ref().is_some_and(|l| l.closed())
@@ -461,6 +530,80 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn native_scrollback_restores_screen_and_cleans_text() {
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut device = Device {
+            term: ProcessTerminal::with_output(Box::new(Sink(out.clone()))),
+            pending: Rc::new(RefCell::new(Vec::new())),
+            last: String::new(),
+            on_exit: String::new(),
+            inline: false,
+            in_scrollback: false,
+            focused: true,
+            mouse: Capture::new(),
+            locale: None,
+            title: None,
+            title_mux: Multiplexer::None,
+            title_saved: false,
+            session_status: None,
+        };
+        device.mouse.enabled = true;
+        assert!(device.show("原页面".into()));
+        assert!(device.scrollback("第一行\n恶意\x1b[31m文字"));
+        let pending = device.pending.clone();
+        let mut screen = Screen {
+            device: Rc::new(RefCell::new(device)),
+            link: None,
+            revision: 0,
+        };
+        pending
+            .borrow_mut()
+            .extend(["\x1b[O".into(), "\x1b[<0;1;1m".into()]);
+        assert!(screen.poll().1.is_empty());
+        assert!(screen.in_scrollback());
+        assert!(screen.visible_size().is_none());
+        pending
+            .borrow_mut()
+            .extend(["\x1c".into(), "\r".into(), "y".into()]);
+        let (redraw, events) = screen.poll();
+        assert!(redraw && events.is_empty());
+        assert!(screen.poll().1.is_empty());
+        assert!(!screen.in_scrollback());
+        assert_eq!(screen.visible_size(), Some(screen.size()));
+        assert!(screen.mouse_enabled());
+        assert!(screen.show("原页面".into()));
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("\x1b[?1049l"));
+        assert!(text.contains("第一行\r\n恶意[31m文字"));
+        assert!(!text.contains("\x1b[31m"));
+        assert!(text.contains("\x1b[?1049h"));
+        assert_eq!(text.matches("原页面").count(), 2);
+        assert!(text.contains(mouse::OFF));
+        assert!(text.contains(mouse::ON));
+        let mut device = screen.device.borrow_mut();
+        // A sibling tab can become active while scrollback is open. Its first
+        // paint must restore the alternate screen before writing its frame.
+        assert!(device.scrollback("另一段"));
+        assert!(device.show("另一标签".into()));
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let last_restore = text.rfind("\x1b[?1049h").unwrap();
+        assert!(last_restore < text.rfind("另一标签").unwrap());
+        device.inline = true;
+        assert!(!device.scrollback("不输出"));
+    }
 
     #[test]
     fn title_sequences_wrap_for_tmux_and_screen_and_strip_controls() {

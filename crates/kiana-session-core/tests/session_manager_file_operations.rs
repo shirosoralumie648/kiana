@@ -941,26 +941,39 @@ proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config { cases: 32, rng_seed: proptest::test_runner::RngSeed::Fixed(518), ..proptest::test_runner::Config::default() })]
     #[test]
     fn persisted_messages_round_trip_and_bad_line_is_isolated(
-        messages in proptest::collection::vec("[a-zA-Z0-9 ]{1,30}", 2..5),
+        messages in proptest::collection::vec("[a-zA-Z0-9 中🧪\\n]{1,30}", 2..5),
         insertion in 1usize..5,
+        crlf in proptest::bool::ANY, truncated in proptest::bool::ANY,
     ) {
         let (_temp, dir) = temp_path("session-property-");
-        let mut session = SessionManager::create(&dir, Some(&dir), None).unwrap();
+        let mut session = SessionManager::create(&dir, Some(&dir), None).expect("create session");
         for (i, message) in messages.iter().enumerate() {
-            session.append_message(user_message(message, i as i64)).unwrap();
+            session.append_message(user_message(message, i as i64)).expect("append message");
         }
         let expected = session.get_entries_json();
-        let file = session.get_session_file().unwrap().to_owned();
+        let file = session.get_session_file().expect("session file").to_owned();
         drop(session);
-        let reopened = SessionManager::open(&file, Some(&dir), None).unwrap();
+        let reopened = SessionManager::open(&file, Some(&dir), None).expect("reopen session");
         proptest::prop_assert_eq!(reopened.get_entries_json(), expected.clone());
         drop(reopened);
-        let text = std::fs::read_to_string(&file).unwrap();
+        let text = std::fs::read_to_string(&file).expect("read session");
         let mut lines: Vec<&str> = text.lines().collect();
-        let index = insertion.min(lines.len());
+        proptest::prop_assert_eq!(lines.len(), messages.len() + 1);
+        let index = insertion.min(messages.len());
         lines.insert(index, "{broken");
-        std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
-        let recovered = SessionManager::open(&file, Some(&dir), None).unwrap();
+        lines.insert(index + 1, r#"{"type":"message","id":"中"#);
+        let newline = if crlf { "\r\n" } else { "\n" };
+        let mut damaged = lines.join(newline);
+        if truncated {
+            damaged.push_str(newline);
+            damaged.push_str(r#"{"type":"message","message":"#);
+        }
+        kiana_core::atomic_file::write_atomic(
+            std::path::Path::new(&file), damaged.as_bytes(),
+            kiana_core::atomic_file::AtomicWriteMode::PreserveOrPrivate,
+        ).expect("write damaged fixture");
+        let recovered = SessionManager::open(&file, Some(&dir), None).expect("open damaged session");
         proptest::prop_assert_eq!(recovered.get_entries_json(), expected);
+        proptest::prop_assert_eq!(std::fs::read_to_string(&file).expect("read after recovery"), damaged);
     }
 }

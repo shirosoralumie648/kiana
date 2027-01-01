@@ -89,13 +89,27 @@ impl Ui {
         lines.push(self.session.background_usage_line());
         lines.extend(self.environment_source());
         lines.extend(self.feed.extension_lines());
-        let metrics = self.session.runtime_metrics();
+        let (metrics, medians) = self.session.runtime_metrics_with_medians();
         lines.push(match (metrics.first_ms, metrics.latest_ms, metrics.max_ms) {
             (Some(first), Some(latest), Some(max)) => format!(
                 "Kiana 自身耗时   首次 {first:.1} ms   ·   最新 {latest:.1} ms   ·   最大 {max:.1} ms"
             ),
             _ => "Kiana 自身耗时   暂无数据".to_owned(),
         });
+        if let Some(medians) = medians {
+            let samples = metrics.own_time_samples;
+            let first = medians.first_ms;
+            let last = medians.last_ms;
+            lines.push(if self.locale == Locale::English {
+                format!(
+                    "Median ({samples} steps)   first 20 {first:.3} ms   ·   last 20 {last:.3} ms"
+                )
+            } else {
+                format!(
+                    "中位数（共 {samples} 步）   前 20 步 {first:.3} ms   ·   后 20 步 {last:.3} ms"
+                )
+            });
+        }
         lines.push(metrics.idle_cpu_percent.map_or_else(
             || "空闲 CPU   暂无数据".to_owned(),
             |percent| format!("空闲 CPU   {percent:.1}%"),
