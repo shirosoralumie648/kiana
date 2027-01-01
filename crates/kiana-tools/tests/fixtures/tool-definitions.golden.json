@@ -40,6 +40,10 @@
         "pages": {
           "type": "string",
           "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read."
+        },
+        "pdfImage": {
+          "type": "boolean",
+          "description": "Render the explicitly selected PDF pages as images to inspect charts, colors, or layout."
         }
       }
     },

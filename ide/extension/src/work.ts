@@ -8,6 +8,7 @@ import type { WorkProjectionInput } from './work_projection';
 
 type Card = {
   requestId: string;
+  instanceId?: string;
   tool: string;
   reason: string;
   summary: string;
@@ -36,8 +37,13 @@ type Update = () => void;
 
 export class Work {
   private readonly abort = new AbortController();
-  private fetching = false;
+  private reading: AbortController | undefined;
   private version = 0;
+  private binding = '';
+  private generation = 0;
+  private confirmed = false;
+  private readonly drafts = new Map<string, number>();
+  private localHistory: { binding: string; messages: Message[] } | undefined;
   private location: Location | undefined;
   private timer: NodeJS.Timeout | undefined;
   messages: Message[] = [];
@@ -51,8 +57,60 @@ export class Work {
   get destination() {
     return this.location;
   }
+  // A new selection invalidates old actions. Drafts survive a successful recheck of the same desk.
+  get epoch() {
+    return this.confirmed ? this.generation : undefined;
+  }
+  get draftSlot() {
+    return this.confirmed ? this.drafts.get(this.binding) : undefined;
+  }
+  private confirmTarget() {
+    if (this.confirmed) return;
+    this.generation++;
+    if (!this.drafts.has(this.binding)) this.drafts.set(this.binding, this.generation);
+    if (this.localHistory?.binding === this.binding) this.messages = this.localHistory.messages;
+    this.confirmed = true;
+  }
+  matchesDestination(epoch: unknown) {
+    return this.confirmed && this.epoch === epoch && this.host.location === this.location;
+  }
+  private clearTarget() {
+    if (this.confirmed && this.binding.startsWith('local:'))
+      this.localHistory = { binding: this.binding, messages: this.messages };
+    this.confirmed = false;
+    this.binding = '';
+    this.messages = [];
+    this.tickets = [];
+    this.warning = '无法核对管家。请检查账号和 pm.location。';
+  }
+  private async target(signal: AbortSignal) {
+    const value = await this.run(['pm', '--ide-target'], signal, true);
+    if (
+      !/^(local:)?[0-9a-f]{64}$/.test(value) ||
+      value.startsWith('local:') !== (this.location === 'local')
+    )
+      throw Error('unbound');
+    return value;
+  }
+  async verify(epoch: unknown) {
+    try {
+      if (
+        this.matchesDestination(epoch) &&
+        (await this.target(this.abort.signal)) === this.binding &&
+        this.matchesDestination(epoch)
+      )
+        return true;
+    } catch {
+      // Unavailable identity is never a match, even for the same location category.
+    }
+    if (epoch === this.epoch) {
+      this.clearTarget();
+      this.update();
+    }
+    return false;
+  }
   get loading() {
-    return this.fetching;
+    return !!this.reading;
   }
   get active() {
     return this.tickets.filter(
@@ -65,8 +123,9 @@ export class Work {
   get activity() {
     return activityTickets(this.tickets, this.active);
   }
-  private run(args: string[]): Promise<string> {
-    if (this.abort.signal.aborted || this.host.location !== this.location) throw Error('changed');
+  private run(args: string[], signal = this.abort.signal, inspect = false): Promise<string> {
+    if (signal.aborted || this.host.location !== this.location || (!inspect && !this.binding))
+      throw Error('changed');
     return new Promise((resolve, reject) => {
       const child = execFile(
         executable(this.host.bin, 'kiana'),
@@ -76,9 +135,9 @@ export class Work {
           windowsHide: true,
           timeout: args[0] === '-p' ? 600000 : 30000,
           maxBuffer: 4 * 1024 * 1024,
-          signal: this.abort.signal,
+          signal,
           encoding: 'utf8',
-          env: { ...process.env, NO_COLOR: '1' },
+          env: { ...process.env, NO_COLOR: '1', KIANA_IDE_WORK_TARGET: inspect ? undefined : this.binding },
         },
         (err, stdout) => (err ? reject(Error('Work command failed')) : resolve(stdout.trim())),
       );
@@ -93,55 +152,86 @@ export class Work {
     this.tickets = desk.tickets;
     this.warning = '';
   }
-  private async personal() {
-    const account = JSON.parse(await this.run(['home', '--json']));
+  private async personal(signal = this.abort.signal) {
+    const account = JSON.parse(await this.run(['home', '--json'], signal));
     if (!account.ready) return null;
-    const portfolio: Portfolio = JSON.parse(await this.run(['portfolio', '--json']));
+    const portfolio: Portfolio = JSON.parse(await this.run(['portfolio', '--json'], signal));
     return portfolio.tickets.map((t) => ({ ...t, taskId: t.id }));
   }
   async refresh() {
-    if (this.fetching || this.busy || this.abort.signal.aborted) return;
+    if (this.reading || this.busy || this.abort.signal.aborted) return;
     const version = this.version;
-    this.fetching = true;
+    const read = (this.reading = new AbortController());
+    const current = () => !read.signal.aborted && version === this.version;
     try {
       const next = this.host.location;
       if (this.location !== next) {
         this.location = next;
-        this.messages = [];
-        this.tickets = [];
+        this.clearTarget();
+        this.warning = '';
+        this.update();
       }
+      const binding = await this.target(read.signal);
+      if (!current()) return;
+      if (binding !== this.binding) {
+        this.clearTarget();
+        this.binding = binding;
+        this.warning = '';
+        this.update();
+      }
+      const canApply = async () => {
+        if (!current()) return false;
+        const latest = await this.target(read.signal);
+        if (!current()) return false;
+        if (binding !== latest || this.binding !== binding || next !== this.host.location)
+          throw Error('changed');
+        return true;
+      };
       if (next === 'local') {
-        const list = await this.personal();
-        if (version === this.version) {
+        const list = await this.personal(read.signal);
+        if ((await canApply()) && current()) {
+          this.confirmTarget();
           this.tickets = list ?? [];
           this.warning = list === null ? '尚未建立个人工作台，请先在 Work 终端完成设置。' : '';
         }
       } else {
-        const result = JSON.parse(await this.run(['pm', 'status', '--json']));
-        if (version === this.version) this.accept(result);
+        const result = JSON.parse(await this.run(['pm', 'status', '--json'], read.signal));
+        if ((await canApply()) && current()) {
+          this.accept(result);
+          this.confirmTarget();
+        }
       }
     } catch {
-      if (version === this.version) {
-        this.tickets = [];
-        this.messages = [];
-        this.warning = '无法连接管家。请检查账号和 pm.location。';
-      }
+      if (current()) this.clearTarget();
     } finally {
-      this.fetching = false;
-      this.update();
+      if (this.reading === read) {
+        this.reading = undefined;
+        this.update();
+      }
     }
+  }
+  private stopReading() {
+    this.reading?.abort();
+    this.reading = undefined;
   }
   show(active: boolean) {
     if (this.timer) clearInterval(this.timer);
-    if (!active || this.abort.signal.aborted) return;
+    this.timer = undefined;
+    if (!active || this.abort.signal.aborted) {
+      this.stopReading();
+      this.clearTarget();
+      this.warning = '';
+      this.update();
+      return;
+    }
+    if (!this.confirmed) this.update();
     void this.refresh();
     this.timer = setInterval(() => void this.refresh(), this.location === 'local' ? 10000 : 1400);
   }
   /** True once the message is in the conversation, even if no reply comes. */
   async send(text: string) {
-    if (this.busy) return false;
-    if (!this.location) await this.refresh();
-    if (!this.location) return false;
+    const epoch = this.epoch;
+    if (this.busy || !epoch) return false;
     this.busy = true;
     this.warning = '';
     this.version++;
@@ -150,19 +240,24 @@ export class Work {
     try {
       if (this.location === 'local') {
         const answer = await this.run(['-p', '--', text]);
+        if (!(await this.verify(epoch))) return true;
         this.messages.push({ role: 'assistant', text: answer || '已交给管家。' });
         this.messages = this.messages.slice(-100);
         const tickets = await this.personal();
+        if (!(await this.verify(epoch))) return true;
         this.tickets = tickets ?? [];
         if (tickets === null) this.warning = '尚未建立个人工作台，请先在 Work 终端完成设置。';
       } else {
-        this.accept(JSON.parse(await this.run(['pm', 'send', '--json', '--', text])));
+        const result = await this.run(['pm', 'send', '--json', '--', text]);
+        if (await this.verify(epoch)) this.accept(JSON.parse(result));
       }
     } catch {
-      this.warning = '未收到管家的回复。请先核对进行中的任务，再考虑重新发送。';
+      if (await this.verify(epoch))
+        this.warning = '未收到管家的回复。请先核对进行中的任务，再考虑重新发送。';
     } finally {
       this.busy = false;
       this.update();
+      if (this.timer && !this.confirmed) void this.refresh();
     }
     return true;
   }
@@ -190,21 +285,27 @@ export class Work {
       });
     }
     for (const a of ticket.approvals ?? []) {
+      if (!a.instanceId || !(a.expiresAt > Date.now())) continue;
       const detail = [
         contract,
         a.tool,
         a.reason,
         a.summary,
         a.requestId,
+        a.instanceId,
         new Date(a.expiresAt).toLocaleString(),
       ].join('\n');
-      if (a.allowOnce && a.expiresAt > Date.now())
+      if (a.allowOnce)
         options.push({
           label: '允许一次 · ' + a.tool,
           detail,
-          args: ['approve', id, a.requestId, '--confirm'],
+          args: ['approve', id, a.requestId, a.instanceId, '--confirm'],
         });
-      options.push({ label: '拒绝 · ' + a.tool, detail, args: ['deny', id, a.requestId] });
+      options.push({
+        label: '拒绝 · ' + a.tool,
+        detail,
+        args: ['deny', id, a.requestId, a.instanceId, '用户在 IDE 拒绝本次操作'],
+      });
     }
     if (['queued', 'running'].includes(ticket.state))
       options.push({
@@ -214,8 +315,8 @@ export class Work {
       });
     return options;
   }
-  async decide(choice: Decision) {
-    if (this.busy || this.location === 'local') return;
+  async decide(choice: Decision, epoch: number) {
+    if (this.busy || this.location === 'local' || !this.matchesDestination(epoch)) return;
     const current = this.tickets
       .flatMap((t) => this.decisions(t))
       .find((d) => d.detail === choice.detail && JSON.stringify(d.args) === JSON.stringify(choice.args));
@@ -224,14 +325,19 @@ export class Work {
     this.version++;
     this.update();
     try {
-      this.accept(JSON.parse(await this.run(['pm', ...current.args, '--json'])));
+      const result = await this.run(['pm', ...current.args, '--json']);
+      if (await this.verify(epoch)) this.accept(JSON.parse(result));
+    } catch (error) {
+      await this.verify(epoch);
+      throw error;
     } finally {
       this.busy = false;
       this.update();
+      if (this.timer && !this.confirmed) void this.refresh();
     }
   }
   dispose() {
+    this.show(false);
     this.abort.abort();
-    if (this.timer) clearInterval(this.timer);
   }
 }

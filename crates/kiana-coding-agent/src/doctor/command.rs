@@ -10,7 +10,7 @@ use crate::cli::{CliResult, Output};
 use kiana_session::doctor::{
     Bundle, CheckStatus, collect_checks_with_policy, collect_config_checks,
     collect_config_layers_with_policy, diagnostic_env_snapshot, exit_code, export_error,
-    render_environment, render_json_report_with_config, render_report,
+    inactive_settings_check, render_environment, render_json_report_with_config, render_report,
 };
 
 const DOCTOR_USAGE: &str =
@@ -166,7 +166,8 @@ pub(crate) async fn render_doctor_at(
     let offline = offline_override_enabled() || rest.iter().any(|arg| arg == "--offline");
     let checks = collect_checks_with_policy(agent_dir, cwd, offline, policy).await;
     let layers = collect_config_layers_with_policy(agent_dir, cwd, policy);
-    let config_checks = collect_config_checks(agent_dir);
+    let mut config_checks = collect_config_checks(agent_dir);
+    config_checks.push(inactive_settings_check(&layers));
     let strict_failure = rest.iter().any(|arg| arg == "--strict")
         && checks
             .iter()

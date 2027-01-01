@@ -63,7 +63,8 @@ fn fixed_read_parameters() -> Value {
             "previewVersion": { "type": "string", "description": "Local preview version from a folded range hint. Pass unchanged with offset and limit." },
             "byteStart": { "type": "number", "description": "Start byte offset within the selected line (0-based, inclusive). Requires offset, limit=1, and byteEnd." },
             "byteEnd": { "type": "number", "description": "End byte offset within the selected line (0-based, exclusive). Requires offset, limit=1, and byteStart." },
-            "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." }
+            "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." },
+            "pdfImage": { "type": "boolean", "description": "Render the explicitly selected PDF pages as images to inspect charts, colors, or layout." }
         }
     })
 }
@@ -584,11 +585,13 @@ async fn property_order_does_not_change_read_validation_or_lines() {
             "byteStart".to_string(),
             "byteEnd".to_string(),
             "pages".to_string(),
+            "pdfImage".to_string(),
         ]
     );
     assert_eq!(
         property_keys(&reversed_schema),
         vec![
+            "pdfImage".to_string(),
             "pages".to_string(),
             "byteEnd".to_string(),
             "byteStart".to_string(),

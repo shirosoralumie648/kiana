@@ -140,7 +140,7 @@ impl Ui {
                 self.stale_cache = Some(pending);
                 return Ok(());
             }
-            self.send(rpc, &text).await?;
+            self.send_prompt(rpc, &text, true).await?;
             self.queue.finish_edit();
             self.keep_text_path = None;
             self.draft = Editor::default();

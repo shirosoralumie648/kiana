@@ -126,6 +126,15 @@ impl Ui {
                 if self.picker == Some(Picker::Files) {
                     self.preview_leave();
                 }
+                // A click on the editor row selects the full command. Keep keyboard
+                // completion and confirmation for actions such as plan approval.
+                if !self.work
+                    && self.picker == Some(Picker::Actions)
+                    && self.choices()[i].id == "plan edit"
+                {
+                    self.close_picker();
+                    return self.command(rpc, "/plan edit").await;
+                }
                 self.selected = i;
                 // The typed /q alias takes precedence on keyboard Enter.
                 // A click always addresses the visible row, including for /q.

@@ -524,11 +524,6 @@
       "reason": "公开 SessionSelectorComponent 的独立选择器语言与行数配置。方法文档注明 standalone picker 用途。"
     },
     {
-      "path": "crates/kiana-selectors/src/render_core/i18n.rs",
-      "name": "detect_locale_from_env",
-      "reason": "docs/wiki/user/i18n.md:23 明确列出公开的环境语言检测规则，虽无生产调用，直接删除会破坏现有文档契约。"
-    },
-    {
       "path": "crates/kiana-server/src/daemon.rs",
       "name": "serve_daemon",
       "reason": "kiana_server::daemon::serve_daemon：嵌入宿主给定预绑定 loopback listener、EventFeed 与配置后启动事件服务。仓库无直接调用。"

@@ -477,9 +477,9 @@ fn retries_the_first_request_of_a_turn_on_the_model_routed_for_that_turn() {
     });
 }
 
-/// TS: "routes the compact-and-retry after a truncated response as a retry"
+/// A retry after context overflow must preserve the failed route.
 #[test]
-fn routes_the_compact_and_retry_after_a_truncated_response_as_a_retry() {
+fn routes_the_compact_and_retry_after_context_overflow_as_a_retry() {
     large_stack::run(|| async {
         let routed = create_routed_harness(
             Arc::new(default_route),
@@ -492,17 +492,22 @@ fn routes_the_compact_and_retry_after_a_truncated_response_as_a_retry() {
             },
         )
         .await;
-        let truncated = faux_assistant_message(
+        // Give the retry a completed turn to compact without another routing request.
+        let history = &routed.harness;
+        history.append_session_message(user_msg("earlier question"));
+        history.append_session_message(assistant_msg("earlier answer"));
+        let overflow = faux_assistant_message(
             "x".repeat(64),
             FauxAssistantMessageOptions {
-                stop_reason: Some(StopReason::Length),
+                stop_reason: Some(StopReason::Error),
+                error_message: Some("exceeds the context window".to_string()),
                 ..Default::default()
             },
         );
-        let mut truncated = truncated;
-        truncated.timestamp += 10_000;
+        let mut overflow = overflow;
+        overflow.timestamp += 10_000;
         routed.harness.set_responses(vec![
-            FauxResponseStep::Message(truncated),
+            FauxResponseStep::Message(overflow),
             text_response("done"),
         ]);
 
@@ -519,7 +524,11 @@ fn routes_the_compact_and_retry_after_a_truncated_response_as_a_retry() {
         let requests = lock(&routed.requests).clone();
         let failed = requests[1].failed.as_ref().expect("failed");
         assert_eq!(failed.model.id, "large");
-        assert_eq!(failed.message.stop_reason, StopReason::Length);
+        assert_eq!(failed.message.stop_reason, StopReason::Error);
+        assert_eq!(
+            routed.dispatched().last().map(String::as_str),
+            Some("faux/large:high")
+        );
     });
 }
 

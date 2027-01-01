@@ -391,7 +391,12 @@ fn merge_page(pages: &mut BTreeMap<usize, PdfPageRecord>, outcome: &PdfPageOutco
                 .text
                 .as_deref()
                 .map(|text| fragments_for_page(outcome.page, text))
-                .unwrap_or_default(),
+                .unwrap_or_else(|| {
+                    pages
+                        .get(&outcome.page)
+                        .map(|page| page.fragments.clone())
+                        .unwrap_or_default()
+                }),
         }
     } else {
         PdfPageRecord {

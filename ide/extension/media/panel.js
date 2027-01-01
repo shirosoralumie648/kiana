@@ -26,7 +26,13 @@ const recordView =
   typeof recordPanel === 'function'
     ? recordPanel($('recordPanel'), $('claimNotice'), post)
     : { toggle() {}, update() {}, receive() {} };
-const draftKey = (s) => s.scope + '/' + s.mode + '/' + (s.conversationId || '');
+const draftKey = (s) =>
+  s.scope +
+  '/' +
+  s.mode +
+  '/' +
+  (s.conversationId || '') +
+  (s.mode === 'work' ? '/' + (s.workDraft || '') : '');
 let conversations = [];
 let historyOpen = false,
   historyQuery = '',
@@ -185,7 +191,11 @@ function ticket(t) {
   }
   const row = el('div', undefined, 'actions');
   t.decisions.forEach((label, index) =>
-    row.append(button(label, () => post('workDecision', { id: t.id, index }))),
+    row.append(
+      button(label, () =>
+        post('workDecision', { id: t.id, index, workEpoch: t.workEpoch, selection: t.selection }),
+      ),
+    ),
   );
   if (row.childElementCount) box.append(row);
   return box;
@@ -647,6 +657,7 @@ function submit() {
     text,
     tags,
     mode: current.mode,
+    ...(current.mode === 'work' ? { workEpoch: current.workEpoch, selection: current.selection } : {}),
     conversationId: current.conversationId || '',
     ...(sensitive ? { confirmSensitive: true } : {}),
   });
@@ -1178,6 +1189,19 @@ window.addEventListener('keydown', (event) => {
     post('newConversation');
   }
 });
+// A retained webview may resume before the extension can post its first refresh.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && current.mode === 'work' && current.workEpoch)
+    update({
+      ...current,
+      ready: false,
+      workEpoch: undefined,
+      workDraft: undefined,
+      unsent: undefined,
+      messages: [],
+      tickets: [],
+    });
+});
 window.addEventListener('message', ({ data }) => {
   if (data.action === 'state') update(data);
   if (data.action === 'settings') settings(true);
@@ -1217,6 +1241,7 @@ window.addEventListener('message', ({ data }) => {
     return;
   }
   if (data.action === 'focusWorkTicket' && typeof data.id === 'string') {
+    if (data.workEpoch !== current.workEpoch) return;
     const item = [...$('tickets').children].find((node) => node.dataset.ticketId === data.id);
     if (item) {
       item.scrollIntoView({ block: 'center' });

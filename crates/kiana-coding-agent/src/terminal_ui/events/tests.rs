@@ -50,6 +50,55 @@ fn one_turn_spans_multiple_assistant_messages_and_tools() {
 }
 
 #[test]
+fn length_keeps_the_partial_answer_and_warns_only_if_unresolved() {
+    let length = json!({"type":"message_end","message":{"role":"assistant",
+        "stopReason":"length","content":[{"type":"text","text":"partial"}]}});
+    let mut events = running();
+    let ended = events.event(&length);
+    assert_eq!(ended.last().unwrap()["params"]["item"]["text"], "partial");
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    let turn = &settled.last().unwrap()["params"]["turn"];
+    assert_eq!(turn["status"], "failed");
+    assert_eq!(turn["error"]["message"], OUTPUT_LIMIT_WARNING);
+
+    let mut events = running();
+    events.event(&length);
+    events.event(&json!({"type":"message_end","message":{"role":"assistant",
+        "stopReason":"stop","content":[{"type":"text","text":"done"}]}}));
+    let settled = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0]["params"]["turn"]["status"], "completed");
+
+    let mut events = running();
+    events.event(&length);
+    let settled = events.event(&json!({"type":"agent_settled","aborted":true}));
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0]["params"]["turn"]["status"], "interrupted");
+}
+
+#[test]
+fn adjacent_continuation_uses_the_same_row_and_retains_final_status() {
+    for (stop, status) in [
+        ("stop", "completed"),
+        ("length", "failed"),
+        ("aborted", "interrupted"),
+        ("error", "failed"),
+    ] {
+        let mut events = running();
+        let first = events.event(&json!({"type":"message_end","message":{
+            "role":"assistant","timestamp":12,"stopReason":"length","content":"前半"}}));
+        let next = events.event(&json!({"type":"message_end","message":{
+            "role":"assistant","timestamp":13,"stopReason":stop,"content":"后半",
+            "diagnostics":[{"type":"kiana_text_continuation","details":{"previousTimestamp":12}}]}}));
+        let item = &next.last().unwrap()["params"]["item"];
+        assert_eq!(item["id"], first.last().unwrap()["params"]["item"]["id"]);
+        assert_eq!(item["text"], "前半后半");
+        let settled = events.event(&json!({"type":"agent_settled"}));
+        assert_eq!(settled.last().unwrap()["params"]["turn"]["status"], status);
+    }
+}
+
+#[test]
 fn disconnected_partial_answer_reuses_one_item_when_retried() {
     let mut events = running();
     let started = events.event(

@@ -1214,11 +1214,12 @@ test('panel.js shows vision switch buttons, error text and posts actions (vm)', 
     providerEditor: () => ({ state() {}, update() {}, clear() {} }),
     conversationView: () => () => {},
     renderPlanning: () => {},
-    document: {
+    document: Object.assign(new EventTarget(), {
+      hidden: false,
       getElementById: (id) => element(id),
       createElement: (tag) => ({ ...element('__anon_' + Math.random()), tagName: tag.toUpperCase() }),
       querySelectorAll: () => [],
-    },
+    }),
     window: {
       addEventListener: (type, fn) => {
         if (type === 'message') messageHandler = fn;
@@ -1297,4 +1298,22 @@ test('panel.js shows vision switch buttons, error text and posts actions (vm)', 
     emit({ conversationId: 's2' });
     assert.equal(element('prompt').value, typed);
   }
+
+  const visibility = (hidden) => {
+    sandbox.document.hidden = hidden;
+    sandbox.document.dispatchEvent(new Event('visibilitychange'));
+  };
+  visibility(true);
+  visibility(false);
+  assert.equal(element('prompt').value, 'B 的新草稿');
+  assert.equal(element('prompt').disabled, false);
+
+  emit({ mode: 'work', workEpoch: 1, workDraft: 'desk-a' });
+  assert.equal(element('prompt').disabled, false);
+  visibility(true);
+  assert.equal(element('prompt').disabled, true);
+  visibility(false);
+  assert.equal(element('prompt').disabled, true);
+  emit({ mode: 'work', workEpoch: 2, workDraft: 'desk-b' });
+  assert.equal(element('prompt').disabled, false);
 });

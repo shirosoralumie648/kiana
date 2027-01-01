@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kiana_ai::types::{ImageContent, ImageKind, TextContent, TextKind, UserContentBlock};
+use kiana_core::image_process::ImageResizeOptions;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -131,16 +133,24 @@ pub async fn read_pdf_pages(
     signal: Option<&CancellationToken>,
     path_env: Option<&OsStr>,
 ) -> Result<Vec<UserContentBlock>, String> {
-    read_pdf_pages_detailed(path, pages, settings, signal, path_env)
-        .await
-        .map(|outcome| outcome.content)
-        .map_err(|failure| failure.message)
+    read_pdf_pages_detailed(
+        path,
+        pages,
+        PdfRenderOptions::default(),
+        settings,
+        signal,
+        path_env,
+    )
+    .await
+    .map(|outcome| outcome.content)
+    .map_err(|failure| failure.message)
 }
 
 /// 与 [`read_pdf_pages`] 相同，但同时返回逐页状态、片段文本和失败原因。
 pub(crate) async fn read_pdf_pages_detailed(
     path: &Path,
     pages: Option<&str>,
+    options: PdfRenderOptions,
     settings: &PdfReadSettings,
     signal: Option<&CancellationToken>,
     path_env: Option<&OsStr>,
@@ -155,7 +165,7 @@ pub(crate) async fn read_pdf_pages_detailed(
     tokio::select! {
         biased;
         _ = cancelled => Err(PdfReadFailure::new("PDF read cancelled".to_string())),
-        result = tokio::time::timeout(timeout, extract_pages_detailed(path, pages, settings, path_env)) => {
+        result = tokio::time::timeout(timeout, extract_pages_detailed(path, pages, options, settings, path_env)) => {
             match result {
                 Ok(outcome) => outcome,
                 Err(_) => Err(PdfReadFailure::new(format!(
@@ -246,87 +256,146 @@ async fn inspect_range(
     Ok((path, total, start, end))
 }
 
-async fn render_page_pngs(
-    path: &Path,
-    start: usize,
-    end: usize,
-    path_env: Option<&OsStr>,
-) -> Result<(tempfile::TempDir, Vec<(usize, PathBuf)>), String> {
-    let temp = tempfile::tempdir()
-        .map_err(|error| format!("Could not create PDF output directory: {error}"))?;
-    let prefix = temp.path().join("page");
-    run_poppler("pdftoppm", path_env, |command| {
-        command
-            .args(["-png", "-r", "150", "-f"])
-            .arg(start.to_string())
-            .arg("-l")
-            .arg(end.to_string())
-            .arg(path)
-            .arg(&prefix);
-    })
-    .await?;
-
-    let output_error = |error| format!("Could not read rendered PDF pages: {error}");
-    let mut entries = tokio::fs::read_dir(temp.path())
-        .await
-        .map_err(output_error)?;
-    let mut images = Vec::new();
-    while let Some(entry) = entries.next_entry().await.map_err(output_error)? {
-        let filename = entry.file_name();
-        if let Some(page) = filename
-            .to_str()
-            .and_then(|name| name.strip_prefix("page-"))
-            .and_then(|name| name.strip_suffix(".png"))
-            .and_then(|number| number.parse::<usize>().ok())
-        {
-            images.push((page, entry.path()));
-        }
-    }
-    images.sort_unstable_by_key(|(page, _)| *page);
-    if !images.iter().map(|(page, _)| *page).eq(start..=end) {
-        return Err(format!(
-            "pdftoppm did not produce all requested pages ({start}-{end})"
-        ));
-    }
-    Ok((temp, images))
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct PdfRenderOptions {
+    pub force_image: bool,
+    pub resize: ImageResizeOptions,
+    pub max_images: Option<u64>,
+    pub max_bytes: Option<u64>,
 }
 
-pub(crate) async fn push_image(
-    content: &mut Vec<UserContentBlock>,
-    image: &Path,
-) -> Result<String, String> {
-    let bytes = tokio::fs::read(image)
-        .await
-        .map_err(|error| format!("Could not read rendered PDF pages: {error}"))?;
-    let digest = digest_hex(&bytes);
-    content.push(UserContentBlock::Image(ImageContent {
-        kind_image: ImageKind::Image,
-        mime_type: "image/png".to_string(),
-        data: STANDARD.encode(&bytes),
-    }));
-    Ok(digest)
+/// One request owns one encoded image budget across text gaps and page ranges.
+pub(crate) struct PageRenderer<'a> {
+    path: &'a Path,
+    path_env: Option<&'a OsStr>,
+    edge: u32,
+    page_limit: u64,
+    remaining: u64,
+    images_left: u64,
+}
+
+async fn bounded_output(
+    stream: impl AsyncRead + Unpin,
+    limit: u64,
+    label: &str,
+) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    stream.take(limit + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other(format!(
+            "{label} exceeds {limit} bytes. Select fewer pages or use a smaller PDF."
+        )));
+    }
+    Ok(bytes)
+}
+
+impl<'a> PageRenderer<'a> {
+    fn new(path: &'a Path, path_env: Option<&'a OsStr>, options: PdfRenderOptions) -> Self {
+        let resize = options.resize;
+        let defaults = ImageResizeOptions::default();
+        Self {
+            path,
+            path_env,
+            edge: resize
+                .max_width
+                .min(resize.max_height)
+                .min(defaults.max_width)
+                .min(defaults.max_height),
+            page_limit: resize.max_bytes.min(defaults.max_bytes),
+            remaining: options
+                .max_bytes
+                .unwrap_or(u64::MAX)
+                .min(crate::read::MAX_IMAGE_BYTES),
+            images_left: options.max_images.unwrap_or(u64::MAX),
+        }
+    }
+
+    fn raw_limit(&self) -> u64 {
+        self.remaining.min(self.page_limit) / 4 * 3
+    }
+
+    pub(crate) async fn push_image(
+        &mut self,
+        content: &mut Vec<UserContentBlock>,
+        page: usize,
+    ) -> Result<String, String> {
+        // A complete base64 quartet encodes up to three bytes. Stop the child
+        // on the first excess byte, before allocating a base64 string.
+        if self.images_left == 0 {
+            return Err(format!(
+                "PDF page {page} exceeds the model image count limit. Select fewer pages."
+            ));
+        }
+        let limit = self.raw_limit();
+        if limit == 0 || self.edge == 0 {
+            return Err(format!(
+                "PDF image budget exhausted at page {page}. Select fewer pages or check image limits."
+            ));
+        }
+        let mut child = poppler_command("pdftoppm", self.path_env)
+            .args(["-png", "-scale-to"])
+            .arg(self.edge.to_string())
+            .arg("-f")
+            .arg(page.to_string())
+            .arg("-l")
+            .arg(page.to_string())
+            .arg("-singlefile")
+            .arg(self.path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| poppler_error("pdftoppm", error))?;
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let (bytes, errors, status) = tokio::try_join!(
+            bounded_output(stdout, limit, "PDF page PNG"),
+            bounded_output(stderr, 64 * 1024, "pdftoppm diagnostics"),
+            child.wait(),
+        )
+        .map_err(|error| format!("Could not render PDF page {page}: {error}"))?;
+        if !status.success() {
+            return Err(format!(
+                "pdftoppm failed ({status}): {}",
+                String::from_utf8_lossy(&errors).trim()
+            ));
+        }
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || !bytes.ends_with(b"IEND\xae\x42\x60\x82") {
+            return Err(format!(
+                "pdftoppm did not produce a complete PNG for page {page}"
+            ));
+        }
+        let digest = digest_hex(&bytes);
+        let data = STANDARD.encode(&bytes);
+        self.images_left -= 1;
+        self.remaining -= data.len() as u64;
+        content.push(UserContentBlock::Image(ImageContent {
+            kind_image: ImageKind::Image,
+            mime_type: "image/png".to_string(),
+            data,
+        }));
+        Ok(digest)
+    }
 }
 
 async fn render_range_detailed(
-    path: &Path,
+    mut renderer: PageRenderer<'_>,
     start: usize,
     end: usize,
     total: usize,
-    path_env: Option<&OsStr>,
 ) -> Result<PdfReadOutcome, PdfReadFailure> {
     let fail = |message: String| {
         let pages = failed_pages(start, end, &message);
         PdfReadFailure::with_pages(message, total, pages)
     };
-    let (_temp, images) = render_page_pngs(path, start, end, path_env)
-        .await
-        .map_err(fail)?;
     let mut content = vec![text_block(format!(
         "Read PDF pages {start}-{end} of {total}."
     ))];
     let mut pages = Vec::new();
-    for (page, image) in images {
-        let digest = push_image(&mut content, &image).await.map_err(fail)?;
+    for page in start..=end {
+        let digest = renderer
+            .push_image(&mut content, page)
+            .await
+            .map_err(fail)?;
         pages.push(PdfPageOutcome::rendered(
             page,
             "image",
@@ -375,12 +444,17 @@ fn page_text_usable(s: &str) -> bool {
 async fn extract_pages_detailed(
     path: &Path,
     pages: Option<&str>,
+    options: PdfRenderOptions,
     settings: &PdfReadSettings,
     path_env: Option<&OsStr>,
 ) -> Result<PdfReadOutcome, PdfReadFailure> {
     let (abs, total, start, end) = inspect_range(path, pages, settings, path_env)
         .await
         .map_err(PdfReadFailure::new)?;
+    let renderer = PageRenderer::new(&abs, path_env, options);
+    if options.force_image {
+        return render_range_detailed(renderer, start, end, total).await;
+    }
     let extracted = run_poppler("pdftotext", path_env, |command| {
         command
             .arg("-layout")
@@ -397,7 +471,7 @@ async fn extract_pages_detailed(
         Err(error) if is_password_error(&error) => {
             return Err(PdfReadFailure::new(PASSWORD_MESSAGE.to_string()));
         }
-        Err(_) => return render_range_detailed(&abs, start, end, total, path_env).await,
+        Err(_) => return render_range_detailed(renderer, start, end, total).await,
     };
     let raw = String::from_utf8_lossy(&out.stdout);
     let mut parts: Vec<&str> = raw.split('\u{c}').collect();
@@ -405,53 +479,23 @@ async fn extract_pages_detailed(
         parts.pop();
     }
     if parts.len() != end - start + 1 {
-        return render_range_detailed(&abs, start, end, total, path_env).await;
+        return render_range_detailed(renderer, start, end, total).await;
     }
     let usable: Vec<bool> = parts.iter().map(|s| page_text_usable(s)).collect();
     if !usable.iter().any(|u| *u) {
-        return render_range_detailed(&abs, start, end, total, path_env).await;
+        return render_range_detailed(renderer, start, end, total).await;
     }
     if usable.iter().all(|u| *u) {
         return Ok(assemble_text_pages_detailed(start, total, &parts));
     }
-    let mut rendered: Vec<(usize, PathBuf)> = Vec::new();
-    let mut temps = Vec::new();
-    let mut idx = 0;
-    while idx < usable.len() {
-        if usable[idx] {
-            idx += 1;
-            continue;
-        }
-        let run_start = idx;
-        while idx < usable.len() && !usable[idx] {
-            idx += 1;
-        }
-        let first = start + run_start;
-        let last = start + idx - 1;
-        let (temp, images) = match render_page_pngs(&abs, first, last, path_env).await {
-            Ok(value) => value,
-            Err(message) => {
-                let pages = failed_pages(first, last, &message);
-                return Err(PdfReadFailure::with_pages(message, total, pages));
-            }
-        };
-        rendered.extend(images);
-        temps.push(temp);
-    }
-    let outcome = assemble_mixed_pages(start, end, total, &parts, &usable, &rendered).await;
-    drop(temps);
-    outcome
+    assemble_mixed_pages(start, end, total, &parts, &usable, renderer).await
 }
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "pdftotext 子进程需保留参数与输出/错误语义"
+    reason = "Poppler 子进程需保留参数与输出/错误语义"
 )]
-async fn run_poppler(
-    program: &str,
-    path_env: Option<&OsStr>,
-    args: impl FnOnce(&mut Command),
-) -> Result<Output, String> {
+fn poppler_command(program: &str, path_env: Option<&OsStr>) -> Command {
     let mut command = Command::new(program);
     command
         .kill_on_drop(true)
@@ -460,14 +504,31 @@ async fn run_poppler(
     if let Some(path_env) = path_env {
         command.env("PATH", path_env);
     }
+    command
+}
+
+fn poppler_error(program: &str, error: std::io::Error) -> String {
+    if error.kind() == ErrorKind::NotFound {
+        format!(
+            "{program} was not found. Install Poppler with `apt install poppler-utils` or `brew install poppler`."
+        )
+    } else {
+        format!("Could not run {program}: {error}")
+    }
+}
+
+async fn run_poppler(
+    program: &str,
+    path_env: Option<&OsStr>,
+    args: impl FnOnce(&mut Command),
+) -> Result<Output, String> {
+    let mut command = poppler_command(program, path_env);
     args(&mut command);
-    let output = command.output().await.map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            format!("{program} was not found. Install Poppler with `apt install poppler-utils` or `brew install poppler`.")
-        } else {
-            format!("Could not run {program}: {error}")
-        }
-    })?;
+    let output = command
+        .output()
+        .await
+        .map_err(|error| poppler_error(program, error))?;
+
     if !output.status.success() {
         return Err(format!(
             "{program} failed ({}): {}",
@@ -476,4 +537,60 @@ async fn run_poppler(
         ));
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn png_read_is_bounded_by_both_page_and_request() {
+        let resize = ImageResizeOptions {
+            max_bytes: 8,
+            max_width: 900,
+            ..ImageResizeOptions::default()
+        };
+        let renderer = PageRenderer::new(
+            Path::new("test.pdf"),
+            None,
+            PdfRenderOptions {
+                resize,
+                ..Default::default()
+            },
+        );
+        assert_eq!(renderer.edge, 900);
+        assert_eq!(renderer.remaining, 50 * 1024 * 1024);
+        assert_eq!(renderer.raw_limit(), 6);
+        assert_eq!(
+            bounded_output(&b"123456"[..], renderer.raw_limit(), "PNG")
+                .await
+                .unwrap(),
+            b"123456"
+        );
+        assert!(
+            bounded_output(&b"1234567"[..], renderer.raw_limit(), "PNG")
+                .await
+                .is_err()
+        );
+        let mut renderer = PageRenderer::new(
+            Path::new("test.pdf"),
+            None,
+            PdfRenderOptions {
+                resize,
+                max_bytes: Some(7),
+                max_images: Some(0),
+                ..Default::default()
+            },
+        );
+        let mut content = Vec::new();
+        let error = renderer.push_image(&mut content, 2).await.unwrap_err();
+        assert!(error.contains("model image count limit"));
+        assert!(content.is_empty());
+        assert_eq!(renderer.raw_limit(), 3);
+        assert!(
+            bounded_output(&b"1234"[..], renderer.raw_limit(), "PNG")
+                .await
+                .is_err()
+        );
+    }
 }

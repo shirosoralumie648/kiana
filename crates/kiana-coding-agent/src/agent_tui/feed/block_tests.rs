@@ -190,6 +190,27 @@ fn wide_screen(feed: &mut Feed) -> String {
 }
 
 #[test]
+fn output_limit_offers_continue_in_the_selected_language() {
+    for (locale, reason, action) in [
+        (Locale::Chinese, "达到单次输出上限", "继续"),
+        (Locale::English, "output limit", "continue"),
+    ] {
+        let mut feed = Feed::default();
+        feed.set_locale(locale);
+        feed.update(
+            "turn/completed",
+            &json!({"turn":{"status":"failed","error":{"message":crate::terminal_ui::events::OUTPUT_LIMIT_WARNING}}}),
+        );
+        let visible = screen(&mut feed);
+        assert!(
+            visible.contains(reason) && visible.contains(action),
+            "{visible}"
+        );
+        assert!(!visible.contains("/compact"), "{visible}");
+    }
+}
+
+#[test]
 fn no_answer_failure_shows_chinese_guidance_in_live_and_replayed_paths() {
     let mut feed = Feed::default();
     let exhausted = kiana_core::content_retry::no_answer_failure_message(2);

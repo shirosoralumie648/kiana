@@ -90,7 +90,15 @@ type ConversationState = {
   toolOutput: string;
   reviewPath: string | undefined;
   pending: Baseline | undefined;
-  unsent: { id: number; mode: 'agent' | 'work'; text: string; tags?: ComposerTag[] } | undefined;
+  unsent:
+    | {
+        id: number;
+        mode: 'agent' | 'work';
+        workDraft?: number | undefined;
+        text: string;
+        tags?: ComposerTag[];
+      }
+    | undefined;
   failure: string;
   error: string;
   fallbackNotice: string;
@@ -173,7 +181,7 @@ export class Project {
   // The model that actually answered was a fallback, and why.
   private fallbackNotice = '';
   // A message that never ran. The panel puts it back into the input box.
-  private unsent: { id: number; mode: 'agent' | 'work'; text: string; tags?: ComposerTag[] } | undefined;
+  private unsent: ConversationState['unsent'];
   private unsentCount = 0;
   private activeFile: string | undefined;
   private queues = new Map<string, QueueItem[]>();
@@ -301,7 +309,7 @@ export class Project {
     return review;
   }
   visible(visible: boolean) {
-    this.work?.show(this.mode === 'work' && visible);
+    this.work?.show(visible && this.selected);
     if (!this.selected) this.environmentStatus?.hide();
     else this.updateEnvironmentStatus();
     if (visible && this.host?.ready) this.schedule();
@@ -983,8 +991,20 @@ export class Project {
     this.render();
   }
 
-  private giveBack(text: string, mode: 'agent' | 'work', tags?: ComposerTag[], sessionId?: string) {
-    const returned = { id: ++this.unsentCount, mode, text, ...(tags?.length ? { tags } : {}) };
+  private giveBack(
+    text: string,
+    mode: 'agent' | 'work',
+    tags?: ComposerTag[],
+    sessionId?: string,
+    workDraft = this.work?.draftSlot,
+  ) {
+    const returned = {
+      id: ++this.unsentCount,
+      mode,
+      workDraft: mode === 'work' ? workDraft : undefined,
+      text,
+      ...(tags?.length ? { tags } : {}),
+    };
     if (mode === 'agent' && sessionId && sessionId !== this.snapshot?.session_id) {
       const saved = this.states.get(sessionId);
       if (saved) saved.unsent = returned;
@@ -1103,13 +1123,17 @@ export class Project {
     confirmSensitive = false,
     originMode = this.mode,
     sessionId = this.snapshot?.session_id,
+    request?: Record<string, unknown>,
   ): Promise<boolean> {
     if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return false;
+    const workDraft = this.work?.draftSlot;
+    const originalDesk = request?.workEpoch === this.work?.epoch;
     let taken = false;
     try {
-      taken = await this.send(text, tags, confirmSensitive, originMode, sessionId);
+      taken = await this.send(text, tags, confirmSensitive, originMode, sessionId, request);
     } finally {
-      if (!taken) this.giveBack(text, originMode, tags, sessionId);
+      if (!taken && (originMode !== 'work' || originalDesk))
+        this.giveBack(text, originMode, tags, sessionId, workDraft);
     }
     return taken;
   }
@@ -1306,6 +1330,7 @@ export class Project {
     confirmSensitive = false,
     originMode = this.mode,
     sessionId = this.snapshot?.session_id,
+    request?: Record<string, unknown>,
   ): Promise<boolean> {
     const host = this.host;
     if (!text.trim() && !tags.some((tag) => tag.kind === 'image')) return false;
@@ -1324,6 +1349,12 @@ export class Project {
     if (text.length > 32000) return this.refuse('消息超过 32000 个字符，没有发出。请分成几条发。');
     if (this.mode === 'work') {
       if (tags.length) return this.refuse('Work 模式暂不支持引用和图片，请切回 Agent 模式再发。');
+      const selected = () =>
+        request?.mode === 'work' &&
+        this.mode === 'work' &&
+        this.isCurrentWorkRow(request.scope, request.selection, request.workEpoch);
+      if (!selected() || !(await this.verifyWorkTarget(request?.workEpoch)) || !selected())
+        return this.refuse('管家已切换或还没有连上，消息没有发出。');
       return (await this.work?.send(text.trim())) === true;
     }
     if (/^\/plan(?:\s|$)/.test(text.trim()) && this.snapshot?.planning) {
@@ -2014,14 +2045,42 @@ export class Project {
     const work = this.work;
     const ticket = work?.tickets.find((t) => t.taskId === taskId);
     if (!work || !ticket) return;
+    const selection = this.panel.selectionRevision;
+    const epoch = work.epoch;
+    if (!epoch) return;
     const choice = work.decisions(ticket)[index];
-    if (!choice) return;
+    if (
+      !choice ||
+      !(await work.verify(epoch)) ||
+      this.mode !== 'work' ||
+      !this.isCurrentWorkRow(this.scope, selection, epoch)
+    )
+      return;
     const ok = await vscode.window.showWarningMessage(
       choice.label,
       { modal: true, detail: choice.detail },
       '确认',
     );
-    if (this.selected && ok === '确认') await work.decide(choice);
+    if (
+      ok === '确认' &&
+      (await work.verify(epoch)) &&
+      this.mode === 'work' &&
+      this.isCurrentWorkRow(this.scope, selection, epoch)
+    )
+      await work.decide(choice, epoch);
+  }
+
+  async verifyWorkTarget(epoch: unknown) {
+    return (await this.work?.verify(epoch)) === true;
+  }
+
+  isCurrentWorkRow(scope: unknown, selection: unknown, epoch: unknown) {
+    return (
+      this.selected &&
+      this.scope === scope &&
+      this.panel.selectionRevision === selection &&
+      this.work?.matchesDestination(epoch) === true
+    );
   }
 
   focusWorkTicket(taskId: string) {
@@ -2034,6 +2093,7 @@ export class Project {
     this.render();
     void this.view?.webview.postMessage({
       action: 'focusWorkTicket',
+      workEpoch: this.work?.epoch,
       scope: this.scope,
       id: taskId,
     });
@@ -2863,7 +2923,7 @@ export class Project {
         if (m.value !== 'agent' && m.value !== 'work') return;
         this.changeMode(m.value);
         if (this.mode === 'work') this.recordOpen = false;
-        this.work?.show(this.mode === 'work');
+        this.work?.show(this.view?.visible === true);
         this.render();
         return;
       case 'conversationTerminal':
@@ -2914,6 +2974,7 @@ export class Project {
             m.confirmSensitive === true,
             m.mode === 'agent' || m.mode === 'work' ? m.mode : this.mode,
             isText(m.conversationId) ? m.conversationId : this.snapshot?.session_id,
+            m,
           );
         return;
       case 'steer':
@@ -3014,7 +3075,13 @@ export class Project {
         return;
       }
       case 'workDecision':
-        if (isText(m.id) && typeof m.index === 'number') await this.workDecision(m.id, m.index);
+        if (
+          this.mode === 'work' &&
+          this.isCurrentWorkRow(m.scope, m.selection, m.workEpoch) &&
+          isText(m.id) &&
+          typeof m.index === 'number'
+        )
+          await this.workDecision(m.id, m.index);
         return;
       case 'diff':
         if (isText(m.path)) {
@@ -3194,15 +3261,11 @@ export class Project {
           label: unreadFailure ? `失败 · ${t.objective}` : t.objective,
           detail: `${unreadFailure ? '查看工单 · ' : ''}${t.state} · ${info.route} · ${info.result}`,
           tooltip: `${info.routeDetail}\n${info.resultDetail}`,
-          ...(unreadFailure
-            ? {
-                command: {
-                  title: '在 Work 中查看失败工单',
-                  command: 'kiana.workTicket',
-                  arguments: [t.taskId],
-                },
-              }
-            : {}),
+          command: {
+            title: '在 Work 中查看工单',
+            command: 'kiana.workTicket',
+            arguments: [t.taskId, this.scope, this.panel.selectionRevision, work?.epoch],
+          },
         };
       }),
       ...(work && !work.activity.length
@@ -3229,7 +3292,8 @@ export class Project {
     void this.view?.webview.postMessage({
       action: 'state',
       mode: this.mode,
-      ready: this.host?.ready === true && !this.switching && !this.sessionUncertain,
+      ready:
+        this.host?.ready === true && !this.switching && !this.sessionUncertain && (agent || !!work?.epoch),
       status: this.status,
       canConnect: !!this.host,
       trusted: vscode.workspace.isTrusted,
@@ -3249,7 +3313,7 @@ export class Project {
       turnId: agent ? this.snapshot?.active_turn?.turn_id : undefined,
       error: [this.error, this.failure].filter(Boolean).join(' ') || (!agent ? work?.warning : ''),
       unsent:
-        this.unsent?.mode === this.mode
+        this.unsent?.mode === this.mode && (agent || this.unsent.workDraft === work?.draftSlot)
           ? {
               id: this.unsent.id,
               text: this.unsent.text,
@@ -3321,10 +3385,15 @@ export class Project {
       settings: this.settings?.values.editor,
       version: this.settings?.version,
       location: work?.destination,
+      workEpoch: agent ? undefined : work?.epoch,
+      workDraft: agent ? undefined : work?.draftSlot,
+      selection: this.panel.selectionRevision,
       tickets: agent
         ? []
         : (work?.tickets ?? []).map((t) => ({
             id: t.taskId,
+            workEpoch: work?.epoch,
+            selection: this.panel.selectionRevision,
             objective: t.objective,
             project: t.project,
             state: t.state,

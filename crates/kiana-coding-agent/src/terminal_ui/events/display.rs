@@ -62,6 +62,38 @@ pub(super) fn summarize_tool(item: &mut Value, result: &Value, declined: bool) {
 }
 
 impl Events {
+    pub(super) fn end_assistant(&mut self, message: &Value, output: &mut Vec<Value>) {
+        let mut body = content(message);
+        let partial = !body.trim().is_empty();
+        if let Some(id) = self.length_row.take()
+            && let Some(timestamp) = continued_from(message)
+            && let Some(previous) = self.last_assistant.as_ref()
+            && previous["timestamp"].as_i64() == Some(timestamp)
+            && self.text_id.is_none()
+        {
+            self.retry_reuse = Some(id);
+            body.insert_str(0, &content(previous));
+        }
+        self.last_assistant = Some(message.clone());
+        let ended = self.end_message(&body, output);
+        if message["stopReason"] == "length" {
+            self.length_row = ended.clone();
+        }
+        self.retry_reuse =
+            (message["stopReason"] == "error" && partial && continued_from(message).is_none())
+                .then_some(ended)
+                .flatten();
+        for call in message["content"].as_array().into_iter().flatten() {
+            if call["type"] == "toolCall"
+                && let Some(id) = call["id"].as_str()
+            {
+                self.announced.insert(id.to_owned(), call.clone());
+            }
+        }
+        self.set_message_failure(message);
+        self.interrupted = message["stopReason"] == "aborted";
+    }
+
     pub(super) fn set_message_failure(&mut self, message: &Value) {
         self.loop_failure_detail = (message["rawStopReason"] == "loopDetected").then(|| {
             message["errorMessage"]
@@ -70,7 +102,7 @@ impl Events {
                 .to_owned()
         });
         if message["stopReason"] == "length" {
-            self.failure = super::assistant_failure(message);
+            self.failure = Some(super::length_failure(message));
             return;
         }
         self.failure = (message["stopReason"] == "error").then(|| {
@@ -84,4 +116,10 @@ impl Events {
             }
         });
     }
+}
+
+pub(crate) fn continued_from(message: &Value) -> Option<i64> {
+    message["diagnostics"].as_array()?.iter().find(|item| {
+        item["type"] == kiana_agent_core::agent_loop::TEXT_CONTINUATION
+    })?["details"]["previousTimestamp"].as_i64()
 }

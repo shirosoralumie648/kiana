@@ -18,7 +18,7 @@ def main():
     terminal.proc = subprocess.Popen(
         [cli, "--offline", "--app", "agent"],
         stdin=slave, stdout=slave, stderr=slave,
-        env={**os.environ, "TERM": "xterm-256color"},
+        env={**os.environ, "TERM": "xterm-256color", "KIANA_LANG": "zh"},
         close_fds=True,
     )
     os.close(slave)

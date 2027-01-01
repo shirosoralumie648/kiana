@@ -980,7 +980,7 @@ async fn should_not_execute_tool_calls_from_a_length_truncated_assistant_message
         .unwrap_or_default();
     assert_eq!(
         text,
-        "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+        "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete, shorter arguments. For a large file, write the first part, then use separate edits to append the remaining parts without overwriting earlier content."
     );
 
     // 循环继续，让模型可以重发这个工具调用。

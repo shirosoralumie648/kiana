@@ -169,9 +169,44 @@ test('key settings work on a narrow display and forget the one-time secret',
     await page.goto(f.origin+'/keys');
     await page.getByRole('button',{name:'轮换'}).click();
     await page.locator('#rotate-key [name=hours]').fill('0');
-    await page.locator('#rotate-key button[type=submit]').click();
-    await page.locator('#reveal[open]').waitFor();
-    await page.locator('#reveal form button').click();
+    // Close the reveal before the replacement list arrives. The old key must
+    // no longer offer actions, even if that request is still in flight.
+    const previous=Promise.withResolvers();
+    const submit=Promise.withResolvers();
+    const refresh=Promise.withResolvers();
+    let first=true;
+    await page.route('**'+endpoint,async route=>{
+      if(route.request().method()==='POST')await submit.promise;
+      else if(first){first=false;await previous.promise;}
+      else await refresh.promise;
+      await route.continue();
+    });
+    const keyRequest=method=>page.waitForRequest(req=>req.url()===f.origin+endpoint&&req.method()===method);
+    try {
+      // A refresh started on tab focus must not re-enable the old buttons
+      // when its response arrives during a rotation.
+      const stale=keyRequest('GET');
+      await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+      const oldRequest=await stale;
+      const rotation=keyRequest('POST');
+      await page.locator('#rotate-key button[type=submit]').click();
+      await rotation;
+      previous.resolve();
+      await (await oldRequest.response()).finished();
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      assert.equal(await page.locator('#key-list button:enabled').count(),0);
+      assert.equal(await page.locator('#create-key button').isDisabled(),true);
+      submit.resolve();
+      await page.locator('#reveal[open]').waitFor();
+      await page.locator('#reveal form button').click();
+      await page.waitForFunction(()=>document.getElementById('secret').textContent==='');
+      assert.equal(await page.locator('#key-list button').count(),0);
+      assert.equal(await page.locator('#create-key button').isDisabled(),true);
+    } finally {
+      previous.resolve();
+      submit.resolve();
+      refresh.resolve();
+    }
     await page.getByRole('button',{name:'停用'}).click();
     await page.getByText('Browser CI · 已停用',{exact:true}).waitFor();
     await page.getByRole('button',{name:'删除'}).first().click();

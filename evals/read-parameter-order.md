@@ -4,11 +4,11 @@
 `read_parameter_order.py` 做离线确定性回放；真实模型配对试验需要本机 loopback 模型服务，
 本次没有运行。
 
-## 离线结果（2026-12-26 本地运行）
+## 离线结果（2027-01-01 本地运行）
 
 固定 `crates/kiana-tools/tests/fixtures/tool-definitions.golden.json` 里的 `read` 声明文案，
-只把 `properties` 键序从 `path, offset, limit, previewVersion, byteStart, byteEnd, pages` 倒成
-`pages, byteEnd, byteStart, previewVersion, limit, offset, path`。两份声明的字段类型、说明、默认值和 `required`
+只把 `properties` 键序从 `path, offset, limit, previewVersion, byteStart, byteEnd, pages, pdfImage` 倒成
+`pdfImage, pages, byteEnd, byteStart, previewVersion, limit, offset, path`。两份声明的字段类型、说明、默认值和 `required`
 完全一致；说明串错或增加必填的变体会被“只差键序”检查拒绝。
 
 用 56 行合成文件（`line 01` 到 `line 56`）回放六个范围：`1-1`、`1-20`、`11-30`、`21-40`、
@@ -17,6 +17,7 @@
 
 - 两份声明送进参数校验和读取回放，校验结果、错误信息和逐行输出全部相同。
 - 漏传 `path` 时，两份声明都拒绝，错误信息一致。
+- 两份声明都允许省略 `pdfImage` 或传入布尔值。类型测试确认两边都拒绝字符串、数字、空值、数组和对象。
 - 反证：`offset=21, limit=20` 读第 21 到 40 行；互换为 `offset=20, limit=21` 后，两份声明
   都能读，但多读第 20 行（21 行对 20 行），说明比较能发现 offset/limit 语义差异。
 

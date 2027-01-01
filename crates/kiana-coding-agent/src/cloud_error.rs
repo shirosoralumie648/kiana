@@ -4,11 +4,11 @@
 //! 查本地化文案，每类给一句不同的下一步。
 
 use kiana_config::cloud::CloudError;
-use kiana_selectors::render_core::i18n::resolve_supported_locale;
+use kiana_selectors::render_core::i18n::{detect_locale_from_env, resolve_supported_locale};
 
 use crate::terminal_ui::locale::Locale;
 
-/// 命令行入口的语言来源只有 `KIANA_LANG`，没有就默认中文。
+/// 命令行保留显式语言偏好，否则跟随系统语言。
 pub(crate) fn locale_from_env() -> Locale {
     match std::env::var("KIANA_LANG")
         .ok()
@@ -16,7 +16,11 @@ pub(crate) fn locale_from_env() -> Locale {
         .and_then(resolve_supported_locale)
     {
         Some("en") => Locale::English,
-        _ => Locale::Chinese,
+        Some(_) => Locale::Chinese,
+        None => match detect_locale_from_env().as_str() {
+            "zh" | "zh-TW" => Locale::Chinese,
+            _ => Locale::English,
+        },
     }
 }
 

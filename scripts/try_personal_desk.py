@@ -28,7 +28,7 @@ def local_binary():
 def tour(binary, root, *, team=False, tui=False):
     # Do not inherit the real agent profile, provider keys, project overrides,
     # session locations, remote endpoints or proxy environment variables.
-    env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR", "PATHEXT") if k in os.environ}
+    env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR", "PATHEXT", "KIANA_LANG") if k in os.environ}
     env.update(HOME=str(root), USERPROFILE=str(root), LANG="C.UTF-8", TERM="xterm-256color",
                TMPDIR=str(root), TEMP=str(root), TMP=str(root),
                XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"),

@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kiana_ai::types::JsonValue;
+#[cfg(unix)]
+use kiana_ext_api::events::FindToolResultEvent;
 use kiana_ext_api::tool_types::ToolDefinition;
 #[cfg(unix)]
 use kiana_tools::find::FindSortOrder;
@@ -48,6 +50,8 @@ mode="${FAKE_FD_MODE:-files}"
 case "$mode" in
   error) echo "fake fd failure" >&2; exit 2 ;;
   partial) echo "alpha.txt"; echo "fake fd failure" >&2; exit 2 ;;
+  signalled) echo "alpha.txt"; kill -KILL "$$" ;;
+  partial-sensitive) printf '%s\000%s\000' "$last/secrets/hidden.txt" "$last/public.txt"; echo "fake fd failure at $last/secrets/private.txt" >&2; exit 2 ;;
   filtered)
     printf '%s\000' "$last/secrets/hidden
 fragment.txt" "$last/public.txt"
@@ -68,7 +72,7 @@ fragment.txt" "$last/public.txt"
       printf '%s-%d.txt\n' "$(printf 'z%.0s' $(seq 1 6000))" "$i"
       i=$((i+1))
     done
-    exit 0 ;;
+    exit "${FAKE_FD_EXIT:-0}" ;;
 esac
 if [ -n "$FAKE_FD_OUTPUT" ]; then
   count=0
@@ -660,6 +664,25 @@ async fn fd_error_without_output_is_an_error() {
 async fn fd_error_with_output_keeps_the_results() {
     let temp = TempDir::new().expect("temp");
     let definition = find_definition(temp.path().to_string_lossy().into_owned(), None);
+    let complete = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[("FAKE_FD_OUTPUT", "alpha.txt".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "*.txt" }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("successful search")
+        },
+    )
+    .await;
+    assert_eq!(text_output(&complete), "alpha.txt");
+    assert_eq!(complete.details, JsonValue::Null);
+    assert!(complete.structured_content.is_none());
+
     let result = with_fake_tool(
         "fd",
         FAKE_FD,
@@ -675,7 +698,184 @@ async fn fd_error_with_output_keeps_the_results() {
         },
     )
     .await;
-    assert_eq!(text_output(&result), "alpha.txt");
+    assert_eq!(
+        text_output(&result),
+        "alpha.txt\n\n[Search failed after finding results; results may be incomplete]"
+    );
+    assert_eq!(result.details, json!({ "isPartial": true }));
+    assert_eq!(
+        result.structured_content,
+        Some(json!({ "isPartial": true }))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fd_partial_error_preserves_path_sort_scan_cap_and_limit_count() {
+    let temp = TempDir::new().expect("temp");
+    let definition = create_find_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(FindToolOptions {
+            sort: FindSortOrder::Path,
+            max_scan_entries: 4,
+            ..Default::default()
+        }),
+    );
+    let result = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[
+            (
+                "FAKE_FD_OUTPUT",
+                "z.txt\ny.txt\nf.txt\nb.txt\na.txt\ne.txt".to_string(),
+            ),
+            ("FAKE_FD_EXIT", "2".to_string()),
+        ],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "*.txt", "limit": 2 }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("keep and sort matches before reporting a partial result")
+        },
+    )
+    .await;
+    let output = text_output(&result);
+    assert!(
+        output.starts_with("a.txt\nb.txt\n\n[2 results limit reached"),
+        "{output}"
+    );
+    assert!(output.contains("maxScanEntries (4)"), "{output}");
+    assert!(output.contains("results may be incomplete"), "{output}");
+    assert_eq!(result.details["resultLimitReached"], json!(2));
+    assert_eq!(result.details["isPartial"], json!(true));
+    assert_eq!(result.structured_content, Some(result.details.clone()));
+
+    let typed_event: FindToolResultEvent = serde_json::from_value(json!({
+        "type": "tool_result",
+        "toolCallId": "partial-find",
+        "input": { "pattern": "*.txt", "limit": 2 },
+        "content": result.content.clone(),
+        "structuredContent": result.structured_content.clone(),
+        "isError": false,
+        "toolName": "find",
+        "details": result.details.clone()
+    }))
+    .expect("typed find result event accepts partial metadata");
+    assert_eq!(typed_event.structured_content, Some(result.details.clone()));
+    assert_eq!(
+        typed_event.details.as_ref().unwrap().result_limit_reached,
+        Some(2.0)
+    );
+    let round_trip = serde_json::to_value(typed_event).expect("serialize typed find event");
+    assert_eq!(round_trip["structuredContent"], result.details);
+    assert_eq!(round_trip["details"], json!({ "resultLimitReached": 2 }));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fd_partial_error_does_not_expose_filtered_stderr_paths() {
+    let temp = TempDir::new().expect("temp");
+    let secret_root = temp.path().join("secrets");
+    let definition = create_find_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(FindToolOptions {
+            path_filter: Some(Arc::new(move |path| !path.starts_with(&secret_root))),
+            ..Default::default()
+        }),
+    );
+    let result = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[("FAKE_FD_MODE", "partial-sensitive".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "*.txt" }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("retain allowed match without displaying filtered stderr path")
+        },
+    )
+    .await;
+    let output = text_output(&result);
+    assert!(output.starts_with(
+        "public.txt\n\n[Search failed after finding results; results may be incomplete]"
+    ));
+    assert!(!output.contains("secrets"));
+    assert!(!output.contains("private.txt"));
+    assert_eq!(result.details["isPartial"], json!(true));
+    assert_eq!(result.structured_content, Some(result.details.clone()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fd_failure_with_all_paths_blocked_hides_stderr_and_stays_an_error() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().to_owned();
+    let definition = create_find_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(FindToolOptions {
+            path_filter: Some(Arc::new(move |path| path == root.as_path())),
+            ..Default::default()
+        }),
+    );
+    let error = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[("FAKE_FD_MODE", "partial-sensitive".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "*.txt" }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect_err("no allowed matches")
+        },
+    )
+    .await;
+    assert_eq!(error.message, "fd exited with code 2");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_while_accepting_a_match_takes_priority_over_fd_failure() {
+    let temp = TempDir::new().unwrap();
+    let signal = CancellationToken::new();
+    let cancel = signal.clone();
+    let definition = create_find_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(FindToolOptions {
+            path_filter: Some(Arc::new(move |path| {
+                if path.ends_with("public.txt") {
+                    cancel.cancel();
+                }
+                true
+            })),
+            ..Default::default()
+        }),
+    );
+    let error = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[("FAKE_FD_MODE", "partial-sensitive".to_string())],
+        || async {
+            execute_with_signal(
+                &definition,
+                json!({ "pattern": "*.txt" }),
+                &signal,
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect_err("cancelled after receiving matches")
+        },
+    )
+    .await;
+    assert_eq!(error.message, "Operation aborted");
 }
 
 /// 回归：`fd` 会原样打印非 UTF-8 文件名（Linux 上合法）。TS 的 readline 用 `StringDecoder`
@@ -749,6 +949,70 @@ async fn details_key_order_matches_ts_when_limit_and_truncation_both_hit() {
         ["resultLimitReached", "truncation"]
     );
     assert_eq!(details["resultLimitReached"], json!(9));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_fd_keeps_byte_truncation_and_appends_the_partial_notice() {
+    let temp = TempDir::new().unwrap();
+    let definition = find_definition(temp.path().to_string_lossy().into_owned(), None);
+    let result = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[
+            ("FAKE_FD_MODE", "big-lines".to_string()),
+            ("FAKE_FD_EXIT", "2".to_string()),
+        ],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "*.txt", "limit": 9 }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("keep truncated matches")
+        },
+    )
+    .await;
+    let output = text_output(&result);
+    let truncation = &result.details["truncation"];
+    assert_eq!(truncation["truncated"], json!(true));
+    assert_eq!(truncation["maxBytes"], json!(51200));
+    assert_eq!(truncation["outputLines"], json!(8));
+    assert!(output.starts_with(truncation["content"].as_str().unwrap()));
+    assert!(output.contains("50.0KB limit reached"));
+    assert!(output.ends_with("[Search failed after finding results; results may be incomplete]"));
+    assert_eq!(result.details["resultLimitReached"], json!(9));
+    assert_eq!(result.details["isPartial"], json!(true));
+    assert_eq!(result.structured_content, Some(result.details.clone()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fd_killed_by_signal_after_output_is_partial_without_user_cancellation() {
+    let temp = TempDir::new().unwrap();
+    let definition = find_definition(temp.path().to_string_lossy().into_owned(), None);
+    let result = with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[("FAKE_FD_MODE", "signalled".to_string())],
+        || async {
+            execute(
+                &definition,
+                json!({ "pattern": "*.txt" }),
+                &TestContext::new(temp.path()),
+            )
+            .await
+            .expect("signal without cancellation keeps visible matches")
+        },
+    )
+    .await;
+    assert_eq!(
+        text_output(&result),
+        "alpha.txt\n\n[Search failed after finding results; results may be incomplete]"
+    );
+    assert_eq!(result.details, json!({ "isPartial": true }));
+    assert_eq!(result.structured_content, Some(result.details.clone()));
 }
 
 /// 自定义操作还 pending 时中止必须立即 reject（TS 在 execute 开头就注册 onAbort）。
@@ -1270,6 +1534,7 @@ printf '%s\n' "$last/src/main.rs" "$last/src/lib.rs" "$last/src/nested/deep.rs" 
         std::fs::write(root.join("target.txt"), "x").unwrap();
         std::fs::write(root.join("dir_target/secret.json"), "x").unwrap();
         std::os::unix::fs::symlink("target.txt", root.join("config.json")).unwrap();
+        std::os::unix::fs::symlink("target.txt", root.join("link.txt")).unwrap();
         std::os::unix::fs::symlink("../target.txt", root.join("dir_target/nested_link.json"))
             .unwrap();
         std::os::unix::fs::symlink("dir_target", root.join("linked_dir")).unwrap();
@@ -1304,6 +1569,33 @@ printf '%s\n' "$last/target.txt" "$last/dir_target/secret.json"
         assert_eq!(
             text_output(&exit_one_result),
             "config.json\ndir_target/nested_link.json"
+        );
+        assert_eq!(exit_one_result.details, json!(null));
+
+        // rg 已输出路径后以 1 退出，即使 stderr 为空也必须保留结果并标为不完整。
+        let partial_bin = root.join("bin-rg-partial-exit1");
+        write_bin(
+            &partial_bin,
+            "rg",
+            "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' \"$last/target.txt\"\nexit 1\n",
+        );
+        let partial_def = find_with_tools_env(root, &partial_bin);
+        // rg 输出了文件，glob 未命中时也不能以符号链接补充结果掩盖异常。
+        let error = execute(&partial_def, json!({ "pattern": "*.json" }), &ctx)
+            .await
+            .expect_err("nonempty rg output with exit 1 is a failure");
+        assert_eq!(error.message, "ripgrep exited with code 1");
+        let partial_result = execute(&partial_def, json!({ "pattern": "*.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            text_output(&partial_result),
+            "target.txt\n\n[Search failed after finding results; results may be incomplete]"
+        );
+        assert_eq!(partial_result.details["isPartial"], json!(true));
+        assert_eq!(
+            partial_result.structured_content,
+            Some(partial_result.details.clone())
         );
     }
 }

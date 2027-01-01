@@ -4,6 +4,7 @@ mod archive;
 mod bash;
 pub(crate) mod desk;
 mod groups;
+mod history;
 mod hooks;
 mod labels;
 mod loop_display;
@@ -161,6 +162,7 @@ impl Feed {
         );
         let mut tools = Events::default();
         tools.start(&session.session_id(), "history");
+        let mut length_row = None;
         for e in session.foreground_entries() {
             if let kiana_session_core::session_manager::SessionEntry::ModelChange(change) = &e {
                 feed.model_list
@@ -172,6 +174,10 @@ impl Feed {
                 continue;
             };
             let body = content(&value);
+            if value["role"] == "system" {
+                continue;
+            }
+            let previous_length = length_row.take();
             match value["role"].as_str() {
                 Some("bashExecution") => {
                     let command = text(&value["command"]).to_owned();
@@ -185,9 +191,7 @@ impl Feed {
                 Some("assistant") => {
                     feed.thinking_message(&value, true);
                     feed.end_thinking();
-                    if !body.trim().is_empty() {
-                        feed.rows.push(Entry::Message(String::new(), body))
-                    }
+                    length_row = feed.history_answer(&value, body, previous_length);
                     if value["stopReason"] == "error" {
                         if value["rawStopReason"] == "loopDetected" {
                             feed.loop_failure(
@@ -401,6 +405,18 @@ impl Feed {
             FailureKind, diagnose, endpoint_network_hint, hint, safe_detail,
         };
         let raw = message.as_str().unwrap_or("请求失败");
+        if raw == crate::terminal_ui::events::OUTPUT_LIMIT_REFUSAL {
+            self.note(true, raw);
+            return;
+        }
+        if raw == crate::terminal_ui::events::OUTPUT_LIMIT_WARNING {
+            let body = match self.locale {
+                Locale::Chinese => "回答达到单次输出上限，尚未完成。可输入“继续”接着写。",
+                Locale::English => raw,
+            };
+            self.note(true, body);
+            return;
+        }
         if kiana_core::content_retry::is_no_answer_failure(raw) {
             let body = if raw.contains("/model") {
                 raw.to_owned()

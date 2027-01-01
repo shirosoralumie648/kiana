@@ -71,12 +71,10 @@ fn fake_renderer(dir: &Path) {
         &format!(
             r#"set -eu
 [ "$#" -eq 9 ]
-[ "$1 $2 $3 $4 $6" = "-png -r 150 -f -l" ]
-page=$5
-while [ "$page" -le "$7" ]; do
-    printf '{png}' > "$9-$page.png"
-    page=$((page + 1))
-done"#
+[ "$1 $2 $3 $4 $6 $8" = "-png -scale-to 2000 -f -l -singlefile" ]
+[ "$5" -eq "$7" ]
+[ -f "$9" ]
+printf '{png}'"#
         ),
     );
 }
@@ -230,6 +228,21 @@ async fn pdf_read_records_summary_reuse_stale_and_clear() {
     assert_eq!(repeated.details["pdf"]["stalePrevious"], false);
     assert_eq!(fs::read_to_string(&sidecar).unwrap(), before);
 
+    let image = execute(
+        &tool,
+        json!({"path": "doc.pdf", "pages": "1", "pdfImage": true}),
+        &context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(image.is_error, None);
+    assert!(text_output(&image).contains("第 1 页 原图，已有片段 p1-1"));
+    assert_eq!(image.details["pdf"]["pages"]["1"]["mode"], "image");
+    assert_eq!(
+        image.details["pdf"]["pages"]["1"]["fragmentIds"],
+        json!(["p1-1"])
+    );
+
     let pdf_path = root.join("doc.pdf");
     let mut bytes = fs::read(&pdf_path).unwrap();
     bytes.extend_from_slice(b"\n% revised version\n");
@@ -284,16 +297,22 @@ async fn pdf_read_records_summary_reuse_stale_and_clear() {
         .iter()
         .filter(|record| record.get("type").and_then(Value::as_str) == Some("read"))
         .collect();
-    assert_eq!(reads.len(), 2);
+    assert_eq!(reads.len(), 3);
+    assert_eq!(reads[1]["pages"]["1"]["mode"], "image");
+    assert_eq!(
+        reads[1]["pages"]["1"]["fragments"],
+        reads[0]["pages"]["1"]["fragments"]
+    );
+    assert_eq!(reads[1]["version"], reads[0]["version"]);
     assert_eq!(
         reads[0]["pages"]["1"]["fragments"][0]["text"],
         "Alpha page one content with enough words here."
     );
     assert_eq!(
-        reads[1]["pages"]["1"]["fragments"][0]["text"],
+        reads[2]["pages"]["1"]["fragments"][0]["text"],
         "Revised page one content with enough new words here."
     );
-    assert_ne!(reads[0]["version"]["hash"], reads[1]["version"]["hash"]);
+    assert_ne!(reads[0]["version"]["hash"], reads[2]["version"]["hash"]);
 
     let before_again = fs::read_to_string(&sidecar).unwrap();
     let repeated_new = execute(&tool, json!({"path": "doc.pdf", "pages": "1"}), &context)
@@ -446,6 +465,20 @@ async fn pdf_read_records_failure_keeps_failed_and_unselected_pages() {
     );
     assert_eq!(record["pages"]["2"]["status"], "not_selected");
     assert_eq!(record["pages"]["3"]["status"], "not_selected");
+
+    // The first page was assembled but never delivered when the second failed.
+    write_pdftotext(&root, &["A sufficiently long first page title.", "", ""]);
+    let mixed = execute(&tool, json!({"path":"broken.pdf", "pages":"1-2"}), &context)
+        .await
+        .unwrap();
+    assert_eq!(mixed.is_error, Some(true));
+    assert!(!text_output(&mixed).contains("first page title"));
+    let records = sidecar_records(&sidecar);
+    let failed = records.last().unwrap();
+    assert_eq!(failed["pages"]["1"]["status"], "failed");
+    assert_eq!(failed["pages"]["2"]["status"], "failed");
+    assert_eq!(failed["pages"]["3"]["status"], "not_selected");
+    assert!(failed["pages"]["1"].get("fragments").is_none());
 }
 
 #[tokio::test]

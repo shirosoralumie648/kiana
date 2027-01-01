@@ -91,7 +91,7 @@ def main():
         (home / "rt").mkdir(mode=0o700)
         (home / "tmp").mkdir(mode=0o700)
         env = dict(
-            HOME=tmp, PATH=os.environ["PATH"], SHELL="/bin/bash", LANG="C.UTF-8",
+            HOME=tmp, PATH=os.environ["PATH"], SHELL="/bin/bash", LANG="C.UTF-8", KIANA_LANG="zh",
             TMPDIR=str(home / "tmp"), XDG_SESSION_TYPE="x11", XDG_RUNTIME_DIR=str(home / "rt"),
             NO_AT_BRIDGE="1", GSETTINGS_BACKEND="memory", KIANA_TEST_BIN=str(binary),
             KIANA_CODING_AGENT_DIR=str(home / "agent"), KIANA_TELEMETRY="0",

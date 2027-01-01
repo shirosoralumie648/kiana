@@ -15,6 +15,7 @@ use crate::settings::layers::{
     ConfigLayer, ConfigLayerSource, ConfigLayers, ConfigPaths, LayerLoadError, LayerLoadMode,
 };
 use crate::settings::load_policy::SettingsLoadPolicy;
+use crate::settings::status;
 use crate::settings::strict::{StrictDiagnostic, StrictDiagnosticKind};
 
 /// 单个配置来源的文件状态、应用状态与诊断。
@@ -35,6 +36,7 @@ pub struct ConfigLayerViewEntry {
 pub struct ConfigLayerView {
     fingerprint: String,
     layers: Vec<ConfigLayerViewEntry>,
+    inactive: Vec<(ConfigLayerSource, &'static status::InactiveSetting)>,
 }
 
 impl ConfigLayerView {
@@ -156,9 +158,17 @@ impl ConfigLayerView {
             }
         }
 
+        let mut inactive = Vec::new();
+        for layer in stack.layers() {
+            for setting in status::inactive_settings("", &layer.value) {
+                inactive.push((layer.source, setting));
+            }
+        }
+
         Self {
             fingerprint: aggregate,
             layers,
+            inactive,
         }
     }
 
@@ -167,6 +177,7 @@ impl ConfigLayerView {
         Self {
             fingerprint: format_fingerprint(&Sha256::digest([])),
             layers: Vec::new(),
+            inactive: Vec::new(),
         }
     }
 
@@ -176,6 +187,11 @@ impl ConfigLayerView {
 
     pub fn layers(&self) -> &[ConfigLayerViewEntry] {
         &self.layers
+    }
+
+    /// 各层里没有作用的设置键路径与来源（只给路径，不带值）。
+    pub fn inactive_settings(&self) -> &[(ConfigLayerSource, &'static status::InactiveSetting)] {
+        &self.inactive
     }
 
     /// 构造报告需要的有序 JSON 值。

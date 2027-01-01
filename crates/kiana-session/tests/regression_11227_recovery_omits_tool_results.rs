@@ -123,7 +123,7 @@ async fn pre_prompt_recovery_of_a_resumed_length_stop_omits_the_truncated_call_a
         truncated.api = model.api.clone();
         truncated.provider = model.provider.clone();
         truncated.model = model.id.clone();
-        truncated.usage = usage(100, 16);
+        truncated.usage = usage(99_000, 0);
         harness.append_session_message(AgentMessage::Standard(
             kiana_ai::types::Message::Assistant(truncated),
         ));

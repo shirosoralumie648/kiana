@@ -13,10 +13,24 @@ from read_parameter_order import (
     run_trial,
     summarize,
     trial_tasks,
+    validate_arguments,
 )
 
 
 class ReadParameterOrderTests(unittest.TestCase):
+    def test_pdf_image_remains_an_optional_boolean_in_both_orders(self):
+        for schema in declaration_pair():
+            self.assertEqual(schema["properties"]["pdfImage"]["type"], "boolean")
+            self.assertNotIn("pdfImage", schema["required"])
+            args = {"path": "chart.pdf", "pages": "2"}
+            self.assertEqual(validate_arguments(schema, args), (True, None))
+            for value in (True, False):
+                self.assertEqual(validate_arguments(schema, {**args, "pdfImage": value}), (True, None))
+            for value in ("true", 1, 0, None, [], {}):
+                with self.subTest(first=next(iter(schema["properties"])), value=value):
+                    self.assertEqual(validate_arguments(schema, {**args, "pdfImage": value}),
+                                     (False, "pdfImage must be a boolean"))
+
     def test_fixed_declaration_and_reversed_variant(self):
         base, reversed_schema = declaration_pair()
         self.assertEqual(list(base["properties"]), PROPERTY_ORDER)

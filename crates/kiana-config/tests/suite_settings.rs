@@ -40,6 +40,7 @@ mod settings_migrations;
 mod settings_models_auth;
 mod settings_permissions;
 mod settings_schema_publish;
+mod settings_status;
 mod settings_tools_schema;
 mod settings_ui;
 mod settings_versioning;

@@ -39,10 +39,12 @@ class DevRules(unittest.TestCase):
         keep = cls.root / "third_party/codex/REVISION"
         keep.parent.mkdir(parents=True)
         keep.touch()
+        # All mutations below replace file contents only. Keep the fixture's names, never its check results.
+        cls.names = frozenset(check_dev_rules.files_in(cls.root))
 
     def errors(self, name=None, old=None, new=None):
         """Errors after one replacement, leaving the shared copy as it was."""
-        names = set(check_dev_rules.files_in(self.root))
+        names = self.names
         path = self.root / name if name else None
         before = path.read_text(encoding="utf-8") if path else ""
         if path:
@@ -106,7 +108,7 @@ class DevRules(unittest.TestCase):
         self.assertIn("R09：守门测试", errors)
         self.assertIn("没人守了", errors)
         # 2) Pointing a rule at a nonexistent test name in an existing file fails the same way.
-        names = set(check_dev_rules.files_in(self.root))
+        names = self.names
         rules = tuple(r if r.id != "R10" else r.__class__(
             r.id, r.text, r.paths, (cli_target := "crates/kiana-coding-agent/tests/config_settings_cli.rs::gone_test",), r.when, r.line)
             for r in devloop.read_rules(self.root))
@@ -125,6 +127,18 @@ class DevRules(unittest.TestCase):
         self.assertIn("没有测试", self.errors(table, '"env_registry::"', '"gone::"'))
         self.assertIn("CI 没有兜底", self.errors(table, "scripts/check_i18n_catalog.py", "scripts/precheck.py"))
         self.assertIn("CI 没有兜底", self.errors(check_dev_rules.GATE, "run: python3 -B scripts/check_settings_lists.py", "run: true"))
+
+
+class RulePaths(unittest.TestCase):
+    def test_literal_and_wildcard_paths_match_the_original_full_scan(self):
+        names = frozenset(("a/b.rs", "a/x/c.rs", "a/(d)[e]+?.rs", "a/bXrs", "目录/文件.md"))
+        patterns = ["a/b.rs", "a/b.rs$", "a/(d)[e]+?.rs", "a/[b].rs", "a/(b).rs", "a/b?rs", "目录/文件.md",
+                    "!a/missing", "a/*/c.rs", "a/*.rs", "a/c*.rs", "a/**/b.rs", "a/**/c.rs", "gone", "gone"]
+        for files in (names, names - {"a/b.rs"}, frozenset()):
+            expected = [p for p in patterns if not p.startswith("!")
+                        and not any(devloop.glob_regex(p).fullmatch(n) for n in files)]
+            self.assertEqual(check_dev_rules.unmatched(patterns, files), expected)
+        self.assertIn("a/b.rs", check_dev_rules.unmatched(patterns, names - {"a/b.rs"}))
 
 
 class Brief(unittest.TestCase):

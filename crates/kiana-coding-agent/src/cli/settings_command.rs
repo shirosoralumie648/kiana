@@ -11,9 +11,8 @@ use kiana_config::settings::strict::{
     Severity, StrictDiagnostic, StrictDiagnosticKind, suggest_nearest_key,
 };
 use kiana_config::settings::{
-    ConfigLayersError, ConfigPaths, FileSettingsStorage, FingerprintExpectation,
-    PROJECT_NOT_TRUSTED_WRITE_MESSAGE, SettingsManager, SettingsManagerCreateOptions,
-    SettingsScope, SettingsValueError, split_settings_key_path,
+    ConfigLayersError, ConfigPaths, FileSettingsStorage, FingerprintExpectation, SettingsManager,
+    SettingsManagerCreateOptions, SettingsScope, split_settings_key_path,
 };
 use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_core::config::APP_NAME;
@@ -22,8 +21,10 @@ use serde_json::{Map, Value, json};
 use crate::cli::Output;
 use crate::package_manager_cli::PackageCommandRuntimeOptions;
 
+mod edit;
 mod layers;
 mod terminal;
+use edit::edit;
 use layers::{EXPLAIN_LAYERS, layer_visible, read_key};
 pub(crate) use terminal::terminal_config;
 
@@ -452,56 +453,6 @@ fn run_command(
         output.write_line_stdout(&kiana_json::stringify(&result));
     }
     Ok(exit_code)
-}
-
-fn edit(
-    settings: &SettingsManager,
-    scope: Option<SettingsScope>,
-    key: &str,
-    value: Option<Value>,
-    expected: &FingerprintExpectation,
-    output: &Output,
-) -> Result<Value, CommandError> {
-    let scope = scope.unwrap_or(SettingsScope::Global);
-    let result = match &value {
-        Some(value) => settings.set_value(scope, key, value.clone(), expected),
-        None => settings.unset_value(scope, key, expected),
-    }
-    .map_err(|error| edit_error(error, expected))?;
-    if let Some(warning) = result.audit_warning {
-        output.write_line_stderr(&warning);
-    }
-    Ok(json!({
-        "key": key,
-        "value": value,
-        "scope": scope.as_str(),
-        "fingerprint": format_fingerprint(result.fingerprint.as_deref()),
-        "modified": result.modified,
-    }))
-}
-
-fn edit_error(error: SettingsValueError, expected: &FingerprintExpectation) -> CommandError {
-    if let Some(actual) = error.conflict_actual_fingerprint() {
-        let expected = match expected {
-            FingerprintExpectation::Sha256(hash) => Some(hash.as_str()),
-            FingerprintExpectation::Any | FingerprintExpectation::Absent => None,
-        };
-        return CommandError::new(3, "config_conflict", error.message())
-            .with_detail("expected", json!(format_fingerprint(expected)))
-            .with_detail("actual", json!(format_fingerprint(actual)));
-    }
-    let message = error.message();
-    let code = match message.split_once('：').map(|(code, _)| code) {
-        Some("unknown-field") => "unknown-field",
-        Some("invalid-type") => "invalid-type",
-        Some("invalid-value") => "invalid-value",
-        Some("deprecated-key") => "deprecated-key",
-        Some("read-only") => "read-only",
-        _ if message.contains("read-only or not a regular file") => "read-only",
-        _ if message == PROJECT_NOT_TRUSTED_WRITE_MESSAGE => "project-not-trusted",
-        _ => "io",
-    };
-    CommandError::new(1, code, format!("修改设置失败：{message}"))
 }
 
 fn format_fingerprint(fingerprint: Option<&str>) -> Option<String> {

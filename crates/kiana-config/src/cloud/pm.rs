@@ -93,6 +93,35 @@ impl PmClient {
         &self.origin
     }
 
+    /// Compare clients across short-lived IDE commands without exporting an
+    /// account, endpoint or credential. A new receiver at the same URL is a new desk.
+    pub fn current_desk_binding(&self) -> Result<String, CloudError> {
+        let destination = location()?;
+        let selected = if self.receiver.is_some() {
+            self.origin.as_str()
+        } else {
+            "cloud"
+        };
+        if destination != selected {
+            return Err(CloudError::IdentityChanged);
+        }
+        self.check_session(&signed_in()?)?;
+        Ok(self.desk_binding())
+    }
+
+    fn desk_binding(&self) -> String {
+        let identity = json!([
+            self.enrollment,
+            self.account_id,
+            self.device_id,
+            self.origin,
+            self.receiver
+        ]);
+        hex::encode(Sha256::digest(
+            kiana_json::stringify_native(&identity).as_bytes(),
+        ))
+    }
+
     pub fn account_id(&self) -> &str {
         &self.account_id
     }
@@ -102,17 +131,22 @@ impl PmClient {
         self.request_with(&session, data).await
     }
 
-    async fn request_with(
-        &self,
-        session: &DeviceSession,
-        data: Option<&Value>,
-    ) -> Result<Value, CloudError> {
+    fn check_session(&self, session: &DeviceSession) -> Result<(), CloudError> {
         if session.device_id != self.device_id
             || session.account_id != self.account_id
             || session.origin != self.enrollment
         {
             return Err(CloudError::IdentityChanged);
         }
+        Ok(())
+    }
+
+    async fn request_with(
+        &self,
+        session: &DeviceSession,
+        data: Option<&Value>,
+    ) -> Result<Value, CloudError> {
+        self.check_session(session)?;
         let method = if data.is_some() {
             Method::POST
         } else {
@@ -215,6 +249,8 @@ mod tests {
             client: client().unwrap(),
         }
     }
+
+    mod binding;
 
     #[test]
     fn location_reads_local_cloud_or_a_valid_origin_only() {

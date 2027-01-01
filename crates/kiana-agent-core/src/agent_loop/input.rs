@@ -112,6 +112,7 @@ pub(crate) type GetRunInputs = Arc<dyn Fn() -> BoxFuture<'static, Vec<RunInput>>
 pub(crate) struct RunQueues {
     pub(crate) steering: Option<GetRunInputs>,
     pub(crate) follow_up: Option<GetRunInputs>,
+    pub(crate) continuation: Option<crate::agent::continuation::Allowance>,
 }
 
 impl RunQueues {
@@ -119,6 +120,7 @@ impl RunQueues {
         Self {
             steering: adapt_queue(config.get_steering_messages.clone()),
             follow_up: adapt_queue(config.get_follow_up_messages.clone()),
+            continuation: None,
         }
     }
 

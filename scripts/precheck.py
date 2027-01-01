@@ -187,6 +187,15 @@ def checked_tree(root):
     return devloop.git("write-tree", root=root).strip()
 
 
+def fast_priority(item):
+    # Keep environment diagnostics prompt, then start the longest suite before the queue fills.
+    if item["name"] == "设置清单":
+        return 0
+    if item["name"] == "检查脚本自己的测试":
+        return 1
+    return 2
+
+
 def execute(picked, root, say=print):
     """Independent fast checks share the CPU. Cargo commands run one after another."""
     tree = checked_tree(root)
@@ -206,9 +215,11 @@ def execute(picked, root, say=print):
 
     fast = [p for p in picked if p[0]["tier"] == FAST]
     with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as pool:
-        jobs = [(item, files, pool.submit(run_one, item, files, root)) for item, files in fast]
-        for item, files, job in jobs:
-            note(item, files, job.result())
+        # Submit by priority but report and save receipts in plan order, including repeated commands.
+        order = sorted(range(len(fast)), key=lambda i: fast_priority(fast[i][0]))
+        jobs = {i: pool.submit(run_one, *fast[i], root) for i in order}
+        for i, (item, files) in enumerate(fast):
+            note(item, files, jobs[i].result())
     if not any(r["status"] == FAIL for r in results):
         for item, files in picked:
             if item["tier"] == COMPILE:

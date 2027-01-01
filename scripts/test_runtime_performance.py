@@ -160,7 +160,7 @@ class RuntimePerformance(unittest.TestCase):
             PATH=os.environ["PATH"],
             HOME=str(root),
             USERPROFILE=str(root),
-            LANG="C.UTF-8",
+            LANG="C.UTF-8", KIANA_LANG="zh",
             KIANA_CODING_AGENT_DIR=str(agent),
             KIANA_CONTINUITY_DIR=str(root / "state"),
             KIANA_CODEX_BIN=str(codex),

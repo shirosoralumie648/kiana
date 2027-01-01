@@ -143,6 +143,7 @@ use crate::types::{
     StreamFnGuard, ThinkingLevel, ToolExecutionMode, TransformContextFn,
 };
 
+pub(crate) mod continuation;
 pub mod custom_projection;
 mod listener;
 mod pending_queue;
@@ -645,6 +646,8 @@ struct AgentInner {
     steering_queue: Mutex<PendingMessageQueue>,
     follow_up_queue: Mutex<PendingMessageQueue>,
     active_run: Mutex<Option<ActiveRun>>,
+    continuation: Mutex<Option<continuation::Permission>>,
+    continuing_text: Arc<AtomicBool>,
     config: Mutex<AgentConfig>,
 }
 
@@ -695,6 +698,8 @@ impl Agent {
                 steering_queue: Mutex::new(steering_queue),
                 follow_up_queue: Mutex::new(follow_up_queue),
                 active_run: Mutex::new(None),
+                continuation: Mutex::new(None),
+                continuing_text: Arc::new(AtomicBool::new(false)),
                 config: Mutex::new(AgentConfig {
                     convert_to_llm,
                     transform_context: options.transform_context,
@@ -1486,7 +1491,10 @@ impl Agent {
         let context = self.create_context_snapshot();
         let skip_initial_steering = Arc::new(AtomicBool::new(false));
         let config = self.create_loop_config();
-        let queues = self.create_run_queues(Arc::clone(&skip_initial_steering));
+        let mut queues = self.create_run_queues(Arc::clone(&skip_initial_steering));
+        if let PromptMessages::Fixed(input) = &messages {
+            queues.continuation = self.take_text_continuation(input);
+        }
         let stream_function = self.stream_function();
         let error_slot: Arc<Mutex<Option<AgentError>>> = Arc::new(Mutex::new(None));
         let sink = self.event_sink(error_slot.clone());
@@ -1620,6 +1628,7 @@ impl Agent {
         RunQueues {
             steering: Some(get_steering_messages),
             follow_up: Some(get_follow_up_messages),
+            continuation: None,
         }
     }
 

@@ -133,5 +133,9 @@ expression: config_text
   "audit": {
     "status": "ok",
     "detail": "no audit records yet"
+  },
+  "inactive": {
+    "status": "ok",
+    "detail": "所检查的配置层中未发现已知无作用的设置"
   }
 }

@@ -454,6 +454,7 @@ impl Core {
         let (projection, mut scoped, resolved) = self.request_history();
         // 压缩判断仍按原历史计数；只有交给下一轮的副本才剥离重放内容。
         if resolved
+            && !self.agent.is_continuing_text()
             && let Some(model) = self.current_model()
             && !is_virtual_model(&model)
             && self.exceeds_compaction_threshold_with_scoped(&model, &projection, &scoped)
