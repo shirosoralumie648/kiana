@@ -17,7 +17,7 @@ impl Core {
     pub(super) fn active_notification_scope(&self) -> (Option<i64>, Option<String>) {
         let (work_id, uid, legacy) = self.with_session(|manager| {
             let (work_id, uid, legacy) =
-                crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager));
+                crate::work_context::scope_focus(super::session_admin::focus_markers(manager));
             (work_id, uid.map(str::to_owned), legacy)
         });
         if legacy {
