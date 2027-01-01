@@ -43,7 +43,6 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.99.1"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_BUILD_JOBS: "4"
       WRANGLER_SEND_METRICS: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,18 +64,11 @@ jobs:
             . -> target
             cloud -> target
           shared-key: account-mesh
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
       - name: Check signed catalog packaging and rollback behavior
         run: |
           node scripts/catalog_refresh/reference.mjs
           python3 -B scripts/catalog_refresh/test_catalog.py
-      - name: Install the sandbox used by the execution-only PM fixture
-        run: |
-          if ! command -v bwrap >/dev/null; then
-            sudo apt-get -o Acquire::Retries=3 update
-            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap
-          fi
-      - name: Build the terminal used by the two-device tests
-        run: cargo build --locked -p kiana-coding-agent --bin kiana
       - name: Compile the account Worker and exercise its bindings locally
         working-directory: cloud
         run: |
@@ -94,10 +86,6 @@ jobs:
           for engine in firefox webkit; do
             KIANA_PLAYWRIGHT=playwright KIANA_WEB_ENGINE="$engine" node --test test/web.test.mjs
           done
-          python3 -m venv "$RUNNER_TEMP/hosted-sdk"
-          "$RUNNER_TEMP/hosted-sdk/bin/python" -m pip install --disable-pip-version-check -r test/hosted_sdk_requirements.txt
-          export KIANA_SDK_PYTHON="$RUNNER_TEMP/hosted-sdk/bin/python"
-          KIANA_PLAYWRIGHT=playwright KIANA_TEST_BIN="$GITHUB_WORKSPACE/target/debug/kiana" npm test
       - name: Test login and signed catalog with a packaged origin
         run: |
           set -euo pipefail
@@ -113,3 +101,61 @@ jobs:
           export KIANA_CATALOG_PUBLIC_KEY="$pub"
           cargo build --locked -p kiana-coding-agent --bin kiana
           KIANA_TEST_BIN="$GITHUB_WORKSPACE/target/debug/kiana" node --test cloud/test/compiled_origin.mjs
+
+  # The same tests as `npm test`, a quarter on each machine. Each machine still runs one file at a time.
+  account-mesh-tests:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PART: ${{ matrix.part }}/${{ strategy.job-total }}
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: cloud/package-lock.json
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            cloud -> target
+          shared-key: account-mesh
+          save-if: "false"
+      - name: Install the sandbox used by the execution-only PM fixture
+        run: |
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap
+          fi
+      - name: Build the terminal used by the two-device tests
+        run: cargo build --locked -p kiana-coding-agent --bin kiana
+      - name: Build the account Worker and run this part of its tests
+        working-directory: cloud
+        run: |
+          set -o pipefail
+          npm ci --no-fund --no-audit
+          cargo install --locked worker-build --version 0.8.7
+          npm run build
+          npx --no-install playwright install --with-deps chromium firefox webkit
+          python3 -m venv "$RUNNER_TEMP/hosted-sdk"
+          "$RUNNER_TEMP/hosted-sdk/bin/python" -m pip install --disable-pip-version-check -r test/hosted_sdk_requirements.txt
+          export KIANA_SDK_PYTHON="$RUNNER_TEMP/hosted-sdk/bin/python"
+          export KIANA_PLAYWRIGHT=playwright KIANA_TEST_BIN="$GITHUB_WORKSPACE/target/debug/kiana"
+          python3 -B ../scripts/ci_parts.py pick 'cloud/test/*.test.mjs' --part "$PART" | xargs node --test --test-concurrency=1

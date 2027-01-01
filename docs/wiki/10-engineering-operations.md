@@ -388,8 +388,25 @@ python3 -B scripts/check_terminal_leaks.py cargo test --locked --workspace
 - 工作流文件由 `gate-contract` 里的 actionlint、zizmor 和推送前的 `scripts/check_workflows.py` 检查，工具固定版本；规则见[规则表](maintainer/rules.md) R30。
 - CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。Windows 和 macOS 的检查也跑与 Linux 相同的 workspace clippy（`cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings`）。
 - Linux 检查在编译和测试程序构建成功后继续收集独立测试结果；严格 Clippy 失败后补采分组诊断，保留失败状态。只有全部通过才写 G0 记录。
-- 29 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
+- 29 crate 的单元、集成测试和产品 mock-provider E2E，用 nextest 一次跑完。
 - Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。Work 和它的网页另用编译好的程序加 Chrome 走一遍。
+
+#### 长任务分到几台机器
+
+测试多的任务拆成几份，每台机器跑一份。一台机器上同时跑几条和以前一样，不再往上加，否则限时的测试会超时。
+
+| 任务 | 分法 |
+| --- | --- |
+| `verify-lint`、`verify-doctest` | 格式、Clippy、编译和文档一台，文档里的示例一台 |
+| `verify-tests` | 全部 Rust 测试分 4 份，由 nextest 的 `--partition` 分 |
+| `verify` | 等上面都过了，把 4 份报告合起来，核对每条测试正好跑过一次，再写 G0 记录。有一份没过、被取消或没跑，它就是红的 |
+| `real-binary-scripts` | `scripts/` 里用真程序跑的脚本测试，分 4 份 |
+| `account-mesh-tests` | `cloud/test/` 的测试，分 4 份。`account-mesh` 留着编译、控制台和打包检查 |
+| `check-windows`、`test-windows` | Clippy 一台，测试和安装脚本一台 |
+
+脚本测试怎么分由 [`ci_parts.py`](../../scripts/ci_parts.py) 决定，按里面写的每个文件耗时排匀。新加的测试文件不用登记，会自动分进某一份。某一份明显变慢时，更新那张耗时表。
+
+检查用的编译缓存只在推送 `dev` 时保存，PR 只读。另外 `next` 的编译在推送 `next` 时存一份，发布构建每个平台存一份。仓库一共只有 10 GB，超了就删最久没用的，所以每晚检查、性能测试和真模型测试不存缓存。缓存的名字也算进任务里所有 `CARGO_` 开头的变量，共用一份缓存的任务要设得一样。
 
 每晚 [`nightly.yml`](../../.github/workflows/nightly.yml) 在 UTC 18:23 对 `dev` 跑 Windows 和 macOS 的全量 Rust 测试（`cargo nextest run --locked --workspace --profile ci --test-threads 4`），不参与白天的推送拦截。每轮开始只解析一次 `dev` 完整提交号，两个系统、快照检查和汇总都检出该版本及其失败名单。结果摘要写明各跑了多少条、跳过多少条；汇总核验两份摘要的完整提交号与计划版本一致，缺失或不一致时保留结果与失败详情，不自动关单。同一次夜里还有一个 Linux 的 `snapshots` 任务，跑 `cargo insta test --workspace --unreferenced=reject --check --test-runner nextest` 检查没人引用的快照（`--unreferenced=reject` 让未引用的快照直接判失败）。当前在这两个系统上过不了的测试记在 [`scripts/nightly_failures.txt`](../../scripts/nightly_failures.txt)，这份名单只许变短：修好一条就删掉对应行，名单里的测试不再失败或消失时夜检也会红。出现名单外失败、名单过期、测试报告缺失、任务失败或未引用快照检查失败时，`report` 任务会自动新建或更新一条带 `nightly-red` 标签的 issue；两个系统都通过且未引用快照检查也通过后自动关闭。手动触发用 `workflow_dispatch`。
 

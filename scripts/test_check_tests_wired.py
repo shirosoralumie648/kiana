@@ -60,7 +60,7 @@ class RustTests(Repository):
 
 class ScriptTests(Repository):
     def test_a_script_test_needs_a_command_that_still_exists(self):
-        flow = "run: python3 -B -m unittest discover -s scripts -p 'test_*.py'\nfor dir in evals/suites/a; do\n"
+        flow = "run: python3 scripts/ci_parts.py pick 'scripts/test_*.py'\nfor dir in evals/suites/a; do\n"
         self.write(".github/workflows/gate-check.yml", flow)
         for name in wired.BY_HAND:
             self.write(name, "")

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import auto_release as auto
 import devloop
+import gate_status
 import release
 import release_ci as ci
 
@@ -202,12 +203,15 @@ class AutoRelease(unittest.TestCase):
     WAITED = dict(id=1, conclusion="cancelled", steps=[],
                   note="The job was not acquired by Runner of type hosted even after multiple attempts")
     FAILED = dict(id=2, conclusion="failure", steps=[{"name": "test"}], note="Process completed with exit code 1.")
+    JOIN = dict(FAILED, id=4, steps=[dict(name=gate_status.JOIN_STEP, conclusion="failure"),
+                                     dict(name="Write a CI-bound gate record (G0)", conclusion="skipped")])
 
     def test_only_jobs_that_never_got_a_machine_run_again(self):
         sha = self.commit("0.2.0", checks="failure")
         passed = dict(self.FAILED, conclusion="success")
         replaced = dict(self.WAITED, id=3, note="Canceling since a higher priority waiting request exists")
         for jobs, attempt, again in (([passed, self.WAITED], 1, True), ([passed, self.WAITED], auto.MAX_ATTEMPTS, False),
+                                     ([self.WAITED, self.JOIN], 1, True), ([self.FAILED, self.JOIN], 1, False),
                                      ([self.WAITED, self.FAILED], 1, False), ([self.WAITED, replaced], 1, False), ([passed], 1, False)):
             with self.subTest(jobs=jobs, attempt=attempt):
                 self.hub.jobs, self.hub.runs = jobs, []
