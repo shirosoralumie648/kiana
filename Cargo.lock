@@ -3030,6 +3030,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "dirs",
+ "ed25519-dalek",
  "flate2",
  "getrandom 0.4.3",
  "hex",

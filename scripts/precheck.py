@@ -306,7 +306,7 @@ def _remote_shared(remote, ref):
 
 
 def _shared_base(remote, branch, root):
-    """新建共享分支（old 全零）时的排除基准：只认远端已存在的共享分支。
+    """新建共享分支（old 全零）或更新 master 时的排除基准：只认远端已存在的共享分支。
 
     远端共享分支（dev、master、release/*）上的提交已经在共享分支上检查过，
     即使等于或包含 tip 也保留为基准，新建 release 分支指向远端 dev 时不会把历史当成新推。
@@ -337,9 +337,10 @@ def pushed_commits(lines, remote, root):
         if _is_shared(branch):
             # 共享分支按“推入该分支新增的提交”算：提交即使已推到任务分支，直推 dev/release 也要查。
             exclude = known
-            if not exclude:
+            if not known or branch == devloop.STABLE:
+                # master 只接 dev 上全绿的提交，由 stable_problems() 核对。dev 上已有的提交进 dev 时查过，不重查。
                 base = _shared_base(remote, branch, root)
-                exclude = [f"^{base}"] if base else []
+                exclude = [*known, f"^{base}"] if base else known
             out = devloop.git("rev-list", "--reverse", "--no-merges", tip, *exclude, root=root).split()
         else:
             # 任务分支从远端其它分支合进来的提交在那边推时查过，这里不重复算。

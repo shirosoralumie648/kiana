@@ -562,7 +562,7 @@ jobs:
 
       - name: Verify PowerShell installers against the signed and legacy fixtures
         if: ${{ !cancelled() && steps.windows_tests.outcome == 'success' }}
-        run: cargo nextest run --locked -p kiana-coding-agent --test install_scripts --run-ignored all --profile ci
+        run: cargo nextest run --locked -p kiana-core --test install_scripts --run-ignored all --profile ci
 
   verify-seatbelt-macos:
     needs: changes
@@ -600,7 +600,7 @@ jobs:
 
       - name: Reinstall and verify the Unix archives on macOS
         if: ${{ !cancelled() && steps.macos_tests.outcome == 'success' }}
-        run: cargo nextest run --locked -p kiana-coding-agent --test install_scripts --profile ci
+        run: cargo nextest run --locked -p kiana-core --test install_scripts --profile ci
 
   desktop:
     needs: changes

@@ -48,7 +48,7 @@ git fetch origin
 git push origin origin/dev:refs/heads/master
 ```
 
-推送钩子会核对这个提交在 `dev` 上，而且 `gate-check`、`cloud` 和 `Kiana IDE` 都是绿的。有任务因为排不到机器被取消时也不算绿，先重跑那个任务。`master` 上的目录数据有变化时，会触发模型目录发布。
+推送钩子会核对这个提交在 `dev` 上，而且 `gate-check`、`cloud` 和 `Kiana IDE` 都是绿的。它不再重查 `dev` 上已有提交的说明，也不要求在本机编译，这些进 `dev` 时都查过。提示提交不在 `dev` 上时，先确认刚才的 `git fetch` 成功了。有任务因为排不到机器被取消时也不算绿，先重跑那个任务。`master` 上的目录数据有变化时，会触发模型目录发布。
 
 #### 合进 `next`
 
@@ -95,7 +95,7 @@ git push origin origin/dev:refs/heads/master
 | 用户说“复盘” | `python3 scripts/daily_review.py` | 收集返工和红灯，步骤见[每日复盘](maintainer/daily-review.md) |
 | 改了检查以后 | `python3 scripts/replay_lessons.py` | 在当时出错的提交上重跑，确认检查还灵 |
 
-推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”，超过 300 行或碰到权限、沙箱、数据格式、计费的还要写 `审过：<提交号>`（由另一个 Agent 按 `.kiana/agents/reviewer.md` 核对，改过要重看）；任务分支的快档检查必须在同样的文件内容上跑过（编译档交给 PR 的 CI），`dev`/`release`/`master` 则要求编译档也在本机跑过。读不到 CI 状态时会提醒，但不拦。
+推送钩子做三件事：共享分支红着时，只放行写了 `Fixes-red:` 且名字对得上的修复；每个提交说明要写“跑过”和“没试”，超过 300 行或碰到权限、沙箱、数据格式、计费的还要写 `审过：<提交号>`（由另一个 Agent 按 `.kiana/agents/reviewer.md` 核对，改过要重看）；任务分支的快档检查必须在同样的文件内容上跑过（编译档交给 PR 的 CI），`dev`/`release` 则要求编译档也在本机跑过。更新 `master` 时 `dev` 上已有的提交都不重查，见[上面](#分支)。读不到 CI 状态时会提醒，但不拦。
 
 “跑过”“没试”“反证”“审过”“放宽”在冒号后同一行填写。字段重复时每一处都要有内容。每行“审过”以一个提交号开头，每行只能写一个，多个审阅提交都要对应本次文件树。分块可在后面多行逐项列出，下一条记录或关联的 issue 不能当成分块内容。复盘只把“跑过”和“没试”都填写完整的提交算作有记录。
 
@@ -417,6 +417,8 @@ python3 -B scripts/check_terminal_leaks.py cargo test --locked --workspace
 | `real-binary-scripts` | `scripts/` 里用真程序跑的脚本测试，分 4 份 |
 | `account-mesh-tests` | `cloud/test/` 的测试，分 4 份。`account-mesh` 留着编译、控制台和打包检查 |
 | `check-windows`、`test-windows` | Clippy 一台，测试和安装脚本一台 |
+
+安装包检查（`ide.yml`）慢在给自己的代码做最高优化，缓存帮不上：依赖全部命中缓存时，Intel Mac 编主程序仍要 36 分钟。所以平时用低优化编译，只有 `release.yml` 调用时才用完整优化。安装脚本的测试放在 `kiana-core` 里，Windows 和 Mac 不用为它编整个主程序。
 
 脚本测试怎么分由 [`ci_parts.py`](../../scripts/ci_parts.py) 决定，按里面写的每个文件耗时排匀。新加的测试文件不用登记，会自动分进某一份。某一份明显变慢时，更新那张耗时表。
 

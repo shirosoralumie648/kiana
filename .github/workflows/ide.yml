@@ -70,6 +70,9 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_BUILD_JOBS: "4"
       CARGO_PROFILE_RELEASE_STRIP: symbols
+      # These packages only have to install and open. Full optimization of our own code took 36 minutes on the Intel Mac
+      # with every dependency cached, so only the packages that release.yml asks for get it.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ inputs.revision && '3' || '1' }}
       KIANA_IDE_TARGET: ${{ matrix.target }}
       KIANA_DEFAULT_CLOUD_ORIGIN: ${{ inputs.revision && vars.KIANA_DEFAULT_CLOUD_ORIGIN || '' }}
       KIANA_CATALOG_PUBLIC_KEY: ${{ inputs.revision && vars.KIANA_CATALOG_PUBLIC_KEY || '' }}
@@ -116,9 +119,13 @@ jobs:
       - name: Build the CLI, approval client and desktop core bridge
         run: |
           cargo build --locked --release -p kiana-coding-agent --bin kiana -p kiana-env --bin kiana-env
+          npm --prefix ide run native
+      # Every system compiles all of the bridge, so one machine is enough.
+      - name: Check the desktop core bridge
+        if: runner.os == 'Linux'
+        run: |
           cargo fmt --manifest-path ide/native/Cargo.toml -- --check
           cargo clippy --locked --release --manifest-path ide/native/Cargo.toml --no-deps -- -D warnings
-          npm --prefix ide run native
       - name: Assemble the pinned Code - OSS fork
         working-directory: ide
         run: |
