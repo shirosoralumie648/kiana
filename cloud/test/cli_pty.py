@@ -14,7 +14,7 @@ def check(exercise, *flags, entry=("--app","agent"), title="Kiana Agent"):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 38, 126, 0, 0))
     client = subprocess.Popen([sys.argv[1], *entry, *flags], stdin=slave, stdout=slave, stderr=slave,
-                              start_new_session=True)
+                              env=dict(os.environ, KIANA_LANG="zh"), start_new_session=True)
     os.close(slave)
     seen = bytearray()
 

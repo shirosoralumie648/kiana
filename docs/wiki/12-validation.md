@@ -379,6 +379,8 @@ cargo test --locked --offline -p kiana-coding-agent --no-fail-fast --tests -- ar
 
 ### 当前账号服务
 
+账号恢复、托管模型和多设备工作台的交互测试按中文提示操作。测试只给这三个场景共用的终端子进程指定 `KIANA_LANG=zh`，继续核对实际回复和「Enter 发送」就绪提示。其他命令仍按原环境选择语言。
+
 [仓库内的 Cloud 服务](../../cloud/README.md)使用 Rust Worker。按 Cloud 工作流安装依赖、构建 Worker 和 CLI，准备浏览器后，在 `cloud/` 执行下列检查。测试使用本机 Wrangler、D1、Durable Object 和 R2，模型与外部 OAuth 使用本地夹具。浏览器场景需要 Playwright 和受支持的浏览器。
 
 ```bash
