@@ -2,7 +2,6 @@
 //! without changing any transcript ID. Only successful results can fold.
 //! Rebuild the affected turn when parallel tools finish out of order.
 use super::*;
-use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Group {
@@ -30,17 +29,11 @@ impl Group {
             ("fileChange", _) => self.writes += 1,
             (_, "read" | "read_file") => {
                 self.reads += 1;
-                let target = tool_target(item, locale);
-                if !target.is_empty() {
-                    self.read_targets.push(target);
-                }
+                Self::remember_target(&mut self.read_targets, item, locale);
             }
             (_, "grep" | "find" | "ls" | "search" | "web_search") => {
                 self.searches += 1;
-                let target = tool_target(item, locale);
-                if !target.is_empty() {
-                    self.search_targets.push(target);
-                }
+                Self::remember_target(&mut self.search_targets, item, locale);
             }
             _ => self.others += 1,
         }
@@ -50,17 +43,15 @@ impl Group {
         self.reads + self.searches + self.commands + self.writes + self.others > 1
     }
 
-    fn targets(targets: &[String], locale: Locale) -> String {
-        let mut seen: Vec<&str> = Vec::new();
-        for target in targets {
-            if !seen.contains(&target.as_str()) {
-                seen.push(target.as_str());
+    // Keep only the distinct examples that fit in the title. The complete
+    // items live in their original rows and can still be opened individually.
+    fn remember_target(targets: &mut Vec<String>, item: &Value, locale: Locale) {
+        if targets.len() < 3 {
+            let target = tool_target(item, locale);
+            if !target.is_empty() && !targets.contains(&target) {
+                targets.push(target);
             }
         }
-        seen.into_iter()
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(&locale.text("native.tool.list_sep"))
     }
 
     pub(super) fn title(&self, locale: Locale) -> String {
@@ -80,7 +71,10 @@ impl Group {
                 locale.format(
                     "native.group.reads",
                     &[
-                        ("targets", &Self::targets(&self.read_targets, locale)),
+                        (
+                            "targets",
+                            &self.read_targets.join(&locale.text("native.tool.list_sep")),
+                        ),
                         ("count", &self.reads.to_string()),
                     ],
                 )
@@ -101,7 +95,12 @@ impl Group {
                 locale.format(
                     "native.group.searches",
                     &[
-                        ("targets", &Self::targets(&self.search_targets, locale)),
+                        (
+                            "targets",
+                            &self
+                                .search_targets
+                                .join(&locale.text("native.tool.list_sep")),
+                        ),
                         ("count", &self.searches.to_string()),
                     ],
                 )
@@ -132,7 +131,8 @@ impl Group {
 #[derive(Default)]
 pub(super) struct Groups {
     pub(super) current: Option<usize>,
-    membership: HashMap<usize, usize>,
+    // Rows are dense. Only a completed, foldable tool can have a parent.
+    membership: Vec<Option<usize>>,
     turns: Vec<usize>,
 }
 
@@ -193,6 +193,10 @@ impl Feed {
             .get(index + 1)
             .copied()
             .unwrap_or(self.rows.len());
+        if end > self.groups.membership.len() {
+            self.groups.membership.resize(end, None);
+        }
+        self.groups.membership[first..end].fill(None);
         let grouped = self.display == ToolDisplay::Grouped;
         let mut run = None;
         let mut reveal = Vec::new();
@@ -202,7 +206,6 @@ impl Feed {
                 Entry::Group(header) => *header = Group::default(),
                 Entry::Message(_, body) if body.is_empty() => {}
                 Entry::Tool(item) => {
-                    self.groups.membership.remove(&id);
                     if item["status"] != "completed"
                         || !grouped && !is_lookup(item)
                         || item["imageCount"].as_u64().unwrap_or(0) > 0
@@ -217,7 +220,7 @@ impl Feed {
                     };
                     if let Some(Entry::Group(header)) = previous.get_mut(parent) {
                         header.push(item, self.locale);
-                        self.groups.membership.insert(id, parent);
+                        self.groups.membership[id] = Some(parent);
                         if self.focus == Some(id)
                             || self.view.pinned() == Some(id)
                             || !self.expanded && self.overrides.contains(&id)
@@ -241,7 +244,7 @@ impl Feed {
     }
 
     pub(super) fn reveal_group(&mut self, id: usize) {
-        if let Some(&parent) = self.groups.membership.get(&id)
+        if let Some(&Some(parent)) = self.groups.membership.get(id)
             && !self.open(parent)
         {
             self.toggle_override(parent);
@@ -249,7 +252,7 @@ impl Feed {
     }
 
     pub(super) fn group_of(&self, id: usize) -> Option<usize> {
-        self.groups.membership.get(&id).copied().filter(
+        self.groups.membership.get(id).copied().flatten().filter(
             |&group| matches!(self.rows.get(group), Some(Entry::Group(batch)) if batch.visible()),
         )
     }
@@ -258,9 +261,7 @@ impl Feed {
         match self.rows.get(id) {
             None => false,
             Some(Entry::Group(group)) => group.visible(),
-            Some(Entry::Tool(item)) if item["status"] == "completed" => {
-                self.group_of(id).is_none_or(|group| self.open(group))
-            }
+            Some(Entry::Tool(_)) => self.group_of(id).is_none_or(|group| self.open(group)),
             Some(Entry::Message(_, body)) => !body.is_empty(),
             Some(Entry::Thinking(block)) => {
                 self.thinking.display != kiana_config::settings::schema::ThinkingDisplay::Hidden
@@ -268,5 +269,60 @@ impl Feed {
             }
             _ => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_groups_bound_only_the_title_and_keep_every_tool_result() {
+        let mut feed = Feed::default();
+        for id in 0..160 {
+            let mut item = json!({
+                "type":"dynamicToolCall", "id":id, "tool":"read", "status":"inProgress",
+                "arguments":{"path":format!("file-{}", id/2)}
+            });
+            feed.start_tool(&item);
+            item["status"] = json!("completed");
+            feed.end_tool(&item);
+        }
+        let Entry::Group(group) = &feed.rows[0] else {
+            panic!("tool group missing")
+        };
+        assert_eq!(group.reads, 160);
+        assert_eq!(group.read_targets, ["file-0", "file-1", "file-2"]);
+        assert!(group.title(feed.locale).contains("160"));
+        assert_eq!(
+            (0..feed.rows.len()).filter(|&id| feed.visible(id)).count(),
+            1
+        );
+        feed.toggle_tool(0, 0);
+        for call in 0..160 {
+            let id = 2 * call + 1;
+            assert!(feed.visible(id));
+            let Entry::Tool(item) = &feed.rows[id] else {
+                panic!("missing tool {call}")
+            };
+            assert_eq!(item["arguments"]["path"], format!("file-{}", call / 2));
+        }
+    }
+
+    #[test]
+    fn search_targets_ignore_blank_and_repeated_queries_and_keep_the_first_three() {
+        let mut group = Group::default();
+        let locale = Feed::default().locale;
+        for query in ["", "first", "first", "second", "third", "fourth"] {
+            group.push(
+                &json!({"tool":"grep", "arguments":{"pattern":query}}),
+                locale,
+            );
+        }
+        assert_eq!(group.searches, 6);
+        assert_eq!(
+            group.search_targets,
+            [r#""first""#, r#""second""#, r#""third""#]
+        );
     }
 }
