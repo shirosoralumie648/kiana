@@ -1,6 +1,6 @@
 //! 文件层变更检测与配置 watcher 的心跳。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,7 @@ pub use internal_writes::{InternalWrites, armed_internal_writes, global_internal
 
 pub const DEBOUNCE_MS: u64 = 250;
 pub const DELETION_GRACE_MS: u64 = 1700;
+/// Former polling interval, retained for callers using it as a timing tolerance.
 pub const POLL_INTERVAL_MS: u64 = 25;
 pub const INTERNAL_WRITE_WINDOW_MS: u64 = 5000;
 pub const HEARTBEAT_INTERVAL_MS: u64 = 5000;
@@ -123,6 +124,13 @@ impl Debouncer {
                 now + Duration::from_millis(DELETION_GRACE_MS),
                 WatchKind::Remove,
             );
+        }
+    }
+
+    async fn wait_ready(&self) {
+        match self.pending.values().map(|(at, _)| *at).min() {
+            Some(at) => time::sleep_until(at).await,
+            None => std::future::pending().await,
         }
     }
 
@@ -258,36 +266,30 @@ impl SettingsWatcher {
     }
 
     pub async fn run(mut self, sink: Sender<ConfigChange>, cancel: CancellationToken) {
-        let mut poll = delayed_interval(POLL_INTERVAL_MS);
         let mut heartbeat = delayed_interval(HEARTBEAT_INTERVAL_MS);
         let mut retry = delayed_interval(WATCH_RETRY_MS);
-        let mut pending = None;
+        let mut ready = VecDeque::new();
         loop {
-            if sink.is_closed() {
-                return;
-            }
-            if self.raw_overflow.swap(false, Ordering::AcqRel) {
+            let accepting = ready.len() < self.raw_rx.max_capacity();
+            if accepting && self.raw_overflow.swap(false, Ordering::AcqRel) {
                 self.rescan_after_overflow();
-            }
-            if let Some(change) = pending.take()
-                && let Err(mpsc::error::TrySendError::Full(change)) = sink.try_send(change)
-            {
-                pending = Some(change);
             }
             tokio::select! {
                 _ = cancel.cancelled() => return,
-                Some(raw) = self.raw_rx.recv() => self.on_raw_event(raw),
-                _ = poll.tick() => {
-                    let mut ready = self.debouncer.poll(Instant::now()).into_iter().peekable();
-                    while let Some(event) = ready.next() {
-                        if self.suppress_internal_event(&event.path, ready.peek().is_none()) {
-                            continue;
+                _ = sink.closed() => return,
+                Some(raw) = self.raw_rx.recv(), if accepting => self.on_raw_event(raw),
+                _ = self.debouncer.wait_ready(), if accepting => {
+                    // Capture the diff now, before another internal write can advance last_keys.
+                    let mut due = self.debouncer.poll(Instant::now()).into_iter().peekable();
+                    while let Some(event) = due.next() {
+                        if !self.suppress_internal_event(&event.path, due.peek().is_none()) {
+                            ready.push_back(self.reload(event));
                         }
-                        let change = self.reload(event);
-                        if let Err(mpsc::error::TrySendError::Full(change)) = sink.try_send(change) {
-                            pending = Some(change);
-                            break;
-                        }
+                    }
+                }
+                Ok(permit) = sink.reserve(), if !ready.is_empty() => {
+                    if let Some(change) = ready.pop_front() {
+                        permit.send(change);
                         self.refresh_heartbeat(&timestamp_now());
                     }
                 }
