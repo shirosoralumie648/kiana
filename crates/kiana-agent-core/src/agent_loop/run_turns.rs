@@ -34,7 +34,7 @@ use super::{
     fail_tool_calls_from_truncated_message, is_aborted, lock, model_level_to_ai, now_unix_ms,
     reasoning_or_off, sync_assistant_message,
 };
-use crate::agent::turn_hook::{RunConfig, SharedFinishTurnFn};
+use crate::agent::turn_hook::{HookContexts, RunConfig, SharedFinishTurnFn};
 use crate::budget::{BudgetStopReason, BudgetWarning, final_turn_instruction, usage_token_count};
 use crate::loop_guard::{LoopDetection, LoopGuardOutcome, tool_result_text};
 use crate::types::{
@@ -67,6 +67,7 @@ pub(super) async fn run_loop(
         emit,
         stream_fn,
         queues,
+        hook_contexts: options.hook_contexts,
         finish: options.finish_turn,
         last_turn: None,
         pending_messages: Vec::new(),
@@ -90,6 +91,7 @@ struct Run<'a> {
     emit: RunEventSink,
     stream_fn: StreamFn,
     queues: RunQueues,
+    hook_contexts: HookContexts,
     finish: Option<SharedFinishTurnFn>,
     last_turn: Option<Arc<AgentTurnContext>>,
     pending_messages: Vec<RunInput>,
@@ -299,7 +301,7 @@ impl Run<'_> {
         if let Some(prepare) = &self.config.prepare_request
             && let Some(update) = prepare(
                 PrepareRequestContext {
-                    context: self.context.clone(),
+                    context: self.hook_contexts.prepare.select(&self.context).clone(),
                     model: self.config.model.clone(),
                     thinking_level: reasoning_or_off(&self.config),
                 },
@@ -461,16 +463,23 @@ impl Run<'_> {
                 false,
             )
         } else {
-            self.control
+            // The loop cannot mutate the transcript while the batch runs.
+            // A nested tool may retain the scope; only then copy on return.
+            let context = Arc::new(std::mem::take(&mut self.context));
+            let outcome = self
+                .control
                 .drain_at_deadline(execute_tool_calls(
-                    &self.context,
+                    Arc::clone(&context),
                     message,
                     &self.config,
                     &self.queues,
                     self.control.signal.clone(),
                     &self.emit.event,
+                    self.hook_contexts,
                 ))
-                .await
+                .await;
+            self.context = Arc::unwrap_or_clone(context);
+            outcome
         };
         if let Some(budget) = &self.config.budget {
             let mut budget = lock(budget);
