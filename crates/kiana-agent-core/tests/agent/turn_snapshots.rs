@@ -284,3 +284,124 @@ fn unchanged_declarations_require_exact_unique_schemas_and_no_other_deltas() {
     context.tools = Some(vec![tool.clone(), tool]);
     assert!(!tool_declarations_match(&context, &[]));
 }
+
+#[tokio::test]
+async fn session_turns_omit_history_and_restore_it_for_mid_run_replacement() {
+    for replace in [false, true] {
+        let agent = tool_round();
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let changed = prepared.clone();
+        let original = prepared.clone();
+        let weak = agent.downgrade();
+        agent.set_context_free_turn_hooks(
+            Arc::new(move |turn, signal| {
+                assert!(!signal.expect("run signal").is_cancelled());
+                assert!(turn.context.messages.is_empty() && turn.context.tools.is_none());
+                assert!(turn.new_messages.is_empty());
+                if replace && !turn.tool_results.is_empty() {
+                    let called = changed.clone();
+                    let agent = weak.upgrade().expect("running agent");
+                    agent.steer(create_user_message("queued for next turn"));
+                    agent.set_prepare_next_turn_with_context(Some(Arc::new(
+                        move |turn, signal| {
+                            assert!(!signal.expect("same run").is_cancelled());
+                            assert_eq!(turn.tool_results.len(), 1);
+                            assert_eq!(
+                                turn.context.tools.as_deref().expect("tools")[0].name,
+                                "noop"
+                            );
+                            for messages in [&turn.context.messages, &turn.new_messages] {
+                                assert_eq!(messages.last().expect("result").role(), "toolResult");
+                                assert!(messages.iter().any(|m| m.role() == "user"));
+                            }
+                            called.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async { None })
+                        },
+                    )));
+                }
+                Box::pin(async { None })
+            }),
+            Arc::new(move |turn, _| {
+                assert!(!replace);
+                assert!(turn.context.messages.is_empty() && turn.new_messages.is_empty());
+                assert_eq!(turn.tool_results.len(), 1);
+                original.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { None })
+            }),
+        );
+        agent.set_context_free_session_hooks(None, None, Arc::new(|_, _| Box::pin(async { None })));
+        agent.prompt_text("start").await.expect("tool round");
+        assert_eq!(
+            agent
+                .messages()
+                .iter()
+                .filter(|message| user_message_contains(message, "queued for next turn"))
+                .count(),
+            usize::from(replace),
+        );
+        assert_eq!(prepared.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn ordinary_finish_setters_restore_history_after_builtin_turn_hooks() {
+    for shared in [false, true] {
+        let agent = tool_round();
+        agent.set_context_free_turn_hooks(
+            Arc::new(|_, _| panic!("finish hook was replaced")),
+            Arc::new(|_, _| Box::pin(async { None })),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let check = move |turn: &AgentTurnContext| {
+            buffers(turn);
+            count.fetch_add(1, Ordering::SeqCst);
+        };
+        if shared {
+            agent.set_shared_finish_turn(Some(Arc::new(move |turn, _| {
+                check(&turn);
+                Box::pin(async { None })
+            })));
+        } else {
+            agent.set_finish_turn(Some(Arc::new(move |turn, _| {
+                check(&turn);
+                Box::pin(async { None })
+            })));
+        }
+        agent.prompt_text("start").await.expect("tool round");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn self_replacing_prepare_hooks_keep_their_resources_until_completion() {
+    for legacy in [false, true] {
+        let agent = tool_round();
+        let weak = agent.downgrade();
+        let resource = Arc::new(());
+        let observed = Arc::downgrade(&resource);
+        let completed = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&completed);
+        let clear = move || {
+            let alive = Arc::downgrade(&resource);
+            let done = Arc::clone(&done);
+            let agent = weak.upgrade().expect("running agent");
+            agent.set_prepare_next_turn_with_context(None);
+            agent.set_prepare_next_turn(None);
+            async move {
+                tokio::task::yield_now().await;
+                assert!(alive.upgrade().is_some());
+                done.store(true, Ordering::SeqCst);
+                None
+            }
+        };
+        if legacy {
+            agent.set_prepare_next_turn(Some(Arc::new(move |_| Box::pin(clear()))));
+        } else {
+            agent.set_prepare_next_turn_with_context(Some(Arc::new(move |_, _| Box::pin(clear()))));
+        }
+        agent.prompt_text("start").await.expect("tool round");
+        assert!(completed.load(Ordering::SeqCst));
+        assert!(observed.upgrade().is_none());
+    }
+}

@@ -32,88 +32,83 @@ impl Core {
         // finishTurn：turn_end 边界。
         let previous_finish_turn = self.agent.shared_finish_turn();
         let finish_bridge = bridge.clone();
-        self.agent
-            .set_shared_finish_turn(Some(Arc::new(move |turn, signal| {
-                let previous = previous_finish_turn.clone();
-                let bridge = finish_bridge.clone();
-                Box::pin(async move {
-                    let previous_snapshot = previous.clone();
-                    bridge
-                        .dispatch_detached(move || async move {
-                            let Some(core) = lookup_core(session_id) else {
-                                return match &previous_snapshot {
-                                    Some(previous) => previous(turn, signal).await,
-                                    None => None,
-                                };
-                            };
-                            // `message_end` 扩展替换后的 assistant/toolResult 才是 TS 里被原地修改、
-                            // 也被持久化的那个对象。
-                            let effective_assistant = match core.effective_message(
-                                &AgentMessage::Standard(Message::Assistant(turn.message.clone())),
-                            ) {
-                                AgentMessage::Standard(Message::Assistant(assistant)) => assistant,
-                                _ => turn.message.clone(),
-                            };
-                            let effective_tool_results: Vec<ToolResultMessage> = turn
-                                .tool_results
-                                .iter()
-                                .map(|result| {
-                                    match core.effective_message(&AgentMessage::Standard(
-                                        Message::ToolResult(result.clone()),
-                                    )) {
-                                        AgentMessage::Standard(Message::ToolResult(updated)) => {
-                                            updated
-                                        }
-                                        _ => result.clone(),
-                                    }
-                                })
-                                .collect();
-                            core.note_plan_turn_results(&effective_tool_results);
-                            lock(&core.boundary_dispatched_messages).insert(message_key(
-                                &AgentMessage::Standard(Message::Assistant(
-                                    effective_assistant.clone(),
-                                )),
-                            ));
-                            let extension_continue = core
-                                .dispatch_turn_end_boundary(
-                                    &effective_assistant,
-                                    &effective_tool_results,
-                                )
-                                .await;
-                            let previous_decision = match &previous_snapshot {
+        let standalone_finish = previous_finish_turn.is_none();
+        let finish: kiana_agent_core::agent::SharedFinishTurnFn = Arc::new(move |turn, signal| {
+            let previous = previous_finish_turn.clone();
+            let bridge = finish_bridge.clone();
+            Box::pin(async move {
+                let previous_snapshot = previous.clone();
+                bridge
+                    .dispatch_detached(move || async move {
+                        let Some(core) = lookup_core(session_id) else {
+                            return match &previous_snapshot {
                                 Some(previous) => previous(turn, signal).await,
                                 None => None,
                             };
-                            if previous_decision
-                                == Some(kiana_agent_core::types::AgentTurnDecision::End)
-                            {
-                                return previous_decision;
-                            }
-                            if extension_continue
-                                || previous_decision
-                                    == Some(kiana_agent_core::types::AgentTurnDecision::Continue)
-                            {
-                                return Some(kiana_agent_core::types::AgentTurnDecision::Continue);
-                            }
-                            let stopped_without_tools = effective_assistant.stop_reason
-                                == kiana_ai::types::StopReason::Stop
-                                && effective_tool_results.is_empty()
-                                && !effective_assistant.content.iter().any(|block| {
-                                    matches!(
-                                        block,
-                                        kiana_ai::types::AssistantContentBlock::ToolCall(_)
-                                    )
-                                });
-                            if stopped_without_tools && core.request_plan_wrap_up() {
-                                return Some(kiana_agent_core::types::AgentTurnDecision::Continue);
-                            }
-                            None
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                })
-            })));
+                        };
+                        // `message_end` 扩展替换后的 assistant/toolResult 才是 TS 里被原地修改、
+                        // 也被持久化的那个对象。
+                        let effective_assistant = match core.effective_message(
+                            &AgentMessage::Standard(Message::Assistant(turn.message.clone())),
+                        ) {
+                            AgentMessage::Standard(Message::Assistant(assistant)) => assistant,
+                            _ => turn.message.clone(),
+                        };
+                        let effective_tool_results: Vec<ToolResultMessage> = turn
+                            .tool_results
+                            .iter()
+                            .map(|result| {
+                                match core.effective_message(&AgentMessage::Standard(
+                                    Message::ToolResult(result.clone()),
+                                )) {
+                                    AgentMessage::Standard(Message::ToolResult(updated)) => updated,
+                                    _ => result.clone(),
+                                }
+                            })
+                            .collect();
+                        core.note_plan_turn_results(&effective_tool_results);
+                        lock(&core.boundary_dispatched_messages).insert(message_key(
+                            &AgentMessage::Standard(Message::Assistant(
+                                effective_assistant.clone(),
+                            )),
+                        ));
+                        let extension_continue = core
+                            .dispatch_turn_end_boundary(
+                                &effective_assistant,
+                                &effective_tool_results,
+                            )
+                            .await;
+                        let previous_decision = match &previous_snapshot {
+                            Some(previous) => previous(turn, signal).await,
+                            None => None,
+                        };
+                        if previous_decision
+                            == Some(kiana_agent_core::types::AgentTurnDecision::End)
+                        {
+                            return previous_decision;
+                        }
+                        if extension_continue
+                            || previous_decision
+                                == Some(kiana_agent_core::types::AgentTurnDecision::Continue)
+                        {
+                            return Some(kiana_agent_core::types::AgentTurnDecision::Continue);
+                        }
+                        let stopped_without_tools = effective_assistant.stop_reason
+                            == kiana_ai::types::StopReason::Stop
+                            && effective_tool_results.is_empty()
+                            && !effective_assistant.content.iter().any(|block| {
+                                matches!(block, kiana_ai::types::AssistantContentBlock::ToolCall(_))
+                            });
+                        if stopped_without_tools && core.request_plan_wrap_up() {
+                            return Some(kiana_agent_core::types::AgentTurnDecision::Continue);
+                        }
+                        None
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+            })
+        });
 
         // prepareNextTurnWithContext：compaction + loadout 刷新。
         let previous_prepare_next = self.agent.prepare_next_turn_with_context().or_else(|| {
@@ -138,8 +133,9 @@ impl Core {
             })
         });
         let next_bridge = bridge.clone();
-        self.agent
-            .set_prepare_next_turn_with_context(Some(Arc::new(move |turn, signal| {
+        let standalone = standalone_finish && previous_prepare_next.is_none();
+        let next: kiana_agent_core::agent::AgentPrepareNextTurnWithContextFn =
+            Arc::new(move |turn, signal| {
                 let previous = previous_prepare_next.clone();
                 let bridge = next_bridge.clone();
                 Box::pin(async move {
@@ -161,7 +157,13 @@ impl Core {
                         .ok()
                         .flatten()
                 })
-            })));
+            });
+        if standalone {
+            self.agent.set_context_free_turn_hooks(finish, next);
+        } else {
+            self.agent.set_shared_finish_turn(Some(finish));
+            self.agent.set_prepare_next_turn_with_context(Some(next));
+        }
 
         // prepareRequest：canonical context + 虚拟模型路由 + 阈值压缩。
         let previous_prepare_request = self.agent.prepare_request();

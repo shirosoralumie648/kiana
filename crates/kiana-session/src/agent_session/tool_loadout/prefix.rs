@@ -149,6 +149,7 @@ mod tests {
         let actual = get_current_system_message(&replay).expect("projected sections");
         assert_eq!(actual.sections, expected.sections);
         let sections = actual.sections.expect("sections after deletion");
+        assert!(sections.keys().map(String::as_str).eq(["mode", "more"]));
         assert_eq!(sections["mode"].as_deref(), Some("updated"));
         assert!(!sections.contains_key("old"));
     }
