@@ -31,6 +31,26 @@ async function approvalSnapshot(server,owner,taskId){
       approvalExpired:ticket?.approvals.some(card=>Number(card.expiresAt)<=Date.now())??false};
   }catch{return {status};}
 }
+function checkApprovalWakes(wakes,taskId){
+  const claimed=wakes.filter(wake=>wake.wakeClaimed===true);
+  for(const wake of wakes){
+    if(wake.wakeClaimed===false)continue;
+    assert.equal(wake.wakeClaimed,true);
+    assert.equal(wake.event,'approval');
+    assert.equal(wake.test,false);
+    assert.equal(wake.items.length,1);
+    const [item]=wake.items;
+    assert.ok(item.kind==='approval'&&item.ticketId===taskId&&item.requestId);
+  }
+  const upgraded=claimed.filter(wake=>wake.items[0].instanceId);
+  assert.equal(upgraded.length,1);
+  const [current]=upgraded[0].items;
+  const legacy=item=>item.kind==='approval'&&item.ticketId===taskId&&
+    item.requestId===current.requestId&&item.instanceId===undefined;
+  assert.ok(upgraded[0].resolved.some(legacy));
+  assert.ok(claimed.every(wake=>wake===upgraded[0]||legacy(wake.items[0])));
+  return current;
+}
 test('phone and desktop share real terminal Work, confirm a write and receive browser push',options,async t=>{
   const server=await pushFixture(t);
   // Chromium allows WebAuthn on HTTP localhost, while numeric loopback
@@ -130,6 +150,13 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   await p.waitForFunction(()=>document.querySelector('#push-pause-info')?.textContent.includes('通知未暂停'));
   assert.equal((await p.evaluate(async()=>(await (await fetch('/api/pm/push')).json()).pauseUntil)),0);
   await p.locator('#close').tap();
+  // Claiming a wake clears the queued event. Observe the service worker's
+  // actual delivery without issuing a second claim or racing its ACK.
+  const wakes=[];
+  phone.on('response',response=>{
+    if(response.request().serviceWorker()&&response.url()===pmUrl+'/push?wake=2&partial=1')wakes.push(response);
+  });
+  assert.equal(server.messages.length,0);
   const objective='生成签收单 <b>保持纯文本</b>';
   const api=async (...args)=>JSON.parse(await site.call(['work','pm',...args,'--json']));
   const phoneRefreshesBeforeSend=phoneRefreshes;
@@ -141,7 +168,7 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   await p.locator('nav [data-tab=active]').tap();
   await p.locator('#briefs .objective').waitFor();
   assert.equal(await p.locator('#briefs .objective').first().textContent(),objective);
-  const notifications=()=>p.evaluate(async()=> (await (await navigator.serviceWorker.ready).getNotifications()).map(n=>({title:n.title,body:n.body,tab:n.data?.tab})));
+  const notifications=()=>p.evaluate(async()=> (await (await navigator.serviceWorker.ready).getNotifications()).map(n=>({title:n.title,body:n.body,tab:n.data?.tab,instanceId:n.data?.instanceId})));
   await p.locator('nav [data-tab=needs]').tap();
   try{
     await p.getByRole('button',{name:'允许一次',exact:true}).waitFor({timeout:30000});
@@ -171,7 +198,19 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
     t.diagnostic('PM approval appearance: '+JSON.stringify({...stages,serverState,phoneState}));
     throw error;
   }
-  await waitFor(async()=> (await notifications()).some(n=>n.tab==='needs'));
+  // A fresh cloud task first advertises a legacy card. The capability
+  // probe then makes the executor resend that request with its instance.
+  // A slow first wake may find the legacy item already superseded.
+  await waitFor(async()=>wakes.length>=2&&(await notifications()).some(n=>n.tab==='needs'&&n.instanceId));
+  assert.deepEqual(server.messages,['/device-phone','/device-phone']);
+  assert.equal(wakes.length,2);
+  const approvals=await Promise.all(wakes.splice(0).map(response=>response.json()));
+  const current=checkApprovalWakes(approvals,sent.tickets[0].taskId);
+  const visible=await notifications();
+  assert.equal(visible.length,1);
+  assert.equal(visible[0].tab,'needs');
+  assert.ok(visible[0].instanceId===current.instanceId);
+  assert.ok(!JSON.stringify(visible).includes(objective));
   await shot(p,'approval');await fits(p);
   await p.getByRole('button',{name:'允许一次',exact:true}).tap();
   await d.locator('.filters [data-tab=needs]').click();
@@ -180,6 +219,8 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   const card=await api('status');
   assert.equal(card.tickets[0].approvals.length,1);
   assert.equal(card.tickets[0].taskId,sent.tickets[0].taskId);
+  const {requestId,instanceId}=card.tickets[0].approvals[0];
+  assert.ok(requestId===current.requestId&&instanceId===current.instanceId);
   await shot(p,'confirm');
   await p.locator('#review-body').evaluate(el=>el.scrollTop=el.scrollHeight);
   const beforeRefreshes=desktopRefreshes;
@@ -223,8 +264,12 @@ test('phone and desktop share real terminal Work, confirm a write and receive br
   assert.equal(delivery.wakeClaimed,true);
   assert.equal(delivery.event,'accepted');
   assert.equal(delivery.urgent,null,'resolved approvals no longer redirect deliveries to the review tab');
-  assert.ok(!JSON.stringify(await notifications()).includes(objective));
-  assert.deepEqual(server.messages,['/device-phone','/device-phone']);
+  assert.equal(delivery.items.length,1);
+  assert.ok(delivery.items[0].kind==='accepted'&&delivery.items[0].ticketId===sent.tickets[0].taskId);
+  const completed=await notifications();
+  assert.deepEqual(completed.map(n=>n.tab),['history']);
+  assert.ok(!JSON.stringify(completed).includes(objective));
+  assert.deepEqual(server.messages,['/device-phone','/device-phone','/device-phone']);
   await d.locator('.filters [data-tab=history]').click();
   await d.locator('#briefs').getByText('已验收',{exact:true}).waitFor();
   await shot(d,'complete');

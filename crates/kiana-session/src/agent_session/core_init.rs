@@ -656,56 +656,6 @@ impl Core {
         self.with_session(SessionManager::build_session_projection_shared)
     }
 
-    /// 当前分支的完整投影 + 按 active Work 过滤后的请求视图。
-    ///
-    /// 所有“重建请求消息”的路径都必须经过这里，禁止直接使用
-    /// `self.projection().messages`（V1.1 审计 F-02）。
-    pub(super) fn scoped_request_projection(
-        &self,
-    ) -> (
-        Arc<SessionProjection>,
-        crate::work_context::ScopedProjection,
-    ) {
-        let projection = self.projection();
-        // 优先使用与门禁同一套 resolve_scope（含 work_uid/status/Degraded 元数据）；
-        // 只有快照尚未刷新等异常情况下才退回纯历史过滤。
-        let mut scoped = match self.resolve_scope_sync(&projection) {
-            Ok(scoped) => scoped,
-            Err(_) => {
-                let branch = self.branch();
-                let active = crate::work_context::active_work_from_entries(&branch);
-                match active {
-                    Some(active) => crate::work_context::scope_projection_with_history(
-                        &projection,
-                        &branch,
-                        active,
-                    ),
-                    None => crate::work_context::active_work_uid_from_entries(&branch).map_or_else(
-                        || crate::work_context::unscoped_projection(&projection),
-                        |uid| {
-                            crate::work_context::scope_projection_with_uid(
-                                &projection,
-                                &branch,
-                                uid,
-                            )
-                        },
-                    ),
-                }
-            }
-        };
-        self.select_desk_history(&projection, &mut scoped);
-        // 回退截断处的 assistant 消息在请求里不再携带旧的思考块和签名。
-        if let Some(key) = lock(&self.rewind_replay_strip_key).clone()
-            && let Some(message) = scoped
-                .messages
-                .iter_mut()
-                .find(|message| message_key(message) == key)
-        {
-            super::fallback_models::strip_replay_message(message);
-        }
-        (projection, scoped)
-    }
-
     /// 刷新本次 run 的 Work 作用域快照（账本 header + 焦点/legacy 历史）。
     ///
     /// 每个 run 开始刷新一次；`create_work` / `set_active_work` / fork 等会话内变更会
@@ -810,6 +760,8 @@ impl Core {
         &self,
         projection: &SessionProjection,
     ) -> Result<crate::work_context::ScopedProjection, crate::work_context::ContextScopeError> {
+        #[cfg(test)]
+        Self::note_scope_resolution();
         let snapshot = lock(&self.work_scope).clone();
         let branch = self.with_session(SessionManager::current_branch_shared);
         let (active, active_uid, legacy_enabled) =

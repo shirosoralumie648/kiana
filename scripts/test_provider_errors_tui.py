@@ -24,6 +24,39 @@ def has_isolation():
 ISOLATION = has_isolation()
 
 
+def network_results(messages):
+    # Faults ends each network turn with a text reply. A permission change
+    # may append a role=user prompt snapshot note after the tool result.
+    results = []
+    for message in reversed(messages):
+        if message["role"] == "assistant" and not message.get("tool_calls"):
+            break
+        if message["role"] == "tool":
+            results.append(message)
+    return results[::-1]
+
+
+class NetworkTurnTests(unittest.TestCase):
+    def test_permission_note_does_not_repeat_command_or_hide_next_prompt(self):
+        note = ("Session context changed (the earlier system prompt and messages are unchanged):\n\n"
+                "System section environment changed:\nApproved network domains (permission grants): alpha.example.invalid")
+        update = {"role": "user", "content": [{"type": "text", "text": note}]}
+        result = {"role": "tool", "tool_call_id": "network-1", "content": "RECORDED"}
+        messages = [{"role": "user", "content": "首次询问"},
+                    {"role": "assistant", "tool_calls": [{"id": "network-1"}]}, result]
+        self.assertEqual(network_results(messages), [result])
+        messages.append(update)
+        self.assertEqual(network_results(messages), [result])
+        # A human may submit the very same text after the completed answer.
+        messages.extend([{"role": "assistant", "content": "处理完毕1"}, update])
+        self.assertEqual(network_results(messages), [])
+        refused = {"role": "tool", "tool_call_id": "network-2", "content": "保持拒绝"}
+        messages.extend([{"role": "assistant", "tool_calls": [{"id": "network-2"}]}, refused])
+        self.assertEqual(network_results(messages), [refused])
+        # Keep duplicate receipts visible to the exact ID assertion.
+        self.assertEqual(network_results(messages + [refused]), [refused, refused])
+
+
 class Faults(agent.Model):
     def do_GET(self):
         self.server.urls.append(self.path)
@@ -44,7 +77,10 @@ class Faults(agent.Model):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        _, results = agent.current_turn(messages)
+        if self.server.action == "mock_curl":
+            results = network_results(messages)
+        else:
+            _, results = agent.current_turn(messages)
         if results:
             self.chunk({"content": f"处理完毕{self.server.index}"}, "stop")
         else:
@@ -382,7 +418,7 @@ class NetworkApprovals(mouse.Mouse):
             ) from None
         if "描述任务" not in view.split(label, 1)[-1]:
             self.expect("描述任务")
-        _, results = agent.current_turn(self.requests[-1]["messages"])
+        results = network_results(self.requests[-1]["messages"])
         self.assertEqual([m["tool_call_id"] for m in results], [f"network-{number}"])
         self.assertIn(reason or f"RECORDED {url}", results[0]["content"])
         self.assertEqual(self.invocations(), before if reason else before + [url])

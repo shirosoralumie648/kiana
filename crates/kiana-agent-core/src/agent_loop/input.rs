@@ -7,16 +7,28 @@ use crate::types::{AgentEvent, AgentLoopConfig, AgentMessage, BoxFuture, GetMess
 
 type OnDelivery = Box<dyn FnOnce(&AgentMessage, bool) + Send + Sync>;
 
-/// An acknowledgment held by the session persistence listener for one queued message.
+enum DeliveryOrigin {
+    Queued(OnDelivery),
+    LoopReminder,
+}
+
+/// Per-message metadata for the session persistence listener, outside the model transcript.
 pub struct QueuedMessageDelivery {
-    on_delivery: OnDelivery,
+    origin: DeliveryOrigin,
     edited: bool,
 }
 
 impl QueuedMessageDelivery {
-    /// Confirm only after the corresponding canonical message has been appended.
+    /// Only the agent loop creates these reminders. User text cannot set the origin.
+    pub fn is_loop_reminder(&self) -> bool {
+        matches!(self.origin, DeliveryOrigin::LoopReminder)
+    }
+
+    /// Acknowledge a queued input only after its canonical message has been appended.
     pub fn confirm(self, original_message: &AgentMessage) {
-        (self.on_delivery)(original_message, self.edited);
+        if let DeliveryOrigin::Queued(on_delivery) = self.origin {
+            on_delivery(original_message, self.edited);
+        }
     }
 }
 
@@ -40,7 +52,7 @@ impl From<AgentEventSink> for RunEventSink {
 pub(crate) struct RunInput {
     pub(crate) message: AgentMessage,
     pub(crate) edited: bool,
-    on_delivery: Option<OnDelivery>,
+    origin: Option<DeliveryOrigin>,
 }
 
 impl From<AgentMessage> for RunInput {
@@ -48,7 +60,7 @@ impl From<AgentMessage> for RunInput {
         Self {
             message,
             edited: false,
-            on_delivery: None,
+            origin: None,
         }
     }
 }
@@ -59,8 +71,15 @@ impl RunInput {
         on_delivery: impl FnOnce(&AgentMessage, bool) + Send + Sync + 'static,
     ) -> Self {
         Self {
-            on_delivery: Some(Box::new(on_delivery)),
+            origin: Some(DeliveryOrigin::Queued(Box::new(on_delivery))),
             ..Self::from(message)
+        }
+    }
+
+    pub(super) fn loop_reminder(reminders: Vec<String>) -> Self {
+        Self {
+            origin: Some(DeliveryOrigin::LoopReminder),
+            ..Self::from(super::request::reminder_message(reminders))
         }
     }
 
@@ -72,11 +91,11 @@ impl RunInput {
         let end = AgentEvent::MessageEnd {
             message: self.message.clone(),
         };
-        if let (Some(dispatch), Some(on_delivery)) = (&emit.with_delivery, self.on_delivery) {
+        if let (Some(dispatch), Some(origin)) = (&emit.with_delivery, self.origin) {
             dispatch(
                 end,
                 Some(QueuedMessageDelivery {
-                    on_delivery,
+                    origin,
                     edited: self.edited,
                 }),
             )
@@ -124,5 +143,39 @@ async fn poll(get_messages: &Option<GetRunInputs>) -> Vec<RunInput> {
     match get_messages {
         Some(get_messages) => get_messages().await,
         None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn delivery_distinguishes_a_loop_reminder_from_identical_user_input() {
+        let reminder = RunInput::loop_reminder(vec!["check".into()]);
+        let original = reminder.message.clone();
+        let (send, received) = std::sync::mpsc::channel();
+        let sink = RunEventSink {
+            event: Arc::new(|_| Box::pin(async {})),
+            with_delivery: Some(Arc::new(move |event, delivery| {
+                let AgentEvent::MessageEnd { message } = event else {
+                    panic!("expected message end");
+                };
+                let delivery = delivery.unwrap();
+                send.send(delivery.is_loop_reminder()).unwrap();
+                delivery.confirm(&message);
+                Box::pin(async {})
+            })),
+        };
+        let (ack, confirmed) = std::sync::mpsc::channel();
+        let mut queued = RunInput::with_delivery(original.clone(), move |_, edited| {
+            ack.send(edited).unwrap();
+        });
+        queued.edited = true;
+        assert_eq!(reminder.deliver(&sink).await, original);
+        RunInput::from(original.clone()).deliver(&sink).await;
+        assert_eq!(queued.deliver(&sink).await, original);
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), [true, false]);
+        assert!(confirmed.try_recv().unwrap());
     }
 }

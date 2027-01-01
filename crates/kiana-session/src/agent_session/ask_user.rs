@@ -35,41 +35,41 @@ fn parameters() -> Value {
                 "type": "string",
                 "enum": ["blocking", "default"],
                 "default": "blocking",
-                "description": "blocking waits for the user's answer (use when you cannot continue without it: destructive, expensive, or irreversible actions). default records the question and continues immediately with each question's default (use for choices that can be changed later, such as which library to use or how to name something)."
+                "description": "blocking (default) waits for required answers, including destructive, costly or irreversible decisions. default records reversible choices and continues immediately using each default."
             },
             "questions": {
                 "type": "array",
                 "description": "Ask 1-4 questions in order. Each question must be unique.",
                 "items": {
                     "type": "object",
-                    "description": "One question with its header, options, and selection mode.",
+                    "description": "Question, header, choices and selection mode.",
                     "required": ["question", "header", "options"],
                     "properties": {
-                        "question": {"type": "string", "description": "A nonempty question to display."},
-                        "header": {"type": "string", "description": "A short label of at most 12 Unicode characters."},
+                        "question": {"type": "string", "description": "Nonempty question."},
+                        "header": {"type": "string", "description": "Label of up to 12 Unicode characters."},
                         "options": {
                             "type": "array",
-                            "description": "Include 2-4 choices. The UI adds Other automatically.",
+                            "description": "2-4 choices. The UI adds Other.",
                             "items": {
                                 "type": "object",
-                                "description": "One selectable choice with its label and optional explanation.",
+                                "description": "Choice with optional explanation.",
                                 "required": ["label"],
                                 "properties": {
-                                    "label": {"type": "string", "description": "A nonempty choice label."},
-                                    "description": {"type": "string", "description": "Optional explanation of the choice."}
+                                    "label": {"type": "string", "description": "Nonempty choice label."},
+                                    "description": {"type": "string", "description": "Optional choice explanation."}
                                 }
                             }
                         },
                         "multiSelect": {
                             "type": "boolean",
                             "default": false,
-                            "description": "Allow selecting more than one option for this question. Defaults to false (single choice)."
+                            "description": "Allow multiple choices. Defaults to false."
                         },
                         "default": {
-                            "description": "Default answer for mode \"default\": the option label for single-select, or an array of option labels for multiSelect. Required for every question in default mode and not allowed in blocking mode.",
+                            "description": "Required in default mode, forbidden in blocking mode. Use one option label or, for multiSelect, an array of labels.",
                             "oneOf": [
                                 {"type": "string"},
-                                {"type": "array", "items": {"type": "string", "description": "One option label for each selected option."}}
+                                {"type": "array", "items": {"type": "string", "description": "Selected option label."}}
                             ]
                         }
                     }
@@ -530,7 +530,7 @@ impl Core {
         ToolDefinition {
             name: NAME.to_string(),
             label: NAME.to_string(),
-            description: "Ask the user one or more multiple-choice questions. mode \"blocking\" (default) waits for an answer: use it when you cannot continue without one (deleting data, spending money, irreversible actions). mode \"default\" records the question and continues immediately with the default answer: use it for choices that can be changed later (which library to use, naming). In default mode every question needs a default option label (multiSelect: an array of option labels). Users can provide a custom answer with Other. Available in any mode, including plan mode. An answer clarifies the task and grants no new permissions.".to_string(),
+            description: "Ask multiple-choice questions in any mode, including plan mode. Other accepts custom answers. Answers clarify the task and grant no new permissions.".to_string(),
             parameters: parameters(),
             prompt_snippet: None,
             prompt_guidelines: Some(vec![

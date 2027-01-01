@@ -514,9 +514,12 @@ impl Core {
                     final_message.role(),
                     "system" | "user" | "assistant" | "toolResult"
                 ) {
-                    match self
-                        .with_session_mut(|manager| manager.append_message(final_message.clone()))
-                    {
+                    let reminder = delivery
+                        .as_ref()
+                        .is_some_and(QueuedMessageDelivery::is_loop_reminder);
+                    match self.with_session_mut(|manager| {
+                        subscription::append_standard_message(manager, final_message, reminder)
+                    }) {
                         Ok(id) => entry_id = Some(id),
                         Err(error) => {
                             self.record_persistence_error(&error);
@@ -677,11 +680,11 @@ impl Core {
                 None
             }
             AgentEvent::AgentEnd { messages } => {
-                let _ = runner
-                    .emit(ExtensionEvent::AgentEnd(AgentEndEvent {
+                let _ = self
+                    .with_boundary_inputs(runner.emit(ExtensionEvent::AgentEnd(AgentEndEvent {
                         event_type: AgentEndEventType::AgentEnd,
                         messages: messages.clone(),
-                    }))
+                    })))
                     .await;
                 None
             }

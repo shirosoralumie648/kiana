@@ -307,3 +307,78 @@ async fn failed_start_note_write_reports_send_message_to_extension() {
         })
         .await;
 }
+
+fn send_follow_up(core: &Arc<Core>, text: &str) {
+    Arc::clone(core).send_extension_user_message(
+        UserContent::Text(text.to_string()),
+        Some(SendUserMessageOptions {
+            deliver_as: Some(SendUserMessageDeliverAs::FollowUp),
+            ..Default::default()
+        }),
+    );
+}
+
+#[tokio::test]
+async fn boundary_follow_ups_are_queued_in_order_before_the_settle_decision() {
+    let temp = tempfile::tempdir().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let session = session_without_provider(&temp).await;
+            let core = &session.core;
+            core.is_agent_run_active.store(true, Ordering::SeqCst);
+            let delivery = RunPromptDelivery(core);
+            core.with_boundary_inputs(async {
+                send_follow_up(core, "first");
+                send_follow_up(core, "second");
+                assert_eq!(session.pending_message_count(), 0);
+            })
+            .await;
+            assert_eq!(session.get_follow_up_messages(), ["first", "second"]);
+            assert!(core.run_before_settle_boundary().await);
+            assert_eq!(session.pending_message_count(), 2);
+            drop(delivery);
+            session.dispose();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn dropped_or_aborted_boundary_does_not_replay_follow_ups() {
+    let temp = tempfile::tempdir().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let session = session_without_provider(&temp).await;
+            let core = &session.core;
+            core.is_agent_run_active.store(true, Ordering::SeqCst);
+            let delivery = RunPromptDelivery(core);
+            let mut dispatch = Box::pin(core.with_boundary_inputs(async {
+                send_follow_up(core, "dropped");
+                std::future::pending::<()>().await;
+            }));
+            assert!(matches!(futures::poll!(&mut dispatch), Poll::Pending));
+            drop(dispatch);
+            assert!(lock(&core.prompt_queue_handoff.boundary_inputs).is_none());
+
+            core.with_boundary_inputs(async {
+                send_follow_up(core, "aborted");
+                core.request_abort();
+            })
+            .await;
+            assert!(core.prompt_queue_handoff.is_closed());
+            core.with_boundary_inputs(async {
+                send_follow_up(core, "after abort");
+                assert_eq!(
+                    lock(&core.prompt_queue_handoff.boundary_inputs)
+                        .as_ref()
+                        .map(Vec::len),
+                    Some(1)
+                );
+            })
+            .await;
+            assert!(lock(&core.prompt_queue_handoff.boundary_inputs).is_none());
+            drop(delivery);
+            assert_eq!(session.pending_message_count(), 0);
+            session.dispose();
+        })
+        .await;
+}

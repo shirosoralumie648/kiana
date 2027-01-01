@@ -15,6 +15,20 @@ export const before = 'old\n' + 'keep\n'.repeat(12) + 'again\n';
 export const after = 'first changed\n' + 'keep\n'.repeat(12) + 'second changed\n';
 export const saved = 'first changed\n' + 'keep\n'.repeat(12) + 'again\n';
 
+// A subscription reply alone does not establish stream health. The heartbeat
+// reports the current watermark without consuming the next event sequence.
+export function startHostStream(response, seq) {
+  response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  response.write('data: {"kind":"reply"}\n\n');
+  const heartbeat = {
+    kind: 'event',
+    type: 'server.heartbeat',
+    seq,
+    payload: { last_seq: seq, server_time_ms: Date.now() },
+  };
+  response.write('data: ' + JSON.stringify(heartbeat) + '\n\n');
+}
+
 export async function waitFor(check, message, ms = 18000) {
   const end = Date.now() + ms;
   while (Date.now() < end) {

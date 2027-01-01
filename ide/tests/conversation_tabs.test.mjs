@@ -6,7 +6,7 @@ import Module, { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { waitFor } from './fixture.mjs';
+import { startHostStream, waitFor } from './fixture.mjs';
 
 // 真实扩展 Host + Project 代码，对端是脚本化的 HTTP Host。
 // 只替换 vscode 窗口 API 和原生 sidecar 桥接，覆盖多对话、切换、持久化和冲突保护。
@@ -260,8 +260,7 @@ async function harness(t, options = {}) {
         session_id: call.params?.session_id,
         since: call.params?.since,
       });
-      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      response.write('data: {"kind":"reply"}\n\n');
+      startHostStream(response, hostData.seq);
       hostData.streams.add(response);
       response.on('close', () => hostData.streams.delete(response));
       return;
@@ -307,6 +306,7 @@ async function harness(t, options = {}) {
     panel.current = project;
     projects.push(project);
     await project.safe(() => project.connect());
+    project.webviewReady();
     return { project, state: () => state };
   }
 
@@ -642,6 +642,96 @@ test('重命名、分支、归档、关闭标签、删除、压缩和带摘要�
     state().conversationTabs.map((tab) => tab.id),
     ['s2', 's3'],
   );
+});
+
+test('切走又切回同一标签时，旧排队请求退回原稿，新排队请求只发送一次', async (t) => {
+  const ctx = await harness(t);
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready, '初始对话未加载');
+  const old = { action: 'queue', text: 'old', conversationId: 's1', queueRevision: state().queueRevision };
+  await project.receive({ action: 'newConversation' });
+  await project.receive({ action: 'selectConversation', id: 's1' });
+  assert.notEqual(state().queueRevision, old.queueRevision);
+  await project.receive(old);
+  assert.equal(state().unsent.text, 'old');
+  assert.equal(state().queue.length, 0);
+  assert.equal(ctx.hostData.promptCalls.length, 0);
+  await project.receive({ ...old, text: 'new', queueRevision: state().queueRevision });
+  await waitFor(() => ctx.hostData.promptCalls.length > 0, '当前对话未收到有效排队消息');
+  assert.deepEqual(
+    ctx.hostData.promptCalls.map(({ session_id, text }) => [session_id, text]),
+    [['s1', 'new']],
+  );
+});
+
+test('新建或分支后只读到原会话时不把旧订阅当成成功', async (t) => {
+  const ctx = await harness(t, { s1: { messages: [entry('e1', 'user', 'original')] } });
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready, '初始对话未加载');
+  for (const action of ['newConversation', 'forkConversation']) {
+    const subscriptions = ctx.hostData.subscribeCalls.length;
+    ctx.hostData.beforeSnapshot = () => {
+      ctx.hostData.current = 's1';
+      ctx.hostData.beforeSnapshot = undefined;
+    };
+    await project.receive({ action, entry: 'e1' });
+    assert.equal(ctx.hostData.subscribeCalls.length, subscriptions);
+    assert.equal(state().ready, false);
+    assert.match(state().error, /无法确认/);
+    await project.receive({ action: 'send', text: 'must-wait', mode: 'agent', conversationId: 's1' });
+    assert.equal(ctx.hostData.promptCalls.length, 0);
+    await waitFor(() => state().ready && state().conversationId === 's1', '未恢复原会话');
+  }
+  assert.equal(ctx.hostData.newCalls, 1);
+  assert.equal(ctx.hostData.forkCalls.length, 1);
+});
+
+test('重订阅完成前暂停发送，切走项目后不向另一个面板发布', async (t) => {
+  const ctx = await harness(t);
+  const { project, state } = await ctx.openProject();
+  await waitFor(() => state().ready, '初始对话没有加载');
+  let release;
+  const blocked = new Promise((resolve) => {
+    release = resolve;
+  });
+  let waiting = false;
+  ctx.hostData.beforeHistory = async ({ session_id }) => {
+    if (session_id !== 's2' || ctx.hostData.subscribeCalls.at(-1)?.session_id !== 's2') return;
+    waiting = true;
+    await blocked;
+  };
+  const queued = {
+    action: 'queue',
+    text: 'only-s1',
+    conversationId: 's1',
+    queueRevision: state().queueRevision,
+  };
+  const switching = project.receive({ action: 'newConversation' });
+  try {
+    await waitFor(() => waiting, '新订阅没有读取目标对话');
+    assert.equal(project.host.ready, false);
+    assert.equal(state().ready, false);
+    await project.receive({ action: 'send', text: 'must-wait', mode: 'agent', conversationId: 's2' });
+    assert.equal(ctx.hostData.promptCalls.length, 0);
+    await project.receive(queued);
+    assert.equal(project.states.get('s1').unsent.text, 'only-s1');
+    assert.equal(project.queueState().length, 0);
+    const other = await harness(t);
+    const next = await other.openProject();
+    await waitFor(() => next.state().ready, '另一个项目未就绪');
+    project.panel.current = next.project;
+    project.panel.view = next.project.panel.view;
+    release();
+    await switching;
+    assert.equal(project.host.ready, true);
+    assert.equal(project.snapshot.session_id, 's2');
+    assert.equal(next.state().conversationId, 's1');
+    assert.equal(next.state().scope, next.project.scope);
+    assert.equal(other.hostData.promptCalls.length, 0);
+    assert.equal(ctx.hostData.newCalls, 1);
+  } finally {
+    release();
+  }
 });
 
 test('关闭当前标签遇到占用时保留原会话，解除占用后才关闭', async (t) => {
