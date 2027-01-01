@@ -207,6 +207,23 @@ class Workflows(unittest.TestCase):
         for jobs in (gate, ide):
             self.assertIn("      scarce: ${{ steps.scope.outputs.scarce }}\n", jobs["changes"])
 
+    def test_the_desktop_bridge_is_linted_on_one_machine_while_every_system_compiles_all_of_it(self):
+        steps = [step for step in self.jobs("ide.yml")["package"].split("\n      - ") if "cargo clippy" in step]
+        self.assertEqual(len(steps), 1)
+        self.assertIn("if: runner.os == 'Linux'", steps[0])
+        self.assertIn("ide/native/Cargo.toml --no-deps -- -D warnings", steps[0])
+        for path in (devloop.ROOT / "ide/native/src").rglob("*.rs"):
+            self.assertNotRegex(path.read_text(encoding="utf-8"), r"#!?\[cfg", "有只在某个平台编译的代码时，每个平台都要跑 Clippy")
+
+    def test_only_a_release_waits_for_full_optimization(self):
+        package = self.jobs("ide.yml")["package"]
+        self.assertIn("      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ inputs.revision && '3' || '1' }}\n", package)
+        calls = re.search(r"uses: \./\.github/workflows/ide\.yml\n    with:\n((?:      .+\n)+)",
+                          (devloop.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))[1]
+        self.assertIn("      revision: ${{ needs.prepare.outputs.sha }}\n", calls)
+        # Nothing else builds what people download with less than the full level.
+        self.assertNotIn("OPT_LEVEL", self.jobs("release.yml")["build"])
+
     def test_a_pull_request_compiles_before_any_other_job_starts(self):
         jobs = self.jobs("gate-check.yml")
         steps = jobs["changes"].split("\n      - ")

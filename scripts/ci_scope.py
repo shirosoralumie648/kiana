@@ -32,7 +32,7 @@ BUILD = ("**/Cargo.toml", "**/Cargo.lock", "rust-toolchain.toml", "scripts/ci_sc
 SCARCE = {
     "gate-check.yml": ("Mac 沙箱、配置和安装脚本测试", BUILD + (
         "crates/kiana-sandbox/**", "crates/kiana-config/**", "scripts/install.*", "scripts/verify-seatbelt-macos.sh",
-        "crates/kiana-coding-agent/tests/install_scripts.rs", ".github/workflows/gate-check.yml")),
+        "crates/kiana-core/tests/install_scripts.rs", ".github/workflows/gate-check.yml")),
     "ide.yml": ("Mac 和 Windows 的安装包", BUILD + (
         "ide/**", "crates/kiana-desktop-core/**", "cloud/web/kiana*", "LICENSE", "NOTICE", ".github/workflows/ide.yml")),
 }

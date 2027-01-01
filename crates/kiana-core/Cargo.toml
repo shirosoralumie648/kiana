@@ -67,6 +67,8 @@ rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 tokio-rustls = { workspace = true }
 pretty_assertions = { workspace = true }
+# `install_scripts.rs` 现签一份假的发布包。它放在这里，三个系统的 CI 就不用为它编整个主程序。
+ed25519-dalek = { workspace = true }
 
 # Native clipboard backends and platform input support.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -99,3 +101,6 @@ name = "http_dispatcher"
 
 [[test]]
 name = "output_guard"
+
+[[test]]
+name = "install_scripts"
