@@ -15,11 +15,11 @@
     "format:check": "prettier --check \"extension/src/*.ts\" \"extension/media/*.{css,html,js}\" \"tests/*.mjs\" \"scripts/*.mjs\""
   },
   "devDependencies": {
-    "@types/node": "22.19.11",
-    "@types/vscode": "1.140.0",
-    "playwright": "1.65.2",
-    "prettier": "3.8.1",
-    "typescript": "5.9.3"
+    "@types/node": "26.6.12",
+    "@types/vscode": "1.150.0",
+    "playwright": "1.66.1",
+    "prettier": "3.10.3",
+    "typescript": "7.1.2"
   },
   "prettier": {
     "singleQuote": true,
