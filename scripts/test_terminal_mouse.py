@@ -316,7 +316,7 @@ class InlineMouse(Mouse):
     def test_wheel_menu_edit_plan_and_scroll_transcript(self):
         self.point("Ctrl+P", "选择对话模型")
         self.point("选择对话模型", "2 / ", button=65)
-        self.point("编辑计划正文", "编辑计划")
+        self.point("编辑计划正文", "Ctrl+S 保存")
         self.key("先验收", "先验收")
         self.point("验", "先验收")
         self.key("做", "先做验收")
