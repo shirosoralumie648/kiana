@@ -8,6 +8,11 @@ const POWERSHELL: &str = include_str!("../../../scripts/install.ps1");
 const PUBLIC_KEY_ENV: &str = "KIANA_RELEASE_PUBLIC_KEY";
 const CODEX_METADATA: [&str; 3] = ["CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"];
 
+/// The self-update tests in `kiana-coding-agent` read the same files.
+fn sample_release() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../kiana-coding-agent/tests/fixtures/dist")
+}
+
 fn run_installer(mut command: Command, assets: &Path, root: &Path, key: Option<&str>) -> Output {
     let base = url::Url::from_directory_path(assets).unwrap();
     command
@@ -87,7 +92,7 @@ fn check_codex_bundle(
     } else {
         assert_success(Command::new(&launcher).output().unwrap());
     }
-    let old_assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dist");
+    let old_assets = sample_release();
     if windows || cfg!(any(target_arch = "x86_64", target_os = "macos")) {
         assert_success(run_installer(installer(), &old_assets, &root, None));
         assert!(launcher.symlink_metadata().is_err());
@@ -283,7 +288,7 @@ fn powershell_installs_complete_codex_bundle() {
 fn powershell_uninstalls_managed_entries() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dist");
+    let assets = sample_release();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.ps1");
     let mut install = Command::new("pwsh");
     install
