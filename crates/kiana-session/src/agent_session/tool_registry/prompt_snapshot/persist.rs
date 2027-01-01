@@ -32,7 +32,7 @@ impl Core {
             }
         }
         self.telemetry.record_request_sent();
-        let entries = self.with_session(SessionManager::current_branch_shared);
+        let entries = self.with_session(SessionManager::current_request_branch);
         let guard = scope::branch_guard(&entries);
         let (base, eligible_key) = {
             let state = lock(&self.prompt_snapshot);

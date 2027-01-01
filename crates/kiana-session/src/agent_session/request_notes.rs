@@ -183,7 +183,7 @@ impl Core {
         preserve_skill_updates(&mut context.messages);
         let owner = self.request_note_owner(scope);
         let scoped_history = || {
-            let branch = self.with_session(SessionManager::current_branch_shared);
+            let branch = self.with_session(SessionManager::current_request_branch);
             crate::work_context::projection::scoped_history(&branch, scope)
         };
         let (plan, branch) = if scope.status.is_filtered() && scope.marker_found {

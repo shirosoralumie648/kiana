@@ -537,7 +537,7 @@ impl Core {
             return;
         }
         self.with_session(|manager| {
-            let branch = manager.current_branch_shared();
+            let branch = manager.current_request_branch();
             let projection = manager.build_session_projection_shared();
             crate::requirements::insert_overlays(&mut context.messages, &branch, &projection);
         });

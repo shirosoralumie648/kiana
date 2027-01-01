@@ -763,7 +763,7 @@ impl Core {
         #[cfg(test)]
         Self::note_scope_resolution();
         let snapshot = lock(&self.work_scope).clone();
-        let branch = self.with_session(SessionManager::current_branch_shared);
+        let branch = self.with_session(SessionManager::current_request_branch);
         let (active, active_uid, legacy_enabled) =
             crate::work_context::scope_focus(branch.iter().rev());
         let focus_history = crate::work_context::has_focus_history(&branch);
