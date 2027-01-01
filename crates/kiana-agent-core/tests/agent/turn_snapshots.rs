@@ -125,3 +125,112 @@ async fn owned_finish_can_wrap_and_replace_a_shared_hook() {
     agent.set_finish_turn(None);
     assert!(agent.finish_turn().is_none());
 }
+
+/// Observe the actual inputs rather than timing allocation or relying on pointer reuse.
+#[tokio::test]
+async fn session_hooks_omit_only_the_requested_history_and_restore_each_replacement() {
+    for (prepare_full, before_full, after_full) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let agent = tool_round();
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let observed = observations.clone();
+        let record = move |which, context: kiana_agent_core::AgentContext| {
+            let full = context
+                .messages
+                .iter()
+                .any(|m| user_message_contains(m, "start"))
+                && context
+                    .tools
+                    .as_ref()
+                    .is_some_and(|tools| tools.iter().any(|t| t.name == "noop"));
+            let empty = context.messages.is_empty() && context.tools.is_none();
+            observed.lock().unwrap().push((which, full, empty));
+        };
+        let before = record.clone();
+        let after = record.clone();
+        agent.set_context_free_session_hooks(
+            Some(Arc::new(move |call, signal| {
+                assert_eq!(call.tool_call.id, "tool-1");
+                assert!(!signal.unwrap().is_cancelled());
+                before("before", call.context);
+                Box::pin(async { None })
+            })),
+            Some(Arc::new(move |call, signal| {
+                assert_eq!(call.tool_call.id, "tool-1");
+                assert!(!call.is_error);
+                assert!(!signal.unwrap().is_cancelled());
+                after("after", call.context);
+                Box::pin(async { None })
+            })),
+            Arc::new(move |request, signal| {
+                assert!(!signal.unwrap().is_cancelled());
+                record("prepare", request.context);
+                Box::pin(async { None })
+            }),
+        );
+        if prepare_full {
+            agent.set_prepare_request(agent.prepare_request());
+        }
+        if before_full {
+            agent.set_before_tool_call(agent.before_tool_call());
+        }
+        if after_full {
+            agent.set_after_tool_call(agent.after_tool_call());
+        }
+        // Match the session installing a background reminder after its hooks.
+        agent.on_prepared_context(|_| panic!("no update returned"));
+        agent.prompt_text("start").await.unwrap();
+        assert_eq!(
+            observations.lock().unwrap().as_slice(),
+            [
+                ("prepare", prepare_full, !prepare_full),
+                ("before", before_full, !before_full),
+                ("after", after_full, !after_full),
+                ("prepare", prepare_full, !prepare_full),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn prepared_context_only_appends_to_live_successful_updates() {
+    use kiana_agent_core::types::{AgentRequestUpdate, PrepareRequestContext};
+
+    let agent = tool_round();
+    agent.set_prepare_request(Some(Arc::new(|request, _| {
+        Box::pin(async move {
+            Some(AgentRequestUpdate {
+                context: Some(request.context),
+                ..Default::default()
+            })
+        })
+    })));
+    agent.on_prepared_context(|context| context.messages.push(create_user_message("reminder")));
+    let prepare = agent.prepare_request().unwrap();
+    for (cancelled, expected_len) in [(true, 1), (false, 2)] {
+        let signal = tokio_util::sync::CancellationToken::new();
+        if cancelled {
+            signal.cancel();
+        }
+        let request = PrepareRequestContext {
+            context: kiana_agent_core::AgentContext {
+                messages: vec![create_user_message("original")],
+                tools: None,
+            },
+            model: agent.model(),
+            thinking_level: agent.thinking_level(),
+        };
+        let update = prepare(request, Some(signal)).await.unwrap();
+        let messages = update.context.unwrap().messages;
+        assert_eq!(messages.len(), expected_len);
+        assert!(user_message_contains(&messages[0], "original"));
+        if !cancelled {
+            assert!(user_message_contains(&messages[1], "reminder"));
+        }
+    }
+}

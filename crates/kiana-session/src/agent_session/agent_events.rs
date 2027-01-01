@@ -28,8 +28,6 @@ impl Core {
             move || lookup_core(session_id),
             None,
         );
-        self.agent.set_before_tool_call(hooks.before_tool_call);
-        self.agent.set_after_tool_call(hooks.after_tool_call);
 
         // finishTurn：turn_end 边界。
         let previous_finish_turn = self.agent.shared_finish_turn();
@@ -168,8 +166,12 @@ impl Core {
         // prepareRequest：canonical context + 虚拟模型路由 + 阈值压缩。
         let previous_prepare_request = self.agent.prepare_request();
         let request_bridge = bridge.clone();
-        self.agent
-            .set_prepare_request(Some(Arc::new(move |request, signal| {
+        // The tool policy reads the call, its result and live session state.
+        // prepare_request gives previous host hooks the canonical projection.
+        self.agent.set_context_free_session_hooks(
+            hooks.before_tool_call,
+            hooks.after_tool_call,
+            Arc::new(move |request, signal| {
                 let previous = previous_prepare_request.clone();
                 let bridge = request_bridge.clone();
                 Box::pin(async move {
@@ -184,7 +186,8 @@ impl Core {
                         .ok()
                         .flatten()
                 })
-            })));
+            }),
+        );
 
         self.install_context_hooks(session_id, bridge.clone());
 

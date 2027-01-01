@@ -21,18 +21,20 @@ use super::{
     emit_tool_result_message, execute_prepared_tool_call, finalize_executed_tool_call, is_aborted,
     lock, prepare_tool_call, tool_call_at, tool_call_content_indices,
 };
+use crate::agent::turn_hook::HookContexts;
 use crate::types::{ConcurrencySafety, JsonValue, ToolExecutionMode};
 
 /// 同一联网/MCP 服务在单轮内的默认并发上限，不超过会话的 `max_tool_concurrency`。
 const SERVICE_CONCURRENCY_LIMIT: usize = 4;
 
 pub(super) async fn execute_tool_calls(
-    context: &AgentContext,
+    context: Arc<AgentContext>,
     assistant: &mut AssistantMessage,
     config: &AgentLoopConfig,
     queues: &RunQueues,
     signal: Option<CancellationToken>,
     emit: &AgentEventSink,
+    hook_contexts: HookContexts,
 ) -> ExecutedToolCallBatch {
     let scheduler = ToolScheduler {
         context,
@@ -42,21 +44,21 @@ pub(super) async fn execute_tool_calls(
         sequential: config.tool_execution == Some(ToolExecutionMode::Sequential),
         limit: config.max_tool_concurrency.max(1),
         budget: config.budget.clone(),
-        tool_context: Arc::new(context.clone()),
+        hook_contexts,
         service_limits: Mutex::new(HashMap::new()),
     };
     scheduler.run(assistant, queues).await
 }
 
 struct ToolScheduler<'a> {
-    context: &'a AgentContext,
+    context: Arc<AgentContext>,
     hooks: ToolCallHooks,
     signal: Option<CancellationToken>,
     emit: &'a AgentEventSink,
     sequential: bool,
     limit: usize,
     budget: Option<crate::budget::BudgetHandle>,
-    tool_context: Arc<AgentContext>,
+    hook_contexts: HookContexts,
     service_limits: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
@@ -196,7 +198,7 @@ impl ToolScheduler<'_> {
         })
         .await;
         let prepared = prepare_tool_call(
-            self.context,
+            self.hook_contexts.before.select(&self.context),
             assistant,
             Some(index),
             repaired,
@@ -232,7 +234,7 @@ impl ToolScheduler<'_> {
                             prepared.tool_call().id.clone(),
                             true,
                             assistant.clone(),
-                            self.tool_context.clone(),
+                            Arc::clone(&self.context),
                             self.hooks.clone(),
                             self.budget.clone(),
                         );
@@ -242,7 +244,7 @@ impl ToolScheduler<'_> {
                         )
                         .await;
                         let finalized = finalize_executed_tool_call(
-                            self.context,
+                            self.hook_contexts.after.select(&self.context),
                             assistant,
                             &prepared,
                             executed,
