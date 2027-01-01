@@ -126,6 +126,14 @@ fn delta(old: &str, new: &str) -> String {
     text
 }
 
+// Only plan markers affect plan_state::fold. Check the current branch index
+// before loading history. A marker in a different Work must still be filtered.
+fn branch_with_plan(manager: &SessionManager) -> Option<Arc<Vec<SessionEntry>>> {
+    manager.current_branch_custom_entries().any(|entry| {
+        matches!(entry, SessionEntry::Custom(custom) if plan_state::is_plan_entry(&custom.custom_type))
+    }).then(|| manager.current_request_branch())
+}
+
 impl Core {
     fn request_note_owner(&self, scope: &ScopedProjection) -> String {
         let desk = self.desk_view();
@@ -174,6 +182,34 @@ impl Core {
         }
     }
 
+    fn request_plan(
+        &self,
+        scope: &ScopedProjection,
+    ) -> (SessionPlanState, plan_reminder::Relevance) {
+        let scoped = scope.status.is_filtered() && scope.marker_found;
+        let (mut plan, branch) = if scoped {
+            (
+                SessionPlanState::default(),
+                self.with_session(branch_with_plan),
+            )
+        } else {
+            let plan = self.plan_state_snapshot();
+            let branch = plan
+                .plan_id
+                .as_ref()
+                .map(|_| self.with_session(SessionManager::current_request_branch));
+            (plan, branch)
+        };
+        let entries = branch.as_ref().map_or_else(Vec::new, |history| {
+            crate::work_context::projection::scoped_history(history, scope)
+        });
+        if scoped {
+            plan = plan_state::fold(entries.iter().copied());
+        }
+        let relevance = plan_reminder::branch_relevance(entries, &plan, &scope.messages);
+        (plan, relevance)
+    }
+
     pub(super) fn append_request_notes(
         &self,
         context: &mut AgentContext,
@@ -182,25 +218,8 @@ impl Core {
     ) {
         preserve_skill_updates(&mut context.messages);
         let owner = self.request_note_owner(scope);
-        let scoped_history = || {
-            let branch = self.with_session(SessionManager::current_request_branch);
-            crate::work_context::projection::scoped_history(&branch, scope)
-        };
-        let (plan, branch) = if scope.status.is_filtered() && scope.marker_found {
-            let branch = scoped_history();
-            (plan_state::fold(&branch), branch)
-        } else {
-            let plan = self.plan_state_snapshot();
-            // Without a plan ID, branch_relevance uses only the scoped message fallback.
-            let branch = if plan.plan_id.is_some() {
-                scoped_history()
-            } else {
-                Vec::new()
-            };
-            (plan, branch)
-        };
+        let (plan, relevance) = self.request_plan(scope);
         let settings = self.settings_manager.get_planning_settings();
-        let relevance = plan_reminder::branch_relevance(&branch, &plan, &scope.messages);
         let mut notes = lock(&self.request_notes);
         notes.reanchor(scope, &owner, context.messages.len(), home.as_deref());
         let (reminder, extra) = {
@@ -283,6 +302,25 @@ fn preserve_skill_updates(messages: &mut Vec<AgentMessage>) {
 mod tests {
     use super::*;
     use crate::work_context::ScopeStatus;
+
+    #[test]
+    fn request_plan_checks_current_and_legacy_markers_only_on_the_selected_branch() {
+        let mut manager = SessionManager::in_memory(".", None, None).unwrap();
+        let base = manager.append_custom_entry("unrelated", None).unwrap();
+        for timestamp in 0..160 {
+            manager
+                .append_message(user_note("still no plan".into(), timestamp))
+                .unwrap();
+        }
+        assert!(branch_with_plan(&manager).is_none());
+        for kind in [plan_state::PLAN_STATE_ENTRY, "plan-mode"] {
+            manager.append_custom_entry(kind, None).unwrap();
+            let retained = branch_with_plan(&manager).expect("must check the marker in scope");
+            assert!(Arc::ptr_eq(&retained, &manager.current_request_branch()));
+            manager.branch(&base).unwrap();
+            assert!(branch_with_plan(&manager).is_none());
+        }
+    }
 
     fn home_scope(id: &str) -> ScopedProjection {
         ScopedProjection {
