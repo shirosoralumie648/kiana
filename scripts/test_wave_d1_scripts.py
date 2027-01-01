@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tomllib
 import zipfile
 import check_release_artifacts as release
 import tempfile
@@ -72,46 +71,17 @@ class WorkspaceCoverageTests(unittest.TestCase):
 
     def test_product_crates_in_clippy_and_nextest_and_certification_record(self):
         workflow = (ROOT / ".github/workflows/gate-check.yml").read_text()
-        commands = workflow.replace("\\\n", " ")
-        # Once as a step and once in the certified record. A pull request also runs it in an earlier job.
-        verify = commands.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
-        clippy_runs = re.findall(r"cargo clippy(.*?)--no-deps", verify, re.S)
-        self.assertEqual(len(clippy_runs), 3)
-        self.assertIn("cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings", verify)
-        for run in clippy_runs:
-            if "--workspace" in run:
-                continue
-            for crate in ("tui", "interactive", "coding-agent", "evals", "desktop-core", "host"):
-                self.assertIn("-p kiana-" + crate, run)
-        all_nextest_runs = re.findall(
-            r"cargo nextest run((?:(?!cargo nextest run|--profile ci).)*?)--profile ci",
-            commands,
-            re.S,
-        )
-        workspace_nextest_runs = [match for match in all_nextest_runs if "--workspace" in match]
-        self.assertEqual(len(workspace_nextest_runs), 2)
-        integration_nextest_runs = [match for match in all_nextest_runs if "--tests" in match]
-        self.assertEqual(len(integration_nextest_runs), 2)
-        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
-        packages = set()
-        integration_packages = set()
-        for member in workspace["members"]:
-            crate = ROOT / member
-            manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
-            package = manifest["package"]
-            name = package["name"]
-            packages.add(name)
-            tests = crate / "tests"
-            discovered_tests = any(path.is_file() for path in tests.glob("*.rs")) or any(
-                path.is_file() for path in tests.glob("*/main.rs")
-            )
-            if manifest.get("test") or (package.get("autotests", True) and discovered_tests):
-                integration_packages.add(name)
-        for run in integration_nextest_runs:
-            selected = re.findall(r"-p\s+([\w-]+)", run)
-            self.assertLessEqual(integration_packages, set(selected))
-            self.assertLessEqual(set(selected), packages)
-            self.assertCountEqual(selected, set(selected))
+        verify = workflow.replace("\\\n", " ").split("\n  verify-lint:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
+        steps, record = verify.split("VERIFY_COMMAND: ", 1)
+        # Once as a step and once in the certified record. --workspace leaves no crate out.
+        for command in ("cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings",
+                        "cargo nextest run --locked --workspace --tests --profile ci --test-threads 4 --partition",
+                        "cargo build --locked --workspace --bins --example worker_process_exit",
+                        "cargo test --locked --doc --workspace",
+                        "cargo check --locked --workspace --all-targets --keep-going"):
+            with self.subTest(command=command):
+                self.assertIn(command, steps)
+                self.assertIn(command, record)
         self.assertEqual(
             workflow.count('RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps'),
             2,
@@ -121,39 +91,55 @@ class WorkspaceCoverageTests(unittest.TestCase):
         self.assertIn("cargo deny check advisories licenses bans sources", workflow)
         self.assertIn("run: cargo audit", workflow)
 
-    def test_one_round_reports_every_problem_but_certifies_only_a_clean_run(self):
-        workflow = (ROOT / ".github/workflows/gate-check.yml").read_text(encoding="utf-8")
-        verify = workflow.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
-        steps = {step.split("\n", 1)[0]: step for step in re.split(r"\n      - (?:name: )?", verify)[1:]}
-        checks = [name for name, step in steps.items() if "| tee artifacts/gates/kiana-v1/evidence" in step.replace("\\\n", " ")
-                  or "cargo " in step.split("VERIFY_COMMAND", 1)[0]]
-        self.assertGreater(len(checks), 8)
-        for name in checks:
-            if name != "Format check":
-                self.assertIn("if: ${{ !cancelled() && ", steps[name], f"前一步失败时“{name}”不会跑")
-        for name in ("Write a CI-bound gate record (G0)", "Verify the G0 certification and recompute results as the tag workflow will"):
-            self.assertNotIn("        if: ", steps[name], f"有检查没过时也会写“{name}”")
+    def jobs(self):
+        text = (ROOT / ".github/workflows/gate-check.yml").read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
+        return {job[1]: job[2] for job in re.finditer(r"(?m)^  ([\w-]+):\n((?:(?:    .*|  #.*)?\n)*)", text)}
 
-    def test_failed_compile_or_build_blocks_tests_and_preserves_evidence(self):
-        workflow = (ROOT / ".github/workflows/gate-check.yml").read_text(encoding="utf-8")
-        verify = workflow.split("\n  verify:\n", 1)[1].split("\n  check-windows:\n", 1)[0]
-        steps = {step.split("\n", 1)[0]: step for step in re.split(r"\n      - name: ", verify)[1:]}
-        for name in ("Workspace unit tests (all 29 crates)", "Workspace integration tests (all 29 crates)",
-                     "Product smoke E2E (real binary + local mock provider)"):
-            self.assertIn("steps.compile.outcome == 'success'", steps[name])
-            self.assertIn("steps.test_programs.outcome == 'success'", steps[name])
-            self.assertIn("!cancelled()", steps[name])
-        integration = steps["Workspace integration tests (all 29 crates)"]
-        self.assertIn("steps.workspace_lib.outcome == 'failure'", integration)
-        self.assertIn("nextest-lib.xml", integration)
-        self.assertIn("nextest.xml", integration)
-        diagnostic = steps["Collect pending protocol snapshots after a protocol test failure"]
-        self.assertIn("steps.workspace.outcome == 'failure'", diagnostic)
-        self.assertIn("exit \"$snapshot_status\"", diagnostic)
-        clippy = steps["Clippy check (workspace libraries and binaries)"]
+    def steps(self, job):
+        return {step.split("\n", 1)[0]: step for step in re.split(r"\n      - (?:name: )?", self.jobs()[job])[1:]}
+
+    def test_one_round_reports_every_problem_but_certifies_only_a_clean_run(self):
+        lint = self.steps("verify-lint")
+        checks = [name for name, step in lint.items() if "cargo " in step]
+        self.assertEqual(len(checks), 4)
+        for name in checks[1:]:
+            self.assertIn("if: ${{ !cancelled() }}", lint[name], f"前一步失败时“{name}”不会跑")
+        clippy = lint["Clippy check (workspace libraries and binaries)"]
         self.assertIn("-- -D warnings", clippy)
         self.assertIn('exit "$clippy_status"', clippy)
-        self.assertNotIn("continue-on-error", verify)
+        # The tests do not wait for the other jobs, and one failing part does not stop the rest.
+        tests = self.jobs()["verify-tests"]
+        self.assertIn("    needs: changes\n", tests)
+        self.assertIn("      fail-fast: false\n", tests)
+        for job in ("verify-lint", "verify-doctest", "verify-tests"):
+            self.assertIn("if: always()", self.jobs()[job].rsplit("actions/upload-artifact", 1)[1], "失败时也要留下日志")
+            self.assertNotIn("continue-on-error", self.jobs()[job])
+
+    def test_the_gate_record_needs_every_part(self):
+        verify = self.jobs()["verify"]
+        self.assertIn("    needs: [changes, verify-lint, verify-doctest, verify-tests]\n", verify)
+        # Without !cancelled() GitHub skips this job when a part fails, and a skipped job does not look red.
+        self.assertIn("    if: ${{ !cancelled() && needs.changes.outputs.full == 'true' }}\n", verify)
+        steps = list(self.steps("verify").values())
+        self.assertIn("RESULTS: ${{ toJSON(needs) }}", steps[0])
+        for step in steps:
+            self.assertNotIn("        if:", step, "有一份没过时后面不能再写记录")
+        command = steps[0].split("run: ", 1)[1]
+        for results, passed in ((("success", "success"), True), (("success", "failure"), False),
+                                (("success", "cancelled"), False), (("success", "skipped"), False)):
+            with self.subTest(results=results):
+                needs = {str(number): dict(result=result) for number, result in enumerate(results)}
+                done = subprocess.run(["bash", "-e", "-c", command], env=os.environ | dict(RESULTS=json.dumps(needs)),
+                                      capture_output=True)
+                self.assertEqual(done.returncode == 0, passed, done.stderr)
+        # write_gate_record.py writes "unknown" for a tool that is not installed.
+        self.assertIn('toolchain: "1.99.1"', verify)
+        self.assertIn("tool: nextest", verify)
+        # The record lists the log of every part that ran.
+        parts = re.search(r"part: \[(.+)\]", self.jobs()["verify-tests"])[1].replace(" ", "")
+        for log in ("env-build", "nextest"):
+            self.assertIn(f"--evidence=evidence/CI/{log}-{{{parts}}}.log", verify)
+        self.assertIn(f"for part in {parts.replace(',', ' ')}; do", verify)
 
     def test_ci_and_release_verify_the_packaged_extension(self):
         for file in ("gate-check.yml", "release.yml"):

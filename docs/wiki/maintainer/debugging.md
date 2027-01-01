@@ -28,7 +28,7 @@ KIANA_TIMING=1 kiana --help 2>&1 | tail -40
 
 ## 2. 按层定位
 
-`verify` 的工作区测试失败时，在 GitHub Actions 摘要里分别查看单元测试和集成测试的普通失败与 SIGABRT 崩溃条数。重试后通过的不计入失败。日志不全时，按 `verify-evidence` 里的 `nextest-lib.log` 和 `nextest.log` 核对已确认的结果。
+`verify-tests` 的某一份失败时，在 GitHub Actions 摘要里查看它的普通失败与 SIGABRT 崩溃条数。重试后通过的不计入失败。日志不全时，按 `verify-part-tests-几` 里的 `nextest-几.log` 核对已确认的结果。最后的 `verify` 跟着变红，不用单独修。
 
 | 现象 | 优先检查 | 代码入口 |
 |---|---|---|

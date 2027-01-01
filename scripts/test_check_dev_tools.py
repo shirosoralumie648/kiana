@@ -650,6 +650,12 @@ class Gate(unittest.TestCase):
             self.assertIn("未确认", output.getvalue())
             self.assertFalse([c for c in self.calls if c[0] == "POST"])
 
+    def test_a_part_that_got_no_machine_opens_no_record(self):
+        self.report(10, **{"verify": "failure", "verify-tests": "cancelled"})
+        self.assertEqual(self.issues, [])
+        self.report(11, **{"verify": "failure", "verify-tests": "failure"})
+        self.assertEqual(len(self.issues), 1)
+
     def test_report_waits_for_both_workflows_on_the_same_commit(self):
         self.report(10, verify="failure")
         green = dict(self.RUNS[2], head_sha="c" * 40)

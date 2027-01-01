@@ -31,8 +31,11 @@ OTHERS = ("cloud.yml", "ide.yml")  # They also run on every push to the shared b
 LABEL = "gate-red"
 REPORT_JOB = "gate-red"
 # 跑 nextest 并带重试（--profile ci，retries = 2）的任务；desktop 是 --retries 0，不算。
-# 绿色 run 也会读这几个任务的日志来收集重试才过的测试，每个 run 最多 4 次 logs 请求。
-RETRY_JOBS = ("verify", "check-windows", "verify-seatbelt-macos", "sdk-real-binary")
+# 绿色 run 也会读这几个任务的日志来收集重试才过的测试，每个 run 最多 7 次 logs 请求。
+RETRY_JOBS = ("verify-tests", "test-windows", "verify-seatbelt-macos", "sdk-real-binary")
+# verify joins these jobs. Its first step fails when one of them did not pass, which is no problem of its own.
+JOINED_JOBS = ("verify-lint", "verify-doctest", "verify-tests")
+JOIN_STEP = "Stop unless every part passed"
 FIXES = re.compile(r"^Fixes-red[:：]\s*(\S.*)$", re.M)
 OVERRIDE = re.compile(r"^Red-ok[:：]\s*(\S.*)$", re.M)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -172,6 +175,10 @@ def failed_tests(log):
     return [name for name in failed if name not in flaky], sorted(flaky)
 
 
+def failed_steps(job):
+    return [step["name"] for step in job["steps"] if step.get("conclusion") in ("failure", "timed_out")]
+
+
 def failed_jobs(run_id, retried=None):
     """[{job, steps, tests}] for one run, or None when it cannot be read. tests is None without log access.
 
@@ -182,8 +189,10 @@ def failed_jobs(run_id, retried=None):
         return None
     found = []
     for job in reply["jobs"]:
-        red = job["conclusion"] in ("failure", "timed_out") and job["name"] != REPORT_JOB
-        if not red and (retried is None or job["name"] not in RETRY_JOBS):
+        steps = failed_steps(job)
+        red = job["conclusion"] in ("failure", "timed_out") and job["name"] != REPORT_JOB and steps != [JOIN_STEP]
+        # A job that runs on several machines is named "verify-tests (2)".
+        if not red and (retried is None or job["name"].split(" (")[0] not in RETRY_JOBS):
             continue
         log = api(f"actions/jobs/{job['id']}/logs", raw=True)
         failed, flaky = failed_tests(log) if log else (None, [])
@@ -191,7 +200,6 @@ def failed_jobs(run_id, retried=None):
             retried.update(flaky)
         if not red:
             continue
-        steps = [s["name"] for s in job["steps"] if s["conclusion"] in ("failure", "timed_out")]
         found.append(dict(job=job["name"], steps=steps, tests=failed))
     return found
 
@@ -408,6 +416,8 @@ def report(run_id, run_number, sha, results):
         return True
 
     bad = sorted(name for name, item in results.items() if item["result"] == "failure")
+    if any(results.get(name, {}).get("result") == "cancelled" for name in JOINED_JOBS):
+        bad = [name for name in bad if name != "verify"]
     checks = [read_workflow(branch, name, current_sha=sha) for name in OTHERS]
     others = [state for state in checks if state["state"] == "红"]
     if not bad and not others:
