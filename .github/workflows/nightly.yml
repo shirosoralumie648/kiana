@@ -163,8 +163,19 @@ jobs:
       - name: Check for unreferenced snapshots
         run: cargo insta test --workspace --unreferenced=reject --check --test-runner nextest
 
+  # Built with the same settings as a release, so a broken package shows up the same night.
+  intel-mac:
+    needs: resolve
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/ide.yml # zizmor: ignore[self-repository] 和 release.yml 一样，调用同一个提交里的工作流
+    with:
+      revision: ${{ needs.resolve.outputs.sha }}
+      intel_mac_only: true
+
   report:
-    needs: [resolve, windows, macos, snapshots]
+    needs: [resolve, windows, macos, snapshots, intel-mac]
     if: ${{ !cancelled() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

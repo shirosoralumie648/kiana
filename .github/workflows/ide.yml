@@ -11,6 +11,9 @@ on:
       revision:
         type: string
         required: true
+      intel_mac_only:
+        type: boolean
+        default: false
 # A newer push to a pull request replaces its unfinished run. Runs on dev and release branches always finish.
 concurrency:
   group: kiana-ide-${{ github.event.pull_request.number || github.run_id }}
@@ -48,14 +51,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The Intel Mac package takes an hour and one of the five Macs, so pull requests and dev do not wait for it.
+        # nightly.yml builds it alone every night. A release and its branch build all four.
         # A pull request that touches neither the IDE nor its packaging builds only the Linux package.
         include: >-
-          ${{ fromJSON(needs.changes.outputs.scarce == 'false' && '[
+          ${{ fromJSON(inputs.intel_mac_only && '[
+          {"os": "macos-15-intel", "target": "macos-x86_64"}
+          ]' || (inputs.revision || startsWith(github.ref, 'refs/heads/release/')) && '[
+          {"os": "ubuntu-22.04", "target": "linux-x86_64"},
+          {"os": "macos-15", "target": "macos-aarch64"},
+          {"os": "macos-15-intel", "target": "macos-x86_64"},
+          {"os": "windows-2025", "target": "windows-x86_64"}
+          ]' || needs.changes.outputs.scarce == 'false' && '[
           {"os": "ubuntu-22.04", "target": "linux-x86_64"}
           ]' || '[
           {"os": "ubuntu-22.04", "target": "linux-x86_64"},
           {"os": "macos-15", "target": "macos-aarch64"},
-          {"os": "macos-15-intel", "target": "macos-x86_64"},
           {"os": "windows-2025", "target": "windows-x86_64"}
           ]') }}
     runs-on: ${{ matrix.os }}
@@ -71,7 +82,7 @@ jobs:
       CARGO_BUILD_JOBS: "4"
       CARGO_PROFILE_RELEASE_STRIP: symbols
       # These packages only have to install and open. Full optimization of our own code took 36 minutes on the Intel Mac
-      # with every dependency cached, so only the packages that release.yml asks for get it.
+      # with every dependency cached, so only release.yml and nightly.yml, which pass a revision, get it.
       CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ inputs.revision && '3' || '1' }}
       KIANA_IDE_TARGET: ${{ matrix.target }}
       KIANA_DEFAULT_CLOUD_ORIGIN: ${{ inputs.revision && vars.KIANA_DEFAULT_CLOUD_ORIGIN || '' }}

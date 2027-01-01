@@ -14,9 +14,9 @@ Kiana IDE 是一个独立的桌面编辑器，不是 VS Code 扩展（VS Code �
 
 ### 方式二：从分支构建的 Actions artifacts 下载（当前主要获取途径）
 
-[Kiana IDE 构建工作流](https://github.com/shirosoralumie648/kiana/actions/workflows/ide.yml)（`ide.yml`）在 `dev`、`release/**` 分支推送、对应 Pull Request 以及被 `release.yml` 调用时运行。**注意：`ide.yml` 自身没有 `workflow_dispatch` 手动触发入口**；手动触发（带 `workflow_dispatch` 和 `publish` 输入项）的是发布工作流 `release.yml`，而 `release.yml` 的 `ide` 调用只在非候选空跑（`needs.prepare.outputs.candidate == ''`）时执行。另外，`ide.yml` 只在变更范围检测 `needs.changes.outputs.full == 'true'` 时构建安装包，相关代码改动后的 `dev` 构建通常会产出。
+[Kiana IDE 构建工作流](https://github.com/shirosoralumie648/kiana/actions/workflows/ide.yml)（`ide.yml`）在 `dev`、`release/**` 分支推送、对应 Pull Request 以及被 `release.yml` 调用时运行。Intel Mac 的安装包平时不打，由[每晚检查](https://github.com/shirosoralumie648/kiana/actions/workflows/nightly.yml)打一份，下面的查询命令一样能查到，分支名显示为 `master`，里面是当晚 `dev` 的内容。**注意：`ide.yml` 自身没有 `workflow_dispatch` 手动触发入口**；手动触发（带 `workflow_dispatch` 和 `publish` 输入项）的是发布工作流 `release.yml`，而 `release.yml` 的 `ide` 调用只在非候选空跑（`needs.prepare.outputs.candidate == ''`）时执行。另外，`ide.yml` 只在变更范围检测 `needs.changes.outputs.full == 'true'` 时构建安装包，相关代码改动后的 `dev` 构建通常会产出。
 
-这里的安装包只用来检查能不能装、能不能打开，编译时没有开满优化，用起来会比正式发布的慢一些。要完整速度，用方式一或自己构建。
+这里的安装包只用来检查能不能装、能不能打开，编译时没有开满优化，用起来会比正式发布的慢一些（Intel Mac 那份和正式版一样快）。要完整速度，用方式一或自己构建。
 
 产物有两类，保留时间不同：
 

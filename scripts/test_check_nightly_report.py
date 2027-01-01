@@ -437,6 +437,7 @@ class ReportCase(TempCase):
                 "windows": {"result": "success", "outputs": {"artifact": "yes"}},
                 "macos": {"result": "success", "outputs": {"artifact": "yes"}},
                 "snapshots": {"result": "success", "outputs": {}},
+                "intel-mac": {"result": "success", "outputs": {}},
             }
         env = {
             "GITHUB_REPOSITORY": "owner/repo",
@@ -593,6 +594,28 @@ class ReportCase(TempCase):
         self.assertEqual(self.run_report(results=results, run_number="7"), 0)
         self.assertEqual(self.writes(), [])
         self.assertIn("- 未引用快照：未完成", self.step_text())
+
+    def test_intel_mac_package_counts_like_the_other_checks(self):
+        self.write_summary("nightly-windows", "windows")
+        self.write_summary("nightly-macos", "macos")
+        results = {
+            "windows": {"result": "success", "outputs": {"artifact": "yes"}},
+            "macos": {"result": "success", "outputs": {"artifact": "yes"}},
+            "snapshots": {"result": "success", "outputs": {}},
+        }
+        with self.subTest("red opens an issue that names it"):
+            self.assertEqual(self.run_report(results=results | {"intel-mac": {"result": "failure", "outputs": {}}}), 0)
+            created = [call for call in self.writes() if call[:2] == ("POST", "issues")]
+            self.assertEqual(len(created), 1)
+            self.assertIn("| Intel Mac 安装包 | 失败 |", created[0][2]["body"])
+            self.assertIn("Intel Mac 安装包检查失败", created[0][2]["body"])
+        self.issues = [{"number": 5, "body": "<!-- nightly-red run=6 -->"}]
+        for job in ({"intel-mac": {"result": "cancelled", "outputs": {}}}, {}):
+            with self.subTest("not finished keeps the issue open", job=job):
+                self.calls.clear()
+                self.assertEqual(self.run_report(results=results | job), 0)
+                self.assertEqual(self.writes(), [])
+                self.assertIn("- Intel Mac 安装包：未完成", self.step_text())
 
     def test_green_without_issue_does_nothing(self):
         self.write_summary("nightly-windows", "windows")
@@ -838,7 +861,8 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertIn(key, text)
         for action in re.findall(r"uses:\s*([^\s#]+)", text):
-            self.assertRegex(action, r"@[0-9a-f]{40}$", action)
+            if action != "./.github/workflows/ide.yml":
+                self.assertRegex(action, r"@[0-9a-f]{40}$", action)
         windows = self.job(text, "windows")
         self.assertIn("runs-on: windows-latest", windows)
         self.assertIn("timeout-minutes: 180", windows)
@@ -896,7 +920,7 @@ class WorkflowTests(unittest.TestCase):
         )
         report = self.job(text, "report")
         self.assertIn("grep -Fx 'NIGHTLY_VERSION_EVIDENCE = 1' scripts/nightly_report.py", report)
-        self.assertIn("needs: [resolve, windows, macos, snapshots]", report)
+        self.assertIn("needs: [resolve, windows, macos, snapshots, intel-mac]", report)
         self.assertIn("if: ${{ !cancelled() && needs.resolve.result == 'success' }}", report)
         self.assertIn("runs-on: ubuntu-24.04", report)
         self.assertIn("timeout-minutes: 10", report)
