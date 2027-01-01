@@ -492,6 +492,10 @@ fn routes_the_compact_and_retry_after_context_overflow_as_a_retry() {
             },
         )
         .await;
+        // Give the retry a completed turn to compact without another routing request.
+        let history = &routed.harness;
+        history.append_session_message(user_msg("earlier question"));
+        history.append_session_message(assistant_msg("earlier answer"));
         let overflow = faux_assistant_message(
             "x".repeat(64),
             FauxAssistantMessageOptions {

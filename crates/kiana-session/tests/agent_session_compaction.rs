@@ -1310,26 +1310,20 @@ async fn stops_after_one_compact_and_retry_when_overflow_repeats() {
             ..Default::default()
         })
         .await;
-        harness.set_responses(vec![
+        // Failed replies can remain pending. Only earlier turns can be compacted.
+        seed_compactable_session(&harness);
+        let overflow = |text: String| {
             FauxResponseStep::Message(faux_assistant_message(
-                "x".repeat(64),
+                text,
                 FauxAssistantMessageOptions {
                     stop_reason: Some(StopReason::Error),
                     error_message: Some("exceeds the context window".to_string()),
                     timestamp: Some(now_ms() + 10_000),
                     ..Default::default()
                 },
-            )),
-            FauxResponseStep::Message(faux_assistant_message(
-                "y".repeat(64),
-                FauxAssistantMessageOptions {
-                    stop_reason: Some(StopReason::Error),
-                    error_message: Some("exceeds the context window".to_string()),
-                    timestamp: Some(now_ms() + 10_000),
-                    ..Default::default()
-                },
-            )),
-        ]);
+            ))
+        };
+        harness.set_responses(vec![overflow("x".repeat(64)), overflow("y".repeat(64))]);
 
         harness
             .session
