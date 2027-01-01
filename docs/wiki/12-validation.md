@@ -428,6 +428,10 @@ python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入
 
 脚本测试也由它核对。`scripts/`、`evals/`、`cloud/`、`ide/`、`desktop/` 和 SDK 里的每个测试文件，都要对应工作流里一条真的存在的命令。CI 跑不了的写在 `BY_HAND`，并说明原因。
 
+### 读取工具的参数顺序
+
+[离线对照](../../evals/read-parameter-order.md)用真实的 `read` 声明对照原顺序和完全相反的顺序。两边都把 `pdfImage` 视为可选布尔值，拒绝字符串、数字和空值。文本范围回放仍检查六个范围和两种传参顺序。
+
 ### 管家上下文对照实验
 
 普通题和更正题都会在最终提问前注册一次[采集回调](../../crates/kiana-evals/src/context_trial/capture.rs)，只记录该回调收到的第一个请求。未采集到请求时返回 `no provider request captured`。采集锁中毒时返回 `provider request capture lock poisoned`，不使用可能失效的记录。
