@@ -5,6 +5,7 @@ The test drives the real Agent TUI through a POSIX PTY and a loopback-only
 streaming model. It is discovered automatically by the `real-binary-scripts` job
 and accepts `KIANA_TEST_BIN`; it does not use any external service.
 """
+
 from __future__ import annotations
 
 import fcntl
@@ -24,6 +25,7 @@ import unittest
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from statistics import median
 
 STEPS = 160
 IDLE_CPU_LIMIT = 2.0
@@ -112,6 +114,73 @@ class MockModel(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+def check_step_growth(case: unittest.TestCase, view: str) -> tuple[float, float, Decimal, Decimal]:
+    """Check the displayed statistics for a complete 160-step run."""
+    first_match = re.search(r"(?:首次|first)\s+([0-9]+(?:\.[0-9]+)?)\s*ms", view)
+    latest_match = re.search(r"(?:最新|latest)\s+([0-9]+(?:\.[0-9]+)?)\s*ms", view)
+    case.assertIsNotNone(first_match, view)
+    case.assertIsNotNone(latest_match, view)
+    first = float(first_match.group(1))
+    latest = float(latest_match.group(1))
+    medians = re.search(
+        r"中位数（共\s*(\d+)\s*步）\s*前 20 步\s+([0-9]+\.[0-9]+)\s*ms"
+        r"\s*·\s*后 20 步\s+([0-9]+\.[0-9]+)\s*ms",
+        view,
+    )
+    case.assertIsNotNone(medians, view)
+    case.assertEqual(int(medians.group(1)), STEPS)
+    first_median, last_median = map(Decimal, medians.groups()[1:])
+    # One scheduler pause at either endpoint is not a trend. Keep both
+    # values in the diagnostics and use disjoint windows for the limit.
+    case.assertLessEqual(
+        last_median - first_median,
+        Decimal(str(STEP_GROWTH_LIMIT_MS)),
+        f"后 20 步中位数 {last_median} ms 相对前 20 步 {first_median} ms "
+        f"增加超过 {STEP_GROWTH_LIMIT_MS:.0f} ms（首次 {first:.1f} ms，最新 {latest:.1f} ms）",
+    )
+    return first, latest, first_median, last_median
+
+
+class StepGrowthTest(unittest.TestCase):
+    @staticmethod
+    def status(samples: list[Decimal]) -> str:
+        return (
+            f"首次 {samples[0]:.1f} ms，最新 {samples[-1]:.1f} ms，"
+            f"中位数（共 {len(samples)} 步） 前 20 步 {median(samples[:20]):.3f} ms"
+            f" · 后 20 步 {median(samples[-20:]):.3f} ms"
+        )
+
+    def test_single_last_step_spike_is_still_visible(self):
+        samples = [Decimal("34.1")] * (STEPS - 1) + [Decimal("59.0")]
+        first, latest, early, late = check_step_growth(self, self.status(samples))
+        self.assertEqual((first, latest), (34.1, 59.0))
+        self.assertEqual(late - early, 0)
+
+    def test_sustained_growth_fails_even_with_a_slow_first_step(self):
+        samples = [Decimal("0.2") * step for step in range(1, STEPS + 1)]
+        for first in (samples[0], Decimal("60")):
+            with self.subTest(first=first), self.assertRaisesRegex(AssertionError, "中位数"):
+                check_step_growth(self, self.status([first, *samples[1:]]))
+
+    def test_exact_limit_and_one_microsecond_over(self):
+        early = [Decimal("12.111")] * (STEPS - 20)
+        check_step_growth(self, self.status(early + [Decimal("32.111")] * 20))
+        with self.assertRaisesRegex(AssertionError, "中位数"):
+            check_step_growth(self, self.status(early + [Decimal("32.112")] * 20))
+
+    def test_missing_stats_and_incomplete_run_cannot_pass(self):
+        samples = [Decimal("10")] * STEPS
+        valid = self.status(samples)
+        for view in (
+            self.status(samples[:-1]),
+            valid.split("中位数")[0],
+            valid.split("，", 1)[1],
+            valid.replace("最新", "缺失"),
+        ):
+            with self.subTest(view=view), self.assertRaises(AssertionError):
+                check_step_growth(self, view)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "空闲 CPU 采样依赖 /proc")
 class RuntimePerformance(unittest.TestCase):
     def setUp(self):
@@ -151,17 +220,16 @@ class RuntimePerformance(unittest.TestCase):
             ],
         )
         (agent / "models.json").write_text(json.dumps({"providers": {"fixture": provider}}))
-        (agent / "settings.json").write_text(
-            json.dumps(dict(defaultProvider="fixture", defaultModel="local-test"))
-        )
+        (agent / "settings.json").write_text(json.dumps(dict(defaultProvider="fixture", defaultModel="local-test")))
         codex = root / "external"
-        codex.write_text("#!/bin/sh\ntouch \"$HOME/external-started\"\nexit 42\n")
+        codex.write_text('#!/bin/sh\ntouch "$HOME/external-started"\nexit 42\n')
         codex.chmod(0o700)
         self.env = dict(
             PATH=os.environ["PATH"],
             HOME=str(root),
             USERPROFILE=str(root),
-            LANG="C.UTF-8", KIANA_LANG="zh",
+            LANG="C.UTF-8",
+            KIANA_LANG="zh",
             KIANA_CODING_AGENT_DIR=str(agent),
             KIANA_CONTINUITY_DIR=str(root / "state"),
             KIANA_CODEX_BIN=str(codex),
@@ -292,38 +360,13 @@ class RuntimePerformance(unittest.TestCase):
             f"/status 显示的空闲 CPU 为 {status_idle:.1f}%",
         )
 
-        first_match = re.search(r"(?:首次|first)\s+([0-9]+(?:\.[0-9]+)?)\s*ms", view)
-        latest_match = re.search(r"(?:最新|latest)\s+([0-9]+(?:\.[0-9]+)?)\s*ms", view)
-        self.assertIsNotNone(first_match, view)
-        self.assertIsNotNone(latest_match, view)
-        first = float(first_match.group(1))
-        latest = float(latest_match.group(1))
-        medians = re.search(
-            r"中位数（共\s*(\d+)\s*步）\s*前 20 步\s+([0-9]+\.[0-9]+)\s*ms"
-            r"\s*·\s*后 20 步\s+([0-9]+\.[0-9]+)\s*ms",
-            view,
-        )
-        self.assertIsNotNone(medians, view)
-        self.assertEqual(int(medians.group(1)), STEPS)
-        first_median, last_median = map(Decimal, medians.groups()[1:])
+        first, latest, first_median, last_median = check_step_growth(self, view)
         print(
             f"{STEPS} 步自身耗时：首次 {first:.1f} ms，最新 {latest:.1f} ms，"
             f"前 20 步中位数 {first_median} ms，后 20 步中位数 {last_median} ms，"
             f"中位数增幅 {last_median - first_median} ms，"
             f"空闲 CPU 进程 {idle_cpu:.2f}%，/status {status_idle:.1f}%",
             flush=True,
-        )
-        self.assertLessEqual(
-            last_median - first_median,
-            Decimal(str(STEP_GROWTH_LIMIT_MS)),
-            f"后 20 步中位数 {last_median} ms 相对前 20 步 {first_median} ms "
-            f"增加超过 {STEP_GROWTH_LIMIT_MS:.0f} ms",
-        )
-        self.assertLessEqual(
-            latest - first,
-            STEP_GROWTH_LIMIT_MS,
-            f"第 {STEPS} 步自身耗时 {latest:.1f} ms 相对第 1 步 {first:.1f} ms 增加超过 "
-            f"{STEP_GROWTH_LIMIT_MS:.0f} ms",
         )
         self.quit()
 
