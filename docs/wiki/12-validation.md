@@ -377,6 +377,10 @@ cargo test --locked --offline -p kiana-coding-agent --no-fail-fast --tests -- ar
 | [`python3 scripts/test_interruption_tui.py`](../../scripts/test_interruption_tui.py) | 异常退出后先恢复为可选操作、审批状态重新核对、已完成命令不重发 |
 | [`cargo test --locked -p kiana-extensions --lib builtins::mcp::tools::`](user/mcp-write-outcomes.md#这次实际测到什么) | MCP 写入超时、结果未知、显式重试、幂等键、读回和连接恢复提示；用本地 JSON-RPC 夹具 |
 
+### 终端语言和临时体验
+
+回放嵌套工具历史时，分别核对中英文步骤号和失败原因。远程工作台的凭据文件错误按当前语言显示诊断和文件路径。`try_personal_desk.py --team --tui` 保留显式的 `KIANA_LANG`，仍用临时目录、离线模式和独立的配置，不带入开发者的服务地址和密钥。
+
 ### IDE 面板的可见性
 
 面板回放通过页面的可见性事件检查切换。隐藏再显示时保留 Agent 的输入。Work 面板隐藏后，旧工作台不能继续发送，重新显示也要等当前工作台重新就绪。
