@@ -110,12 +110,18 @@ async function load() {
 }
 async function change(body) {
   if(!account||pending)return;
-  const current=generation;
+  // Ignore any list refresh started before this change.
+  const current=++generation;
   pending=true;
   controls.disabled=true;
+  const actions=list.querySelectorAll('button');
+  for(const action of actions)action.disabled=true;
   try {
     const result=await request(endpoint,{method:'POST',headers:headers(),body});
     if(current!==generation)return;
+    // A confirmed rotation can retire the key whose buttons are still on screen.
+    list.replaceChildren();
+    status.textContent='正在更新密钥列表…';
     if(result.key) {
       const live=await accountStatus();
       if(current!==generation)return;
@@ -127,7 +133,11 @@ async function change(body) {
     }
     await load();
   } catch(error) { if(current===generation)failure(error); }
-  finally {pending=false;controls.disabled=!account;}
+  finally {
+    pending=false;
+    controls.disabled=!account;
+    for(const action of actions)action.disabled=false;
+  }
 }
 form.addEventListener('submit',event=>{
   event.preventDefault();

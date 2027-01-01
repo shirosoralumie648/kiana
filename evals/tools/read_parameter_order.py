@@ -13,7 +13,7 @@ from pathlib import Path
 
 GOLDEN = Path(__file__).resolve().parents[2] / "crates/kiana-tools/tests/fixtures/tool-definitions.golden.json"
 LINE_COUNT = 56
-PROPERTY_ORDER = ["path", "offset", "limit", "previewVersion", "byteStart", "byteEnd", "pages"]
+PROPERTY_ORDER = ["path", "offset", "limit", "previewVersion", "byteStart", "byteEnd", "pages", "pdfImage"]
 RANGES = (
     ("lines-1-1", 1, 1),
     ("lines-1-20", 1, 20),
@@ -93,6 +93,8 @@ def validate_arguments(schema, args):
         expected = properties[key].get("type")
         if expected == "string" and not isinstance(value, str):
             return False, f"{key} must be a string"
+        if expected == "boolean" and not isinstance(value, bool):
+            return False, f"{key} must be a boolean"
         if expected == "number" and (
                 isinstance(value, bool) or not isinstance(value, (int, float))):
             return False, f"{key} must be a number"

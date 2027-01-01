@@ -117,13 +117,17 @@ mod tests {
     }
 
     #[test]
-    fn an_io_error_shows_the_chinese_diagnostic_and_path_not_the_context_token() {
+    fn an_io_error_shows_the_localized_diagnostic_and_path_not_the_context_token() {
         let notice = notice_for(CloudError::Io {
             context: "read",
             path: "/tmp/x".into(),
             source: std::io::Error::other("boom"),
         });
-        assert!(notice.contains("无法读取设备凭据文件"), "{notice}");
+        let diagnostic = match cloud_error::locale_from_env() {
+            Locale::Chinese => "无法读取设备凭据文件",
+            Locale::English => "Could not read the device credential file",
+        };
+        assert!(notice.contains(diagnostic), "{notice}");
         assert!(notice.contains("/tmp/x"), "{notice}");
     }
 

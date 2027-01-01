@@ -377,7 +377,19 @@ cargo test --locked --offline -p kiana-coding-agent --no-fail-fast --tests -- ar
 | [`python3 scripts/test_interruption_tui.py`](../../scripts/test_interruption_tui.py) | 异常退出后先恢复为可选操作、审批状态重新核对、已完成命令不重发 |
 | [`cargo test --locked -p kiana-extensions --lib builtins::mcp::tools::`](user/mcp-write-outcomes.md#这次实际测到什么) | MCP 写入超时、结果未知、显式重试、幂等键、读回和连接恢复提示；用本地 JSON-RPC 夹具 |
 
+### 终端语言和临时体验
+
+回放嵌套工具历史时，分别核对中英文步骤号和失败原因。远程工作台的凭据文件错误按当前语言显示诊断和文件路径。`try_personal_desk.py --team --tui` 保留显式的 `KIANA_LANG`，仍用临时目录、离线模式和独立的配置，不带入开发者的服务地址和密钥。
+
+### IDE 面板的可见性
+
+面板回放通过页面的可见性事件检查切换。隐藏再显示时保留 Agent 的输入。Work 面板隐藏后，旧工作台不能继续发送，重新显示也要等当前工作台重新就绪。
+
 ### 当前账号服务
+
+密钥页在提交更改时禁用列表里的操作。切回页面发起的旧刷新不能提前解锁按钮。服务确认更改后先撤掉旧列表，等刷新完成再显示当前密钥的按钮。320 像素宽的浏览器回归刻意推迟轮换后的列表响应，关闭一次性显示窗口后检查旧按钮已消失，再核对停用和删除。
+
+账号恢复、托管模型和多设备工作台的交互测试按中文提示操作。测试只给这三个场景共用的终端子进程指定 `KIANA_LANG=zh`，继续核对实际回复和「Enter 发送」就绪提示。其他命令仍按原环境选择语言。
 
 [仓库内的 Cloud 服务](../../cloud/README.md)使用 Rust Worker。按 Cloud 工作流安装依赖、构建 Worker 和 CLI，准备浏览器后，在 `cloud/` 执行下列检查。测试使用本机 Wrangler、D1、Durable Object 和 R2，模型与外部 OAuth 使用本地夹具。浏览器场景需要 Playwright 和受支持的浏览器。
 
@@ -427,6 +439,16 @@ python3 scripts/check_tests_wired.py --fix   # 新加了测试文件，挂进入
 - 单个测试文件（`crates/*/tests/**/*.rs`、`crates/*/src/**/tests.rs`）不超过 2000 行；已超的旧文件列在 `.config/test-length-ratchet.json` 里，只许变短。`python3 -B scripts/check_architecture.py --check-test-length` 检查。
 
 脚本测试也由它核对。`scripts/`、`evals/`、`cloud/`、`ide/`、`desktop/` 和 SDK 里的每个测试文件，都要对应工作流里一条真的存在的命令。CI 跑不了的写在 `BY_HAND`，并说明原因。
+
+### 输出截断与上下文溢出
+
+模拟窗口溢出时先写入一轮可以压缩的对话，失败的当前回复即使还没落盘，也能核对压缩后只重试一次。虚拟模型重试时，既检查收到的失败模型，也检查最终回答实际使用的模型和推理强度。没有可压缩历史时，另有测试核对不会无效重试。
+
+脚本遇到单次输出上限时，`-p --output-format json` 的标准输出仍只有一个结果对象，错误流单独写一条截断提示。`--output-format stream-json` 保留逐行事件和最终结果，错误流不重复提示。两者均以非零状态退出。
+
+### 读取工具的参数顺序
+
+[离线对照](../../evals/read-parameter-order.md)用真实的 `read` 声明对照原顺序和完全相反的顺序。两边都把 `pdfImage` 视为可选布尔值，拒绝字符串、数字和空值。文本范围回放仍检查六个范围和两种传参顺序。
 
 ### 管家上下文对照实验
 
