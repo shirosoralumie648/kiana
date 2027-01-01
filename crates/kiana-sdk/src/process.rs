@@ -590,7 +590,7 @@ impl ChildProcess {
             .wait_for(Option::is_some)
             .await
             .map_err(|_| SdkError::Cancelled)?;
-        match status.as_ref().unwrap() {
+        match status.as_ref().expect("wait_for requires Some") {
             Ok(()) => Ok(()),
             Err(error) => Err(error.duplicate()),
         }

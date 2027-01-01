@@ -18,6 +18,38 @@ fn budget_counters_roundtrip_through_the_work_wire_without_rounding() {
 }
 
 #[test]
+fn token_stop_uses_started_turns_and_preserves_the_separate_tool_count() {
+    let mut request = request();
+    request.token_budget = Some(16);
+    let mut outcome = outcome(
+        SubagentTerminalState::failed("budget").with_stop_reason(SubagentStopReason::TokenCapped),
+    );
+    outcome.execution = Some(WorkExecutionEvidence::TokenBudget {
+        limit: 16,
+        used: 18,
+        step: 3,
+    });
+    let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
+    assert_eq!(result.execution, outcome.execution);
+    assert_eq!(result.usage.tool_calls, 1);
+    assert_eq!(result.evidence.len(), 1);
+    assert!(
+        result
+            .execution
+            .unwrap()
+            .token_stop_notice()
+            .unwrap()
+            .contains("第 3 步")
+    );
+    outcome.terminal.stop_reason = Some(SubagentStopReason::CostCapped);
+    assert!(
+        WorkResult::from_outcome(&request, &outcome, 1, 2)
+            .execution
+            .is_none()
+    );
+}
+
+#[test]
 fn an_error_text_or_empty_receipts_cannot_certify_a_model_failure() {
     let mut outcome = outcome(SubagentTerminalState::failed("model unavailable"));
     let failure = WorkExecutionEvidence::ModelFailure {

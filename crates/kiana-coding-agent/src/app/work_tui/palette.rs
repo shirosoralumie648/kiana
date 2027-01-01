@@ -156,18 +156,21 @@ impl Ui {
         if !self.approvals.cards.is_empty() {
             return self.approvals.open("");
         }
-        if let Some(first) = self
-            .progress
-            .items
-            .first()
-            .filter(|_| self.progress.action > 0)
-        {
-            let id = first.id.clone();
-            if first.project {
-                self.go(Page::Ticket(id));
+        if self.session.has_dispatch_card() || self.session.has_private_brief() {
+            self.root(Page::Progress);
+            self.selected = "pending-card".into();
+            self.message = "请用 /dispatch 重新核对当前草稿。".into();
+            return Ok(());
+        }
+        if let Some(first) = self.progress_items().into_iter().find(|row| {
+            row.progress
+                .is_some_and(progress::ListStatus::needs_attention)
+        }) {
+            if let Some(id) = first.key.strip_prefix("ticket/") {
+                self.go(Page::Ticket(id.into()));
                 return Ok(());
             }
-            return self.open_team_run(&id);
+            return self.open_team_run(&first.key);
         }
         let duties = self.board.responsibilities("")?;
         let Some(first) = duties.first() else {

@@ -449,7 +449,7 @@ pub async fn run_subagent(
     let receipt_scopes = runtime.work_receipt_scopes();
     Ok(SubagentRunOutcome {
         terminal,
-        execution: None,
+        execution: runtime.token_budget_stop(),
         messages,
         usage,
         receipts,

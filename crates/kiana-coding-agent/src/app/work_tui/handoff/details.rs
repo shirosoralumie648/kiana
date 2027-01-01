@@ -63,6 +63,8 @@ pub(super) fn technical(t: &Value, extra: Option<&Extra>, open: bool) -> Vec<Str
     push_field(&mut lines, "检查状态", &progress["checks"]);
     push_field(&mut lines, "执行状态", &progress["execution"]["status"]);
     push_field(&mut lines, "执行者终态", &progress["workerStatus"]);
+    push_field(&mut lines, "规划用量（token）", &progress["leadTokens"]);
+    push_field(&mut lines, "助手总用量（token）", &progress["workerTokens"]);
     push_field(&mut lines, "停止原因", &progress["stopReason"]);
     push_field(&mut lines, "阻塞原因", &progress["blocker"]);
     push_field(&mut lines, "已升级", &progress["escalated"]);
@@ -279,6 +281,27 @@ pub(super) fn blocker_label(blocker: &str) -> &'static str {
         "evidence" => "需补验收依据",
         _ => "需用户决策",
     }
+}
+
+pub(super) fn token_stop_notice(t: &Value, extra: Option<&Extra>) -> Option<String> {
+    if !matches!(state(t), "failed" | "needs_review")
+        || stop_reason(t, extra).as_deref() != Some("token_capped")
+    {
+        return None;
+    }
+    let receipt = &t["receipt"];
+    let p = &receipt["progress"];
+    if p["workerStatus"] == "failed"
+        && p["stopReason"] == "token_capped"
+        && receipt["runId"].is_string()
+        && let Ok(execution) = serde_json::from_value::<
+            kiana_session::subagent::WorkExecutionEvidence,
+        >(p["execution"].clone())
+        && let Some(notice) = execution.token_stop_notice()
+    {
+        return Some(notice);
+    }
+    Some("用到了 token 上限，助手已停止。".into())
 }
 
 pub(super) fn stop_reason_reason(reason: &str) -> String {

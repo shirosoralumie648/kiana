@@ -343,8 +343,7 @@ fn path_token_end(text: &str, start: usize) -> usize {
         }
         end = start + offset + ch.len_utf8();
     }
-    while end > start {
-        let last = text[..end].chars().next_back().unwrap();
+    while let Some(last) = text[start..end].chars().next_back() {
         if matches!(last, '.' | ',' | ';' | '!' | '?' | ')' | ']' | '}') {
             end -= last.len_utf8();
         } else {
@@ -425,8 +424,7 @@ fn env_value_span(line: &str) -> Option<(usize, usize)> {
 
 fn env_value_end(line: &str, start: usize) -> usize {
     let rest = &line[start..];
-    let first = rest.chars().next().unwrap();
-    if first == '"' || first == '\'' {
+    if let Some(first @ ('"' | '\'')) = rest.chars().next() {
         let mut escaped = false;
         for (offset, ch) in rest.char_indices().skip(1) {
             if escaped {

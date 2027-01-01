@@ -40,6 +40,7 @@ pub(super) fn tab(i: usize) -> Target {
 
 pub(super) fn shortcut(key: &str) -> Option<Target> {
     Some(match key {
+        "Space" => Target::Key(" "),
         "F6" => tab(5),
         "F7" => tab(6),
         "F8" | "?" => Target::Command("help"),

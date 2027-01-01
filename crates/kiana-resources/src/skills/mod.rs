@@ -634,7 +634,7 @@ fn win32_root_kind(path: &str) -> Win32RootKind {
         return Win32RootKind::Rooted;
     }
     if path.len() >= 2
-        && is_drive_letter(path.chars().next().unwrap())
+        && path.chars().next().is_some_and(is_drive_letter)
         && path.as_bytes()[1] == b':'
     {
         return Win32RootKind::Drive {
@@ -780,7 +780,7 @@ fn win32_is_absolute(path: &str) -> bool {
         return true;
     }
     bytes.len() > 2
-        && is_drive_letter(path.chars().next().unwrap())
+        && path.chars().next().is_some_and(is_drive_letter)
         && bytes[1] == b':'
         && is_win32_sep_byte(path, 2)
 }

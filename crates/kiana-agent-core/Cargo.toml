@@ -67,3 +67,6 @@ icu_locale = { workspace = true }
 
 [[test]]
 name = "suite"
+
+[lints]
+workspace = true

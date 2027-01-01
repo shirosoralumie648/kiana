@@ -50,6 +50,14 @@ impl ReviewGate {
             self.needs_paint = true;
         }
     }
+    fn prepare_frame(&mut self, size: (usize, usize), offset: &mut usize) {
+        // A resize event can paint a frame without delivering any key first.
+        // A line number from the previous wrapping is no longer meaningful.
+        if self.painted_size != Some(size) {
+            *offset = 0;
+            self.needs_paint = true;
+        }
+    }
     fn painted(&mut self, size: (usize, usize)) {
         self.painted_size = Some(size);
         self.needs_paint = false;
@@ -82,6 +90,11 @@ impl Ui {
         cols: usize,
         rows: usize,
     ) -> bool {
+        if self.form.as_ref().and_then(Form::desk_review).is_some() {
+            self.handoff
+                .usage_review_gate
+                .prepare_frame((cols, rows), &mut self.offset);
+        }
         let changed = screen.show(self.render(cols, rows, screen.mouse_enabled()));
         self.finish_usage_review_paint((cols, rows), screen.active());
         changed
@@ -98,6 +111,12 @@ impl Ui {
         if let Some(form) = &self.form
             && form.usage_reviewing()
         {
+            if form.desk_review().is_some() && (width < 24 || height < 2) {
+                self.handoff.usage_review_gate.reset();
+                self.max_offset = usize::MAX;
+                self.offset = 0;
+                return;
+            }
             self.max_offset = if height == 0 {
                 usize::MAX
             } else {
@@ -121,8 +140,44 @@ impl Ui {
         }
         gate.rendered = false;
     }
+    pub(super) async fn review_desk_delivery(&mut self, id: &str) -> Result<()> {
+        let review =
+            kiana_session::personal_home::portfolio::DeskConfirmation::review(&self.session, id)
+                .await?;
+        self.offset = 0;
+        self.handoff.usage_review_gate.reset();
+        self.form = Some(Form::desk_confirmation(review));
+        Ok(())
+    }
+
     pub(super) async fn form_key(&mut self, key: &str) -> Result<()> {
-        if self.form.as_ref().is_some_and(Form::is_usage_feedback) {
+        if let Some(review) = self.form.as_ref().and_then(Form::desk_review) {
+            if matches_key(key, "escape") {
+                self.form = None;
+                self.offset = 0;
+            } else if matches_key(key, "down") || matches_key(key, "up") {
+                self.handoff.usage_review_gate.scroll(
+                    &mut self.offset,
+                    self.max_offset,
+                    matches_key(key, "down"),
+                );
+            } else if matches_key(key, "enter") {
+                if !self
+                    .handoff
+                    .usage_review_gate
+                    .may_confirm(self.offset, self.max_offset)
+                {
+                    return Err("请先向下查看全部禁止事项和收下说明，窗口过小时请放大。".into());
+                }
+                let review = review.clone();
+                self.form = None;
+                self.offset = 0;
+                review.confirm(&self.session).await?;
+                self.refresh()?;
+                self.message = "由你确认收下。项目尚未验收，后续依赖仍需等待。".into();
+            }
+            Ok(())
+        } else if self.form.as_ref().is_some_and(Form::is_usage_feedback) {
             self.usage_feedback_key(key).await
         } else {
             self.form_key_plain(key)
@@ -183,7 +238,10 @@ impl Ui {
         );
         if form.usage_reviewing() {
             if is("escape") {
-                self.form.as_mut().unwrap().usage_resume_edit();
+                self.form
+                    .as_mut()
+                    .ok_or("反馈草稿不可用。")?
+                    .usage_resume_edit();
                 self.offset = 0;
             } else if is("down") || is("up") {
                 self.handoff.usage_review_gate.scroll(
@@ -212,7 +270,9 @@ impl Ui {
                         self.message = "反馈已保存。".into();
                     }
                     Err(_) => {
-                        self.form.as_mut().unwrap().usage_resume_edit();
+                        if let Some(form) = self.form.as_mut() {
+                            form.usage_resume_edit();
+                        }
                         self.offset = 0;
                         return Err("提交未完成：反馈可能已记录，请重新核对后重试。".into());
                     }
@@ -221,7 +281,7 @@ impl Ui {
             return Ok(());
         }
         if is("escape") {
-            let draft = self.form.take().unwrap();
+            let draft = self.form.take().ok_or("反馈草稿不可用。")?;
             self.handoff.usage_feedback_drafts.insert(ticket, draft);
             self.message = "未保存反馈；草稿已保留。".into();
             return Ok(());
@@ -237,7 +297,7 @@ impl Ui {
             if updated != newer || form.usage_base_digest() != Some(original_digest.as_str()) {
                 self.form
                     .as_mut()
-                    .unwrap()
+                    .ok_or("反馈草稿不可用。")?
                     .usage_set_preview(original_digest, updated);
                 return Err("交付版本已变化，请重新选择要反馈的一版。".into());
             }
@@ -256,7 +316,7 @@ impl Ui {
             let summary = delivery_summary(&preview);
             self.form
                 .as_mut()
-                .unwrap()
+                .ok_or("反馈草稿不可用。")?
                 .usage_start_review(digest, summary)?;
             self.offset = 0;
             self.max_offset = usize::MAX;
@@ -291,6 +351,27 @@ mod tests {
         assert!(gate.may_confirm(offset, 2));
         gate.check_size((40, 12));
         assert!(!gate.may_confirm(offset, 2));
+    }
+
+    #[test]
+    fn resize_without_input_cannot_skip_rewrapped_lines() {
+        let mut gate = ReviewGate::default();
+        gate.painted((36, 12));
+        let mut offset = 8;
+        assert!(!gate.may_confirm(offset, 15));
+        gate.prepare_frame((102, 12), &mut offset);
+        assert_eq!(offset, 0);
+        assert!(!gate.may_confirm(offset, 0));
+        gate.painted((102, 12));
+        assert!(!gate.may_confirm(offset, 2));
+        for line in 1..=2 {
+            gate.scroll(&mut offset, 2, true);
+            gate.prepare_frame((102, 12), &mut offset);
+            assert_eq!(offset, line);
+            assert!(!gate.may_confirm(offset, 2));
+            gate.painted((102, 12));
+        }
+        assert!(gate.may_confirm(offset, 2));
     }
 
     #[test]

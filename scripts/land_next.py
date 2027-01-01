@@ -53,7 +53,8 @@ def compiles(names, root=devloop.ROOT):
     # A test may include a page or a script from outside crates/.
     read = any(path.startswith("crates/") for name in names if name not in apart
                for path in ci_scope.readers(name, root))
-    steps = []
+    # Each retry checks the merged tree, which can include newer workspace members.
+    steps = [(".", ["python3", "-B", "scripts/check_workspace_lints.py"])]
     if everything or read or ci_scope.program_change(apart, root):
         steps.append((".", ["cargo", "check", "--locked", "--workspace", "--all-targets"]))
     if touches("cloud", *packages("cloud", root)):

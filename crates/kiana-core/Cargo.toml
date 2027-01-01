@@ -99,3 +99,6 @@ name = "http_dispatcher"
 
 [[test]]
 name = "output_guard"
+
+[lints]
+workspace = true

@@ -4,6 +4,24 @@ use super::*;
 use crate::app::work_tui::dispatch::{Review, coverage_text, strings};
 use kiana_session::personal_home::progress::time;
 
+pub(super) fn running_lines(theme: Theme, review: &projects::Running, w: usize) -> Vec<String> {
+    let view = review.view();
+    let card = &view["card"];
+    let project = card["project"].as_str().unwrap_or_default();
+    if let Some(text) = view["runningFollowUp"].as_str() {
+        let objective = card["objective"].as_str().unwrap_or_default();
+        let mut lines = wrap(&format!("项目   {project}\n目标   {objective}"), w);
+        lines.extend(
+            wrap("仅给当前助手追加要求，不重新启动。两分钟内确认。", w)
+                .into_iter()
+                .map(|line| theme.ink(Peach, &line)),
+        );
+        lines.extend(wrap(&format!("留言\n{text}"), w));
+        return lines;
+    }
+    vec![]
+}
+
 pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec<String> {
     let Some(review) = review else {
         return wrap("派工卡已关闭。", w);
@@ -52,13 +70,12 @@ pub(super) fn card_lines(theme: Theme, review: Option<&Review>, w: usize) -> Vec
         section("接单会话模型", &model_text(&view), false);
         let mode = policy["mode"].as_str().unwrap_or_default();
         let route = policy["engagement"].as_str().unwrap_or_default();
-        let budget = policy["budget"].as_str().unwrap_or_default();
+        let budget = view["workBudget"]
+            .as_str()
+            .unwrap_or("无法核对本次派工预算，请重新打开派工卡。");
         section(
             "执行权限与预算",
-            &format!(
-                "{mode} · 会话上限 {budget} · 路由 {route}\n走项目 PM 时，规划和执行共享 {} token 上限。",
-                policy["projectPmBudget"]
-            ),
+            &format!("{mode} · 路由 {route}\n{budget}"),
             view["permissionWarning"].is_string(),
         );
     }

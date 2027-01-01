@@ -164,6 +164,9 @@ impl DispatchReview {
         json!({
             "card": self.card,
             "policy": self.policy,
+            "workBudget": self.policy.as_ref().map(|p| self.card.budget_summary(
+                &p.engagement, p.project_pm_budget, &p.budget
+            )),
             "model": self.model,
             "modelBindingUnavailable": self.model_binding_unavailable,
             "permissionWarning": warning,

@@ -30,3 +30,6 @@ path = "src/main.rs"
 
 [[test]]
 name = "suite"
+
+[lints]
+workspace = true

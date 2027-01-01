@@ -51,7 +51,7 @@ def commits(spec, root):
         found.append(dict(sha=sha[:8], at=when(stamp).isoformat(), title=text.partition("\n")[0],
                           added=commit_record.added(numstat),
                           rewrote=[line.split("\t", 2)[2] for line in numstat.splitlines() if line.split("\t")[1] not in "0-"],
-                          recorded=bool(commit_record.RAN.search(text) and commit_record.NOT_TRIED.search(text)),
+                          recorded=commit_record.has_record(text),
                           red_ok=override[1] if override else None))
     return found
 

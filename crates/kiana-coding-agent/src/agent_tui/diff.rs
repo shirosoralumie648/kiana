@@ -94,10 +94,10 @@ impl View {
     }
 
     pub(super) async fn poll(&mut self) -> bool {
-        if !self.job.as_ref().is_some_and(JoinHandle::is_finished) {
+        let Some(job) = self.job.take_if(|job| job.is_finished()) else {
             return false;
-        }
-        let result = self.job.take().unwrap().await;
+        };
+        let result = job.await;
         self.note = match result {
             Ok(Ok(diff)) => {
                 self.patch = diff.text;
@@ -349,7 +349,10 @@ impl Ui {
     }
 
     pub(super) fn diff_key(&mut self, key: &str) {
-        let view = self.diff.as_mut().unwrap();
+        let view = self
+            .diff
+            .as_mut()
+            .expect("input dispatch checked that the diff is open");
         let is = |k| matches_key(key, k);
         let selected = if is("tab") || is("right") {
             Some((view.scope + 1) % 3)

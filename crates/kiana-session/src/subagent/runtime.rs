@@ -467,6 +467,7 @@ pub struct SubagentRuntime {
     executions: Mutex<Vec<ExecutionRecord>>,
     next_execution_seq: AtomicU64,
     budget: TokenBudget,
+    token_budget_stop: Mutex<Option<super::work::WorkExecutionEvidence>>,
     turns: AtomicU64,
     pub(super) options: SubagentRuntimeOptions,
     isolation: Option<IsolatedWorkspace>,
@@ -775,6 +776,7 @@ impl SubagentRuntime {
             executions: Mutex::new(Vec::new()),
             next_execution_seq: AtomicU64::new(1),
             budget,
+            token_budget_stop: Mutex::new(None),
             turns: AtomicU64::new(0),
             options,
             isolation,
@@ -993,29 +995,6 @@ impl SubagentRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .add_usage(usage);
         self.sync_budget()
-    }
-
-    /// 把累计 usage 同步到预算；超限时写 `failed + token_capped`。
-    fn sync_budget(&self) -> bool {
-        let total = self
-            .usage
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .billable_tokens();
-        let current = self.budget.used();
-        if total > current {
-            self.budget.consume(total - current);
-        }
-        if self.budget.is_exhausted() {
-            let state = SubagentTerminalState::with_terminal(
-                SubagentTerminal::Failed,
-                Some("token budget exhausted".to_string()),
-            )
-            .with_stop_reason(super::result::SubagentStopReason::TokenCapped)
-            .with_usage(self.usage_snapshot());
-            return self.terminal.try_set_terminal(state);
-        }
-        false
     }
 
     /// 当前 usage 快照。
@@ -2064,36 +2043,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn budget_exhaustion_sets_token_capped_terminal_once() {
-        let parent = parent(vec![tool("read")]);
-        let runtime = SubagentRuntime::prepare(
-            definition(Some("read")),
-            parent,
-            SubagentRuntimeOptions {
-                token_budget: Some(10),
-                ..Default::default()
-            },
-        )
-        .expect("prepare");
-        let first = runtime.record_chunk(&SubagentStreamChunk::Usage {
-            input_tokens: 20,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            cost: 0.0,
-        });
-        assert!(first, "budget writer wins");
-        let state = runtime.terminal().expect("terminal");
-        assert_eq!(state.terminal, SubagentTerminal::Failed);
-        assert_eq!(state.stop_reason, Some(SubagentStopReason::TokenCapped));
-        let late = runtime.try_set_terminal(SubagentTerminalState::completed("late"));
-        assert!(!late);
-        assert_eq!(
-            runtime.terminal().expect("terminal").terminal,
-            SubagentTerminal::Failed
-        );
-    }
+    mod budget;
 
     #[test]
     fn max_turns_sets_turn_capped_terminal_once() {

@@ -35,6 +35,7 @@ fn independently_labelled_requirements() {
             None,
             None,
             Evidence {
+                manual_review: false,
                 stale: c.stale,
                 preview: !c.confirmed,
                 accepted: c.confirmed
@@ -88,6 +89,7 @@ fn a_passed_leaf_from_another_family_or_an_unaccepted_run_is_not_proof() {
             None,
             None,
             Evidence {
+                manual_review: false,
                 stale: false,
                 preview: false,
                 accepted,
@@ -159,6 +161,7 @@ fn evaluator_result_and_delivery_table_do_not_modify_the_frozen_checks() {
             None,
             None,
             Evidence {
+                manual_review: false,
                 stale: false,
                 preview: false,
                 accepted: report.status == AcceptanceStatus::Passed,
@@ -311,6 +314,7 @@ fn repeated_suite_requests_keep_one_row_per_sentence_and_bind_the_actual_check()
         None,
         None,
         Evidence {
+            manual_review: false,
             stale: false,
             preview: false,
             accepted: false,

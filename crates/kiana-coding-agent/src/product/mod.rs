@@ -237,6 +237,7 @@ fn captured_frames() -> Vec<FrameId> {
 
 #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
 fn module_base(address: *const libc::c_void) -> Option<usize> {
+    // SAFETY: 这些平台的 Dl_info 字段都是裸指针，全零表示空指针。
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
     // SAFETY: address 是本进程里的一个地址，dladdr 只读它并填写 info。
     let found = unsafe { libc::dladdr(address, &mut info) };

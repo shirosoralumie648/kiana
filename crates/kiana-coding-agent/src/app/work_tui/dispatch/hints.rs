@@ -39,6 +39,9 @@ fn actions(view: &Value) -> Vec<Hint> {
         };
         return vec![("Y", confirm), discard];
     }
+    if view["runningFollowUp"].is_string() {
+        return vec![("Enter", "native.dispatch.send_followup"), discard];
+    }
     let ticket = card["ticket"].is_string();
     let mut keys = Vec::new();
     if card["linked"] == true {
@@ -122,6 +125,25 @@ mod tests {
             assert!(!compare::eligible(&view));
             assert!(!actions(&view).iter().any(|(key, _)| *key == "U"));
             assert!(actions(&view).iter().any(|(key, _)| *key == "Enter"));
+        }
+    }
+
+    #[test]
+    fn running_followup_and_account_proposal_show_different_recipients() {
+        let running = serde_json::json!({"runningFollowUp": "note", "card": {}});
+        let account = serde_json::json!({"private": true, "card": {"device": "other"}});
+        for (locale, assistant, channel) in [
+            (Locale::Chinese, "Enter 发给当前助手", "Y 确认发到账号频道"),
+            (
+                Locale::English,
+                "Enter Send to current assistant",
+                "Y Send to account channel",
+            ),
+        ] {
+            let (local, _) = footer(&running, locale, 80);
+            let (remote, _) = footer(&account, locale, 80);
+            assert!(local.contains(assistant), "{local}");
+            assert!(remote.contains(channel), "{remote}");
         }
     }
 

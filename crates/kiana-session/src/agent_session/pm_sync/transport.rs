@@ -103,10 +103,12 @@ fn private_profile(core: &Core) -> Result<(PathBuf, Vec<u8>), SyncState> {
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        // SAFETY: geteuid reads the calling process' effective uid.
         if metadata.mode() & 0o077 != 0
             || metadata.nlink() != 1
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.uid() != {
+                // SAFETY: geteuid takes no arguments and only reads the effective user ID.
+                unsafe { libc::geteuid() }
+            }
         {
             return Err(SyncState::InvalidConfig);
         }

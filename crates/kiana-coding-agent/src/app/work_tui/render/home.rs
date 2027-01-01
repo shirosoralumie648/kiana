@@ -238,74 +238,62 @@ impl Ui {
     fn sidebar(&self, w: usize, h: usize, hits: &mut Hits<Target>) -> Vec<String> {
         let t = self.theme;
         let duties = self.board.responsibilities("").unwrap_or_default();
-        let review = duties
-            .iter()
-            .filter(|d| matches!(d.phase, Phase::Review | Phase::Failed))
-            .count();
-        let (label, count) = if review > 0 {
-            ("需要你处理", review)
-        } else if !duties.is_empty() {
-            ("进行中的交付", duties.len())
+        let items = self.progress_items();
+        let counts = progress::progress_counts(&items);
+        let (label, count) = if counts.needs > 0 {
+            ("需要你处理", counts.needs)
+        } else if counts.working > 0 {
+            ("在做", counts.working)
         } else {
-            ("任务总览", self.board.runs.len())
+            ("任务总览", items.len())
         };
         let mut lines = vec![
             pair(
                 &t.ink(Strong, label),
-                &t.ink(if review > 0 { Peach } else { Hint }, &count.to_string()),
+                &t.ink(
+                    if counts.needs > 0 { Peach } else { Hint },
+                    &count.to_string(),
+                ),
                 w,
             ),
             String::new(),
         ];
         hits.row(0, 0, w, pointer::tab(1));
-        if duties.is_empty() {
-            let done = self
-                .board
-                .runs
-                .iter()
-                .filter(|r| r.status() == Status::Completed)
-                .count();
-            let files = self.artifacts().len();
-            if self.board.runs.is_empty() {
-                lines.push(t.ink(Hint, "暂无需要处理的任务"));
-            } else {
-                hits.row(0, lines.len(), w, pointer::tab(1));
-                hits.row(0, lines.len() + 1, w, pointer::tab(2));
-                lines.push(t.key("F2", &format!("已完成 {done} 项任务")));
-                lines.push(t.key("F3", &format!("当前团队 {files} 份产物")));
-            }
+        if items.is_empty() {
+            lines.push(t.ink(Hint, "暂无需要处理的任务"));
+        } else if counts.delivered == items.len() {
+            hits.row(0, lines.len(), w, pointer::tab(1));
+            hits.row(0, lines.len() + 1, w, pointer::tab(2));
+            lines.push(t.key("F2", &format!("近 7 天完成 {} 项", counts.delivered)));
+            lines.push(t.key("F3", &format!("当前团队 {} 份产物", self.artifacts().len())));
         } else {
-            for (i, d) in duties.iter().take(if h >= 19 { 3 } else { 1 }).enumerate() {
-                hits.area(
-                    0,
-                    lines.len(),
-                    w,
-                    2,
-                    Target::Step(d.team.into(), d.run.into(), d.step.into()),
-                );
-                let tone = match d.phase {
-                    Phase::Failed => Red,
-                    Phase::Review => Peach,
-                    _ => Mint,
-                };
-                let tag = t.ink(tone, &clip(d.next, w / 2));
-                let width = w.saturating_sub(visible_width(&tag) + 5);
-                let marker = if i == 0 { "›" } else { "·" };
-                let left = format!(
-                    "{} {}",
-                    t.ink(tone, marker),
-                    t.ink(Text, &clip(d.output, width))
-                );
-                lines.push(pair(&left, &tag, w));
-                let note = if d.downstream > 0 {
-                    format!("{} · 影响 {} 项", d.owner, d.downstream)
+            let visible = items.iter().filter(|row| {
+                if counts.needs > 0 {
+                    row.progress
+                        .is_some_and(progress::ListStatus::needs_attention)
                 } else {
-                    format!("{} · {}", d.owner, d.team_name)
+                    !progress::is_delivered(row)
+                }
+            });
+            for item in visible.take(if h >= 19 { 3 } else { 1 }) {
+                let target = if let Some(id) = item.key.strip_prefix("ticket/") {
+                    Target::Ticket(id.into(), "")
+                } else if let Some(d) = duties.iter().find(|d| d.run == item.key) {
+                    Target::Step(d.team.into(), d.run.into(), d.step.into())
+                } else {
+                    pointer::tab(1)
                 };
-                lines.push(t.ink(Hint, &clip(&format!("  {note}"), w)));
+                hits.area(0, lines.len(), w, 2, target);
+                let tone = if counts.needs > 0 { Peach } else { Mint };
+                let tag = t.ink(tone, &clip(&item.tag, w / 2));
+                let width = w.saturating_sub(visible_width(&tag) + 2);
+                lines.push(pair(&t.ink(Text, &clip(&item.title, width)), &tag, w));
+                lines.push(t.ink(Hint, &clip(&item.detail, w)));
             }
-            hits.row(0, lines.len(), w, Target::Command("next"));
-            lines.push(t.key("F9", "跟进第一项"));
+            if counts.needs > 0 {
+                hits.row(0, lines.len(), w, Target::Command("next"));
+                lines.push(t.key("F9", "跟进第一项"));
+            }
         }
         lines.extend([String::new(), t.rule(w), String::new()]);
         self.sidebar_team(w, h, &mut lines, &duties, hits);

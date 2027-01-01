@@ -51,6 +51,21 @@ pub(super) struct Progress {
 }
 
 impl Receipt {
+    pub(super) fn token_stop_prefix(&self) -> String {
+        let Some(progress) = self
+            .progress
+            .as_ref()
+            .filter(|p| p.stop_reason == Some(crate::subagent::SubagentStopReason::TokenCapped))
+        else {
+            return String::new();
+        };
+        let notice = progress
+            .execution
+            .and_then(crate::subagent::WorkExecutionEvidence::token_stop_notice)
+            .unwrap_or_else(|| "用到了 token 上限，助手已停止。".into());
+        format!("{notice} ")
+    }
+
     pub(super) fn approval_expired(&self) -> bool {
         self.progress
             .as_ref()

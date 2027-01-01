@@ -2,6 +2,7 @@
 //! contains no directory, confirmation capability or project binding. Clients
 //! may return a token but cannot supply replacement project or policy fields.
 use super::*;
+mod budget;
 mod editing;
 
 const STALE: &str = "项目、工单或前置条件已改变，请重新核对。";
@@ -58,6 +59,10 @@ pub struct DispatchCard {
     follow_up: Option<Quote>,
     #[serde(skip)]
     base_origin: Vec<Quote>,
+    #[serde(skip)]
+    running: bool,
+    #[serde(skip)]
+    queued_opinions: Vec<opinions::Opinion>,
 }
 
 /// Only the host can turn the exact reviewed ID/key into a child process.
@@ -118,10 +123,11 @@ impl DispatchCard {
                 .origin
                 .iter()
                 .all(|quote| quote.valid() && quote.excerpt.is_none())
-            && self
-                .delivery
-                .as_ref()
-                .is_some_and(|plan| plan.valid() && plan.out_of_scope.is_empty())
+            && self.delivery.as_ref().is_some_and(|delivery| {
+                delivery.valid()
+                    && delivery.sources_match(&self.origin, plan::SCOPE_VERSION)
+                    && delivery.frozen().is_empty()
+            })
             && self.charter.as_ref().is_none_or(|c| c.must_not.is_empty())
             && self.opinions.is_empty()
             && !self.checks.is_empty()
@@ -253,6 +259,8 @@ impl DispatchCard {
             pin: String::new(),
             follow_up: None,
             base_origin: Vec::new(),
+            running: false,
+            queued_opinions: Vec::new(),
         };
         card.seal(&state)?;
         Ok(card)
@@ -296,6 +304,12 @@ impl DispatchCard {
             pin: String::new(),
             follow_up: None,
             base_origin: t.origin.clone(),
+            running: t.state == State::Running,
+            queued_opinions: if t.state == State::Queued {
+                t.opinions.clone()
+            } else {
+                Vec::new()
+            },
         };
         if let Some(note) = instructions {
             if t.state == State::Cancelled || !valid_text(note, 2048) {
@@ -307,6 +321,12 @@ impl DispatchCard {
             let task = task_text(&t.objective, &t.acceptance_criteria);
             let quote = origin::capture(timestamp(), "follow-up", note, &task)
                 .ok_or("请填写有效的追加要求。")?;
+            if let Some(delivery) = &mut card.delivery {
+                delivery.add_exclusions(&quote)?;
+                if t.state == State::Running && t.delivery.as_ref() != Some(delivery) {
+                    return Err("开工后不能追加禁止事项，请核对当前执行并重新派工。".into());
+                }
+            }
             match t.state {
                 State::Accepted | State::NeedsReview | State::Failed => {
                     card.parent = Some(id.to_owned());
@@ -349,6 +369,7 @@ impl DispatchCard {
                 return Err(STALE.into());
             }
             let wait_parallel = self.waits_for_review();
+            let reviewed_route = (launch && !wait_parallel).then(|| self.auto_project());
             if !self.parallel.is_empty() {
                 plan::validate_group(state, &self.project, &self.parallel, view.ok_or(STALE)?)?;
             }
@@ -420,6 +441,11 @@ impl DispatchCard {
                 return Err("已有同样的委托正在执行。".into());
             }
             let wait = wait_parallel || !dependencies::waiting_for(state, t).is_empty();
+            // Merging an equivalent queued brief may add earlier quotes or opinions.
+            // Never launch a different automatic route under the reviewed limits.
+            if !wait && reviewed_route.is_some_and(|route| route != budget::auto_project(t)) {
+                return Err(STALE.into());
+            }
             let review_key = (!wait).then(|| dependencies::review_key(state, t));
             if !wait && launch {
                 state
@@ -540,6 +566,9 @@ fn apply_follow_up(state: &mut Portfolio, index: usize, quote: Quote) -> Result<
             {
                 let ticket = &mut state.tickets[index];
                 if !has_follow_up(&ticket.origin, &quote) {
+                    if let Some(delivery) = &mut ticket.delivery {
+                        delivery.add_exclusions(&quote)?;
+                    }
                     ticket.origin.push(quote);
                     ticket.updated_at_ms = timestamp();
                 }

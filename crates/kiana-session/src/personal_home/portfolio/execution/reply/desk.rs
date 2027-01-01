@@ -8,6 +8,23 @@ pub(super) async fn read(
     root: &Path,
     ticket: &Ticket,
 ) -> Result<(String, WorkHeader, Option<ProjectReply>, Option<String>)> {
+    with_project(session, root, ticket, false, |manager, _, owner, work| {
+        let reply = saved_reply(manager, &ticket.id);
+        let failure = protection::failure(manager, &work, ticket);
+        Ok((owner.to_owned(), work, reply, failure))
+    })
+    .await
+}
+
+// Run the final receipt check and desk mutation while the original project
+// store is still locked. Never substitute a cached display copy.
+pub(super) async fn with_project<T>(
+    session: &AgentSession,
+    root: &Path,
+    ticket: &Ticket,
+    require_lock: bool,
+    inspect: impl FnOnce(&SessionManager, &Path, &str, WorkHeader) -> Result<T>,
+) -> Result<T> {
     if session
         .with_session_manager_mut(|m| desk_root(m))
         .as_deref()
@@ -45,6 +62,9 @@ pub(super) async fn read(
     .await
     .map_err(error)?
     .map_err(error)?;
+    if require_lock && !snapshot.locked() {
+        return Err(MISSING.into());
+    }
     let manager = SessionManager::open_read_only(journal.to_str().ok_or(MISSING)?, None, None)
         .map_err(error)?;
     if manager.get_session_id() != owner || Path::new(manager.get_cwd()) != path
@@ -60,10 +80,9 @@ pub(super) async fn read(
         .await
         .map_err(error)?
         .into_iter()
+        .filter(|row| !require_lock || confirmation::same_submission(row))
         .find_map(|row| projected(&row, owner, receipt))
         .ok_or(MISSING)?;
     check()?;
-    let reply = saved_reply(&manager, &ticket.id);
-    let failure = protection::failure(&manager, &work, ticket);
-    Ok((owner.to_owned(), work, reply, failure))
+    inspect(&manager, &path, owner, work)
 }

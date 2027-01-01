@@ -148,3 +148,6 @@ required-features = ["runtime", "tui"]
 
 [[test]]
 name = "extension_noop_ui"
+
+[lints]
+workspace = true

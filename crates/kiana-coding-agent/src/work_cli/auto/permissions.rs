@@ -183,15 +183,14 @@ fn normalize_allow(raw: &str) -> Result<String, String> {
     if text.is_empty() {
         return Err("--allow-cmd needs a non-empty value".into());
     }
-    let prefix = text
+    let rule = text
         .split_once([':', '='])
-        .map(|(name, _)| name.to_ascii_lowercase())
-        .filter(|name| KNOWN_PREFIXES.contains(&name.as_str()));
-    let Some(prefix) = prefix else {
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .filter(|(name, _)| KNOWN_PREFIXES.contains(&name.as_str()));
+    let Some((prefix, value)) = rule else {
         return Ok(format!("command:{text}"));
     };
     if prefix == "path" {
-        let value = &text[text.find([':', '=']).unwrap() + 1..];
         let value = value.trim();
         let prefix_path = match value.strip_prefix("actions=") {
             Some(rest) => rest.split_once(':').map(|(_, path)| path.trim()),
