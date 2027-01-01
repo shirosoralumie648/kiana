@@ -50,11 +50,6 @@
     },
     {
       "path": "crates/kiana-agent-core/src/agent.rs",
-      "name": "set_prepare_next_turn",
-      "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置下一轮准备回调（该方法修改 Agent 内配置）。"
-    },
-    {
-      "path": "crates/kiana-agent-core/src/agent.rs",
       "name": "set_thinking_budgets",
       "reason": "公开 crate API：agent-core/src/lib.rs:47–49 根导出 Agent。设置思考预算（该方法修改 Agent 内配置）。"
     },

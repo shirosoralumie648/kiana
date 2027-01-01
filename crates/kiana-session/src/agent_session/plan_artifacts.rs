@@ -305,24 +305,28 @@ pub(super) fn transcript_for_context(context: &AgentContext) -> TranscriptContex
     // 会话历史可能已通过 system 消息声明过这些工具，不能把完整工具表再算一次：
     // 与 agent loop 一样先回放工具状态，只把尚未声明或声明已变化的差量折叠进初始消息。
     let messages = convert_to_llm(&context.messages);
-    let previous = get_current_tools(&messages);
-    let current = context
-        .tools
-        .as_ref()
-        .map(|tools| {
-            tools
-                .iter()
-                .map(|tool| kiana_ai::types::Tool {
-                    name: tool.name.clone(),
-                    description: tool.description.clone(),
-                    parameters: tool.parameters.clone(),
-                    constrained_sampling: tool.constrained_sampling.clone(),
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let changes = get_tool_state_changes(&previous, &current);
-    let tools = (!changes.tools_added.is_empty()).then_some(changes.tools_added);
+    let tools = if kiana_agent_core::agent_loop::tool_declarations_match(context, &[]) {
+        None
+    } else {
+        let previous = get_current_tools(&messages);
+        let current = context
+            .tools
+            .as_ref()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| kiana_ai::types::Tool {
+                        name: tool.name.clone(),
+                        description: tool.description.clone(),
+                        parameters: tool.parameters.clone(),
+                        constrained_sampling: tool.constrained_sampling.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let changes = get_tool_state_changes(&previous, &current);
+        (!changes.tools_added.is_empty()).then_some(changes.tools_added)
+    };
     kiana_ai::utils::transcript::normalize_owned_context(Context {
         system_prompt: None,
         messages,
