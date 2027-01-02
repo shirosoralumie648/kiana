@@ -283,10 +283,12 @@ class Errors(agent.Terminal):
         self.quit()
 
     def finished(self, key, number):
+        label = f"处理完毕{number}"
+        self.wait_for_composer(self.approve(key, label), label)
+
+    def wait_for_composer(self, view, label):
         # The final content delta precedes agent_end. Wait for the idle
         # composer before sending a new request, not a steering message.
-        label = f"处理完毕{number}"
-        view = self.approve(key, label)
         if "描述任务" not in view.split(label, 1)[-1]:
             self.expect("描述任务")
 
@@ -294,13 +296,16 @@ class Errors(agent.Terminal):
         self.server.action = "write"
         self.send("第一次", "本会话都允许")
         self.finished("2", 1)
-        self.send("第二次", "处理完毕2")
+        label = "处理完毕2"
+        self.wait_for_composer(self.send("第二次", label), label)
         self.assertEqual((self.project / "same.txt").read_text(), "revision2")
         self.send("/permissions", "本会话已允许 1 项")
         self.quit_after_dialog()
 
     def quit_after_dialog(self):
-        self.key("\x1b", "Kiana Agent")
+        # A queued repaint of the permissions dialog also has the app title.
+        view = self.key("\x1b", "描述任务")
+        self.assertIn("Kiana Agent", view)
         self.quit()
 
     @unittest.skipUnless(ISOLATION and shutil.which("curl"),
