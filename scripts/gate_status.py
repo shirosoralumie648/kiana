@@ -171,8 +171,8 @@ def open_batches():
     return batches
 
 
-def pending_landings(git, base, tip):
-    """Follow the first parent of next, excluding the entire history already in the baseline."""
+def pending_landings(git, base, tip, synced_tree):
+    """Only a content-identical sync of this exact dev commit proves an entire prefix was delivered."""
     log = git(
         "log",
         "--first-parent",
@@ -180,19 +180,26 @@ def pending_landings(git, base, tip):
         "--no-show-signature",
         "--no-notes",
         "-z",
-        "--format=%H %s",
+        "--format=%H %T %P%x09%s",
         f"{base}..{tip}",
         "--",
     ).stdout.decode("utf-8", errors="replace")
-    rows = []
+    rows, skipped = [], 0
     for row in log.split("\0"):
         if row:
-            sha, _, subject = row.partition(" ")
-            if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            metadata, separator, subject = row.partition("\t")
+            sha, tree, *parents = metadata.split()
+            if not separator or not all(re.fullmatch(r"[0-9a-f]{40}", oid) for oid in (sha, tree, *parents)):
                 raise ValueError
+            if tree == synced_tree and len(parents) == 2 and parents[1] == base:
+                # The merge must not have discarded pending changes on next.
+                if git("rev-parse", f"{parents[0]}^{{tree}}").stdout.strip().decode() == tree:
+                    skipped += len(rows) + 1
+                    rows.clear()
+                    continue
             pr = re.match(r"Merge pull request (#[0-9]+)\b", subject)
             rows.append((sha, pr[1] if pr else sha[:9]))
-    return rows
+    return rows, skipped
 
 
 def batch_window(base, tip, active, root):
@@ -204,7 +211,7 @@ def batch_window(base, tip, active, root):
         previous, latest = git("rev-parse", f"{base}^{{tree}}", f"{tip}^{{tree}}").stdout.splitlines()
         if previous == latest:
             return [], 0, 0
-        rows = pending_landings(git, base, tip)
+        rows, skipped = pending_landings(git, base, tip, None if active else previous.decode())
 
     # A prefix may contain only reversions or equivalent backports. Compare after
     # merging the baseline so its extra fixes cannot make an empty batch look new.
@@ -212,8 +219,8 @@ def batch_window(base, tip, active, root):
         cutoff = rows[min(start + BATCH_SIZE, len(rows)) - 1][0]
         conflicts, tree = trial_merge(cutoff, base, root, deadline)
         if conflicts or tree != previous:
-            return rows[start:], conflicts, start
-    return [], 0, len(rows)
+            return rows[start:], conflicts, skipped + start
+    return [], 0, skipped + len(rows)
 
 
 def batch_plan(root=devloop.ROOT):
