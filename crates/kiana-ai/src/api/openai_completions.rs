@@ -50,8 +50,7 @@
 //!   请求回归由 `tests/openai_completions_*.rs` 和 `tests/fixtures/api-openai/` 覆盖。
 //! - 请求体用 `serde_json::Map`（workspace 启用了 `preserve_order`，保持插入顺序）逐项
 //!   写入，不要换成无序容器：快照测试按 JSON 文本逐字节比较。
-//! - [`stream`] 会先对 context 调一次 `resolve_transcript`（按 compat 折叠中途 system 消息），
-//!   [`convert_messages`] 内部还会对收到的 context 再调用一次；该操作幂等，重复调用无副作用。
+//! - 流式请求在交给后台任务前折叠一次系统消息，编码和工具选择共用这份历史。
 
 // `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
@@ -81,8 +80,8 @@ use crate::api::lazy::{lazy_api, lazy_stream_error, spawn_forward};
 use crate::api::openai_prompt_cache::provider_cache_key;
 use crate::api::openai_responses_shared::{
     RequestFailure, ensure_response_body, format_thrown_error_with_value, js_stringify,
-    json_from_object, json_object, openai_client_api_key, openai_stream_route,
-    provider_event_stream, request_with_retry, truthy,
+    json_object, openai_client_api_key, openai_stream_route, provider_event_stream,
+    request_with_retry, truthy,
 };
 use crate::api::simple_options::{
     build_base_options, clamp_max_tokens_to_context, clamp_thinking_budget_to_answer_room,
@@ -114,7 +113,8 @@ use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::streaming_json::ToolCallArgumentsStream;
 use crate::utils::text::{DYNAMIC_BOUNDARY, get_system_message_text, render_system_message_update};
 use crate::utils::transcript::{
-    TranscriptToolSupport, get_declared_tools, resolve_transcript, resolve_transcript_tools,
+    TranscriptToolSupport, TranscriptTools, get_declared_tools, resolve_transcript,
+    resolve_transcript_tools,
 };
 
 // ---------------------------------------------------------------------------
@@ -1148,7 +1148,7 @@ fn convert_tools(
 /// 所以 `sampling_params` 放在最后，允许调用方覆盖任何具名字段。
 ///
 /// 关键约束：
-/// - `messages` 由 [`convert_messages`] 生成，角色映射由 compat 决定；
+/// - `messages` 由 [`encode_messages`] 按已解析的历史生成，角色映射由 compat 决定；
 /// - 缓存断点必须在 `tools` 写入之后施加，否则最后一个工具拿不到 `cache_control`；
 /// - `resolve_clamped_thinking_budget` 读取的是**已写入 params** 的 token 上限，
 ///   因此必须排在 `max_tokens`/`max_completion_tokens` 写入之后；
@@ -1161,18 +1161,10 @@ fn build_params(
     cache_retention: CacheRetention,
     grammar_tool_input_properties: &IndexMap<String, String>,
 ) -> Result<Value, AiError> {
-    // 只有「中途 system 消息」与「中途追加工具」两个能力都具备时才按 Additions 处理；
-    // 否则工具声明会折叠到首条 system 消息里（TranscriptToolSupport::None）。
-    let tool_support =
-        if compat.supports_mid_convo_system_messages && compat.supports_mid_convo_tool_additions {
-            TranscriptToolSupport::Additions
-        } else {
-            TranscriptToolSupport::None
-        };
-    let transcript_tools = resolve_transcript_tools(&context.as_context().messages, tool_support);
-    let messages = convert_messages(
+    // stream 已按同一份 compat 解析过历史，不再折叠和复制非系统消息。
+    let (messages, transcript_tools) = encode_messages(
         model,
-        context,
+        &context.as_context().messages,
         compat,
         Some(&ConvertCompletionsMessagesOptions {
             grammar_tool_input_properties: Some(grammar_tool_input_properties.clone()),
@@ -1592,8 +1584,16 @@ pub fn convert_messages(
     compat: &ResolvedOpenAICompletionsCompat,
     options: Option<&ConvertCompletionsMessagesOptions>,
 ) -> Result<Vec<Value>, AiError> {
-    let source_messages = messages_for_encoding(context, compat);
+    let messages = messages_for_encoding(context, compat);
+    encode_messages(model, &messages, compat, options).map(|(params, _)| params)
+}
 
+fn encode_messages(
+    model: &Model,
+    source_messages: &[crate::types::Message],
+    compat: &ResolvedOpenAICompletionsCompat,
+    options: Option<&ConvertCompletionsMessagesOptions>,
+) -> Result<(Vec<Value>, TranscriptTools), AiError> {
     // 工具调用 id 归一化（TS 的同名内部函数）：
     // - 形如 `<callId>|<itemId>` 的 id（Responses 风格）先分别清洗再拼接；超过 40 个
     //   UTF-16 码元时改用 `short_hash(id)` 的前 8 位作后缀，前缀按剩余长度截断；
@@ -1625,7 +1625,7 @@ pub fn convert_messages(
     };
     let callback: &NormalizeToolCallIdFn =
         &move |id: &str, _model: &Model, _source: &AssistantMessage| normalize_tool_call_id(id);
-    let transformed = for_encoding(&source_messages, model, Some(callback));
+    let transformed = for_encoding(source_messages, model, Some(callback));
 
     let tool_support =
         if compat.supports_mid_convo_system_messages && compat.supports_mid_convo_tool_additions {
@@ -1633,7 +1633,7 @@ pub fn convert_messages(
         } else {
             TranscriptToolSupport::None
         };
-    let transcript_tools = resolve_transcript_tools(&source_messages, tool_support);
+    let transcript_tools = resolve_transcript_tools(source_messages, tool_support);
     // 推理模型且 compat 支持 developer role 时，所有 system 提示都改用 `developer`；
     // 否则用 `system`。该选择对整条会话一致，不逐条切换。
     let instruction_role = if model.reasoning == Some(true) && compat.supports_developer_role {
@@ -1893,9 +1893,11 @@ pub fn convert_messages(
                                             ("name", Value::String(tool_call.name.clone())),
                                             (
                                                 "arguments",
-                                                Value::String(js_stringify(&json_from_object(
-                                                    &tool_call.arguments,
-                                                ))),
+                                                Value::String(
+                                                    kiana_json::js_object::stringify_object(
+                                                        tool_call.arguments.iter(),
+                                                    ),
+                                                ),
                                             ),
                                         ]),
                                     ),
@@ -2019,7 +2021,7 @@ pub fn convert_messages(
         last_role = Some(message.role().to_string());
         index += 1;
     }
-    Ok(params)
+    Ok((params, transcript_tools))
 }
 
 fn tool_result_with_image_markers(content: &[UserContentBlock], result_index: usize) -> String {
