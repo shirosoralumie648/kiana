@@ -222,6 +222,20 @@ async fn supports_custom_radius_gateways_from_models_json() {
         }
     }));
     let runtime = create_runtime(&harness, true, Some(server.uri())).await;
+    // refresh_on_create=false 也必须拿到配置过的动态渠道。自定义网关不能借用默认目录。
+    let initial = runtime
+        .get_provider("radius-dev")
+        .expect("initial provider");
+    assert_eq!(initial.name(), "Radius (dev)");
+    assert!(initial.has_refresh_models());
+    assert!(initial.get_models().is_empty());
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("request recording")
+            .is_empty()
+    );
     network_refresh(&runtime, "radius-dev").await;
 
     let model = runtime

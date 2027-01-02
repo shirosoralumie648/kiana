@@ -1849,7 +1849,8 @@ credentialOperations: Map<providerId, Promise<unknown>>
 6. 构造 providers：`builtinProviderCatalog.builtinProviders().map(p => p.id === "radius" ? p : p.id === "openrouter" ? withPersonalizedCatalog(p, personalizeOpenRouterCatalog, options.catalogBaseUrl, builtinModelDataGeneratedAt) : withRemoteCatalog(p, options.catalogBaseUrl, builtinModelDataGeneratedAt))`（radius 包装"原样直通"，OpenRouter 用个性化目录）
 7. `new ModelRuntime(credentials, config, modelsPath, modelsStore, providers, process.env.KIANA_OFFLINE === undefined)`
    - 构造函数：保存字段；`defaultBuiltins = new Map(providers.map(p => [p.id, p]))`；`builtins` 复制一份；`models = createModels({credentials, modelsStore})`；`rebuildProviders()`。
-8. `runtime.configureRadiusProviders()`；`runtime.rebuildProviders()`（构造后重建两次）
+8. `runtime.configureRadiusProviders()`；`runtime.rebuildProviders()`（TypeScript 原实现在这一步完成第二次重建）
+   - Rust 的私有构造函数在首次组装渠道前应用 Radius 配置。对外可见的首份目录只构造一次，关闭创建时刷新也能使用本地配置。显式刷新、重新读取配置和授权判断沿用原流程。
 9. `refreshFromNetwork = runtime.modelNetworkEnabled && options.allowModelNetwork === true`
    - `controller = refreshFromNetwork && options.modelRefreshTimeoutMs !== undefined ? new AbortController() : undefined`
    - `timeout = controller ? setTimeout(() => controller.abort(), options.modelRefreshTimeoutMs) : undefined`

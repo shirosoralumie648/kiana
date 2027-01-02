@@ -65,13 +65,15 @@
 //!
 //! - [`Provider`] 要求 `Send + Sync`，`Models` 用 `Arc` 跨任务共享，所有方法都取
 //!   `&self`；实现不能依赖独占访问。
-//! - `CreatedProvider` 唯一的可变状态是 `dynamic_models`（`Arc<Mutex<Vec<AnyModel>>>`），
-//!   锁只覆盖这一次 `Vec` 的读写；一次发布是否生效由 `Models` 侧的代际与 per-provider
+//! - `CreatedProvider` 的目录用锁交换动态快照。读取时只在锁内取得快照引用。
+//!   一次发布是否生效由 `Models` 侧的代际与 per-provider
 //!   发布锁决定（见 `models/mod.rs` 的 `publish_provider_models`），不由这把锁决定。
 //! - `supports_fetch_deferred` / `supports_cancel_deferred` 是构造时的快照：实现对象在
 //!   构造之后改变 `has_*` 的返回值，不会影响已经建好的 provider。
 
-use std::sync::{Arc, Mutex};
+mod catalog;
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -658,21 +660,14 @@ fn now_ms() -> i64 {
 
 /// 由 `create_provider` 构造的 provider。
 ///
-/// 字段基本是构造时的快照，只有 `dynamic_models` 会在 `refresh_models` 中被整体替换；
-/// 对外目录 = `baseline_models` + `dynamic_models` 的合并结果（见
-/// `current_models`）。
+/// `refresh_models` 只替换目录中的动态模型。
 struct CreatedProvider {
     id: String,
     name: String,
     base_url: Option<String>,
     headers: Option<ProviderHeaders>,
     auth: ProviderAuth,
-    /// 静态基线，来自 `CreateProviderOptions.models`，刷新不会改动它。
-    baseline_models: Vec<AnyModel>,
-    /// 动态覆盖层：刷新成功后整体替换。用 `Mutex` 让 `&self` 下的读取/替换都安全，
-    /// 锁中毒时用 `into_inner()` 取回内部值（目录只是一个 `Vec`，不会因 panic 处于
-    /// 半更新状态）。
-    dynamic_models: Arc<Mutex<Vec<AnyModel>>>,
+    catalog: Arc<catalog::Catalog>,
     /// 抓取函数；同时决定 `has_refresh_models` 的返回值。
     fetch_models: Option<FetchModelsFn>,
     filter_models_fn: Option<FilterModelsFn>,
@@ -692,30 +687,6 @@ struct CreatedProvider {
 }
 
 impl CreatedProvider {
-    /// `currentModels()`：基线浅拷贝 + 动态覆盖（按 (type, id) 原位替换，否则追加）。
-    ///
-    /// 合并语义是「覆盖」而不是「替换整个目录」：基线中有、动态结果没有的模型仍然保留；
-    /// 动态新增的模型追加到末尾。基线的相对顺序不变，命中替换的条目不移动位置。
-    /// 锁只覆盖这次合并；中毒时取回内部值继续，避免一次 panic 让目录永久不可读。
-    fn current_models(&self) -> Vec<AnyModel> {
-        let mut merged = self.baseline_models.clone();
-        let dynamic = self
-            .dynamic_models
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for model in dynamic.iter() {
-            let target = (known_model_type(model), model.model().id.as_str());
-            let index = merged.iter().position(|entry| {
-                known_model_type(entry) == target.0 && entry.model().id == target.1
-            });
-            match index {
-                Some(index) => merged[index] = model.clone(),
-                None => merged.push(model.clone()),
-            }
-        }
-        merged
-    }
-
     /// `apiFor(model)`。
     ///
     /// `Single` 不检查 `model.api`（所有 chat 模型共用它）；`ByApi` 用 `model.api`
@@ -789,16 +760,11 @@ impl Provider for CreatedProvider {
     }
 
     fn get_models(&self) -> Vec<Model> {
-        // 每次调用都从 current_models() 现算，所以刷新后无需维护任何缓存。
-        self.current_models()
-            .into_iter()
-            .filter(|model| is_model_type(model, ModelType::Chat))
-            .map(|model| model.model().clone())
-            .collect()
+        self.catalog.chat()
     }
 
     fn get_all_models(&self) -> Vec<AnyModel> {
-        self.current_models()
+        self.catalog.all()
     }
 
     fn has_get_all_models(&self) -> bool {
@@ -830,11 +796,11 @@ impl Provider for CreatedProvider {
                 .filter(|model| model.model().provider == self.id)
                 .cloned()
                 .collect();
-            let dynamic_models = Arc::clone(&self.dynamic_models);
+            let catalog = Arc::clone(&self.catalog);
             let published = (context.publish)(ModelsPublication {
                 persist: super::ModelsPublicationPersist::Unchanged,
                 update: Some(Box::new(move || {
-                    *dynamic_models.lock().unwrap_or_else(|e| e.into_inner()) = restored;
+                    catalog.replace(restored);
                 })),
             })
             .await?;
@@ -857,7 +823,7 @@ impl Provider for CreatedProvider {
         // 对齐 TS 的 `withKnownModelTypes`。
         let refreshed: Vec<AnyModel> = fetched.into_iter().filter(has_known_model_type).collect();
         // `update` 闭包要求 `'static`，持久化条目又需要同一份数据，因此克隆一次。
-        let dynamic_models = Arc::clone(&self.dynamic_models);
+        let catalog = Arc::clone(&self.catalog);
         let to_store = refreshed.clone();
         (context.publish)(ModelsPublication {
             // 写入的条目只带 models 与 checkedAt，其余字段为默认值（TS 的 persist 对象
@@ -868,7 +834,7 @@ impl Provider for CreatedProvider {
                 ..Default::default()
             }),
             update: Some(Box::new(move || {
-                *dynamic_models.lock().unwrap_or_else(|e| e.into_inner()) = to_store;
+                catalog.replace(to_store);
             })),
         })
         .await?;
@@ -1241,8 +1207,7 @@ pub fn create_provider(input: CreateProviderOptions) -> Result<Arc<dyn Provider>
         base_url: input.base_url,
         headers: input.headers,
         auth: input.auth,
-        baseline_models: input.models,
-        dynamic_models: Arc::new(Mutex::new(Vec::new())),
+        catalog: Arc::new(catalog::Catalog::new(input.models)),
         fetch_models: input.fetch_models,
         filter_models_fn: input.filter_models,
         filter_all_models_fn: input.filter_all_models,

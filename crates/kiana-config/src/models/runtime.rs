@@ -871,9 +871,6 @@ impl ModelRuntime {
             !kiana_core::config::is_offline_mode_enabled(),
             options.auth_context,
         );
-        runtime.configure_radius_providers();
-        runtime.rebuild_providers();
-
         let refresh_from_network =
             runtime.inner.model_network_enabled && options.allow_model_network;
         // 超时任务只在“确实要联网 + 给了超时 + 当前有 tokio 运行时”时创建；到点后中止的是
@@ -921,8 +918,7 @@ impl ModelRuntime {
 
     /// 构造（TS 的 `private constructor`）。
     ///
-    /// 建立全部字段并先做一次 `rebuild_providers`；[`ModelRuntime::create`] 随后还会
-    /// 先 `configure_radius_providers` 再重建一次，因此初建阶段共有两次重建。
+    /// 在首份模型快照发布前先应用本地 Radius 配置。之后的可选刷新仍独立进行。
     fn new(
         credentials: Arc<RuntimeCredentials>,
         config: ModelConfig,
@@ -936,7 +932,6 @@ impl ModelRuntime {
             .into_iter()
             .map(|provider| (provider.id().to_string(), provider))
             .collect();
-        let builtins = default_builtins.clone();
         let models = create_models(CreateModelsOptions {
             credentials: Some(Arc::clone(&credentials) as Arc<dyn CredentialStore>),
             models_store: Some(Arc::clone(&gateway_catalogs.store)),
@@ -949,7 +944,7 @@ impl ModelRuntime {
                 gateway_catalogs,
                 credentials,
                 default_builtins,
-                builtins: Mutex::new(builtins),
+                builtins: Mutex::new(IndexMap::new()),
                 native_extension_providers: Mutex::new(IndexMap::new()),
                 extension_providers: Mutex::new(IndexMap::new()),
                 virtual_models: Mutex::new(IndexMap::new()),
@@ -965,6 +960,7 @@ impl ModelRuntime {
                 credential_locks: Mutex::new(IndexMap::new()),
             }),
         };
+        runtime.configure_radius_providers();
         runtime.rebuild_providers();
         runtime
     }
