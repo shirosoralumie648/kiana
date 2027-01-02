@@ -66,7 +66,7 @@ fn resolve_and_apply() {
     }
     assert_eq!(
         snapshot,
-        include_str!("snapshots/suite_theme__theme_command__missing_token_inheritance.snap")
+        include_str!("golden/suite_theme__theme_command__missing_token_inheritance.txt")
             .split_once("\n---\n")
             .unwrap()
             .1

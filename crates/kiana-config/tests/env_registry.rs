@@ -438,14 +438,18 @@ fn settings_cannot_set_b_class() {
         .collect::<Vec<_>>()
         .join("\n");
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/snapshots/env_registry__b_class_dropped.snap");
+        .join("tests/golden/env_registry__b_class_dropped.txt");
     let actual = format!(
         "---\nsource: crates/kiana-config/tests/env_registry.rs\nexpression: b_class_dropped\n---\n{body}\n"
     );
     let expected = fs::read_to_string(&path).unwrap_or_default();
-    // Keep the same insta review format as the earlier config snapshots.
     if actual != expected {
-        fs::write(path.with_extension("snap.new"), &actual).unwrap();
+        fs::write(path.with_extension("txt.new"), &actual).unwrap();
     }
-    assert_eq!(actual, expected, "review with cargo insta review");
+    assert_eq!(
+        actual,
+        expected,
+        "compare {} with its .new file",
+        path.display()
+    );
 }
