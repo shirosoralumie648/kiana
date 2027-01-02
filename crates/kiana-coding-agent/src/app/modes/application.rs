@@ -40,11 +40,11 @@ pub(super) async fn dispatch_mode(dispatch: ModeDispatch) -> CliResult<i32> {
                     session.request_abort();
                     Err("Work auto controller exited during the handoff.".into())
                 }
-                result = super::super::personal_desk::receive(
+                result = Box::pin(super::super::personal_desk::receive(
                     &session,
                     handoff,
                     &dispatch.parsed.pm_source_dirs,
-                ) => result,
+                )) => result,
             };
             // Runtime diagnostics go to stderr while print mode owns stdout.
             // Restore the command's output stream before emitting its result.

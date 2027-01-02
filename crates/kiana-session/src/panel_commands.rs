@@ -307,7 +307,7 @@ pub async fn execute_headless_with_cancel(
             == Some(true)
         {
             return Some(
-                execute_work_headless(session, args)
+                Box::pin(execute_work_headless(session, args))
                     .await
                     .map_err(|error| error.to_string()),
             );
@@ -605,7 +605,7 @@ pub async fn execute_work_headless(
     match work_dispatch(subcommand, parts.next().is_some()) {
         Some(WorkDispatch::Read) => {
             let parts: Vec<_> = args.split_whitespace().collect();
-            execute_work_read(session, &parts)
+            Box::pin(execute_work_read(session, &parts))
                 .await
                 .map_err(HeadlessWorkError::Command)
         }
@@ -630,14 +630,8 @@ pub async fn execute_work_headless(
 pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, String> {
     let parts: Vec<&str> = args.split_whitespace().collect();
     if let ["event", rest @ ..] = parts.as_slice() {
-        return external_events::execute(&session.work_engine(), rest).await;
+        return Box::pin(external_events::execute(&session.work_engine(), rest)).await;
     }
-    execute_work_inner(session, args).await
-}
-
-async fn execute_work_inner(session: &AgentSession, args: &str) -> Result<String, String> {
-    let engine = session.work_engine();
-    let parts: Vec<&str> = args.split_whitespace().collect();
     if matches!(parts.first().copied(), Some("run-compare" | "run-annotate")) {
         return work::execute_log_json(session, args, &parts).await;
     }
@@ -650,7 +644,13 @@ async fn execute_work_inner(session: &AgentSession, args: &str) -> Result<String
     if let Some(result) = Box::pin(work::execute_desk_command(session, args, &parts)).await {
         return result;
     }
-    match parts.as_slice() {
+    Box::pin(execute_work_edit(session, &parts)).await
+}
+
+// Keep edit futures out of the read path on the Windows main thread.
+async fn execute_work_edit(session: &AgentSession, parts: &[&str]) -> Result<String, String> {
+    let engine = session.work_engine();
+    match parts {
         ["memory", operation @ ("approve" | "discard"), id, rest @ ..] => {
             work::review_memory(&engine, operation, id, rest).await
         }

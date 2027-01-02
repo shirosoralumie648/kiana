@@ -62,7 +62,7 @@ pub(super) async fn run_main(
         settings_policy,
         offline_mode,
         extension_factories,
-    } = initialize(&args[command_offset..], flags, options, &output).await?;
+    } = Box::pin(initialize(&args[command_offset..], flags, options, &output)).await?;
     let StartupArgs {
         mut parsed,
         cli_layer,

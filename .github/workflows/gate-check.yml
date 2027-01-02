@@ -566,6 +566,9 @@ jobs:
       - name: Verify Fleet handoff with a modified worktree file
         run: cargo nextest run --locked -p kiana-session --test suite_work --profile ci -E 'test(=af_s2_fleet::maw_06_fan_out_steer_patch_handoff_cancel_and_shared_tasks)'
 
+      - name: Check offline Work commands on the default Windows main thread stack
+        run: cargo nextest run --locked -p kiana-coding-agent --test suite_cli --profile ci -E 'test(=cli_smoke::print_mode_work_command_reports_state_without_a_model_request)'
+
       - name: Verify PowerShell installers against the signed and legacy fixtures
         if: ${{ !cancelled() && steps.windows_tests.outcome == 'success' }}
         run: cargo nextest run --locked -p kiana-core --test install_scripts --run-ignored all --profile ci
