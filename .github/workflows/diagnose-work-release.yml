@@ -1,0 +1,68 @@
+name: Check Work offline in a Windows release build
+on:
+  push:
+    branches: [diag/verify-822-release-32a6342f]
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: debuginfo
+jobs:
+  windows:
+    if: ${{ github.event.created && !github.event.deleted && github.run_attempt == 1 }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 32a6342f62b271a83b3dbbf0324185750d19af4e
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: nextest
+      - name: Install search tools
+        run: choco install fd ripgrep --yes --no-progress
+      - name: Build release CLI
+        run: cargo build --release --locked -p kiana-coding-agent --bin kiana
+      - name: Run 6 original commands in Windows release
+        shell: python
+        run: |
+          from pathlib import Path
+          import sys,subprocess,struct,os,tempfile
+          sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+          exe=Path("target/release/kiana.exe").resolve()
+          with exe.open("rb") as f:
+           f.seek(60)
+           pe=struct.unpack("<I", f.read(4))[0]
+           f.seek(pe+24+72)
+           size=struct.unpack("<Q",f.read(8))[0]
+          print("release default stack reserve",size)
+          assert size==1048576
+          cases=[]
+          with tempfile.TemporaryDirectory() as home:
+           root=Path(home)
+           for folder in ["agent","project"]: (root/folder).mkdir()
+           env=dict(PATH="/usr/local/bin:/usr/bin:/bin",HOME=home,KIANA_CODING_AGENT_DIR=str(root/"agent"),KIANA_PACKAGE_DIR=str(Path("crates/kiana-coding-agent/tests/fixtures/package_root").resolve()),KIANA_OFFLINE="1",KIANA_SKIP_VERSION_CHECK="1",FORCE_COLOR="0",TERM="dumb")
+           for args in [["--version"],["--help"],["work","home","--json"],["--print","/work list"],["--print","/work"],["--print","/work bogus"]]:
+            p=subprocess.run([str(exe)]+args,env=env,cwd=root/"project",stdin=subprocess.DEVNULL,capture_output=True,timeout=90)
+            print("release",args,"return",hex(p.returncode & 0xffffffff),"out",len(p.stdout),"err",len(p.stderr))
+            out=p.stdout.decode(errors="replace")
+            err=p.stderr.decode(errors="replace")
+            if "overflow" in err:print("stack overflow")
+            if "/work" in args[-1]: print("stdout",repr(out[:90]),"stderr",repr(err[:90]))
+            expected=1 if args[-1]=="/work bogus" else 0
+            ok=p.returncode==expected
+            if args[-1]=="/work list":ok=ok and out=="Work ledger is not enabled for this session.\n" and not err
+            if args[-1]=="/work":ok=ok and out=="Active work: (none)\n" and not err
+            if args[-1]=="/work bogus":ok=ok and not out and err.startswith("Usage: /work [home | team ")
+            cases.append(ok)
+          print("release controls",cases)
+          assert len(cases)==6 and all(cases)
