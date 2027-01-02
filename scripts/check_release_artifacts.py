@@ -51,6 +51,7 @@ CLOUD_REQUIRED = (
     "VERSION", "package.json", "wrangler.toml", "README.md", "LICENSE", "NOTICE",
     "build/index.js", "build/index_bg.wasm", "scripts/deploy.mjs", "scripts/doctor.mjs",
     "scripts/wrangler.mjs", "scripts/vapid.mjs", "scripts/node.mjs", "scripts/model-catalog.mjs",
+    "scripts/worker-cpu.mjs",
 )
 CHECKSUM_EXCLUSIONS = {"SHA256SUMS", "manifest.json", "manifest.json.sig"}
 TAR_SUFFIXES = (".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz")
@@ -815,6 +816,7 @@ def self_test() -> int:
                 f"{top}/scripts/vapid.mjs": b"export {};\n",
                 f"{top}/scripts/node.mjs": b"export {};\n",
                 f"{top}/scripts/model-catalog.mjs": b"export {};\n",
+                f"{top}/scripts/worker-cpu.mjs": b"export {};\n",
                 f"{top}/web/index.html": b"<html></html>\n",
                 f"{top}/migrations/0001_init.sql": b"CREATE TABLE t (id TEXT);\n",
             }
@@ -972,6 +974,14 @@ def self_test() -> int:
             self.write_cloud_archive(self.cloud, omit=[f"{top}/scripts/model-catalog.mjs"])
             with self.assertRaisesRegex(
                 ValueError, "missing cloud package files: scripts/model-catalog.mjs"
+            ):
+                check_cloud_archive(self.directory / self.cloud, self.version)
+
+        def test_cloud_archive_requires_worker_cpu_module(self):
+            top = self.cloud.removesuffix(".tar.gz")
+            self.write_cloud_archive(self.cloud, omit=[f"{top}/scripts/worker-cpu.mjs"])
+            with self.assertRaisesRegex(
+                ValueError, r"missing cloud package files: scripts/worker-cpu\.mjs"
             ):
                 check_cloud_archive(self.directory / self.cloud, self.version)
 

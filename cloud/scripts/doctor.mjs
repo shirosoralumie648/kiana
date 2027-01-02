@@ -9,11 +9,11 @@ import { requireNode } from './node.mjs';
 import {
   account,
   command,
+  deploymentSettings,
   originFor,
   resourceNames,
   root,
   safe,
-  settings,
   SetupError,
 } from './wrangler.mjs';
 import { canPlan, catalogProblems } from './model-catalog.mjs';
@@ -348,7 +348,7 @@ export async function diagnose({
   return ok;
 }
 
-export async function doctor(values) {
+export async function doctor(values, { connect = account, request = fetch, log = console.log } = {}) {
   if (values.local) {
     const flags = ['--local'];
     if (values['persist-to']) flags.push('--persist-to', values['persist-to']);
@@ -356,7 +356,10 @@ export async function doctor(values) {
     const bindings = devVarsBindings(file);
     if (!bindings)
       throw new SetupError('无法读取本地绑定文件 ' + file + '。请检查 --dev-vars，或先运行 npm run deploy:setup。');
+    log('· 本地模式不读取 Cloudflare 的 Worker CPU 指标。');
     return diagnose({
+      request,
+      log,
       run: command(),
       origin: localOrigin(values.local),
       local: true,
@@ -367,10 +370,11 @@ export async function doctor(values) {
     });
   }
   const { name, bucket, catalog } = resourceNames(values.name);
-  const { wrangler: run, api } = account();
+  const { wrangler: run, api, workerCpu } = connect();
   const origin = originFor(name, (await api('/workers/subdomain')).subdomain);
-  const bindings = await settings(api, name);
-  if (!bindings) throw new SetupError('未找到已部署的 Worker，请先运行 npm run deploy:setup。');
+  const current = await deploymentSettings(api, name);
+  if (!current) throw new SetupError('未找到已部署的 Worker，请先运行 npm run deploy:setup。');
+  const { bindings, cpuMs } = current;
   if (bindings.get('PUBLIC_ORIGIN')?.text !== origin || bindings.get('BACKUPS')?.bucket_name !== bucket)
     throw new SetupError('PUBLIC_ORIGIN 或 BACKUPS 与部署目标不符，请核对 Worker 名称。');
   if (bindings.get('CATALOG')?.bucket_name !== catalog || catalog === bucket)
@@ -379,7 +383,10 @@ export async function doctor(values) {
   // setup file or where its placeholder database is still present.
   const database = bindings.get('DB')?.id;
   if (!/^[a-f0-9-]{36}$/i.test(database ?? '')) throw new SetupError('缺少有效的 D1 DB 绑定。');
-  return diagnose({
+  const cpu = workerCpu(name, cpuMs);
+  const ok = await diagnose({
+    request,
+    log,
     run,
     origin,
     flags: ['--remote'],
@@ -388,6 +395,8 @@ export async function doctor(values) {
     database,
     token: process.env.DOCTOR_TOKEN,
   });
+  log(await cpu);
+  return ok;
 }
 
 if (import.meta.main) {

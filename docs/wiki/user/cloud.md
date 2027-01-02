@@ -19,6 +19,12 @@ kiana cloud deploy
 
 脚本会显示目标账号和回调地址。把这个地址完整复制到 GitHub OAuth App，确认后再输入客户端 ID 和密钥。推送可以暂时关闭。脚本会创建缺少的资源、应用迁移、部署服务并打印访问地址。脚本默认把当前发行版写入 `PUBLIC_LATEST_VERSION` 供客户端检查新版本；需要指定其他版本时可在部署前设置同名环境变量覆盖。再次执行时保留同一套账号和数据，版本未变时跳过重复发布。自检会报告缺少的迁移、OAuth 配置、R2 写入、推送状态和规划模型配置。最后用下节的设备登录验证 GitHub 的实际授权。
 
+`kiana cloud deploy` 会清理临时目录。要再次自检，请另行下载并解压同版本的账号服务包，进入 `kiana-cloud-<版本>` 目录。从源码部署时进入 `cloud/` 目录。
+
+运行 `node scripts/doctor.mjs` 检查默认的 `kiana-account`。如果部署时指定了 Worker 名称，自检时也要传同一个名称。例如，运行 `kiana cloud deploy --name my-worker` 部署后，用 `node scripts/doctor.mjs --name my-worker` 检查该服务。
+
+自检显示最近 15 分钟的 Worker CPU 用量。P99 从微秒换算为毫秒，保留阈值附近的小数。例如，39,999.9 微秒显示为 39.9999 毫秒，仍低于 50 毫秒上限的 80%。若提示接近上限，请到 Cloudflare 后台核对超限错误。看不到数据时，先检查最近是否有请求及账号分析读取权限。自检不会开通付费服务。当前没有足够的线上样本来确定日常所需套餐和月费。估算时应计入 Worker 请求、D1、R2 和 Durable Objects 用量，另计模型费。参见[真实账号验收清单](../maintainer/cloud-operations.md#真实账号验收)。
+
 `deploy:setup` 还会问要不要给管家配一个规划模型（可跳过）。选协议、填模型 ID 和地址，再隐藏输入密钥；脚本把模型写入 `MODEL_CATALOG`、把默认规划模型写入 `PM_DEFAULT_MODEL`，密钥只存在 Worker Secret（`MODEL_KEY_…`），不写进配置或日志。跳过时部署照常完成，管家按规则派工，之后可在网页管家设置或 `kiana work pm model` 里选。`npm run doctor` 会按实际生效的模型列表（`MODEL_CATALOG` 加上管理后台的托管模型，以及管理员的 `config.models` 白名单）检查规划模型配置；设置可选的 `DOCTOR_TOKEN` 后还会探测上游连通性。`MODEL_CATALOG` 缺失或解析失败按“地址/配置不对”报错，不算通过；读取管理员配置（`admin_revisions`）失败也会报错。本地 `npm run doctor -- --local http://127.0.0.1:8787` 从 `.dev.vars` 读取绑定和 Secret 名（可用 `--dev-vars <文件>` 指定），只探测本地回环地址；文件不存在或读不了会直接报错。
 
 管理员可另行配置[签名模型目录](../../../cloud/README.md#发布模型目录)。它只提供模型参考资料，无需登录账号。自托管时，模型目录与设备备份使用不同的 R2 桶。
