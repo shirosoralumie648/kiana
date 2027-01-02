@@ -87,7 +87,9 @@ impl Core {
     pub(super) fn visible_in_tool_catalog(&self, name: &str) -> bool {
         !is_pm_tool(name)
             || lock(&self.custom_tool_names).contains(name)
-            || self.agent.tools().iter().any(|tool| tool.name == name)
+            || self
+                .agent
+                .with_state(|state| state.tools.iter().any(|tool| tool.name == name))
     }
 
     pub(super) fn pm_can_offer(&self, name: &str) -> bool {

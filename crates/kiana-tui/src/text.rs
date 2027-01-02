@@ -89,14 +89,12 @@
 //!   `wrap::wrap_single_line` 调用，但改动会波及该入口的全部输出；`update_tracker_from_text`、
 //!   `class_matches` 这类 helper 则被多条扫描/分段路径复用。
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use unicode_segmentation::UnicodeSegmentation;
 
+mod width_cache;
 mod wrap;
 pub use kiana_core::punctuation_regex;
 
@@ -310,45 +308,6 @@ pub fn grapheme_width(segment: &str) -> usize {
     width
 }
 
-/// `visibleWidth` 的 512 项 FIFO 缓存（键是原始串，含 ANSI）。
-struct WidthCache {
-    map: HashMap<String, usize>,
-    order: VecDeque<String>,
-}
-
-impl WidthCache {
-    fn new() -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn get(&self, key: &str) -> Option<usize> {
-        self.map.get(key).copied()
-    }
-
-    fn insert(&mut self, key: &str, width: usize) {
-        if self.map.contains_key(key) {
-            self.map.insert(key.to_string(), width);
-            return;
-        }
-        if self.map.len() >= WIDTH_CACHE_SIZE
-            && let Some(first) = self.order.pop_front()
-        {
-            self.map.remove(&first);
-        }
-        self.order.push_back(key.to_string());
-        self.map.insert(key.to_string(), width);
-    }
-}
-
-const WIDTH_CACHE_SIZE: usize = 512;
-
-thread_local! {
-    static WIDTH_CACHE: RefCell<WidthCache> = RefCell::new(WidthCache::new());
-}
-
 /// `asciiVisibleWidth(str)`：只由可打印 ASCII、TAB 与可识别转义序列组成时返回宽度，否则 `None`。
 fn ascii_visible_width(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
@@ -391,7 +350,7 @@ pub fn visible_width(s: &str) -> usize {
     if let Some(width) = ascii_visible_width(s) {
         return width;
     }
-    if let Some(cached) = WIDTH_CACHE.with(|cache| cache.borrow().get(s)) {
+    if let Some(cached) = width_cache::visible(s) {
         return cached;
     }
 
@@ -431,7 +390,7 @@ pub fn visible_width(s: &str) -> usize {
         width += grapheme_width(segment);
     }
 
-    WIDTH_CACHE.with(|cache| cache.borrow_mut().insert(s, width));
+    width_cache::record_visible(s, width);
     width
 }
 
@@ -1271,13 +1230,7 @@ fn truncate_to_width_impl(text: &str, max_width: i64, ellipsis: &str, pad: bool)
     if ellipsis_width >= max_width {
         let text_width = visible_width(text);
         if text_width <= max_width {
-            return if pad {
-                let mut out = text.to_string();
-                out.push_str(&" ".repeat(max_width - text_width));
-                out
-            } else {
-                text.to_string()
-            };
+            return padded_line(text, text_width, max_width, pad);
         }
         let clipped = truncate_fragment_to_width(ellipsis, max_width);
         if clipped.width == 0 {
@@ -1292,13 +1245,7 @@ fn truncate_to_width_impl(text: &str, max_width: i64, ellipsis: &str, pad: bool)
 
     if is_printable_ascii(text) {
         if text.len() <= max_width {
-            return if pad {
-                let mut out = text.to_string();
-                out.push_str(&" ".repeat(max_width - text.len()));
-                out
-            } else {
-                text.to_string()
-            };
+            return padded_line(text, text.len(), max_width, pad);
         }
         let target_width = max_width - ellipsis_width;
         let prefix: String = text.chars().take(target_width).collect();
@@ -1312,6 +1259,11 @@ fn truncate_to_width_impl(text: &str, max_width: i64, ellipsis: &str, pad: bool)
         );
     }
 
+    if let Some(width) = width_cache::measured_line(text)
+        && width <= max_width
+    {
+        return padded_line(text, width, max_width, pad);
+    }
     let target_width = max_width - ellipsis_width;
     let mut result = String::new();
     let mut pending_ansi = String::new();
@@ -1407,13 +1359,8 @@ fn truncate_to_width_impl(text: &str, max_width: i64, ellipsis: &str, pad: bool)
 
     // 扫描完仍没超过 max_width：整串其实放得下，原样返回（不产生省略号）。
     if !overflowed && exhausted_input {
-        return if pad {
-            let mut out = text.to_string();
-            out.push_str(&" ".repeat(max_width.saturating_sub(visible_so_far)));
-            out
-        } else {
-            text.to_string()
-        };
+        width_cache::record_line(text, visible_so_far);
+        return padded_line(text, visible_so_far, max_width, pad);
     }
 
     // 放不下：用连续前缀 + 省略号收尾（前缀可能短于 target_width，见上面的收字规则）。
@@ -1425,6 +1372,14 @@ fn truncate_to_width_impl(text: &str, max_width: i64, ellipsis: &str, pad: bool)
         max_width,
         pad,
     )
+}
+
+fn padded_line(text: &str, width: usize, max_width: usize, pad: bool) -> String {
+    let mut out = text.to_owned();
+    if pad && width < max_width {
+        out.extend(std::iter::repeat_n(' ', max_width - width));
+    }
+    out
 }
 
 /// `truncateToWidth` 的默认省略号 `"..."` 与 `pad = false`。
