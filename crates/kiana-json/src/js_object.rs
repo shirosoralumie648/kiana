@@ -51,7 +51,7 @@
 use serde_json::Value;
 
 use crate::js_num::format_js_number;
-use crate::js_string::js_quote;
+use crate::js_string::write_js_quote;
 
 /// 是否是「数组索引」形态的键：`0`、`1`、…、`4294967294`（无前导零）。
 /// JS 规范里 `ToString(ToUint32(k)) === k && k !== "4294967295"`。
@@ -222,7 +222,7 @@ pub(crate) fn reorder_in_place(root: &mut Value) {
 ///
 /// # 键与字符串
 /// 对象键与字符串值都经 [`crate::js_string::js_quote`] 转义（只转义 `"`、`\` 与
-/// U+0000–U+001F，与 `JSON.stringify` 一致）。键的输出顺序由 `ordered_keys` 计算，
+/// U+0000–U+001F，与 `JSON.stringify` 一致）。键的输出顺序由 `ordered_entries` 计算，
 /// 不修改原 `Map`。
 ///
 /// # 失败模式
@@ -273,24 +273,48 @@ fn stringify_pretty_padded(value: &Value, pad: &str) -> String {
     out
 }
 
-/// `map` 的键按 JS 输出顺序排列（整数索引键升序在前，其余保持插入序）。
-///
-/// 只读取键，不触碰值；整数索引键需要排序，复杂度为 `O(k log k)`（`k` 为该类键的
-/// 个数），其余键按 `Map` 的插入序直接追加。
-fn ordered_keys(map: &serde_json::Map<String, Value>) -> Vec<&String> {
-    let mut indices: Vec<(u32, &String)> = Vec::new();
-    let mut others: Vec<&String> = Vec::new();
-    for k in map.keys() {
-        match is_array_index(k) {
-            Some(i) => indices.push((i, k)),
-            None => others.push(k),
+/// 直接写出具有唯一键、按插入顺序迭代的借用对象，省去把工具参数复制成 Value 的开销。
+pub fn stringify_object<'a>(fields: impl IntoIterator<Item = (&'a String, &'a Value)>) -> String {
+    let mut out = String::with_capacity(64);
+    out.push('{');
+    for (i, (key, value)) in ordered_entries(fields).into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_js_quote(&mut out, key);
+        out.push(':');
+        if let Value::String(text) = value {
+            write_js_quote(&mut out, text);
+        } else {
+            write_value(value, &mut out);
         }
     }
-    indices.sort_by_key(|(i, _)| *i);
-    let mut out: Vec<&String> = Vec::with_capacity(map.len());
-    out.extend(indices.into_iter().map(|(_, k)| k));
-    out.extend(others);
+    out.push('}');
     out
+}
+
+/// 只排序整数索引，其他键值对保留插入顺序。顺带保留值的引用，避免写出时再查表。
+fn ordered_entries<'a>(
+    fields: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> Vec<(&'a String, &'a Value)> {
+    let fields = fields.into_iter();
+    let mut indices = Vec::new();
+    let mut others = Vec::with_capacity(fields.size_hint().0);
+    for (key, value) in fields {
+        match is_array_index(key) {
+            Some(i) => indices.push((i, (key, value))),
+            None => others.push((key, value)),
+        }
+    }
+    if indices.is_empty() {
+        return others;
+    }
+    indices.sort_by_key(|(i, _)| *i);
+    indices
+        .into_iter()
+        .map(|(_, pair)| pair)
+        .chain(others)
+        .collect()
 }
 
 /// 紧凑写出（显式栈；见模块文档）。
@@ -306,7 +330,7 @@ fn write_value(value: &Value, out: &mut String) {
         Comma,
         /// 直接追加的静态文本（括号、冒号）。
         Text(&'static str),
-        /// 对象键，写出时由 `js_quote` 加上引号。
+        /// 对象键，写出时由 `write_js_quote` 加上引号。
         Key(&'a String),
     }
     let mut tasks = vec![Task::Value(value)];
@@ -314,13 +338,13 @@ fn write_value(value: &Value, out: &mut String) {
         match task {
             Task::Text(text) => out.push_str(text),
             Task::Comma => out.push(','),
-            Task::Key(k) => out.push_str(&js_quote(k)),
+            Task::Key(k) => write_js_quote(out, k),
             Task::Value(Value::Null) => out.push_str("null"),
             Task::Value(Value::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
             Task::Value(Value::Number(n)) => {
                 out.push_str(&format_js_number(n.as_f64().unwrap_or(f64::NAN)));
             }
-            Task::Value(Value::String(s)) => out.push_str(&js_quote(s)),
+            Task::Value(Value::String(s)) => write_js_quote(out, s),
             Task::Value(Value::Array(items)) => {
                 out.push('[');
                 tasks.push(Task::Text("]"));
@@ -334,11 +358,8 @@ fn write_value(value: &Value, out: &mut String) {
             Task::Value(Value::Object(map)) => {
                 out.push('{');
                 tasks.push(Task::Text("}"));
-                let keys = ordered_keys(map);
-                for (i, k) in keys.iter().enumerate().rev() {
-                    if let Some(v) = map.get(*k) {
-                        tasks.push(Task::Value(v));
-                    }
+                for (i, (k, v)) in ordered_entries(map).into_iter().enumerate().rev() {
+                    tasks.push(Task::Value(v));
                     tasks.push(Task::Text(":"));
                     tasks.push(Task::Key(k));
                     if i > 0 {
@@ -372,7 +393,7 @@ fn write_value_pretty(value: &Value, out: &mut String, pad: &str) {
         Newline(usize),
         /// 直接追加的静态文本（括号、`: `）。
         Text(&'static str),
-        /// 对象键，写出时由 `js_quote` 加上引号。
+        /// 对象键，写出时由 `write_js_quote` 加上引号。
         Key(&'a String),
     }
     let mut tasks = vec![Task::Value(value, 0)];
@@ -381,7 +402,7 @@ fn write_value_pretty(value: &Value, out: &mut String, pad: &str) {
             Task::Text(text) => out.push_str(text),
             Task::Comma => out.push(','),
             Task::Newline(depth) => newline(out, pad, depth),
-            Task::Key(k) => out.push_str(&js_quote(k)),
+            Task::Key(k) => write_js_quote(out, k),
             Task::Value(Value::Array(items), depth) if !items.is_empty() => {
                 out.push('[');
                 tasks.push(Task::Text("]"));
@@ -398,11 +419,8 @@ fn write_value_pretty(value: &Value, out: &mut String, pad: &str) {
                 out.push('{');
                 tasks.push(Task::Text("}"));
                 tasks.push(Task::Newline(depth));
-                let keys = ordered_keys(map);
-                for (i, k) in keys.iter().enumerate().rev() {
-                    if let Some(v) = map.get(*k) {
-                        tasks.push(Task::Value(v, depth + 1));
-                    }
+                for (i, (k, v)) in ordered_entries(map).into_iter().enumerate().rev() {
+                    tasks.push(Task::Value(v, depth + 1));
                     tasks.push(Task::Text(": "));
                     tasks.push(Task::Key(k));
                     tasks.push(Task::Newline(depth + 1));
@@ -538,6 +556,19 @@ mod tests {
     fn integer_keys_come_first_in_ascending_order() {
         let v = json!({"b": 1, "10": 2, "2": 3, "a": 4, "01": 5});
         assert_eq!(stringify(&v), r#"{"2":3,"10":2,"b":1,"a":4,"01":5}"#);
+    }
+
+    #[test]
+    fn borrowed_tool_arguments_match_owned_objects_byte_for_byte() {
+        for object in [
+            json!({}),
+            json!({"path": "read-160.txt"}),
+            json!({"path\n": "中😀\\\"\t", "01": false, "10": 1e-7, "2": null,
+                "4294967295": [{"9": -0.0, "1": 1e21}], "4294967294": "last index"}),
+        ] {
+            let fields = object.as_object().expect("object");
+            assert_eq!(stringify_object(fields), stringify(&object));
+        }
     }
 
     #[test]

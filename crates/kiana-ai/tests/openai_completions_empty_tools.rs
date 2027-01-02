@@ -72,6 +72,30 @@ async fn omits_tools_field_when_context_tools_is_undefined() {
 }
 
 #[tokio::test]
+async fn streamed_request_and_direct_encoding_fold_mid_turn_instructions_once() {
+    use kiana_ai::api::openai_completions::{convert_messages, get_compat};
+    use kiana_ai::utils::transcript::create_initial_system_message;
+
+    let model = model();
+    let context = mock_http::context_with(&Context {
+        system_prompt: Some("first".into()),
+        messages: vec![
+            mock_http::user("question"),
+            Message::System(create_initial_system_message(Some("second"), None).expect("system")),
+        ],
+        ..Context::default()
+    });
+    let compat = get_compat(&model);
+    assert!(!compat.supports_mid_convo_system_messages);
+    let direct = convert_messages(&model, &context, &compat, None).expect("converted messages");
+    let body = capture(&model, &context, SimpleStreamOptions::default()).await;
+    assert_eq!(body["messages"], Value::Array(direct));
+    assert_eq!(body["messages"][0]["content"], "first\n\nsecond");
+    assert_eq!(body["messages"].as_array().expect("messages").len(), 2);
+    assert_eq!(context.as_context().messages.len(), 3);
+}
+
+#[tokio::test]
 async fn sends_default_and_explicit_max_tokens() {
     let model = model();
     let params = capture(

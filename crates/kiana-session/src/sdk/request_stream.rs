@@ -176,7 +176,7 @@ impl SessionStream {
                         is_current,
                     );
                 }
-                Ok(model_runtime.stream_simple(&model, context.as_context(), request_options))
+                Ok(model_runtime.stream_simple_owned(&model, context.0, request_options))
             })
         })
     }

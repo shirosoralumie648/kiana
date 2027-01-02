@@ -15,6 +15,35 @@ fn truncate_to_width(text: &str, width: usize, ellipsis: Option<&str>, pad: bool
 // ---------------------------------------------------------------------------
 
 #[test]
+fn repaint_remeasures_narrow_lines_and_keeps_padding_out_of_cached_widths() {
+    let text = "\x1b[31m字\tA\x1b[0m";
+    let narrow = truncate_to_width(text, 4, Some("…"), false);
+    assert_eq!(narrow, "\x1b[31m字\x1b[0m…\x1b[0m");
+    assert_eq!(
+        truncate_to_width(text, 9, Some("…"), true),
+        format!("{text}   ")
+    );
+    assert_eq!(truncate_to_width(text, 6, Some("…"), false), text);
+    assert_eq!(
+        truncate_to_width(text, 8, Some("…"), true),
+        format!("{text}  ")
+    );
+    assert_eq!(truncate_to_width(text, 4, Some("…"), false), narrow);
+}
+
+#[test]
+fn ansi_between_emoji_components_does_not_reuse_the_stripped_grapheme_width() {
+    let text = "👩\x1b[31m\u{200d}💻\x1b[0m";
+    let stripped = visible_width(text);
+    assert_eq!(stripped, 2);
+    let small = truncate_to_width(text, 3, Some("…"), false);
+    assert_ne!(small, text);
+    assert_eq!(truncate_to_width(text, 12, Some("…"), false), text);
+    assert_eq!(visible_width(text), stripped);
+    assert_eq!(truncate_to_width(text, 3, Some("…"), false), small);
+}
+
+#[test]
 fn keeps_output_within_width_for_very_large_unicode_input() {
     let text = "🙂界".repeat(100_000);
     let truncated = truncate_to_width(&text, 40, Some("…"), false);

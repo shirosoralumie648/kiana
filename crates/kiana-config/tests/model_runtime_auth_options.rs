@@ -577,6 +577,64 @@ async fn resolves_configured_auth_from_request_scoped_environment_overrides() {
 }
 
 #[tokio::test]
+async fn owned_simple_request_normalizes_without_copying_the_history() {
+    use kiana_ai::types::{Context, Message, SystemContent, UserContent, UserMessage, UserRole};
+
+    let runtime = runtime_with_store(Arc::new(AuthStorage::in_memory(auth_data_from_value(
+        json!({}),
+    ))))
+    .await;
+    let (mut config, _) = capturing_headers_provider(
+        "https://example.test/v1",
+        "fake-key",
+        true,
+        None,
+        vec![chat_model_config("owned-model", "owned-model")],
+    );
+    let text = "a previous message".to_owned();
+    let address = text.as_ptr().addr();
+    let context = Context {
+        system_prompt: Some("instructions".to_owned()),
+        messages: vec![Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Text(text),
+            timestamp: 42,
+        })],
+        tools: None,
+    };
+    let expected = kiana_ai::utils::transcript::normalize_context(&context);
+    config.stream_simple = Some(Arc::new(move |model, transcript, _| {
+        assert_eq!(transcript, &expected);
+        let [Message::System(head), Message::User(user)] =
+            transcript.as_context().messages.as_slice()
+        else {
+            panic!("expected initial system message and history");
+        };
+        assert_eq!(head.content, SystemContent::Text("instructions".to_owned()));
+        let UserContent::Text(text) = &user.content else {
+            panic!("expected original text");
+        };
+        assert_eq!(text.as_ptr().addr(), address);
+        kiana_ai::api::lazy::lazy_stream_error(
+            model,
+            kiana_ai::AiError::new(kiana_ai::AiErrorKind::Other, "history received"),
+        )
+    }));
+    runtime
+        .register_provider("owned-provider", config)
+        .expect("register");
+    let model = runtime
+        .get_model("owned-provider", "owned-model")
+        .expect("model");
+    let response = runtime
+        .stream_simple_owned(&model, context, ModelsSimpleStreamOptions::default())
+        .result()
+        .await
+        .expect("stream response");
+    assert_eq!(response.error_message.as_deref(), Some("history received"));
+}
+
+#[tokio::test]
 async fn lets_an_explicit_authorization_header_override_auth_header_case_insensitively() {
     let runtime = runtime_with_store(Arc::new(AuthStorage::in_memory(auth_data_from_value(
         json!({}),

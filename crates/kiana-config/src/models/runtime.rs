@@ -2240,15 +2240,24 @@ impl ModelRuntime {
         context: &Context,
         options: ModelsSimpleStreamOptions,
     ) -> AssistantMessageEventStream {
-        let transcript = normalize_context(context);
+        self.stream_simple_owned(model, context.clone(), options)
+    }
+
+    /// 已经持有请求副本时直接移动消息。与 stream_simple 共用归一化、鉴权与路由。
+    pub fn stream_simple_owned(
+        &self,
+        model: &Model,
+        context: Context,
+        options: ModelsSimpleStreamOptions,
+    ) -> AssistantMessageEventStream {
+        let transcript = kiana_ai::utils::transcript::normalize_owned_context(context);
         let inner = Arc::clone(&self.inner);
         let model_for_setup = model.clone();
         if is_virtual_model(model) {
-            let transcript_for_setup = transcript.clone();
             let setup: LazySetup = Box::pin(async move {
                 let runtime = ModelRuntime { inner };
                 runtime
-                    .stream_simple_virtual(&model_for_setup, &transcript_for_setup, options)
+                    .stream_simple_virtual(&model_for_setup, &transcript, options)
                     .await
             });
             return lazy_stream(model, setup, None);
