@@ -260,6 +260,47 @@ class BatchPlan(unittest.TestCase):
         self.assertIn("冲突 1 个文件", line)
         self.assertIn(cutoff, line)
 
+    def test_identical_sync_closes_a_conflicting_prefix_but_not_a_later_batch(self):
+        self.git("checkout", "-qb", "dev")
+        dev = self.commit("delivered")
+        self.git("checkout", "-qb", "next", self.base)
+        for number in range(10):
+            old = self.commit(f"old edit {number}")
+        self.commit("delivered")
+        self.git("merge", "--no-ff", "-qm", "sync", "dev")
+        for number in range(9):
+            ninth = self.commit(f"Merge pull request #{number + 70} from feature")
+        code, line = self.plan(ninth, base=dev)
+        self.assertEqual(code, 0, line)
+        self.assertIn("待核对 9 条", line)
+        self.assertIn("#70", line)
+        self.assertNotIn(old, line)
+        tenth = self.commit("new cutoff")
+        eleventh = self.commit("beyond cutoff")
+        for tip, count in ((tenth, 10), (eleventh, 11)):
+            code, line = self.plan(tip, base=dev)
+            self.assertEqual(code, 1, line)
+            self.assertIn(f"待核对 {count} 条", line)
+            self.assertIn(f"截止 {tenth}", line)
+            self.assertEqual(line.splitlines()[-1].split(), [f"#{n}" for n in range(70, 79)] + [tenth[:9]])
+        active = dict(number=88, head=dict(ref="batch/example", sha=dev))
+        code, line = self.plan(eleventh, [active])
+        self.assertEqual(code, 1)
+        self.assertIn("#88", line)
+        self.assertIn(old, line)
+
+    def test_sync_that_discards_a_next_change_still_reports_the_original_conflict(self):
+        self.git("checkout", "-qb", "dev")
+        dev = self.commit("dev fix")
+        self.git("checkout", "-qb", "next", self.base)
+        for number in range(10):
+            old = self.commit(f"pending {number}")
+        self.git("merge", "--no-ff", "-qm", "sync", "dev", "-Xtheirs")
+        code, line = self.plan(self.commit("new feature"), base=dev)
+        self.assertEqual(code, 1, line)
+        self.assertIn(old, line)
+        self.assertIn("冲突 1 个文件", line)
+
     def test_missing_promised_object_is_not_fetched(self):
         with tempfile.TemporaryDirectory() as remote:
             self.git("clone", "-q", "--no-local", ".", remote)
