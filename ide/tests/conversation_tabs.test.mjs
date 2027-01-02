@@ -288,6 +288,7 @@ async function harness(t, options = {}) {
   const projects = [];
   async function openProject() {
     let state = {};
+    const restorations = [];
     const panel = {
       context: { asAbsolutePath: () => tmpdir(), workspaceState },
       activity: { render() {} },
@@ -297,6 +298,8 @@ async function harness(t, options = {}) {
         webview: {
           postMessage: async (message) => {
             if (message.action !== 'state') return;
+            if (message.restoreDraftFrom !== undefined)
+              restorations.push([message.restoreDraftFrom, message.conversationId]);
             state = { ...state, ...message };
           },
         },
@@ -307,7 +310,7 @@ async function harness(t, options = {}) {
     projects.push(project);
     await project.safe(() => project.connect());
     project.webviewReady();
-    return { project, state: () => state };
+    return { project, state: () => state, restorations };
   }
 
   t.after(async () => {
@@ -454,6 +457,7 @@ test('重启后恢复上次打开的标签和活动对话，被占用时回退�
     '新对话没有打开',
   );
   assert.equal(first.state().activeConversation, 's2');
+  assert.deepEqual(first.restorations, []);
   await first.project.close();
 
   ctx.hostData.current = 's1';
@@ -463,6 +467,8 @@ test('重启后恢复上次打开的标签和活动对话，被占用时回退�
     '重启后没有恢复上次的活动标签',
   );
   assert.ok(ctx.hostData.switchCalls.includes('s2'));
+  assert.ok(second.restorations.length > 0);
+  for (const pair of second.restorations) assert.deepEqual(pair, ['s1', 's2']);
   assert.equal(ctx.hostData.current, 's2');
   assert.equal(second.state().activeConversation, 's2');
   assert.deepEqual(
@@ -480,6 +486,7 @@ test('重启后恢复上次打开的标签和活动对话，被占用时回退�
     '占用时没有回退到当前会话',
   );
   assert.equal(third.state().activeConversation, 's1');
+  assert.deepEqual(third.restorations, []);
   assert.deepEqual(
     third.state().conversationTabs.map((tab) => tab.id),
     ['s1', 's2'],

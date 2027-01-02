@@ -284,12 +284,36 @@ test('push retry preserves approval instance through upgrade, concurrent ACK and
   await readWork(socket,a.taskId,'approval_capability_probe_v2');
   socket.send({type:'stream_chunk',taskId:a.taskId,content:'{"type":"approval_capability_v2"}'});
   a.upgrade();
-  await waitFor(()=>f.messages.length>=6);
+  // Read without claiming. The upgraded card is queued while each browser
+  // still holds the legacy claim, so an immediate wake would be wasted.
+  for(const browser of readers){
+    await waitFor(async()=>{
+      const status=await (await f.send(path,browser)).json();
+      return status.items.some(item=>item.requestId==='ask-a'&&item.instanceId==='instance-a');
+    });
+    assert.equal((await wake(browser)).wakeClaimed,false);
+  }
+  // Repeating the running status and the same upgraded card must not
+  // produce another approval. A progress query advances the Desk revision.
+  socket.send({type:'stream_chunk',taskId:a.taskId,content:JSON.stringify({
+    type:'task_status',state:'running',ticketId:'retry-a',project:'docs'
+  })});
+  a.upgrade();
+  const revision=(await (await f.send('/api/pm',phone)).json()).revision;
+  const update=await f.send('/api/pm',{...phone,data:{id:'retry-progress',
+    action:{type:'message',text:'查看进度'}}});
+  assert.equal(update.status,200);
+  const desk=await update.json();
+  assert.ok(desk.revision>revision);
+  assert.deepEqual(desk.tickets.find(t=>t.taskId===a.taskId).approvals.map(c=>c.instanceId),['instance-a']);
+  assert.equal(f.messages.length,4);
   for(const [i,browser] of readers.entries()){
     const invalid={...claims[i],retryItems:[{...claims[i].retryItems[0],instanceId:'instance-a'}]};
     assert.equal((await ack(browser,invalid)).status,400);
     const both=await Promise.all([ack(browser,claims[i]),ack(browser,claims[i])]);
     assert.deepEqual(both.map(response=>response.status).sort(),[200,409]);
+    await waitFor(()=>f.messages.length>=5+i);
+    assert.deepEqual(f.messages.slice(4),['/device-phone','/device-phone-desktop'].slice(0,i+1));
     const current=await wake(browser);
     assert.deepEqual(current.items.map(item=>[item.requestId,item.instanceId]),[['ask-a','instance-a']]);
     assert.ok(current.resolved.some(item=>item.requestId==='ask-a'&&item.instanceId===undefined));
@@ -304,6 +328,7 @@ test('push retry preserves approval instance through upgrade, concurrent ACK and
   }
   await request('c');
   await waitFor(()=>f.messages.length>=8);
+  assert.deepEqual(f.messages.slice(6).sort(),['/device-phone','/device-phone-desktop']);
   for(const [i,browser] of readers.entries()){
     assert.equal((await ack(browser,claims[i])).status,409);
     const fresh=i===0?await (await f.send(path+'?wake=1',browser)).json():await wake(browser);
