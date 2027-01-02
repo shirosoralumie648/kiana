@@ -22,9 +22,8 @@
 //!
 //! # 执行流程
 //!
-//! - [`stringify()`] / [`stringify_pretty`]：显式栈的任务列表（各自的 `Task` 枚举）驱动
-//!   写出。容器先输出开括号，再按**逆序**把子节点、逗号、键与冒号压栈，使弹出顺序
-//!   等于文本顺序；因此每个分支都不需要知道「我是不是最后一个元素」。
+//! - [`stringify()`] 用显式栈顺序遍历容器，键序需要调整时才暂存对象字段。
+//!   [`stringify_pretty`] 把子节点和带缩进的分隔符逆序压栈，再按文本顺序弹出。
 //! - [`sort_js_keys`]：后序遍历——`Visit` 容器时先压入对应的 `Finish*` 再压子节点；
 //!   子节点完成后结果落在 `done` 尾部，`FinishObject`/`FinishArray` 从尾部取回并
 //!   重建容器。`FinishObject` 会翻转尾部值以恢复原始插入序，再交给 `reorder_pairs`
@@ -48,6 +47,9 @@
 //!   [`crate::js_parse::normalize_numbers`]。
 //! - 键序规则只作用于对象；数组元素顺序永远保持，遍历只深入元素内部。
 
+mod compact;
+
+use compact::write_value;
 use serde_json::Value;
 
 use crate::js_num::format_js_number;
@@ -222,7 +224,7 @@ pub(crate) fn reorder_in_place(root: &mut Value) {
 ///
 /// # 键与字符串
 /// 对象键与字符串值都经 [`crate::js_string::js_quote`] 转义（只转义 `"`、`\` 与
-/// U+0000–U+001F，与 `JSON.stringify` 一致）。键的输出顺序由 `ordered_entries` 计算，
+/// U+0000–U+001F，与 `JSON.stringify` 一致）。仅在需要时用 `ordered_entries` 重排字段，
 /// 不修改原 `Map`。
 ///
 /// # 失败模式
@@ -315,60 +317,6 @@ fn ordered_entries<'a>(
         .map(|(_, pair)| pair)
         .chain(others)
         .collect()
-}
-
-/// 紧凑写出（显式栈；见模块文档）。
-///
-/// 任务栈模型：栈顶先执行。容器的子节点与分隔符都按**逆序**入栈，因此弹出顺序等于
-/// 文本顺序；`Comma` 表示「在下一次写出之前补一个逗号」，这样空容器与单元素容器都
-/// 不需要特判。
-fn write_value(value: &Value, out: &mut String) {
-    enum Task<'a> {
-        /// 待写出的值（子容器会继续展开成任务）。
-        Value(&'a Value),
-        /// 分隔符（在下一项**之前**写）。
-        Comma,
-        /// 直接追加的静态文本（括号、冒号）。
-        Text(&'static str),
-        /// 对象键，写出时由 `write_js_quote` 加上引号。
-        Key(&'a String),
-    }
-    let mut tasks = vec![Task::Value(value)];
-    while let Some(task) = tasks.pop() {
-        match task {
-            Task::Text(text) => out.push_str(text),
-            Task::Comma => out.push(','),
-            Task::Key(k) => write_js_quote(out, k),
-            Task::Value(Value::Null) => out.push_str("null"),
-            Task::Value(Value::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
-            Task::Value(Value::Number(n)) => {
-                out.push_str(&format_js_number(n.as_f64().unwrap_or(f64::NAN)));
-            }
-            Task::Value(Value::String(s)) => write_js_quote(out, s),
-            Task::Value(Value::Array(items)) => {
-                out.push('[');
-                tasks.push(Task::Text("]"));
-                for (i, item) in items.iter().enumerate().rev() {
-                    tasks.push(Task::Value(item));
-                    if i > 0 {
-                        tasks.push(Task::Comma);
-                    }
-                }
-            }
-            Task::Value(Value::Object(map)) => {
-                out.push('{');
-                tasks.push(Task::Text("}"));
-                for (i, (k, v)) in ordered_entries(map).into_iter().enumerate().rev() {
-                    tasks.push(Task::Value(v));
-                    tasks.push(Task::Text(":"));
-                    tasks.push(Task::Key(k));
-                    if i > 0 {
-                        tasks.push(Task::Comma);
-                    }
-                }
-            }
-        }
-    }
 }
 
 pub(crate) fn newline(out: &mut String, pad: &str, depth: usize) {
