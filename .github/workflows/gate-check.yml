@@ -560,6 +560,12 @@ jobs:
         id: windows_tests
         run: cargo nextest run --locked -p kiana-tools -p kiana-memory -p kiana-sandbox --profile ci
 
+      - name: Verify Git worktree edits, merge and cleanup with Chinese characters and spaces
+        run: cargo nextest run --locked -p kiana-session --lib --profile ci -E 'test(=subagent::isolation::tests::ownership_lifecycle::worktree_round_trips_windows_paths)'
+
+      - name: Verify Fleet handoff with a modified worktree file
+        run: cargo nextest run --locked -p kiana-session --test suite_work --profile ci -E 'test(=af_s2_fleet::maw_06_fan_out_steer_patch_handoff_cancel_and_shared_tasks)'
+
       - name: Verify PowerShell installers against the signed and legacy fixtures
         if: ${{ !cancelled() && steps.windows_tests.outcome == 'success' }}
         run: cargo nextest run --locked -p kiana-core --test install_scripts --run-ignored all --profile ci

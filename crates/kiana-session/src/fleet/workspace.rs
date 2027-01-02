@@ -25,13 +25,15 @@ pub(super) fn handoff_snapshot(state: &AgentState) -> Result<HandoffSnapshot, Fl
         &["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"],
     )?;
     let untracked = git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+    // stamp compares the resolved file with this root, using the same Windows spelling.
+    let canonical_root = root.canonicalize()?;
     let file_versions = tracked
         .split(|byte| *byte == 0)
         .chain(untracked.split(|byte| *byte == 0))
         .filter(|item| !item.is_empty())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|item| stamp(root, item))
+        .map(|item| stamp(&canonical_root, item))
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     Ok(HandoffSnapshot {
         predecessor: state.id,

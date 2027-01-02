@@ -244,6 +244,14 @@ class Workflows(unittest.TestCase):
         jobs = self.jobs("gate-check.yml")
         self.assertIn("-- -D warnings", jobs["check-windows"])
         self.assertIn("    needs: changes\n", jobs["test-windows"])
+        self.assertIn(
+            "run: cargo nextest run --locked -p kiana-session --lib --profile ci -E 'test(=subagent::isolation::tests::ownership_lifecycle::worktree_round_trips_windows_paths)'",
+            jobs["test-windows"],
+        )
+        self.assertIn(
+            "run: cargo nextest run --locked -p kiana-session --test suite_work --profile ci -E 'test(=af_s2_fleet::maw_06_fan_out_steer_patch_handoff_cancel_and_shared_tasks)'",
+            jobs["test-windows"],
+        )
         steps = jobs["verify-seatbelt-macos"].split("\n      - ")
         compile_step = next(step for step in steps if "name: Compile workspace binaries" in step)
         clippy = next(step for step in steps if "name: Run workspace clippy" in step)

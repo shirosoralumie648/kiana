@@ -439,10 +439,7 @@ pub fn create_workspace(
     options: &IsolationOptions,
 ) -> Result<IsolatedWorkspace, IsolationError> {
     let root = std::fs::canonicalize(root.as_ref())?;
-    let state_dir = match &options.state_dir {
-        Some(dir) => dir.clone(),
-        None => root.join(".kiana").join("subagents"),
-    };
+    let state_dir = state_dir_for(&root, options);
     let id = options
         .id
         .clone()
@@ -480,7 +477,7 @@ pub fn create_workspace(
     match mode {
         IsolationMode::Shared => unreachable!("shared returned above"),
         IsolationMode::Worktree => {
-            let git_root = git_toplevel(&root)?;
+            let (root, state_dir, git_root) = worktree_roots(&mut ownership, root, state_dir)?;
             let head = git_head(&root)?;
             if head.is_none() {
                 return Err(IsolationError::unsupported(
@@ -519,13 +516,7 @@ pub fn create_workspace(
                 ],
             ) {
                 let _ = cleanup_ownership(&ownership);
-                return Err(match error {
-                    IsolationError::GitCommand { stderr, .. } => IsolationError::unsupported(
-                        mode,
-                        format!("git worktree add failed: {stderr}"),
-                    ),
-                    other => other,
-                });
+                return Err(add_worktree_error(error, &workspace_root));
             }
             // 父会话可能从仓库子目录启动；worktree 本身是仓库根，子代理 cwd 应映射到
             // worktree 内的同一相对子目录。清理仍使用 worktree 顶层路径。
@@ -1483,7 +1474,7 @@ fn capture_repo_delta_against(
 fn diff_untracked_file(repo: &Path, relative: &str) -> Result<Vec<u8>, IsolationError> {
     let output = Command::new("git")
         .arg("-C")
-        .arg(repo)
+        .arg(git_path(repo))
         .args([
             "diff",
             "--no-index",
@@ -1560,7 +1551,7 @@ fn apply_patch(repo: &Path, patch: &[u8]) -> Result<(), IsolationError> {
     std::fs::write(&path, patch)?;
     let result = Command::new("git")
         .arg("-C")
-        .arg(repo)
+        .arg(git_path(repo))
         .args([
             "apply",
             "--binary",
@@ -1943,9 +1934,10 @@ fn validate_ownership_targets(
     // 必须是严格后代：`Path::starts_with` 对相等路径也返回 `true`，一条把
     // `workspace_root` 指向状态目录本身的伪造记录会让 `cleanup_ownership` 的
     // `remove_dir_all` 删掉整个状态目录（所有会话的隔离资源与记录）。
+    let canonical = |path: &Path| ownership_target(path, &canonical_state);
     let inside_state = |path: &Path| {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        canonical != canonical_state && canonical.starts_with(&canonical_state)
+        let resolved = canonical(path);
+        resolved != canonical_state && resolved.starts_with(&canonical_state)
     };
     if !inside_state(&ownership.workspace_root) {
         return Err(invalid(format!(
@@ -1966,8 +1958,6 @@ fn validate_ownership_targets(
     // 删除目标必须严格匹配本记录自己的布局：只要求“在状态目录内”会让一条伪造
     // 记录指向另一个会话的 `worktrees/<id>`，sweep 的 `remove_dir_all` 就会删掉
     // 别人正在使用的工作区。
-    let canonical =
-        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     match ownership.backend {
         IsolationBackend::GitWorktree => {
             let worktree = ownership
@@ -2114,7 +2104,12 @@ fn cleanup_ownership(ownership: &WorkspaceOwnership) -> Result<(), IsolationErro
             if worktree_registered(git_root, worktree)? {
                 let removed = run_git(
                     git_root,
-                    &["worktree", "remove", "--force", &path_string(worktree)],
+                    &[
+                        "worktree",
+                        "remove",
+                        "--force",
+                        &path_string(&git_path(worktree)),
+                    ],
                 );
                 if removed.is_err() {
                     // `git worktree remove` 可能因为目录被占用/权限失败；只有目录确实
@@ -2159,26 +2154,6 @@ fn cleanup_ownership(ownership: &WorkspaceOwnership) -> Result<(), IsolationErro
     }
 }
 
-/// worktree 路径是否注册在 `git_root` 的 worktree 列表里。
-fn worktree_registered(git_root: &Path, worktree: &Path) -> Result<bool, IsolationError> {
-    let output = run_git(git_root, &["worktree", "list", "--porcelain"])?;
-    let target = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
-    for line in output.split(|byte| *byte == b'\n') {
-        let Some(rest) = line.strip_prefix(b"worktree ") else {
-            continue;
-        };
-        let listed = String::from_utf8_lossy(rest).trim().to_string();
-        if listed.is_empty() {
-            continue;
-        }
-        let candidate = std::fs::canonicalize(&listed).unwrap_or_else(|_| PathBuf::from(&listed));
-        if candidate == target {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 #[expect(
     clippy::disallowed_methods,
     reason = "git branch 探测需保留参数与输出解析语义"
@@ -2186,7 +2161,7 @@ fn worktree_registered(git_root: &Path, worktree: &Path) -> Result<bool, Isolati
 fn branch_exists(git_root: &Path, branch: &str) -> Result<bool, IsolationError> {
     let output = Command::new("git")
         .arg("-C")
-        .arg(git_root)
+        .arg(git_path(git_root))
         .args([
             "rev-parse",
             "--verify",
@@ -2258,15 +2233,15 @@ fn write_ownership_record(ownership: &WorkspaceOwnership) -> Result<(), Isolatio
 /// 允许宿主路径中既有的祖先链接（如 macOS 的 `/tmp`）。
 fn reject_symlinked_state_path(root: &Path, state_dir: &Path) -> Result<(), IsolationError> {
     let mut checked = Vec::new();
-    match state_dir.strip_prefix(root) {
-        Ok(relative) => {
+    match kiana_core::workspace_path::strip_root(state_dir, root) {
+        Some(relative) => {
             let mut current = root.to_path_buf();
             for component in relative.components() {
                 current.push(component);
                 checked.push(current.clone());
             }
         }
-        Err(_) => checked.push(state_dir.to_path_buf()),
+        None => checked.push(state_dir.to_path_buf()),
     }
     for path in checked {
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink())
