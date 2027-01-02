@@ -21,6 +21,16 @@ const unavailable = '· Worker CPU 未测，无法读取分析数据，请稍后
 const permission = '· Worker CPU 未测，请核对 Cloudflare 账号的 Account Analytics 读取权限。';
 const empty = `· Worker CPU 未测，最近 ${WINDOW_MINUTES} 分钟没有可用的请求样本。`;
 
+// Shift the decimal point in the reported value. Dividing in binary can
+// display 39999.9 µs as 39.999900000000004 ms. Rounding can hide a boundary.
+function milliseconds(us) {
+  const [value, exponent] = String(us).split('e');
+  if (exponent !== undefined) return `${value}e${Number(exponent) - 3}`;
+  const [whole, fraction = ''] = value.split('.');
+  const digits = whole.padStart(4, '0');
+  return `${digits.slice(0, -3)}.${digits.slice(-3)}${fraction}`;
+}
+
 function summarize(rows, limitMs) {
   if (!Array.isArray(rows) || rows.length > 1) return unavailable;
   if (!rows.length || rows[0]?.sum?.requests === 0) return empty;
@@ -31,9 +41,7 @@ function summarize(rows, limitMs) {
   const configured = Number.isFinite(limitMs) && limitMs > 0;
   const ms = configured ? limitMs : FREE_REFERENCE_MS;
   const basis = configured ? 'Worker 配置上限' : '免费版参考值（未读到当前上限）';
-  const duration = us / 1000;
-  // Rounding sub-microsecond samples can display a threshold that was never reached.
-  const p99 = Number.isInteger(us) ? duration.toFixed(3) : String(duration);
+  const p99 = milliseconds(us);
   const summary = `Worker CPU 最近 ${WINDOW_MINUTES} 分钟 ${requests} 次请求，P99 ${p99} ms，${basis} ${ms} ms`;
   if (us >= ms * 1000) return '⚠ ' + summary + '，已达到或超过该值，请核对超限错误。';
   if (us >= ms * 1000 * WARN_AT) return '⚠ ' + summary + '，已达到该值的 80%，请关注 CPU 用量。';

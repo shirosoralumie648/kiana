@@ -41,6 +41,13 @@ test('queries only the named Worker in the account over the last 15 minutes, wit
   assert.doesNotMatch(line, /⚠|fixture-analytics-only/);
 });
 
+test('formats fractional microseconds without showing an unreached threshold', async () => {
+  assert.match(await measure(39999.9, 50), /^· .*P99 39\.9999 ms，/);
+  assert.match(await measure(40000.1, 50), /^⚠ .*P99 40\.0001 ms，.*80%/);
+  assert.match(await measure(1.005, 10), /^· .*P99 0\.001005 ms，/);
+  assert.match(await measure(1e-7, 10), /^· .*P99 1e-10 ms，/);
+});
+
 test('uses the deployed limit and distinguishes 80% from the full limit', async () => {
   assert.match(await measure(7999.75, 10), /^· .*P99 7\.99975 ms/);
   assert.match(await measure(9999.75, 10), /⚠.*P99 9\.99975 ms.*80%/);
