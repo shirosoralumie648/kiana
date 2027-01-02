@@ -354,7 +354,7 @@ jobs:
         )
         self.assertIn("sha256sum -c -", block)
         self.assertIn(
-            "taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c",
+            "taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87",
             block,
         )
         self.assertIn("tool: zizmor@1.33.1", block)
