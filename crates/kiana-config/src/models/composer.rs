@@ -2165,63 +2165,52 @@ impl ComposedProvider {
             .unwrap_or_else(|error| panic!("{}", error.message))
     }
 
-    /// `streamWith(model, context, options, simple)`。
-    ///
-    /// 返回 `lazy_stream`。`lazy_stream` 会在构造时先同步 poll 一次 setup；本函数的 setup
-    /// 没有 await 点，因此“选实现并创建内层流”这一步在 `stream_with` 返回前就完成，之后
-    /// 只是把内层事件转发出去。分派优先级：
-    ///
-    /// 1. 扩展提供了 `stream_simple` 且 `model.api == extension.api` → 调扩展；
-    /// 2. base provider 的 `get_models()` 中有同 `api` 的模型 → 交给 base 的
-    ///    `stream`/`stream_simple`（按传入的选项种类选择）；
-    /// 3. 全局 API provider 注册表 `kiana_ai::compat::get_api_provider(model.api)`；
-    ///    未注册时返回逐字错误 `No API provider registered for api: {api}`。
-    ///
-    /// 注意第 2 步用的是 `get_models()`（只看 chat 目录），不是 `get_all_models()`。
-    /// 扩展只提供 simple 版本，完整选项会在 `into_simple` 里包成 `SimpleStreamOptions`。
+    /// 返回前选好实现并创建内层流，后续由 lazy_stream 转发事件。
+    /// 优先用匹配的扩展（完整选项转 simple），再查 base 的 chat 目录 get_models，
+    /// 最后按 API 查全局注册表。未注册时把错误放进流里。
     fn stream_with(
         &self,
         model: &Model,
         context: &TranscriptContext,
         dispatch: DispatchOptions,
     ) -> AssistantMessageEventStream {
+        use std::future::ready;
+
         let base = self.base.clone();
         let extension = self.extension.clone();
-        let model = model.clone();
-        let context = context.clone();
-        let stream_model = model.clone();
-        let setup: kiana_ai::api::lazy::LazySetup = Box::pin(async move {
+        kiana_ai::api::lazy::lazy_stream_with_context(model, context, move |model, context| {
             // 1. 扩展流实现：只匹配它声明的单一 api（`ProviderConfigInput::api`）。
             if let Some(extension) = &extension
                 && let Some(stream_simple) = &extension.stream_simple
                 && extension.api.as_deref() == Some(model.api.as_str())
             {
-                return Ok(stream_simple(&model, &context, dispatch.into_simple()));
+                return Box::pin(ready(Ok(stream_simple(
+                    model,
+                    context,
+                    dispatch.into_simple(),
+                ))));
             }
             // 2. base 自带同 api 的 chat 模型 → 委托 base；base 未覆盖该 api 时继续。
             if let Some(base) = &base
                 && base.get_models().iter().any(|entry| entry.api == model.api)
             {
-                return Ok(match dispatch {
-                    DispatchOptions::Full(options) => base.stream(&model, &context, options),
-                    DispatchOptions::Simple(options) => {
-                        base.stream_simple(&model, &context, options)
-                    }
-                });
+                return Box::pin(ready(Ok(match dispatch {
+                    DispatchOptions::Full(options) => base.stream(model, context, options),
+                    DispatchOptions::Simple(options) => base.stream_simple(model, context, options),
+                })));
             }
             // 3. 最后按 api 名查全局注册表；找不到时把错误放进流（而不是 panic）。
             let Some(api) = kiana_ai::compat::get_api_provider(&model.api) else {
-                return Err(AiError::new(
+                return Box::pin(ready(Err(AiError::new(
                     AiErrorKind::Other,
                     format!("No API provider registered for api: {}", model.api),
-                ));
+                ))));
             };
-            Ok(match dispatch {
-                DispatchOptions::Full(options) => api.stream(&model, &context, options),
-                DispatchOptions::Simple(options) => api.stream_simple(&model, &context, options),
-            })
-        });
-        kiana_ai::api::lazy::lazy_stream(&stream_model, setup, None)
+            Box::pin(ready(Ok(match dispatch {
+                DispatchOptions::Full(options) => api.stream(model, context, options),
+                DispatchOptions::Simple(options) => api.stream_simple(model, context, options),
+            })))
+        })
     }
 
     /// 替代 trait 默认的 `filter_all_models`（TS：只有 base 提供时才转发）。

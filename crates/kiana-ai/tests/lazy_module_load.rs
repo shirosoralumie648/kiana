@@ -362,10 +362,31 @@ async fn lazy_stream_on_result_panic_becomes_the_catch_branch() {
 // lazy_api
 // ---------------------------------------------------------------------------
 
-/// 记录调用次数的假实现。
+#[derive(Debug, PartialEq)]
+struct RequestObservation {
+    address: usize,
+    messages: usize,
+    loader_alive: bool,
+}
+
+/// 记录调用次数和请求历史的假实现。
 struct FakeStreams {
+    observed: Option<Arc<Mutex<Vec<RequestObservation>>>>,
+    loader: std::sync::Weak<()>,
     supports_deferred: LazyApiCapabilities,
     cancelled: Arc<AtomicUsize>,
+}
+
+impl FakeStreams {
+    fn observe(&self, context: &TranscriptContext) {
+        if let Some(seen) = &self.observed {
+            seen.lock().expect("observation").push(RequestObservation {
+                address: std::ptr::from_ref(context).addr(),
+                messages: context.as_context().messages.len(),
+                loader_alive: self.loader.upgrade().is_some(),
+            });
+        }
+    }
 }
 
 #[async_trait]
@@ -373,18 +394,20 @@ impl ProviderStreams for FakeStreams {
     fn stream(
         &self,
         _model: &Model,
-        _context: &TranscriptContext,
+        context: &TranscriptContext,
         _options: StreamOptions,
     ) -> AssistantMessageEventStream {
+        self.observe(context);
         inner_stream("stream")
     }
 
     fn stream_simple(
         &self,
         _model: &Model,
-        _context: &TranscriptContext,
+        context: &TranscriptContext,
         _options: SimpleStreamOptions,
     ) -> AssistantMessageEventStream {
+        self.observe(context);
         inner_stream("streamSimple")
     }
 
@@ -432,6 +455,8 @@ fn fake_load(
         Box::pin(async move {
             loads.fetch_add(1, Ordering::SeqCst);
             Ok(Arc::new(FakeStreams {
+                observed: None,
+                loader: std::sync::Weak::new(),
                 supports_deferred: capabilities,
                 cancelled,
             }) as Arc<dyn ProviderStreams>)
@@ -472,6 +497,89 @@ async fn lazy_api_does_not_load_until_the_first_stream() {
         .await
         .expect("result");
     // 每个流都会调用一次 `load()`（去重由加载器/宿主模块缓存负责），因此计数随流数量增长。
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn ready_setup_retains_resources_while_forwarding() {
+    let resource = Arc::new(());
+    let weak = Arc::downgrade(&resource);
+    let mut stream = Some(inner_stream("kept"));
+    let setup = std::future::poll_fn(move |_| {
+        assert_eq!(Arc::strong_count(&resource), 1);
+        std::task::Poll::Ready(Ok(stream.take().expect("setup polled once")))
+    });
+    let live = Arc::new(AtomicUsize::new(0));
+    let events = live.clone();
+    let observer = LazyStreamObserver {
+        on_event: Some(Box::new(move |_| {
+            if weak.upgrade().is_some() {
+                events.fetch_add(1, Ordering::SeqCst);
+            }
+        })),
+        on_result: None,
+    };
+    let outer = lazy_stream(&model(), Box::pin(setup), Some(observer));
+    while outer.recv().await.is_some() {}
+    outer.result().await.expect("forwarding completed");
+    assert_eq!(live.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn ready_loader_borrows_history_and_pending_loader_keeps_its_snapshot() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let loader_resource = Arc::new(());
+    let observations = seen.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let count = loads.clone();
+    let api = lazy_api(
+        Arc::new(move || {
+            let provider: Arc<dyn ProviderStreams> = Arc::new(FakeStreams {
+                observed: Some(observations.clone()),
+                loader: Arc::downgrade(&loader_resource),
+                supports_deferred: LazyApiCapabilities::default(),
+                cancelled: Arc::new(AtomicUsize::new(0)),
+            });
+            let wait = count.fetch_add(1, Ordering::SeqCst) == 1;
+            let gate = gate.clone();
+            Box::pin(async move {
+                if wait {
+                    gate.notified().await;
+                }
+                Ok(provider)
+            })
+        }),
+        None,
+    );
+    let mut history = context();
+    history
+        .0
+        .messages
+        .push(kiana_ai::types::Message::Assistant(final_message("kept")));
+    let address = std::ptr::from_ref(&history).addr();
+    let ready = api.stream_simple(&model(), &history, SimpleStreamOptions::default());
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        [RequestObservation {
+            address,
+            messages: 1,
+            loader_alive: true
+        }]
+    );
+    ready.result().await.expect("ready result");
+    let pending = api.stream(&model(), &history, StreamOptions::default());
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
+    assert_eq!(seen.lock().expect("seen").len(), 1);
+    drop(api);
+    history.0.messages.clear();
+    release.notify_one();
+    pending.result().await.expect("pending result");
+    let seen = seen.lock().expect("seen");
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].messages, 1);
+    assert!(seen[1].loader_alive);
     assert_eq!(loads.load(Ordering::SeqCst), 2);
 }
 
