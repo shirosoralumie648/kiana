@@ -376,13 +376,27 @@ fn abort_and_timeout_give_a_termination_handler_time_to_run() {
     let dir = TempDir::with_prefix("kiana-env-rs-exec-graceful-");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
+    // Start the child before signalling readiness. A foreground sleep spawned
+    // after TERM can delay the shell's trap beyond the grace period.
+    let script = r#"
+        trap 'printf cleaned > handled; exit 43' TERM
+        sleep 5 &
+        child=$!
+        printf ready
+        wait "$child"
+        exit 71
+    "#;
     for (id, timeout, expected) in [(1, None, "aborted"), (2, Some(500), "timeout")] {
-        daemon.request(id, "exec", json!({
-            "cwd": dir.path_str(),
-            "argv": ["sh", "-c", "trap 'printf cleaned > handled; exit 43' TERM; printf ready; while :; do sleep 1; done"],
-            "timeoutMs": timeout,
-            "graceMs": 600,
-        }));
+        daemon.request(
+            id,
+            "exec",
+            json!({
+                "cwd": dir.path_str(),
+                "argv": ["sh", "-c", script],
+                "timeoutMs": timeout,
+                "graceMs": 600,
+            }),
+        );
         assert_eq!(
             daemon.wait_event(id, Duration::from_secs(5)).payload,
             b"ready"
