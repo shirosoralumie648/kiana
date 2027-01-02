@@ -1237,28 +1237,17 @@ async fn reserves_the_store_and_load_names() {
 // globals
 // ---------------------------------------------------------------------------
 
+mod globals;
+
 /// `exposes globals as top-level functions without recording them as calls`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exposes_globals_as_top_level_functions_without_recording_them_as_calls() {
     for backend in BACKENDS {
         let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let attach = {
-            let seen = Arc::clone(&seen);
-            tool("attach", move |args, _context| {
-                seen.lock().expect("seen mutex").push(args);
-                Box::pin(async { Ok(Value::Null) })
-            })
-        };
-        let sandbox = new_sandbox(
-            backend,
-            CodemodeSandboxBaseOptions {
-                tools: Some(vec![echo()]),
-                globals: Some(vec![attach]),
-                timeout_ms: Some(10_000.0),
-                ..Default::default()
-            },
-        )
-        .await;
+        let (attach, echo) = globals::attach_and_echo(Arc::clone(&seen));
+        let mut options = create_options(vec![echo], 10_000.0);
+        options.globals = Some(vec![attach]);
+        let sandbox = new_sandbox(backend, options).await;
         let result = run(
             &sandbox,
             r#"
@@ -1274,7 +1263,6 @@ async fn exposes_globals_as_top_level_functions_without_recording_them_as_calls(
             "{backend:?}"
         );
         assert_eq!(call_names(&result), vec!["echo".to_string()], "{backend:?}");
-        // 消息按序处理，所以未 await 的全局函数也在脚本结算前运行。
         assert_eq!(
             *seen.lock().expect("seen mutex"),
             vec![json!({ "ref": 1 }), json!("not awaited")],
