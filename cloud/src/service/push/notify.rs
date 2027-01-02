@@ -211,6 +211,26 @@ async fn defer_urgent(
     digest::arm(state, db, desk).await
 }
 
+// The update queues every arrival. A browser already displaying a claim
+// cannot read another one until its ACK (or lease recovery) re-arms delivery.
+#[derive(Deserialize)]
+struct ImmediateTarget {
+    endpoint: Option<String>,
+    session_digest: String,
+    trusted: i64,
+}
+
+impl ImmediateTarget {
+    fn ready(self) -> Option<Target> {
+        Some(Target {
+            endpoint: self.endpoint?,
+            session_digest: self.session_digest,
+            trusted: self.trusted,
+            digest_only: 0,
+        })
+    }
+}
+
 async fn immediate_urgent(
     db: &D1Database,
     desk: &str,
@@ -229,11 +249,11 @@ async fn immediate_urgent(
             inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN (inflight_id IS NULL AND inflight_ready=0) OR inflight_retry=1 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL OR inflight_retry=1 THEN 1 ELSE inflight_ready END,
             {waiting},ticket_hint=?
             WHERE desk=? AND expires_at>? AND revision<? AND pause_until<=?
-            RETURNING endpoint,session_digest,{} AS trusted",
+            RETURNING CASE WHEN inflight_ready=1 THEN endpoint END AS endpoint,session_digest,{} AS trusted",
             table.name(),
             table.trusted()
         );
-        let rows: Vec<Target> = stmt(
+        let rows: Vec<ImmediateTarget> = stmt(
             db,
             &sql,
             &[
@@ -253,7 +273,7 @@ async fn immediate_urgent(
         .all()
         .await?
         .results()?;
-        targets.extend(rows);
+        targets.extend(rows.into_iter().filter_map(ImmediateTarget::ready));
     }
     Ok(targets)
 }
@@ -276,11 +296,11 @@ async fn immediate_accepted(
             inflight_attempts=CASE WHEN inflight_id IS NULL AND inflight_ready=0 THEN 0 ELSE inflight_attempts END,inflight_until=CASE WHEN (inflight_id IS NULL AND inflight_ready=0) OR inflight_retry=1 THEN ? ELSE inflight_until END,inflight_ready=CASE WHEN inflight_id IS NULL OR inflight_retry=1 THEN 1 ELSE inflight_ready END,
             {waiting},ticket_hint=?
             WHERE desk=? AND expires_at>? AND revision<? AND combine=0 AND hold_until<=? AND pause_until<=?
-            RETURNING endpoint,session_digest,{} AS trusted",
+            RETURNING CASE WHEN inflight_ready=1 THEN endpoint END AS endpoint,session_digest,{} AS trusted",
             table.name(),
             table.trusted()
         );
-        let rows: Vec<Target> = stmt(
+        let rows: Vec<ImmediateTarget> = stmt(
             db,
             &sql,
             &[
@@ -299,7 +319,7 @@ async fn immediate_accepted(
         .all()
         .await?
         .results()?;
-        targets.extend(rows);
+        targets.extend(rows.into_iter().filter_map(ImmediateTarget::ready));
     }
     Ok(targets)
 }

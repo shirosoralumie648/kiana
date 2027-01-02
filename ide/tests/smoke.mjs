@@ -49,20 +49,22 @@ async function findPanel(page, selector) {
 async function say(view, text) {
   await view.locator('#prompt').click();
   await view.locator('#prompt').fill(text);
-  await view
-    .locator('#send')
-    .click({ timeout: 5000 })
-    .catch(async (e) => {
-      console.log(
-        'could not send',
-        await view.evaluate(() => ({
-          typed: document.getElementById('prompt').value,
-          connection: document.getElementById('connection').textContent,
-          focus: document.hasFocus() && document.activeElement?.id,
-        })),
-      );
-      throw e;
-    });
+  try {
+    await view.locator('#send').click({ timeout: 5000 });
+  } catch (error) {
+    const state = await view
+      .evaluate(() => ({
+        ready: !!current.ready,
+        busy: !!current.busy,
+        conversationId: current.conversationId || '',
+        prompt: document.getElementById('prompt').value,
+        connection: document.getElementById('connection').textContent,
+        focus: document.hasFocus() && document.activeElement?.id,
+      }))
+      .catch(() => null);
+    console.log('Kiana send failed', state);
+    throw error;
+  }
 }
 try {
   const product = JSON.parse(

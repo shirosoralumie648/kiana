@@ -948,8 +948,22 @@ function renderContext(s, agent) {
 }
 function update(s) {
   if (draftKey(s) !== draftKey(current)) {
-    drafts.set(draftKey(current), $('prompt').value);
-    $('prompt').value = drafts.get(draftKey(s)) || '';
+    const typed = $('prompt').value;
+    const saved = drafts.get(draftKey(s)) || '';
+    const opening =
+      current.mode === 'agent' &&
+      s.mode === 'agent' &&
+      current.scope === s.scope &&
+      s.conversationId &&
+      ((!current.conversationId && current.ready && !current.activeConversation) ||
+        s.restoreDraftFrom === (current.conversationId || ''));
+    if (opening && typed) {
+      drafts.delete(draftKey(current));
+      $('prompt').value = saved ? saved + '\n\n' + typed : typed;
+    } else {
+      drafts.set(draftKey(current), typed);
+      $('prompt').value = saved;
+    }
     rendered.clear();
     atBottom = true;
     settings(false);
