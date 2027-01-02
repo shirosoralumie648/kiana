@@ -68,6 +68,7 @@ jobs:
             --runner "${RUNNER_NAME}" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: perf-result
           path: |
@@ -77,6 +78,7 @@ jobs:
 
   report:
     needs: measure
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -87,10 +89,17 @@ jobs:
         with:
           ref: ${{ inputs.ref || 'dev' }}
           persist-credentials: false
+      - name: 把未完成的测量或汇总标在趋势表上方
+        if: needs.measure.result == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/perf_report.py failure --run-id "$GITHUB_RUN_ID"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.measure.result == 'success'
         with:
           name: perf-result
       - name: 更新 30 天趋势和回退提醒
+        if: needs.measure.result == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/perf_report.py report --input perf.json
