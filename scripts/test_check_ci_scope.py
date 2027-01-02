@@ -245,11 +245,11 @@ class Workflows(unittest.TestCase):
         self.assertIn("-- -D warnings", jobs["check-windows"])
         self.assertIn("    needs: changes\n", jobs["test-windows"])
         self.assertIn(
-            "run: cargo nextest run --locked -p kiana-session --lib --profile ci -E 'test(=subagent::isolation::tests::ownership_lifecycle::worktree_round_trips_windows_paths)'",
+            "run: cargo nextest run --locked -p kiana-session --lib --profile ci -E 'test(=subagent::isolation::tests::ownership_lifecycle::worktree_round_trips_windows_paths) | test(=fleet::session_executor::tools::tests::windows_fleet_maps_both_spellings_without_widening_access)'",
             jobs["test-windows"],
         )
         self.assertIn(
-            "run: cargo nextest run --locked -p kiana-session --test suite_work --profile ci -E 'test(=af_s2_fleet::maw_06_fan_out_steer_patch_handoff_cancel_and_shared_tasks)'",
+            "run: cargo nextest run --locked -p kiana-session --test suite_work --profile ci -E 'test(=af_s2_fleet::maw_06_fan_out_steer_patch_handoff_cancel_and_shared_tasks) | test(=af_s2_session_executor::native_fleet_enforces_scope_and_inherits_parent_tool_rules)'",
             jobs["test-windows"],
         )
         self.assertIn(

@@ -561,10 +561,10 @@ jobs:
         run: cargo nextest run --locked -p kiana-tools -p kiana-memory -p kiana-sandbox --profile ci
 
       - name: Verify Git worktree edits, merge and cleanup with Chinese characters and spaces
-        run: cargo nextest run --locked -p kiana-session --lib --profile ci -E 'test(=subagent::isolation::tests::ownership_lifecycle::worktree_round_trips_windows_paths)'
+        run: cargo nextest run --locked -p kiana-session --lib --profile ci -E 'test(=subagent::isolation::tests::ownership_lifecycle::worktree_round_trips_windows_paths) | test(=fleet::session_executor::tools::tests::windows_fleet_maps_both_spellings_without_widening_access)'
 
-      - name: Verify Fleet handoff with a modified worktree file
-        run: cargo nextest run --locked -p kiana-session --test suite_work --profile ci -E 'test(=af_s2_fleet::maw_06_fan_out_steer_patch_handoff_cancel_and_shared_tasks)'
+      - name: Verify Fleet handoff, role write scope and parent rules in a worktree
+        run: cargo nextest run --locked -p kiana-session --test suite_work --profile ci -E 'test(=af_s2_fleet::maw_06_fan_out_steer_patch_handoff_cancel_and_shared_tasks) | test(=af_s2_session_executor::native_fleet_enforces_scope_and_inherits_parent_tool_rules)'
 
       - name: Check offline Work commands on the default Windows main thread stack
         run: cargo nextest run --locked -p kiana-coding-agent --test suite_cli --profile ci -E 'test(=cli_smoke::print_mode_work_command_reports_state_without_a_model_request)'
