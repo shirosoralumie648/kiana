@@ -2573,10 +2573,7 @@ mod tests {
     }
 
     fn init_repo(path: &Path) {
-        std::fs::create_dir_all(path).expect("repo dir");
-        run_git(path, &["init", "-q"]).expect("init");
-        run_git(path, &["config", "user.email", "test@example.com"]).expect("email");
-        run_git(path, &["config", "user.name", "Test"]).expect("name");
+        init_test_repository(path);
         std::fs::write(path.join("tracked.txt"), b"base\n").expect("write");
         run_git(path, &["add", "."]).expect("add");
         run_git(path, &["commit", "-q", "-m", "init"]).expect("commit");

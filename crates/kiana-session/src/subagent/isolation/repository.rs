@@ -261,3 +261,13 @@ pub(super) fn find_nested_repos(root: &Path, state_dir: &Path) -> Vec<PathBuf> {
     results.sort();
     results
 }
+
+/// Keep Git from rewriting the LF bytes asserted by the worktree tests.
+#[cfg(test)]
+pub(super) fn init_test_repository(path: &Path) {
+    std::fs::create_dir_all(path).expect("repo dir");
+    run_git(path, &["init", "-q"]).expect("init");
+    run_git(path, &["config", "core.autocrlf", "false"]).expect("keep fixture bytes");
+    run_git(path, &["config", "user.email", "test@example.com"]).expect("email");
+    run_git(path, &["config", "user.name", "Test"]).expect("name");
+}
