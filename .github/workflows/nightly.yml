@@ -165,7 +165,7 @@ jobs:
 
   report:
     needs: [resolve, windows, macos, snapshots]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
+    if: ${{ always() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -181,7 +181,7 @@ jobs:
         with:
           python-version: "3.12"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ !cancelled() && (needs.windows.outputs.artifact == 'yes' || needs.macos.outputs.artifact == 'yes') }}
+        if: ${{ always() && (needs.windows.outputs.artifact == 'yes' || needs.macos.outputs.artifact == 'yes') }}
         with:
           pattern: nightly-*
           path: nightly-results

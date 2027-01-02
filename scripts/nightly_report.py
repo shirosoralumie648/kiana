@@ -2,6 +2,7 @@
 """每晚 Windows / macOS 全量测试和未引用快照检查：收集 JUnit 结果，维护 nightly-red issue。"""
 
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -286,7 +287,7 @@ def platform_state(platform, job, summary):
             state["reasons"].append(f"任务 {result}，没有摘要")
         elif result in UNKNOWN_RESULTS:
             state["state"] = "unknown"
-            state["reasons"].append(f"任务 {result}，不算绿")
+            state["reasons"].append(f"任务 {result}，不算绿（没跑完）")
         else:
             state["state"] = "unknown"
             state["reasons"].append(f"任务结果未知（{result}），不算绿")
@@ -311,7 +312,7 @@ def platform_state(platform, job, summary):
         state["reasons"].append(f"任务 {result}")
     elif result in UNKNOWN_RESULTS:
         state["state"] = "unknown"
-        state["reasons"].append(f"任务 {result}，不算绿")
+        state["reasons"].append(f"任务 {result}，不算绿（没跑完）")
     else:
         state["state"] = "unknown"
         state["reasons"].append(f"任务结果未知（{result}），不算绿")
@@ -338,7 +339,7 @@ def extra_state(name, job):
         state["reasons"].append("未引用快照检查失败")
     elif result in UNKNOWN_RESULTS:
         state["state"] = "unknown"
-        state["reasons"].append(f"任务 {result}，不算绿")
+        state["reasons"].append(f"任务 {result}，不算绿（没跑完）")
     else:
         state["state"] = "unknown"
         state["reasons"].append(f"任务结果未知（{result}），不算绿")
@@ -364,7 +365,7 @@ def table_row(state):
     else:
         counts = ["—"] * 7
     cells = [state["name"], STATE_LABELS[state["state"]]] + [str(value) for value in counts]
-    cells.append(cell("；".join(state["reasons"])))
+    cells.append(_clip(cell("；".join(state["reasons"])), 900))
     return "| " + " | ".join(cells) + " |"
 
 
@@ -387,6 +388,41 @@ def version_evidence(states, planned_sha):
         if sha:
             state["reasons"].append(f"摘要提交：{sha}")
     return errors
+
+
+def _clip(text, size):
+    data = text.encode()
+    if len(data) <= size:
+        return text
+    return data[: size - 3].decode(errors="ignore") + "…"
+
+
+def _failure_list(states, key, allowed):
+    """Each of the three lists has a separate budget for each platform."""
+    lines = []
+    for state in states:
+        failures = (state["summary"] or {}).get(key) or []
+        if not failures:
+            continue
+        platform = state["platform"]
+        counts = Counter("::".join(name.split("::", 2)[:2]) for name in failures)
+        groups = "、".join(f"`{_clip(name, 100)}` {count} 条" for name, count in counts.most_common(5))
+        lines.append(f"- {state['name']} 共 {len(failures)} 条，按测试程序统计（最多列五项） {groups}")
+        shown = 0
+        remaining = 7000
+        for name in failures[:50]:
+            reason = allowed.get(platform, {}).get(name, "")
+            line = f"  - {state['name']} `{name}`" + (f"（{reason}）" if reason else "")
+            remaining -= len(line.encode()) + 1
+            if remaining < 0:
+                break
+            lines.append(line)
+            shown += 1
+        if shown < len(failures):
+            lines.append(
+                f"  - 省略 {len(failures) - shown} 条，完整名单见本次运行的 `nightly-{platform}` 产物中的 `nightly-summary.json`。"
+            )
+    return lines
 
 
 def issue_body(sha, run_id, run_number, states, allowed, failure_errors, load_errors):
@@ -414,48 +450,39 @@ def issue_body(sha, run_id, run_number, states, allowed, failure_errors, load_er
     problems.extend(f"- 失败名单：{error}" for error in failure_errors)
     if problems:
         lines += ["", "## 哪里不对", ""] + problems
-    new_lines = []
-    for state in states:
-        summary = state["summary"] or {}
-        for name in summary.get("new_failures") or []:
-            new_lines.append(f"- {state['name']} `{name}`")
-    lines += ["", "## 新失败（不在 scripts/nightly_failures.txt）", ""]
-    lines += new_lines or ["没有名单外失败。"]
-    stale_lines = []
-    for state in states:
-        summary = state["summary"] or {}
-        platform = state["platform"]
-        for name in summary.get("stale_failures") or []:
-            reason = allowed.get(platform, {}).get(name, "")
-            stale_lines.append(f"- {state['name']} `{name}`" + (f"：{reason}" if reason else ""))
-    lines += ["", "## 过期名单（修好或没出现，需要删行）", ""]
-    lines += stale_lines or ["没有过期条目。"]
-    known_lines = []
-    for state in states:
-        summary = state["summary"] or {}
-        platform = state["platform"]
-        for name in summary.get("known_failures") or []:
-            reason = allowed.get(platform, {}).get(name, "")
-            known_lines.append(f"- {state['name']} `{name}`" + (f"：{reason}" if reason else ""))
-    lines += ["", "## 名单内失败", ""]
-    lines += known_lines or ["没有名单内失败。"]
+    # Keep totals and the run marker even if a diagnostic contains a whole log.
+    lines = [_clip("\n".join(lines), 9000)]
+    for key, title, empty in (
+        ("new_failures", "新失败（不在 scripts/nightly_failures.txt）", "没有名单外失败。"),
+        ("stale_failures", "过期名单（修好或没出现，需要删行）", "没有过期条目。"),
+        ("known_failures", "名单内失败", "没有名单内失败。"),
+    ):
+        lines += ["", f"## {title}", ""]
+        lines += _failure_list(states, key, allowed) or [empty]
     lines += [
         "",
         "## 怎么修",
         "",
-        "1. 修掉新失败；确实一时修不好的，在 `scripts/nightly_failures.txt` 里写明原因，名单只许变短。",
-        "2. 名单过期就删掉对应行；修好的测试不要留在名单里。",
+        "1. 修掉新失败。`scripts/nightly_failures.txt` 里的名单只许变短。",
+        "2. 名单过期就删掉对应行，修好的测试不要留在名单里。",
         "3. 在 `dev` 上手动跑一次 `Nightly Windows and macOS tests` 确认。",
         "",
-        "这条由 CI 维护，两个系统都通过后自动关闭。",
+        "这条由 CI 维护，两个系统和未引用快照检查都通过且提交号一致后自动关闭。",
         "",
         f"<!-- nightly-red run={run_number} -->",
     ]
     return "\n".join(lines) + "\n"
 
 
+def _issue_api(path, method="GET", data=None):
+    result = gate_status.api(path, method, data)
+    if not isinstance(result, list if method == "GET" else dict):
+        raise RuntimeError(f"GitHub 未确认 {method} {path}")
+    return result
+
+
 def record_issue():
-    for issue in gate_status.api(f"issues?labels={LABEL}&state=open&per_page=5") or []:
+    for issue in _issue_api(f"issues?labels={LABEL}&state=open&per_page=5"):
         return issue
     return None
 
@@ -530,8 +557,8 @@ def report(run_id=None, run_number=None, results=None, results_dir=None, failure
     if all_green:
         if issue:
             comment = f"`{(sha or 'dev')[:8]}` 的每晚 Windows/macOS 全量测试变绿了，自动关闭。"
-            gate_status.api(f"issues/{issue['number']}/comments", "POST", {"body": comment})
-            gate_status.api(f"issues/{issue['number']}", "PATCH", {"state": "closed", "state_reason": "completed"})
+            _issue_api(f"issues/{issue['number']}/comments", "POST", {"body": comment})
+            _issue_api(f"issues/{issue['number']}", "PATCH", {"state": "closed", "state_reason": "completed"})
             print(f"每晚检查都通过，关闭 #{issue['number']}")
         else:
             print("每晚检查都通过，没有需要关闭的 nightly-red issue。")
@@ -541,24 +568,23 @@ def report(run_id=None, run_number=None, results=None, results_dir=None, failure
         return 0
     body = issue_body(sha, run_id, run_number, states, allowed, failure_errors, load_errors + version_errors)
     if issue:
-        gate_status.api(f"issues/{issue['number']}", "PATCH", {"body": body})
+        _issue_api(f"issues/{issue['number']}", "PATCH", {"body": body})
         print(f"更新 nightly-red issue #{issue['number']}")
         return 0
     gate_status.api(
         "labels", "POST", {"name": LABEL, "color": "d93f0b", "description": "每晚 Windows/macOS 全量测试有失败"}
     )
-    made = gate_status.api("issues", "POST", {"title": TITLE, "body": body, "labels": [LABEL]})
+    made = _issue_api("issues", "POST", {"title": TITLE, "body": body, "labels": [LABEL]})
+    if not made.get("number"):
+        raise RuntimeError("GitHub 没有返回新建的 nightly-red 记录编号")
     twins = sorted(
         item["number"]
-        for item in gate_status.api(f"issues?labels={LABEL}&state=open&per_page=5") or []
+        for item in _issue_api(f"issues?labels={LABEL}&state=open&per_page=5")
         if "number" in item
     )
-    if made and twins and made.get("number") != twins[0]:
-        gate_status.api(f"issues/{made['number']}", "PATCH", {"state": "closed", "state_reason": "not_planned"})
-    if made:
-        print(f"新建 nightly-red issue #{made['number']}")
-    else:
-        print("没能新建 nightly-red issue")
+    if twins and made["number"] != twins[0]:
+        _issue_api(f"issues/{made['number']}", "PATCH", {"state": "closed", "state_reason": "not_planned"})
+    print(f"新建 nightly-red issue #{made['number']}")
     return 0
 
 
@@ -591,8 +617,8 @@ def main(argv=None):
     try:
         return report()
     except Exception as error:
-        print(f"::warning::没能更新每晚测试记录：{type(error).__name__}: {error}")
-        return 0
+        print(f"::error::没能更新每晚测试记录（{type(error).__name__}） {error}")
+        return 1
 
 
 if __name__ == "__main__":

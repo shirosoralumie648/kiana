@@ -60,6 +60,27 @@ def slug(root=devloop.ROOT):
     return f"{found[1]}/{found[2]}" if found else None
 
 
+def _github_error(path, status, payload):
+    """Show GitHub's validation messages in CI, not request fields or rejected values."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    parts = [status]
+    try:
+        result = json.loads(payload)
+    except ValueError:
+        result = None
+    if isinstance(result, dict):
+        parts.append(result.get("message"))
+        errors = result.get("errors")
+        if isinstance(errors, list):
+            for error in errors[:3]:
+                if isinstance(error, dict):
+                    error = error.get("message") or error.get("code")
+                parts.append(error)
+    reason = " ".join(part for part in parts if isinstance(part, str))
+    print(f"GitHub {path}: {' '.join(reason.split())[:600]}", file=sys.stderr)
+
+
 def api(path, method="GET", data=None, raw=False, *, timeout=None):
     """Return parsed JSON (or text), or None when GitHub cannot be read."""
     repo = slug()
@@ -74,8 +95,7 @@ def api(path, method="GET", data=None, raw=False, *, timeout=None):
                                   timeout=timeout or 30, check=False)
             if not done.returncode:
                 return done.stdout if raw else json.loads(done.stdout or "null")
-            if os.environ.get("GITHUB_ACTIONS"):
-                print(f"gh api {path}: {done.stderr.strip()[:300]}", file=sys.stderr)
+            _github_error(path, done.stderr.strip()[:300], done.stdout)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
         # A lost reply may hide a successful write. Only reads can be replayed safely.
@@ -91,6 +111,15 @@ def api(path, method="GET", data=None, raw=False, *, timeout=None):
         with urllib.request.urlopen(request, timeout=timeout or 20) as reply:
             text = reply.read().decode("utf-8", errors="replace")
             return text if raw else json.loads(text or "null")
+    except urllib.error.HTTPError as error:
+        with error:
+            if os.environ.get("GITHUB_ACTIONS"):
+                try:
+                    payload = error.read(8192).decode("utf-8", errors="replace")
+                except (OSError, HTTPException):
+                    payload = ""
+                _github_error(path, f"HTTP {error.code}", payload)
+        return None
     except (OSError, ValueError, HTTPException):
         return None
 

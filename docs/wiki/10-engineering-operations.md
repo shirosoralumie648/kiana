@@ -430,6 +430,8 @@ python3 -B scripts/check_terminal_leaks.py cargo test --locked --workspace
 
 每晚 [`perf.yml`](../../.github/workflows/perf.yml) 在固定 `ubuntu-24.04` 上用正式版编译设置测 `--help` 冷启动、第一屏、2,000 行一帧、流式一帧，写进 `perf-trend` issue 的最近 30 天表；连续两晚比前 7 晚中位数慢 20% 以上才开 `perf-regression` issue。PR 的 `perf-smoke` 只跑两个 bench 的 `--smoke` 确认没坏，不看快慢。汇总和判定在 [`scripts/perf_report.py`](../../scripts/perf_report.py)。手动触发用 `workflow_dispatch`。
 
+每晚检查会把各系统的失败总数和常见测试程序写入 `nightly-red` 记录。名单太长时只展示部分名称，写明省略数量。完整名单可从对应运行的 `nightly-windows` 或 `nightly-macos` 产物中下载。如果一个任务被取消，汇总仍会标明它没跑完，其他任务的失败照常记录。读取或写入记录失败时，`report` 任务会报错。
+
 以下命令对应仓库质量门禁中的常用检查。
 
 ```bash
