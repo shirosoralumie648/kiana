@@ -6,8 +6,7 @@ use kiana_ai::types::{
     UserContent, UserContentBlock,
 };
 use kiana_ai::utils::error_body::safe_json_stringify;
-
-use crate::compaction::utils::json_object_to_value;
+use kiana_json::js_object::stringify_object;
 
 /// JS `Number(value)`：JSON 值 → `f64`（不可转换时为 `NaN`）。
 ///
@@ -271,13 +270,11 @@ fn assistant_blocks_chars(content: &[AssistantContentBlock]) -> u64 {
             }
             AssistantContentBlock::ToolCall(call) => {
                 chars = chars.saturating_add(text_units(&call.name));
-                chars = chars
-                    .saturating_add(json_stringify_len(&json_object_to_value(&call.arguments)));
+                chars = chars.saturating_add(text_units(&stringify_object(call.arguments.iter())));
             }
             AssistantContentBlock::ServerToolUse(call) => {
                 chars = chars.saturating_add(text_units(&call.name));
-                chars =
-                    chars.saturating_add(json_stringify_len(&json_object_to_value(&call.input)));
+                chars = chars.saturating_add(text_units(&stringify_object(call.input.iter())));
             }
             AssistantContentBlock::WebSearchToolResult(result) => {
                 chars = chars.saturating_add(json_stringify_len(&result.content));

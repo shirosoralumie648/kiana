@@ -118,14 +118,14 @@ impl Core {
                 self.apply_dynamic_tool_definition(&mut entry.definition);
                 ToolInfo {
                     exposure: self.tool_exposure(&name),
-                    name: entry.definition.name.clone(),
-                    description: entry.definition.description.clone(),
-                    parameters: entry.definition.parameters.clone(),
-                    prompt_guidelines: entry.definition.prompt_guidelines.clone(),
-                    reaches_tools: entry.definition.reaches_tools.clone(),
-                    namespace: entry.definition.namespace.clone(),
-                    annotations: entry.definition.annotations.clone(),
-                    source_info: entry.source_info.clone(),
+                    name: entry.definition.name,
+                    description: entry.definition.description,
+                    parameters: entry.definition.parameters,
+                    prompt_guidelines: entry.definition.prompt_guidelines,
+                    reaches_tools: entry.definition.reaches_tools,
+                    namespace: entry.definition.namespace,
+                    annotations: entry.definition.annotations,
+                    source_info: entry.source_info,
                 }
             })
             .collect()

@@ -1439,10 +1439,13 @@ async fn extension_stream_simple_dispatches_for_its_api() {
     let (_dir, config) = load_config(json!({"providers": {}})).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
+    let context = TranscriptContext::default();
+    let address = std::ptr::from_ref(&context).addr();
     let extension = ProviderConfigInput {
         api_key: Some("k".to_string()),
         api: Some("openai-completions".to_string()),
-        stream_simple: Some(Arc::new(move |model, _, _| {
+        stream_simple: Some(Arc::new(move |model, received, _| {
+            assert_eq!(std::ptr::from_ref(received).addr(), address);
             counter.fetch_add(1, Ordering::SeqCst);
             kiana_ai::api::lazy::lazy_stream_error(
                 model,
@@ -1454,11 +1457,7 @@ async fn extension_stream_simple_dispatches_for_its_api() {
     let provider =
         compose_model_provider("demo", None, &config, Some(&extension)).expect("composed");
     let model = chat("m");
-    let stream = provider.stream(
-        &model,
-        &TranscriptContext::default(),
-        StreamOptions::default(),
-    );
+    let stream = provider.stream(&model, &context, StreamOptions::default());
     let result = stream.result().await.expect("result");
     assert_eq!(result.error_message.as_deref(), Some("extension-stream"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);

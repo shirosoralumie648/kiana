@@ -160,7 +160,9 @@ pub fn create_setup_error_message(
 }
 
 mod executor;
-pub(crate) use executor::{spawn_forward, spawn_forward_with_runtime};
+pub use executor::lazy_stream_with_context;
+pub(crate) use executor::spawn_forward;
+use executor::{Started, start_stream};
 
 /// `lazyStream` 的 `.catch` 分支：push error 事件、通知 observer、`outer.end(message)`、
 /// `observeResult(message)`。
@@ -274,39 +276,10 @@ async fn complete_lazy_stream(
 /// TS: `src/api/lazy.ts#lazyStream`
 pub fn lazy_stream(
     model: &Model,
-    mut setup: LazySetup,
+    setup: LazySetup,
     observer: Option<LazyStreamObserver>,
 ) -> AssistantMessageEventStream {
-    let started_at = now_ms();
-    let outer = AssistantMessageEventStream::new();
-    let outer_for_task = outer.clone();
-    let model = model.clone();
-    let observer = Mutex::new(observer);
-    // TS `observedResult`：`observeResult` 至多真正调用一次 `onResult`。
-    let observed_result = AtomicBool::new(false);
-
-    let (runtime, first_poll) = executor::start(&mut setup);
-
-    spawn_forward_with_runtime(
-        async move {
-            let result = match first_poll {
-                Some(Poll::Ready(result)) => result,
-                // 首次 poll 已返回 Ready 时 future 已完成，其余情况继续 await 同一份 future。
-                Some(Poll::Pending) | None => setup.await,
-            };
-            complete_lazy_stream(
-                outer_for_task,
-                model,
-                started_at,
-                observer,
-                &observed_result,
-                result,
-            )
-            .await;
-        },
-        runtime,
-    );
-    outer
+    start_stream(model, observer, |can_poll| Started::poll(setup, can_poll))
 }
 
 /// 构造一个立即失败（在 setup 中抛错）的惰性流。
@@ -538,6 +511,41 @@ fn unsupported(message: &str) -> AiError {
     AiError::new(AiErrorKind::Unsupported, message)
 }
 
+impl LazyApi {
+    /// 加载器同步完成时，在原 runtime 里直接借用请求。只有等待加载的任务需要持有副本。
+    fn load_stream(
+        &self,
+        model: &Model,
+        context: &TranscriptContext,
+        dispatch: impl FnOnce(
+            &dyn ProviderStreams,
+            &Model,
+            &TranscriptContext,
+        ) -> AssistantMessageEventStream
+        + Send
+        + 'static,
+    ) -> AssistantMessageEventStream {
+        let load = self.load.clone();
+        start_stream(model, None, |can_poll| {
+            let mut loading = Box::pin(async move {
+                let api = load().await?;
+                // 即便调用方等待期间释放了 LazyApi，也保留加载器的资源到 dispatch 返回。
+                Ok::<_, AiError>((load, api))
+            });
+            if can_poll && let Poll::Ready(result) = executor::poll_once(loading.as_mut()) {
+                let stream = result.map(|(_load, api)| dispatch(api.as_ref(), model, context));
+                return Started::pending(Box::pin(std::future::ready(stream)));
+            }
+            let model = model.clone();
+            let context = context.clone();
+            Started::pending(Box::pin(async move {
+                let (_load, api) = loading.await?;
+                Ok(dispatch(api.as_ref(), &model, &context))
+            }))
+        })
+    }
+}
+
 #[async_trait]
 impl ProviderStreams for LazyApi {
     fn stream(
@@ -546,20 +554,9 @@ impl ProviderStreams for LazyApi {
         context: &TranscriptContext,
         options: StreamOptions,
     ) -> AssistantMessageEventStream {
-        // `lazy_stream` 只借用 model 来生成错误消息，而 async move 块需要 `'static` 的副本；
-        // context 克隆后由 async move 块持有，再以 `&context` 借给被加载的实现。
-        let load = self.load.clone();
-        let model = model.clone();
-        let context = context.clone();
-        let setup_model = model.clone();
-        lazy_stream(
-            &model,
-            Box::pin(async move {
-                let implementation = load().await?;
-                Ok(implementation.stream(&setup_model, &context, options))
-            }),
-            None,
-        )
+        self.load_stream(model, context, move |api, model, context| {
+            api.stream(model, context, options)
+        })
     }
 
     fn stream_simple(
@@ -568,19 +565,9 @@ impl ProviderStreams for LazyApi {
         context: &TranscriptContext,
         options: SimpleStreamOptions,
     ) -> AssistantMessageEventStream {
-        // 与 `stream` 相同：每次调用都执行一次 `load()`，不缓存实现（缓存由加载器负责）。
-        let load = self.load.clone();
-        let model = model.clone();
-        let context = context.clone();
-        let setup_model = model.clone();
-        lazy_stream(
-            &model,
-            Box::pin(async move {
-                let implementation = load().await?;
-                Ok(implementation.stream_simple(&setup_model, &context, options))
-            }),
-            None,
-        )
+        self.load_stream(model, context, move |api, model, context| {
+            api.stream_simple(model, context, options)
+        })
     }
 
     fn has_fetch_deferred(&self) -> bool {

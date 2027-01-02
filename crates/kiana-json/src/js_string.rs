@@ -295,24 +295,31 @@ pub(crate) fn write_js_quote(out: &mut String, text: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
     out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let code = c as usize;
-                out.push_str("\\u00");
-                out.push(char::from(HEX[code >> 4]));
-                out.push(char::from(HEX[code & 0x0f]));
-            }
-            c => out.push(c),
+    // 只有 ASCII 字节需要转义，它们一定落在 UTF-8 字符边界上。
+    // 把两次转义之间的正文一次性复制，长历史里的同一段文字无需逐字符重新编码。
+    let mut start = 0;
+    for (i, byte) in text.bytes().enumerate() {
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+            continue;
         }
+        out.push_str(&text[start..i]);
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            code => {
+                out.push_str("\\u00");
+                out.push(char::from(HEX[usize::from(code >> 4)]));
+                out.push(char::from(HEX[usize::from(code & 0x0f)]));
+            }
+        }
+        start = i + 1;
     }
+    out.push_str(&text[start..]);
     out.push('"');
 }
 
@@ -370,6 +377,22 @@ mod tests {
         }
         assert_eq!(js_trim(""), "");
         assert_eq!(js_trim("abc"), "abc");
+    }
+
+    #[test]
+    fn quoting_utf8_runs_and_adjacent_escapes_preserves_existing_output() {
+        let controls: String = (0..=31u8).map(char::from).collect();
+        let mut result = "prefix".to_owned();
+        write_js_quote(&mut result, &format!("🤝{controls}界\"\\\n\u{2028}🦀"));
+        assert_eq!(
+            result,
+            concat!(
+                r#"prefix"🤝\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f"#,
+                r#"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f"#,
+                r#"界\"\\\n"#,
+                "\u{2028}🦀\"",
+            )
+        );
     }
 
     #[test]
