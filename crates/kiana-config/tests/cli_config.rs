@@ -86,9 +86,8 @@ fn parse_table_matches_design() {
         assert_eq!(resolved.value(), &expected, "{assignments:?}");
     }
 
-    // Use cargo insta review for updates and compare the bytes without a new dev-dependency.
     let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots/cli_config__parse_table.snap");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/cli_config__parse_table.txt");
     let expected = match fs::read_to_string(&path) {
         Ok(expected) => expected,
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
@@ -96,9 +95,14 @@ fn parse_table_matches_design() {
     };
     if snapshot != expected {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path.with_extension("snap.new"), &snapshot).unwrap();
+        fs::write(path.with_extension("txt.new"), &snapshot).unwrap();
     }
-    assert_eq!(snapshot, expected, "review with cargo insta review");
+    assert_eq!(
+        snapshot,
+        expected,
+        "compare {} with its .new file",
+        path.display()
+    );
 }
 
 #[test]

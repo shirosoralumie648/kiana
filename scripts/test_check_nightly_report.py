@@ -988,7 +988,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("KIANA_ENV_DAEMON", snapshots)
         self.assertIn("cargo install cargo-insta --version 1.49.0 --locked", snapshots)
         self.assertIn(
-            "cargo insta test --workspace --unreferenced=reject --check --test-runner nextest",
+            "        env:\n"
+            "          NEXTEST_PROFILE: ci\n"
+            '          NEXTEST_TEST_THREADS: "4"\n'
+            "        run: cargo insta test --workspace --unreferenced=reject --check --test-runner nextest",
             snapshots,
         )
         report = self.job(text, "report")

@@ -54,18 +54,22 @@ fn assert_snapshot(name: &str, body: &str) {
         "---\nsource: crates/kiana-config/tests/profiles.rs\nexpression: {name}\n---\n{body}\n"
     );
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/snapshots")
-        .join(format!("profiles__{name}.snap"));
+        .join("tests/golden")
+        .join(format!("profiles__{name}.txt"));
     let expected = match fs::read_to_string(&path) {
         Ok(expected) => expected,
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
         Err(error) => panic!("read {}: {error}", path.display()),
     };
-    // Match the settings_env test's insta-format workflow without adding a dev-dependency.
     if snapshot != expected {
-        fs::write(path.with_extension("snap.new"), &snapshot).unwrap();
+        fs::write(path.with_extension("txt.new"), &snapshot).unwrap();
     }
-    assert_eq!(snapshot, expected, "review with cargo insta review");
+    assert_eq!(
+        snapshot,
+        expected,
+        "compare {} with its .new file",
+        path.display()
+    );
 }
 
 #[test]

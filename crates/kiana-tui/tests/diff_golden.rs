@@ -71,7 +71,7 @@ fn default_matches_legacy() {
     let output = render_diff_with_options("-1 foo bar\n+1 foo baz", &options);
     assert_snapshot(
         &output,
-        include_str!("snapshots/suite_theme__diff_golden__default_matches_legacy.snap"),
+        include_str!("golden/suite_theme__diff_golden__default_matches_legacy.txt"),
     );
 }
 
@@ -102,7 +102,7 @@ fn syntax_highlight() {
     assert!(!output.contains("\x1b[39m\x1b[39m"), "{output:?}");
     assert_snapshot(
         &output,
-        include_str!("snapshots/suite_theme__diff_golden__syntax_highlight.snap"),
+        include_str!("golden/suite_theme__diff_golden__syntax_highlight.txt"),
     );
 }
 
@@ -129,7 +129,7 @@ fn word_level() {
     );
     assert_snapshot(
         &output,
-        include_str!("snapshots/suite_theme__diff_golden__word_level.snap"),
+        include_str!("golden/suite_theme__diff_golden__word_level.txt"),
     );
 }
 
@@ -167,7 +167,7 @@ fn context_lines() {
     assert_eq!(output.lines().filter(|line| *line == "...").count(), 2);
     assert_snapshot(
         &output,
-        include_str!("snapshots/suite_theme__diff_golden__context_lines.snap"),
+        include_str!("golden/suite_theme__diff_golden__context_lines.txt"),
     );
 }
 
