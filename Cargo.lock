@@ -2824,7 +2824,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-agent-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "hex",
@@ -2854,7 +2854,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -2909,7 +2909,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-codemode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "indexmap 2.14.2",
  "kiana-json",
@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-coding-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-desktop-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-env"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "ignore",
@@ -3110,7 +3110,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-evals"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3150,7 +3150,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-ext-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "indexmap 2.14.2",
  "kiana-agent-core",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-extensions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kiana-config",
  "kiana-core",
@@ -3256,7 +3256,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-json"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "num-bigint 0.4.6",
  "num-traits",
@@ -3269,7 +3269,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-lsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ignore",
  "indexmap 2.14.2",
@@ -3293,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3319,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-memory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "dirs",
@@ -3338,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-pm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono-tz",
  "futures",
@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cedar-policy",
  "ed25519-dalek",
@@ -3375,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "insta",
  "kiana-json",
@@ -3390,7 +3390,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-resources"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3427,7 +3427,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-sandbox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "seccompiler",
@@ -3439,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "kiana-json",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-selectors"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -3518,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3566,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-session-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "indexmap 2.14.2",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-telemetry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http-body-util",
  "indexmap 2.14.2",
@@ -3613,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-test-support"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-core",
  "kiana-ai",
@@ -3624,7 +3624,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "fancy-regex",

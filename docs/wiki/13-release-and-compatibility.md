@@ -4,14 +4,14 @@
 | --- | --- |
 | 页面范围 | 版本来源、发布门禁、发行工件、协议兼容和升级责任 |
 | 负责维护者 | 发布负责人协调流程。CLI、Host、兼容客户端、VS Code 扩展、Kiana IDE、Cloud 和 SDK 维护者负责各自的交付物 |
-| 最后核对 | 2026-12-27，核对下载入口、包管理器元数据与 SDK 发布配置 |
+| 最后核对 | 2027-01-01，核对 v0.2.0 的分包、自动发布与升级步骤 |
 | 权威性 | 当前发布行为以 `.github/workflows/release.yml`、门禁工作流、安装脚本和版本检查器为准；本页说明责任与兼容边界 |
 
 ## 本版交付范围
 
 [最新 Release](https://github.com/shirosoralumie648/kiana/releases/latest) · [安装与核验](user/getting-started.md#1-安装) · [变更记录](../../CHANGELOG.md)
 
-这次发行包括四个平台的 CLI、跨平台 VS Code 扩展、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不向 crates.io 或 VS Code Marketplace 推送包；Python 和 TypeScript SDK 在配置凭证后随 GitHub Release 发布到 PyPI 和 npm（配置见 [SDK 包发布](11-extensions-and-sdk.md#sdk-包发布)）。
+v0.2.0 的发布流程为四个平台构建 CLI 和 Kiana IDE，另提供 VS Code 扩展、自托管账号服务、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不向 crates.io 或 VS Code Marketplace 推送包。Python 和 TypeScript SDK 在配置凭证后随 GitHub Release 发布到 PyPI 和 npm（配置见 [SDK 包发布](11-extensions-and-sdk.md#sdk-包发布)）。
 
 下表 `{tag}` 是带 `v` 的完整发布标签（如 `v0.1.0`），`{版本}` 是不带 `v` 的三段式版本号。仓库内轻量下载引导页 `docs/download.html` 与终端 / IDE 的区分说明会随发布文档一起更新。
 
@@ -23,9 +23,9 @@
 | Windows x86_64 | `kiana-{tag}-windows-x86_64.zip` |
 | VS Code | `kiana-vscode-{版本}.vsix`，需要另装 CLI（历史首版 `v0.1.0` 对应 `kiana-vscode-0.1.0.vsix`） |
 
-平台归档中的 `kiana` 自带 Agent 和 Work。另有 `kiana-rpc`、`kiana-host`、显式兼容模式使用的 `kiana-codex`、两套许可说明、固定的兼容客户端源码版本与本版更新摘要。原生桌面原型不在本次发行范围。
+主归档中的 `kiana` 自带 Agent 和 Work。安装脚本会创建 `kiana-rpc`、`kiana-host` 入口。兼容客户端 `kiana-codex` 单独下载，详见[分包格式](#开发分支的分包格式)。自托管账号服务包为 `kiana-cloud-{版本}.tar.gz`，使用方法见[从零部署](user/cloud.md#从零部署)。
 
-**v0.1.0 使用 GitHub 构建证明和 SHA256。** 本版没有长期 Ed25519 更新密钥、Apple Developer ID 公证或 Windows Authenticode 签名。私有镜像、源码构建或手动复制的程序有各自的信任来源。本次运行的提交、验证记录和已知限制见下节。
+**v0.1.0 使用 GitHub 构建证明和 SHA256。** 首版没有长期 Ed25519 更新密钥、Apple Developer ID 公证或 Windows Authenticode 签名。私有镜像、源码构建或手动复制的程序有各自的信任来源。首版的提交、验证记录和已知限制见下节。
 
 ## 首版发布记录
 
@@ -67,7 +67,15 @@ tail -n 1 target/evidence-v010/evidence/CI/nextest.log
 
 ## Personal PM 本地数据兼容
 
-项目组合按使用的功能保存。基础清单使用 v5，团队工单至少使用 v6，新增派工活动和汇报使用 v7。v0.1.0 不能打开 v7 文件。升级前备份，避免多个版本交替写入。旧登记不会自动获得目录提示，在原项目重新运行 `work link <别名>` 即可启用终端单张派工卡。网页授权方式不变。
+从 v0.1.0 升级前，退出旧客户端，备份本机的项目组合和会话。默认备份 `~/.kiana/agent/` 下的 `http-daemon/`、`sessions/` 和使用中的 `cron/`。项目组合在 `http-daemon/personal-pm/portfolio.json`。如果改过 `KIANA_CODING_AGENT_DIR`，请从实际配置目录备份。如果设置了 `KIANA_CODING_AGENT_SESSION_DIR`，请备份该会话目录，包含隐藏的 `.kiana-work/` 子目录。
+
+v0.1.0 最多能读取 v5 的 `portfolio.json`。回退前先退出新版，另存升级后的工作，再恢复升级前的副本。避免两个版本交替写入。
+
+启用定时任务时，请先退出共用该账本的所有会话。设置过 `cron.dir` 时备份实际目录，相对路径从 Agent 配置目录算起。新版可能为已认领但尚未派发的任务写入版本 2 的退还记录。回退后、重新启用调度前，请对照升级前的备份和新版账本核实已执行的任务，避免重复或漏跑。详见[定时任务](user/background-tasks.md#定时任务)。
+
+在 v0.2.0 中运行 `kiana work portfolio` 查看清单不会改写这个文件。新建项目组合从 v8 开始。旧的 v1 到 v4 在下次成功修改时写为至少 v8。已有 v5 及以上的组合按写入内容升级，团队工单至少需要 v6，派工活动和汇报至少需要 v7，用户原话至少需要 v8，历史回执至少需要 v10。详见[项目组合版本表](08-data-and-memory.md)。
+
+旧登记不会自动获得目录提示，在原项目重新运行 `kiana work link <别名>` 即可启用终端单张派工卡。网页授权方式不变。
 
 **在做**（#439，最后核对 2026-12-29）：普通单项目派工卡保存稳定条目和意见后，项目组合使用 v9；旧版上限为 v8 的程序会拒绝读取 v9。新程序仍读取原有版本，升级前应备份；不要用旧程序与新程序交替写同一份组合。旧版互操作尚未实测。
 
@@ -83,7 +91,7 @@ Work 账本按 Run 记录执行事实，并独立保存验收结果。记录新�
 
 新回执只保存与原 Work、Run 和工单合同匹配的执行证据。运行器正常结束时仍以账本的独立验收记录为准。模型失败只保存固定类别及主机证实的动作状态。独立 token 上限只保存该运行实际获配和消耗的额度，以及停止时已开始的模型轮数。现有回执与历史回执使用相同的校验规则。
 
-[团队文件](16-work-teams.md)单独维护 v1 和 v2。首次排入 `staff` 请求时写入限定范围的 `planning`，团队文件升到 v2。打开技能列表、手动建组和只读查看本地交接不触发迁移。旧程序不能处理 v2 团队请求，删除最后一轮也不会自动降级。只创建团队或运行纯文字流程不需要升级项目组合。升级前要备份用户的 `personal-pm` 和会话目录，同时停用旧客户端写入。新程序可读取项目组合 v1 到 v7，第一次成功修改才会迁移旧数据。已移出旧清单的远端提议编号无法补回。回退需使用升级前的副本，新增章程和变更后的派工不能直接降版。原始 Work 账本仍由项目管理。参见[数据边界与版本表](08-data-and-memory.md)。
+[团队文件](16-work-teams.md)单独维护 v1 和 v2。首次排入 `staff` 请求时写入限定范围的 `planning`，团队文件升到 v2。打开技能列表、手动建组和只读查看本地交接不触发迁移。旧程序不能处理 v2 团队请求，删除最后一轮也不会自动降级。只创建团队或运行纯文字流程不需要升级项目组合。已移出旧清单的远端提议编号无法补回，新增章程和变更后的派工不能直接降版。原始 Work 账本仍由项目管理。
 
 新版接单可以在项目会话中留下[本地答复记录](08-data-and-memory.md#work-数据)，该答复机制本身不改变项目组合版本。旧记录缺少答复时，`work result` 会拒绝读取。备份原项目会话时按含敏感数据的文件处理。网页启动选项 `--project-dir` 也会授权本次链接按需读取相应项目的已验收答复。
 
@@ -157,11 +165,15 @@ VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop
 
 [cloud-preview.yml](../../.github/workflows/cloud-preview.yml) 在独立 Pages 项目配置好后，从可信 PR 基线运行部署脚本，只为同仓库的非 Dependabot PR 提取 `cloud/web/` 的静态文件并加上模拟服务。创建或更新 PR 时部署 `pr-N`，关闭后清理。预览使用合成账号和固定响应，验证真实 Worker 和绑定时使用前述本地测试。配置和回滚见 [Cloud 运维](maintainer/cloud-operations.md)。
 
+从已应用 0032 的账号服务升级时，先备份 D1 和账号 PM 快照，再依次应用 [0033 到 0038](../../cloud/migrations/)。这六次迁移分别涉及设备推荐、推送结果、免打扰时区、审批提醒、跨浏览器草稿交接和未读邮件。旧版不能写入 v4 账号 PM 快照。回退时使用升级前的副本，并核对升级后新增的工单、通知和交接记录。
+
 生产账号服务通过 `cloud/` 的 `npm run deploy:setup` 或运维部署步骤更新。先核对目标账号、D1 迁移和绑定，部署后运行 `npm run doctor`。Worker 部署独立于 CLI 与 IDE 安装包发布。见[部署指南](../../cloud/README.md#从零部署)。
 
 ## 包管理器清单元数据
 
-正式发布成功后（`release` job 成功且不是候选预检时），`release.yml` 的 `packages` job 会把 Homebrew formula、Scoop manifest 写好并发布到专门的 `packages` 分支，并向外部 `microsoft/winget-pkgs` 提交 winget 三份清单的 PR（未配置 `WINGET_TOKEN` 时打印中文手动步骤并跳过），不改 `master`、`main` 或 `dev` 的代码与分支保护，也不改变默认分支 `master`。仓库根目录只保留种子文件 `Formula/kiana.rb` 和 `bucket/kiana.json`（来自 `v0.1.0` 真实 `SHA256SUMS` 哈希）供审阅与手动播种参考，用户安装时指向 `packages` 分支上的实时文件。**当前就绪状态（本段核对时）：GitHub 远端尚未创建 `refs/heads/packages`**（查询该分支返回 404，`git ls-remote --heads https://github.com/shirosoralumie648/kiana.git` 只有 `dev` 与 `master`）。因此用户文档里 Homebrew 与 Scoop 标为「`packages` 分支首次播种后可用」，winget 标为「上架后可用」。合并到 `dev`、跑 `publish=false` 的候选发布或 `auto_release.py`（`PUBLISH = False`）都**不会**创建 `packages`；它只会被下面两种事件之一创建：① 触发 `release.yml` 手动运行并设 `publish=true` 且正式非预发布 Release 发布成功；② 维护者按下面步骤手动播种一次。播种完成前，用户执行 Homebrew 块会在 `git clone` / `git fetch` 非零退出（不会执行 `brew install` 或 `brew upgrade`），Scoop 拉取清单 URL 会得到 HTTP 404。
+自动或手动运行 `release.yml` 时，只有 `publish=true` 且正式版的 `release` 任务成功后，`packages` 任务才会发布 Homebrew formula 和 Scoop manifest。合并到 `dev` 或完成 `publish=false` 的候选构建不会直接写清单。配置 `WINGET_TOKEN` 后，工作流还会向 `microsoft/winget-pkgs` 提交 winget 清单 PR。未配置时会给出手动步骤。默认分支仍是 `master`，分支保护保持不变。
+
+用户安装时读取独立的 `packages` 分支。仓库根目录的 `Formula/kiana.rb` 和 `bucket/kiana.json` 来自 `v0.1.0` 的 `SHA256SUMS`，只供审阅和手动播种。Homebrew 与 Scoop 在 `packages` 分支首次播种后可用，winget 在上架后可用。先用 `git ls-remote --heads origin refs/heads/packages` 核对分支。若尚未创建，Homebrew 会在 `git clone` 或 `git fetch` 时停止，Scoop 会收到 HTTP 404。可等正式发布写入清单，或按下面的步骤手动播种。
 
 维护者一次性手动播种（在干净的临时目录进行，使用有仓库内容写权限的 `GH_TOKEN` 或 `GITHUB_TOKEN`；推荐直接用已发布正式版 `vX.Y.Z` 的真实附件）：
 
@@ -214,7 +226,9 @@ scoop install https://raw.githubusercontent.com/shirosoralumie648/kiana/packages
 
 ## 自动发布功能版
 
-大功能使用 minor 版本，例如 v0.2.0。只修问题的使用 patch 版本，例如 v0.2.1。当前 `auto_release.py` 的 `PUBLISH` 为 `False`，自动流程会构建并验证候选包。推进 `master`、打标签和公开附件需要启用自动公开。
+功能版用 `minor`（如 v0.2.0），补丁版用 `patch`（如 v0.2.1）。[`auto_release.py`](../../scripts/auto_release.py) 已开启自动公开（`PUBLISH = True`）。合入 `dev` 后，只有同一提交的完整检查和候选包验证都通过，工作流才会快进 `master`、打标签并公开附件。
+
+v0.2.0 合入前，先用默认服务地址走通设备登录，核对仓库变量 `KIANA_DEFAULT_CLOUD_ORIGIN` 和 `KIANA_CATALOG_PUBLIC_KEY`。在待发布提交上运行 `CATALOG_ORIGIN="$KIANA_DEFAULT_CLOUD_ORIGIN" CATALOG_PUBLIC_KEY="$KIANA_CATALOG_PUBLIC_KEY" python3 -B scripts/catalog_refresh/tool.py release`，确认线上签名清单的版本、长度和摘要与随包目录一致。未设置公钥时脚本只检查随包目录，仍需单独完成线上验证。
 
 在交付该功能的最后一个 PR 中提升版本号，触发候选流程。
 
@@ -230,8 +244,8 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 | --- | --- | --- |
 | 1. 等变绿 | `gate-check`、`cloud` 和 `Kiana IDE` 在同一个提交上都通过，而且[跑过完整测试](10-engineering-operations.md#只改文档时跑什么) | 不开始。修好后的新提交会接上 |
 | 2. 构建 | 建 `release/v版本号` 分支，构建全部平台，真实安装一遍 | 不公开。同一个提交不会反复重试 |
-| 3. 更新 `master`（启用自动公开后） | 再核对一次检查结果，只前进，不强推。目录数据有变化时另行触发模型目录工作流 | 不打标签 |
-| 4. 发布（启用自动公开后） | 打标签，复用刚验证过的文件，生成构建证明后公开 | 保留草稿，可以重跑失败的任务 |
+| 3. 更新 `master` | 再核对一次检查结果，只前进，不强推。目录数据有变化时另行触发模型目录工作流 | 不打标签 |
+| 4. 发布 | 打标签，复用刚验证过的文件，生成构建证明后公开 | 保留草稿，可以重跑失败的任务 |
 
 发布前运行 `python3 -B scripts/live_models.py release-checklist`，核对[真模型渠道通过表](12-validation.md#真模型测试与回放)里每个渠道最后一次通过日期；没有记录或超过 90 天的渠道按“没测”处理。
 
@@ -241,7 +255,7 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 - **排队**：一次只发一个，旧版本先发。上次最慢的 Intel Mac 用了 3 小时 47 分。
 - **大版本不会自动发**：第一位数字变了就停下，等用户确认后走下面的步骤。
 - **先看会发什么**：`python3 scripts/auto_release.py next --plan`，只查看，不改任何东西。
-- **自动公开开关**：修改 `auto_release.py` 的 `PUBLISH` 并合进 `dev`。只有 `True` 才执行候选验证后的公开步骤。
+- 要暂时只构建和验证候选包，可以将 `PUBLISH` 设为 `False` 并合进 `dev`。若候选包验证成功却未找到标签，请按脚本给出的链接检查发布记录，不要移动现有标签。
 - **工作流文件以 `master` 为准**：GitHub 只用 `master` 上的 `release-auto.yml`，改了它要等下次发布才生效。脚本用 `dev` 上的。
 - **分支保护**：给 `master` 只开“禁止删除”和“禁止强推”。如果还要求必须经过 PR，自动更新会被拦下。
 
@@ -349,7 +363,7 @@ python3 scripts/release.py bump minor   # 只修问题用 patch
 | 本机 IDE/Work 协议 | `kiana-session`、`kiana-server`、`kiana-host` 与 IDE 客户端 | 核对 `protocol/manifest.json`、操作映射、schema 版本和能力协商 |
 | 用户设置 | `kiana-config` | 新字段要有默认、验证、迁移和诊断行为；检查 `schemas/settings.schema.json` |
 | 会话与 Work 持久化 | `kiana-session-core`、`kiana-session` | 识别读写两端、旧数据版本、迁移失败及崩溃恢复语义 |
-| 独立工作台数据 | `kiana-session` | 本机派工 v1 到 v4 在普通写入时迁至 v5，团队工单至少需要 v6，派工活动需要 v7。团队 v1 和 v2 独立存储，PMP 规划及模型简报使用 v2。降级前保留备份。会话的问答索引缺失只影响自动选取历史 |
+| 独立工作台数据 | `kiana-session` | v0.2.0 可读[项目组合 v1 到 v13](#personal-pm-本地数据兼容)，查看清单不改写档案。团队 v1 和 v2 独立存储，PMP 规划及模型简报使用 v2。降级前保留备份。会话的问答索引缺失只影响自动选取历史 |
 | 本机工作台网页 | `kiana-server`、`kiana-coding-agent` | 页面和 Host 随同一可执行文件更新。独立回环监听，临时链接，项目接单、个人设置分别在启动时授权。没有并入通用 daemon 或远程协议 |
 | SDK 公共 API | `crates/kiana-sdk/`、`sdks/python/`、`sdks/typescript/` | 三语言语义与错误类型保持可比，分别更新版本与发布说明 |
 | Codex TUI 上游 | `scripts/build_codex_ui.py` 与固定 `third_party/codex/REVISION` | 更新 pin 后重新核对构建补丁、协议边界、许可证和各平台产物 |

@@ -20,8 +20,8 @@ import gate_status
 from release import require, version
 from release_ci import api, full_gate, gh, gh_git_head, read_after_write, workflow_runs
 
-# False builds and verifies the candidate, then stops: nothing is tagged or public.
-PUBLISH = False
+# Automatic runs promote verified candidates. Set to False for a build-only rehearsal.
+PUBLISH = True
 RELEASE = "release.yml"
 LABEL = "release-failed"
 MAX_ATTEMPTS = 4
@@ -109,7 +109,10 @@ def choose(latest: str, waiting: dict[str, list[str]], checks: list[dict[str, st
         if before is None:
             return number, sha
         if before["conclusion"] == "success":
-            return f"{tag} 的安装包已经构建并验证过（{sha[:8]}），自动发布没有打开，所以没有公开。"
+            built = f"{tag} 的安装包已经构建并验证过（{sha[:8]}）。"
+            if PUBLISH:
+                return built + f"未找到标签，请检查该次发布记录：{before['html_url']}"
+            return built + "自动发布没有打开，所以没有公开。"
         said = f"{tag} 在 {sha[:8]} 上构建失败过，等修好后的新提交。"
     return said
 
