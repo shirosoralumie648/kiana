@@ -285,16 +285,7 @@ def update_regression(history, trend_number):
     print(f"新建 perf-regression issue #{made.get('number') if isinstance(made, dict) else '?'}")
 
 
-def report(input_path, date=None):
-    """读 perf.json，更新 perf-trend 的 30 天表，并按连续两晚规则维护 perf-regression。"""
-    record = load_record(input_path, date)
-    trend_issues = _open_issues(TREND_LABEL)
-    primary = trend_issues[0] if trend_issues else None
-    for extra in trend_issues[1:]:
-        _close(extra["number"])
-    history = parse_history(primary.get("body") if primary else "")
-    merged = merge_history(history, record)
-    body = render_trend_body(merged)
+def _write_trend(primary, body):
     if primary is not None:
         _api(f"issues/{primary['number']}", "PATCH", {"body": body})
         trend_number = primary["number"]
@@ -304,6 +295,35 @@ def report(input_path, date=None):
         made = _api("issues", "POST", {"title": TREND_TITLE, "body": body, "labels": [TREND_LABEL]})
         trend_number = made.get("number") if isinstance(made, dict) else None
         print(f"新建 perf-trend issue #{trend_number}")
+    return trend_number
+
+
+def report_failure(run_id):
+    """只替换表头上方的失败提示，不写入样本或判定性能回退。"""
+    repo = gate_status.slug()
+    if not repo or run_id <= 0:
+        raise PerfError("缺少仓库名或有效的运行编号")
+    issues = _open_issues(TREND_LABEL)
+    primary = issues[0] if issues else None
+    body = (primary.get("body") or "") if primary else render_trend_body([])
+    marker = "<!-- perf-measure-failed -->"
+    if body.startswith(marker):
+        body = body.partition("\n")[2]
+    url = f"https://github.com/{repo}/actions/runs/{run_id}"
+    _write_trend(primary, f"{marker} **最近一次性能基准未完成**，请查看[运行日志和产物]({url})。\n{body}")
+    return 0
+
+
+def report(input_path, date=None):
+    """读 perf.json，更新 perf-trend 的 30 天表，并按连续两晚规则维护 perf-regression。"""
+    record = load_record(input_path, date)
+    trend_issues = _open_issues(TREND_LABEL)
+    primary = trend_issues[0] if trend_issues else None
+    for extra in trend_issues[1:]:
+        _close(extra["number"])
+    history = parse_history(primary.get("body") if primary else "")
+    merged = merge_history(history, record)
+    trend_number = _write_trend(primary, render_trend_body(merged))
     update_regression(merged, trend_number)
     return 0
 
@@ -312,10 +332,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
 
-    collect_parser = commands.add_parser("collect", help="从三份测量日志算出四个数")
-    collect_parser.add_argument("--startup-log", action="append", default=[], required=True)
-    collect_parser.add_argument("--transcript-log", action="append", default=[], required=True)
-    collect_parser.add_argument("--streaming-log", action="append", default=[], required=True)
+    collect_parser = commands.add_parser("collect", help="从三组测量日志算出四个数")
+    for kind in ("startup", "transcript", "streaming"):
+        collect_parser.add_argument(f"--{kind}-log", action="extend", nargs="+", required=True)
     collect_parser.add_argument("--output", required=True)
     collect_parser.add_argument("--date")
     collect_parser.add_argument("--runner", default="")
@@ -324,6 +343,9 @@ def main(argv=None):
     report_parser = commands.add_parser("report", help="更新 30 天趋势和回退 issue")
     report_parser.add_argument("--input", required=True)
     report_parser.add_argument("--date")
+
+    failure_parser = commands.add_parser("failure", help="在趋势表上方标记测量或汇总失败")
+    failure_parser.add_argument("--run-id", type=int, required=True)
 
     args = parser.parse_args(argv)
     try:
@@ -338,8 +360,9 @@ def main(argv=None):
                 run_url=args.run_url,
             )
             return 0
-        report(args.input, date=args.date)
-        return 0
+        if args.command == "failure":
+            return report_failure(args.run_id)
+        return report(args.input, date=args.date)
     except PerfError as error:
         print(f"perf_report: {error}", file=sys.stderr)
         return 1
