@@ -8,7 +8,7 @@ use super::{DeltaBundle, MAX_UNTRACKED_COPY_BYTES, describe_patch_files, origin_
 use crate::subagent::isolation::apply_patch;
 #[cfg(unix)]
 use crate::subagent::isolation::apply_patch_modes;
-use crate::subagent::isolation::repository::run_git;
+use crate::subagent::isolation::repository::{git_path, run_git};
 
 pub(crate) struct TempWorktree {
     git_root: PathBuf,
@@ -123,7 +123,7 @@ fn run_temp_patch(
         std::env::temp_dir().join(format!("kiana-merge-patch-{}.patch", uuid::Uuid::new_v4()));
     std::fs::write(&file, patch).map_err(|e| e.to_string())?;
     let mut command = Command::new("git");
-    command.arg("-C").arg(temp_root).arg("apply");
+    command.arg("-C").arg(git_path(temp_root)).arg("apply");
     if check_only {
         command.arg("--check");
     }

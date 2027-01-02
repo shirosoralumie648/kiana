@@ -2,6 +2,117 @@
 
 use super::*;
 
+/// Git for Windows accepts ordinary drive and UNC paths. Only use a shorter
+/// spelling if it resolves back to the same directory.
+pub(super) fn git_path(path: &Path) -> PathBuf {
+    kiana_core::workspace_path::for_session(path.to_path_buf())
+}
+
+fn worktree_directory(canonical: PathBuf) -> Result<PathBuf, IsolationError> {
+    let path = kiana_core::workspace_path::for_session(canonical);
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(_, _))
+        ) {
+            return Err(IsolationError::unsupported(
+                IsolationMode::Worktree,
+                "cannot verify an ordinary Windows path for Git; use a shorter project or state directory on a drive or UNC share",
+            ));
+        }
+    }
+    Ok(path)
+}
+
+/// Resolve the existing parents before appending the not-yet-created worktree.
+/// Keep the spelling in the ownership record, Git command and child cwd identical.
+pub(super) fn worktree_roots(
+    ownership: &mut WorkspaceOwnership,
+    root: PathBuf,
+    state: PathBuf,
+) -> Result<(PathBuf, PathBuf, PathBuf), IsolationError> {
+    let root = worktree_directory(root)?;
+    let state = worktree_directory(state)?;
+    let git_root = git_toplevel(&root)?;
+    #[cfg(windows)]
+    let git_root = worktree_directory(git_root.canonicalize()?)?;
+    // The original root is the canonical project identity used by Resume and Fleet.
+    // Only the path for Git and the child workspace use the verified short spelling.
+    ownership.state_dir = state.clone();
+    Ok((root, state, git_root))
+}
+
+pub(super) fn add_worktree_error(error: IsolationError, path: &Path) -> IsolationError {
+    let IsolationError::GitCommand { stderr, .. } = error else {
+        return error;
+    };
+    let reason = format!("git worktree add failed: {stderr}");
+    #[cfg(windows)]
+    let reason = {
+        use std::os::windows::ffi::OsStrExt;
+        // Include the .git entry and terminating NUL in the legacy MAX_PATH length.
+        if path.join(".git").as_os_str().encode_wide().count() >= 260
+            || stderr.to_ascii_lowercase().contains("too long")
+        {
+            format!(
+                "{reason}. The worktree path may be too long for Git on Windows. Use a shorter project or state directory."
+            )
+        } else {
+            reason
+        }
+    };
+    #[cfg(not(windows))]
+    let _ = path;
+    IsolationError::unsupported(IsolationMode::Worktree, reason)
+}
+
+/// A recorded checkout may already be gone during rollback. In that case map
+/// only a normal suffix under the verified state root, including older Windows
+/// records that kept the extended prefix. Never rewrite an existing target.
+pub(super) fn ownership_target(path: &Path, canonical_state: &Path) -> PathBuf {
+    match path.canonicalize() {
+        Ok(target) => target,
+        Err(error) => {
+            if cfg!(windows)
+                && error.kind() == io::ErrorKind::NotFound
+                && let Some(relative) =
+                    kiana_core::workspace_path::strip_root(path, canonical_state)
+                && relative
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                return canonical_state.join(relative);
+            }
+            path.to_path_buf()
+        }
+    }
+}
+
+/// worktree 路径是否注册在 `git_root` 的 worktree 列表里。
+pub(super) fn worktree_registered(
+    git_root: &Path,
+    worktree: &Path,
+) -> Result<bool, IsolationError> {
+    let output = run_git(git_root, &["worktree", "list", "--porcelain"])?;
+    let target = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    for line in output.split(|byte| *byte == b'\n') {
+        let Some(rest) = line.strip_prefix(b"worktree ") else {
+            continue;
+        };
+        let listed = String::from_utf8_lossy(rest).trim().to_string();
+        if listed.is_empty() {
+            continue;
+        }
+        let candidate = std::fs::canonicalize(&listed).unwrap_or_else(|_| PathBuf::from(&listed));
+        if candidate == target {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn git_toplevel(root: &Path) -> Result<PathBuf, IsolationError> {
     let output = run_git(root, &["rev-parse", "--show-toplevel"]).map_err(|error| match error {
         IsolationError::GitCommand { .. } => IsolationError::NotGitRepository {
@@ -47,7 +158,7 @@ pub(super) fn git_head(root: &Path) -> Result<Option<String>, IsolationError> {
 pub(super) fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, IsolationError> {
     let output = Command::new("git")
         .arg("-C")
-        .arg(root)
+        .arg(git_path(root))
         .args(args)
         .output()
         .map_err(|error| IsolationError::GitUnavailable {
