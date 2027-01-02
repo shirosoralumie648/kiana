@@ -36,16 +36,34 @@ pub(super) fn is_read_tool(name: &str) -> bool {
     matches!(name, "read" | "grep" | "find" | "ls")
 }
 
+// Git can expand an 8.3 name in the parent session's cwd. Only accept the
+// spelling of an existing project root, never a subdirectory or a tool argument.
+pub(super) fn source_roots<'a>(source: &'a Path, cwd: &'a Path) -> Vec<&'a Path> {
+    let mut roots = vec![source];
+    if cfg!(windows)
+        && cwd != source
+        && cwd.is_absolute()
+        && !cwd
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        && let Ok(canonical) = source.canonicalize()
+        && cwd.canonicalize().is_ok_and(|path| path == canonical)
+    {
+        roots.push(cwd);
+    }
+    roots
+}
+
 pub(super) async fn scoped_pool(
     parent: &SubagentParentContext,
-    source: &Path,
+    sources: &[&Path],
     root: &Path,
     parent_policy: &ExecutionPolicy,
     configuration: &AgentConfiguration,
     batch: Option<Arc<ReadEvidence>>,
     workflow_read_only: bool,
 ) -> ToolPool {
-    let policy = scoped_policy(parent_policy, source, root, vec![root.into()]);
+    let policy = scoped_policy(parent_policy, sources, root, vec![root.into()]);
     let writable = !workflow_read_only
         && configuration.permission_mode != PermissionMode::ReadOnly
         && parent.permission_mode != PermissionMode::ReadOnly
@@ -87,7 +105,7 @@ pub(super) async fn scoped_pool(
             "bash" if writable => {
                 scoped_shell(
                     parent,
-                    source,
+                    sources,
                     root,
                     parent_policy,
                     configuration,
@@ -258,7 +276,7 @@ fn scoped_file_tool(
 
 async fn scoped_shell(
     parent: &SubagentParentContext,
-    source: &Path,
+    sources: &[&Path],
     root: &Path,
     policy: &ExecutionPolicy,
     configuration: &AgentConfiguration,
@@ -278,7 +296,7 @@ async fn scoped_shell(
                 .then_some(target)
         })
         .collect::<Option<Vec<_>>>()?;
-    let policy = scoped_policy(policy, source, root, roots);
+    let policy = scoped_policy(policy, sources, root, roots);
     let cwd = parent.cwd.clone();
     let sandbox = tokio::task::spawn_blocking(move || SandboxManager::new(policy, cwd))
         .await
@@ -307,30 +325,37 @@ async fn scoped_shell(
 
 fn scoped_policy(
     policy: &ExecutionPolicy,
-    source: &Path,
+    sources: &[&Path],
     root: &Path,
     writable: Vec<PathBuf>,
 ) -> SandboxPolicy {
     let parent_policy = policy.policy();
-    let canonical_source = (source != root)
-        .then(|| std::fs::canonicalize(source).ok())
-        .flatten();
+    let canonical_source = sources
+        .first()
+        .copied()
+        .filter(|&source| source != root)
+        .and_then(|source| source.canonicalize().ok());
     let inherit_unreadable = |scoped: SandboxPolicy| {
         scoped
             .with_readable_paths(parent_policy.readable_paths().to_vec())
             .with_inherited_unreadable_paths(parent_policy, |path| {
-                remap_unreadable_path(
-                    path,
-                    policy.cwd(),
-                    source,
-                    canonical_source.as_deref(),
-                    root,
-                )
+                sources
+                    .iter()
+                    .flat_map(|source| {
+                        remap_unreadable_path(
+                            path,
+                            policy.cwd(),
+                            source,
+                            canonical_source.as_deref(),
+                            root,
+                        )
+                    })
+                    .collect()
             })
     };
     let writable = match parent_policy.label() {
         "workspace-write" => {
-            intersect_writable_roots(parent_policy.writable_roots(), &writable, source, root)
+            intersect_writable_roots(parent_policy.writable_roots(), &writable, sources, root)
         }
         "danger-full-access"
             if policy
@@ -359,8 +384,9 @@ fn scoped_policy(
             .read_only_subpaths()
             .iter()
             .filter_map(|path| {
-                path.strip_prefix(source)
-                    .ok()
+                sources
+                    .iter()
+                    .find_map(|source| path.strip_prefix(source).ok())
                     .map(|relative| root.join(relative))
             }),
     );
@@ -376,16 +402,18 @@ fn scoped_policy(
 fn intersect_writable_roots(
     parent: &[PathBuf],
     requested: &[PathBuf],
-    source: &Path,
+    sources: &[&Path],
     root: &Path,
 ) -> Vec<PathBuf> {
     let mut result = Vec::new();
     for allowed in parent {
-        let mapped = if let Ok(relative) = allowed.strip_prefix(source) {
-            root.join(relative)
-        } else if source.starts_with(allowed) {
-            root.to_owned()
-        } else {
+        let Some(mapped) = sources.iter().find_map(|source| {
+            allowed
+                .strip_prefix(source)
+                .ok()
+                .map(|relative| root.join(relative))
+                .or_else(|| source.starts_with(allowed).then(|| root.to_owned()))
+        }) else {
             continue;
         };
         for candidate in requested {
@@ -543,48 +571,4 @@ fn denial(message: impl Into<String>) -> AgentToolError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scoped_policy_remaps_unreadable_paths_to_worktree_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("source");
-        let worktree = temp.path().join("worktree");
-        std::fs::create_dir_all(source.join("secrets")).unwrap();
-        std::fs::create_dir_all(worktree.join("secrets")).unwrap();
-        let source = std::fs::canonicalize(&source).unwrap();
-        let worktree = std::fs::canonicalize(&worktree).unwrap();
-
-        let parent_sandbox = SandboxPolicy::workspace_write(&source)
-            .with_unreadable_paths(vec![source.join("secrets")]);
-        let parent_policy = ExecutionPolicy::new(parent_sandbox, &source);
-
-        let mapped = scoped_policy(&parent_policy, &source, &worktree, vec![worktree.clone()]);
-        let unreadable = mapped.unreadable_paths();
-        assert!(unreadable.contains(&source.join("secrets")));
-        assert!(unreadable.contains(&worktree.join("secrets")));
-
-        let worker_policy = ExecutionPolicy::new(mapped, &worktree);
-        assert!(
-            !worker_policy
-                .resolve(
-                    "read",
-                    &ToolInput::FileRead {
-                        paths: &[worktree.join("secrets/key.txt")],
-                    },
-                )
-                .is_allowed()
-        );
-        assert!(
-            worker_policy
-                .resolve(
-                    "read",
-                    &ToolInput::FileRead {
-                        paths: &[worktree.join("README.md")],
-                    },
-                )
-                .is_allowed()
-        );
-    }
-}
+mod tests;

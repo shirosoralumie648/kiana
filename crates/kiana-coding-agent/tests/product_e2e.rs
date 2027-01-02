@@ -1863,7 +1863,7 @@ impl PlanTerminal {
         use std::os::fd::{AsRawFd, FromRawFd};
 
         let (mut master_fd, mut slave_fd) = (-1, -1);
-        let size = libc::winsize {
+        let mut size = libc::winsize {
             ws_row: 36,
             ws_col: 120,
             ws_xpixel: 0,
@@ -1875,8 +1875,8 @@ impl PlanTerminal {
                 &mut master_fd,
                 &mut slave_fd,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
+                std::ptr::null_mut(),
+                &raw mut size,
             )
         };
         assert_eq!(result, 0, "openpty: {}", std::io::Error::last_os_error());

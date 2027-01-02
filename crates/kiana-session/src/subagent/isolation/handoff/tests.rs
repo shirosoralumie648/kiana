@@ -67,10 +67,7 @@ fn git_bytes(repo: &Path, args: &[&str]) -> Vec<u8> {
 }
 
 fn init_repo(path: &Path) {
-    std::fs::create_dir_all(path).expect("repo dir");
-    git(path, &["init", "-q"]);
-    git(path, &["config", "user.email", "test@example.com"]);
-    git(path, &["config", "user.name", "Test"]);
+    crate::subagent::isolation::repository::init_test_repository(path);
     std::fs::write(
         path.join("base.txt"),
         b"line1\nline2\nline3\nline4\nline5\n",
@@ -847,10 +844,7 @@ fn ignored_nested_repository_is_reconstructed_before_patch_validation() {
     git(&repo, &["commit", "-q", "-m", "ignore vendor checkout"]);
 
     let vendor = repo.join("vendor");
-    std::fs::create_dir_all(&vendor).unwrap();
-    git(&vendor, &["init", "-q"]);
-    git(&vendor, &["config", "user.email", "test@example.com"]);
-    git(&vendor, &["config", "user.name", "Test"]);
+    crate::subagent::isolation::repository::init_test_repository(&vendor);
     std::fs::write(vendor.join("dep.txt"), b"base\n").unwrap();
     git(&vendor, &["add", "."]);
     git(&vendor, &["commit", "-q", "-m", "nested init"]);

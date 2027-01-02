@@ -70,7 +70,9 @@ git push origin origin/dev:refs/heads/master
 | 1 | 暂停普通派工。已有批次就锁定功能范围，保留在途工作，只处理阻塞项和验收。没有在验批次时按提示切批或先同步 `dev`。 |
 | 2 | 范围未知。核对开放的批次、网络和本地提交，补全历史后重试。 |
 
-清单按 `next` 第一父链的实际合入顺序列出最早 10 条，PR 内多个提交只算一条。直接推送、合回和等效修复也占一条，无法识别 PR 号时显示提交号。工具在隔离目录试合截止提交与基线。若结果与基线相同，跳过这组空改动，继续检查后面的提交。有冲突就停在该组，先处理冲突。已有批次时以该批次头为基线，只预览批次以外的提交，合进 `dev` 后重算。
+没有在验批次时，先找本次 `dev` 已同步回 `next` 的位置。如果合并提交的第二父提交就是当前 `dev`，并且该合并与两个父提交的文件树三者一致，就从它之后开始计数。合并时仍有差异、丢弃了第一父提交的变化，或正在验收批次时，保留原有的分组试合和冲突提示。
+
+清单按 `next` 第一父链的实际合入顺序列出最早 10 条，PR 内多个提交只算一条。待验范围内的直接推送、合回和等效修复也占一条，无法识别 PR 号时显示提交号。工具在隔离目录试合截止提交与基线。若结果与基线相同，跳过这组空改动，继续检查后面的提交。有冲突就停在该组，先处理冲突。已有批次时以该批次头为基线，只预览批次以外的提交，合进 `dev` 后重算。
 
 1. 先确认没有在验的批次。用清单中的完整提交号执行 `git switch -c batch/日期 <截止提交>`。如果截止提交缺少前批修复，执行 `git merge --no-ff <dev 基线提交>` 并核对合并结果。检查与基线的实际差异，空批不提。把基线、截止提交和验收项写进目标为 `dev` 的 PR。新功能留给下一批，验收期间不把最新的 `next` 合进来。
 2. 按改动先跑针对性测试，PR 上跑全部检查。同时把这批碰到的功能[从用户入口真的走一遍](product/users-and-experience.md)。涉及 Agent 时，用临时项目核对读写、命令审批、拒绝后文件不变、撤销和重开会话，说明用的是真模型还是模拟回复。
@@ -424,9 +426,11 @@ python3 -B scripts/check_terminal_leaks.py cargo test --locked --workspace
 
 检查用的编译缓存只在推送 `dev` 时保存，PR 只读。另外 `next` 的编译在推送 `next` 时存一份，发布构建每个平台存一份。仓库一共只有 10 GB，超了就删最久没用的，所以每晚检查、性能测试和真模型测试不存缓存。缓存的名字也算进任务里所有 `CARGO_` 开头的变量，共用一份缓存的任务要设得一样。
 
-每晚 [`nightly.yml`](../../.github/workflows/nightly.yml) 在 UTC 18:23 对 `dev` 跑 Windows 和 macOS 的全量 Rust 测试（`cargo nextest run --locked --workspace --profile ci --test-threads 4`），不参与白天的推送拦截。每轮开始只解析一次 `dev` 完整提交号，两个系统、快照检查和汇总都检出该版本及其失败名单。结果摘要写明各跑了多少条、跳过多少条；汇总核验两份摘要的完整提交号与计划版本一致，缺失或不一致时保留结果与失败详情，不自动关单。同一次夜里还有一个 Linux 的 `snapshots` 任务，跑 `cargo insta test --workspace --unreferenced=reject --check --test-runner nextest` 检查没人引用的快照（`--unreferenced=reject` 让未引用的快照直接判失败）。当前在这两个系统上过不了的测试记在 [`scripts/nightly_failures.txt`](../../scripts/nightly_failures.txt)，这份名单只许变短：修好一条就删掉对应行，名单里的测试不再失败或消失时夜检也会红。出现名单外失败、名单过期、测试报告缺失、任务失败或未引用快照检查失败时，`report` 任务会自动新建或更新一条带 `nightly-red` 标签的 issue；两个系统都通过且未引用快照检查也通过后自动关闭。手动触发用 `workflow_dispatch`。
+每晚 [`nightly.yml`](../../.github/workflows/nightly.yml) 在 UTC 18:23 对 `dev` 跑 Windows 和 macOS 的全量 Rust 测试（`cargo nextest run --locked --workspace --profile ci --test-threads 4`），不参与白天的推送拦截。每轮开始只解析一次 `dev` 完整提交号，两个系统、快照检查和汇总都检出该版本及其失败名单。结果摘要写明各跑了多少条、跳过多少条；汇总核验两份摘要的完整提交号与计划版本一致，缺失或不一致时保留结果与失败详情，不自动关单。同一次夜里还有一个 Linux 的 `snapshots` 任务，跑 `cargo insta test --workspace --unreferenced=reject --check --test-runner nextest` 检查没人引用的快照（`--unreferenced=reject` 让未引用的快照直接判失败）。快照检查使用与白天相同的 `ci` 配置，最多同时跑 4 条测试，失败后最多重跑 2 次。配置和终端主题测试自行读取的对照文件放在各包的 `tests/golden/*.txt`，只有交给 insta 管理的快照才使用 `.snap`。配置测试比对失败时会在原文件旁写出 `.txt.new`，核对差异后再决定是否替换原文件。当前在这两个系统上过不了的测试记在 [`scripts/nightly_failures.txt`](../../scripts/nightly_failures.txt)，这份名单只许变短：修好一条就删掉对应行，名单里的测试不再失败或消失时夜检也会红。出现名单外失败、名单过期、测试报告缺失、任务失败或未引用快照检查失败时，`report` 任务会自动新建或更新一条带 `nightly-red` 标签的 issue；两个系统都通过且未引用快照检查也通过后自动关闭。手动触发用 `workflow_dispatch`。
 
 每晚 [`perf.yml`](../../.github/workflows/perf.yml) 在固定 `ubuntu-24.04` 上用正式版编译设置测 `--help` 冷启动、第一屏、2,000 行一帧、流式一帧，写进 `perf-trend` issue 的最近 30 天表；连续两晚比前 7 晚中位数慢 20% 以上才开 `perf-regression` issue。PR 的 `perf-smoke` 只跑两个 bench 的 `--smoke` 确认没坏，不看快慢。汇总和判定在 [`scripts/perf_report.py`](../../scripts/perf_report.py)。手动触发用 `workflow_dispatch`。
+
+每晚检查会把各系统的失败总数和常见测试程序写入 `nightly-red` 记录。名单太长时只展示部分名称，写明省略数量。完整名单可从对应运行的 `nightly-windows` 或 `nightly-macos` 产物中下载。如果一个任务被取消，汇总仍会标明它没跑完，其他任务的失败照常记录。读取或写入记录失败时，`report` 任务会报错。
 
 以下命令对应仓库质量门禁中的常用检查。
 

@@ -682,6 +682,8 @@ python3 scripts/check_i18n_catalog.py
 
 ## 性能基准
 
+`perf_report.py collect` 按启动、长对话和流式输出接收三组日志。每个参数后可以列出多个文件，也可以重复给同一参数。夜间任务取每组三轮测量的中位数。测量或汇总失败时，保留已经写出的原始日志，在 `perf-trend` 记录本次运行链接。失败的夜晚不补数字，不改变已有的回退提醒。 下次汇总成功后，趋势表上方的失败提示会消失。
+
 两个 Criterion-free 的 bench 用 `harness = false`，`cargo bench` 会直接运行（加 `-- --smoke` 是 PR 冒烟用的快速档）。本机命令：
 
 ```bash

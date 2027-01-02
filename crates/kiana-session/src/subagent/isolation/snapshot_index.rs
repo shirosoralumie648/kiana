@@ -88,7 +88,7 @@ pub(super) fn run_git_env(
 ) -> Result<Vec<u8>, IsolationError> {
     let output = Command::new("git")
         .arg("-C")
-        .arg(root)
+        .arg(super::git_path(root))
         .envs(envs.iter().map(|(key, value)| (key, value)))
         .args(args)
         .output()
@@ -114,7 +114,7 @@ fn hash_object_stdin(repo: &Path, bytes: &[u8]) -> Result<String, IsolationError
 
     let mut child = Command::new("git")
         .arg("-C")
-        .arg(repo)
+        .arg(super::git_path(repo))
         .args(["hash-object", "-w", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

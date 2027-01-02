@@ -386,11 +386,14 @@ class ReportCase(TempCase):
         self.issues = []
         self.made = 99
         self.api_error = None
+        self.rejected = None
 
     def api(self, path, method="GET", data=None, raw=False):
         self.calls.append((method, path, data))
         if self.api_error:
             raise self.api_error
+        if self.rejected == (method, path):
+            return None
         if method == "GET" and path.startswith("issues?labels="):
             return list(self.issues)
         if method == "POST" and path == "issues":
@@ -700,6 +703,7 @@ class ReportCase(TempCase):
         self.assertIn("Windows 未完成", body)
         self.assertIn("macOS 失败", body)
         self.assertIn("任务 cancelled，不算绿", body)
+        self.assertIn("没跑完", body)
         self.assertIn("a::mac", body)
 
     def test_missing_summary_is_red_and_uses_planned_sha(self):
@@ -786,16 +790,109 @@ class ReportCase(TempCase):
         self.assertIn("三部分", writes[0][2]["body"])
         self.assertIn("失败名单：", self.step_text())
 
-    def test_report_exception_is_a_warning_and_exit_zero(self):
+    def test_long_failure_lists_keep_counts_and_the_run_marker_on_create_and_update(self):
+        self.write_summary("nightly-macos", "macos")
+        for count in (700, 5000):
+            names = [f"kiana-core::suite::case_{i:04d}_{'长' * 100}" for i in range(count)]
+            self.write_summary(
+                "nightly-windows", "windows", ok=False, ran=count, passed=0, failed=count, new_failures=names
+            )
+            self.assertEqual(self.run_report(run_number=str(count)), 0)
+            method, path, data = self.writes()[-1]
+            self.assertEqual((method, path), ("POST", "issues") if count == 700 else ("PATCH", "issues/99"))
+            body = data["body"]
+            self.assertLessEqual(len(body.encode()), 65536)
+            self.assertIn(f"| Windows | 失败 | {count} | 2 | 0 | {count} | 0 | {count} |", body)
+            self.assertIn(f"`kiana-core::suite` {count} 条", body)
+            shown = sum(name in body for name in names)
+            self.assertGreater(shown, 0)
+            self.assertLessEqual(shown, 50)
+            self.assertIn(f"省略 {count - shown} 条", body)
+            self.assertIn("nightly-windows", body)
+            self.assertEqual(nightly_report.seen_run(data), count)
+
+    def test_limits_also_cover_errors_known_and_stale_failures_on_both_platforms(self):
+        names = [f"suite::case_{i:04d}_{'甲' * 100}" for i in range(700)]
+        for platform in nightly_report.PLATFORMS:
+            self.write_summary(
+                platform, platform, ok=False, error="错" * 70000, known_failures=names, stale_failures=names
+            )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.run_report(), 0)
+        body = self.issues[0]["body"]
+        self.assertLessEqual(len(body.encode()), 65536)
+        self.assertIn("nightly-windows", body)
+        self.assertIn("nightly-macos", body)
+        self.assertIn("名单内失败", body)
+        self.assertIn("过期名单", body)
+        self.assertEqual(nightly_report.seen_run(self.issues[0]), 7)
+
+    def test_unconfirmed_github_read_create_and_update_fail_the_report(self):
+        self.write_summary("windows", "windows", ok=False, new_failures=["suite::test"])
+        self.write_summary("macos", "macos")
+        for request in (
+            ("GET", "issues?labels=nightly-red&state=open&per_page=5"),
+            ("POST", "issues"),
+            ("PATCH", "issues/2"),
+        ):
+            self.calls.clear()
+            self.rejected = request
+            if request[0] == "PATCH":
+                self.issues = [{"number": 2, "body": "<!-- nightly-red run=1 -->"}]
+            buffer = io.StringIO()
+            with self.subTest(request=request), contextlib.redirect_stdout(buffer):
+                self.assertNotEqual(self.run_report(), 0)
+                self.assertIn("::error::", buffer.getvalue())
+                self.assertIn(" ".join(request), buffer.getvalue())
+                self.assertEqual(self.calls[-1][:2], request)
+                if request[0] == "GET":
+                    self.assertEqual(self.writes(), [])
+
+    def test_report_exception_fails_the_job(self):
         self.write_summary("nightly-windows", "windows", ok=False, new_failures=["a::b"], error="名单外失败 1 条")
         self.write_summary("nightly-macos", "macos")
         self.api_error = RuntimeError("boom")
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             code = self.run_report()
-        self.assertEqual(code, 0)
-        self.assertIn("::warning::", buffer.getvalue())
+        self.assertNotEqual(code, 0)
+        self.assertIn("::error::", buffer.getvalue())
         self.assertIn("boom", buffer.getvalue())
+
+    def test_rejected_issue_shows_github_validation_reason_without_the_submitted_body(self):
+        payload = {
+            "message": "Validation Failed",
+            "errors": [{"field": "body", "message": "body is too long", "value": "submitted text"}],
+        }
+        reply = mock.Mock(returncode=1, stderr="gh: Validation Failed (HTTP 422)", stdout=json.dumps(payload))
+        capture = io.StringIO()
+        with (
+            mock.patch.object(gate_status, "slug", return_value="owner/repo"),
+            mock.patch.dict(os.environ, GITHUB_ACTIONS="true"),
+            mock.patch("shutil.which", return_value="gh"),
+            mock.patch("subprocess.run", return_value=reply) as post,
+            contextlib.redirect_stderr(capture),
+        ):
+            self.assertIsNone(gate_status.api("issues", "POST", {"body": "submitted text"}))
+        post.assert_called_once()
+        self.assertIn("HTTP 422", capture.getvalue())
+        self.assertIn("body is too long", capture.getvalue())
+        self.assertNotIn("submitted text", capture.getvalue())
+
+    def test_http_rejection_without_gh_shows_reason_and_returns_failure(self):
+        payload = io.BytesIO(b'{"message":"write was rejected"}')
+        error = gate_status.urllib.error.HTTPError("url", 403, "Forbidden", {}, payload)
+        capture = io.StringIO()
+        with (
+            mock.patch.object(gate_status, "slug", return_value="owner/repo"),
+            mock.patch.dict(os.environ, GITHUB_ACTIONS="true"),
+            mock.patch("shutil.which", return_value=None),
+            mock.patch("urllib.request.urlopen", side_effect=error),
+            contextlib.redirect_stderr(capture),
+        ):
+            self.assertIsNone(gate_status.api("issues/9", "PATCH", {"body": "example"}))
+        self.assertIn("HTTP 403", capture.getvalue())
+        self.assertIn("write was rejected", capture.getvalue())
 
 
 class WorkflowTests(unittest.TestCase):
@@ -891,13 +988,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("KIANA_ENV_DAEMON", snapshots)
         self.assertIn("cargo install cargo-insta --version 1.49.0 --locked", snapshots)
         self.assertIn(
-            "cargo insta test --workspace --unreferenced=reject --check --test-runner nextest",
+            "        env:\n"
+            "          NEXTEST_PROFILE: ci\n"
+            '          NEXTEST_TEST_THREADS: "4"\n'
+            "        run: cargo insta test --workspace --unreferenced=reject --check --test-runner nextest",
             snapshots,
         )
         report = self.job(text, "report")
         self.assertIn("grep -Fx 'NIGHTLY_VERSION_EVIDENCE = 1' scripts/nightly_report.py", report)
         self.assertIn("needs: [resolve, windows, macos, snapshots]", report)
-        self.assertIn("if: ${{ !cancelled() && needs.resolve.result == 'success' }}", report)
+        self.assertIn("if: ${{ always() && needs.resolve.result == 'success' }}", report)
+        self.assertNotIn("!cancelled()", report)
         self.assertIn("runs-on: ubuntu-24.04", report)
         self.assertIn("timeout-minutes: 10", report)
         self.assertIn("actions: read", report)

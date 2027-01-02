@@ -191,7 +191,7 @@ fn check_patch(repo: &Path, patch: &[u8]) -> Result<(), String> {
     std::fs::write(&file, patch).map_err(|e| e.to_string())?;
     let output = Command::new("git")
         .arg("-C")
-        .arg(repo)
+        .arg(super::super::git_path(repo))
         .args(["apply", "--check", "--binary", "--whitespace=nowarn"])
         .arg(&file)
         .output();
@@ -261,7 +261,7 @@ pub(crate) fn workspace_fingerprint(git_root: &Path) -> String {
     ] {
         let out = Command::new("git")
             .arg("-C")
-            .arg(git_root)
+            .arg(super::super::git_path(git_root))
             .args(args)
             .output();
         if let Ok(out) = out {

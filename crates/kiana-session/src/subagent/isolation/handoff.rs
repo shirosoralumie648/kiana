@@ -69,7 +69,7 @@ fn git_info_exclude(repo_root: &Path) -> Option<PathBuf> {
     }
     let output = Command::new("git")
         .arg("-C")
-        .arg(repo_root)
+        .arg(super::git_path(repo_root))
         .args(["rev-parse", "--git-common-dir"])
         .output()
         .ok()?;

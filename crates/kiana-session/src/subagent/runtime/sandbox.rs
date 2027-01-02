@@ -32,11 +32,17 @@ use crate::workspace_confinement::{SPACE_PATH_DENIAL, WorkspaceConfinement};
 use super::{SubagentError, SubagentParentContext, SubagentPermissionContext, ToolPool};
 
 pub(crate) fn bind_permission_root(policy: &mut PermissionPolicy, source: &Path, root: &Path) {
+    bind_permission_roots(policy, &[source], root);
+}
+
+pub(crate) fn bind_permission_roots(policy: &mut PermissionPolicy, sources: &[&Path], root: &Path) {
     policy.workspace_roots = vec![root.into()];
-    if source == root {
+    if sources == [root] {
         return;
     }
-    let canonical_source = std::fs::canonicalize(source).ok();
+    let canonical_source = sources
+        .first()
+        .and_then(|source| source.canonicalize().ok());
     let rules = policy
         .rules
         .iter()
@@ -53,9 +59,10 @@ pub(crate) fn bind_permission_root(policy: &mut PermissionPolicy, source: &Path,
             if *decision == RuleDecision::Allow {
                 return None;
             }
-            let relative = [Some(source), canonical_source.as_deref()]
-                .into_iter()
-                .flatten()
+            let relative = sources
+                .iter()
+                .copied()
+                .chain(canonical_source.as_deref())
                 .find_map(|base| {
                     prefix
                         .strip_prefix(base)

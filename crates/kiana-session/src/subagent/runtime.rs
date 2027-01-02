@@ -33,7 +33,9 @@ mod tool_scope;
 
 use receipts::ExecutionOutcome;
 use resume_workspace::resume_workspace;
-pub(crate) use sandbox::{SandboxSnapshot, bind_permission_root, remap_unreadable_path};
+pub(crate) use sandbox::{
+    SandboxSnapshot, bind_permission_root, bind_permission_roots, remap_unreadable_path,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

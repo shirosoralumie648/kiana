@@ -123,7 +123,7 @@ impl Terminal {
 
     fn spawn_inner(mut cmd: Command, cols: u16, rows: u16, controlling: bool) -> Self {
         let (mut master, mut slave) = (-1, -1);
-        let size = libc::winsize {
+        let mut size = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
@@ -136,7 +136,7 @@ impl Terminal {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &size,
+                &raw mut size,
             )
         };
         assert_eq!(status, 0, "openpty: {}", io::Error::last_os_error());

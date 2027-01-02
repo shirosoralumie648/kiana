@@ -106,12 +106,8 @@ class CollectTests(TempCase):
             self.write(f"s{i}.log", startup_text(help_cold=value, first_frame=100.0 + value))
             for i, value in enumerate((10.0, 20.0, 30.0))
         ]
-        transcripts = [
-            self.write(f"t{i}.log", transcript_text(value)) for i, value in enumerate((1.0, 2.0, 3.0))
-        ]
-        streamings = [
-            self.write(f"x{i}.log", streaming_text(value)) for i, value in enumerate((4.0, 5.0, 6.0))
-        ]
+        transcripts = [self.write(f"t{i}.log", transcript_text(value)) for i, value in enumerate((1.0, 2.0, 3.0))]
+        streamings = [self.write(f"x{i}.log", streaming_text(value)) for i, value in enumerate((4.0, 5.0, 6.0))]
         output = self.tmp / "perf.json"
         payload = perf_report.collect(
             startups,
@@ -166,6 +162,29 @@ class CollectTests(TempCase):
         )
         self.assertEqual(code, 1)
         self.assertFalse(output.exists())
+
+    def test_collect_accepts_three_files_per_option_and_repeated_options(self):
+        groups = []
+        for kind, make in (("startup", startup_text), ("transcript", transcript_text), ("streaming", streaming_text)):
+            paths = [str(self.write(f"{kind}-{i}.log", make(value))) for i, value in enumerate((3.0, 1.0, 2.0))]
+            groups.append((f"--{kind}-log", paths))
+        output = self.tmp / "perf.json"
+        for repeat in (False, True):
+            with self.subTest(repeat=repeat):
+                args = ["collect", "--output", str(output)]
+                for flag, paths in groups:
+                    if repeat:
+                        args.extend([flag, paths[0], flag, *paths[1:]])
+                    else:
+                        args.extend([flag, *paths])
+                self.assertEqual(perf_report.main(args), 0)
+                payload = json.loads(output.read_text(encoding="utf-8"))
+                for metric in perf_report.METRICS:
+                    self.assertEqual(len(payload["samples"][metric]), 3)
+                for metric in ("help_cold_ms", "transcript_frame_ms", "streaming_frame_ms"):
+                    self.assertEqual(payload["samples"][metric], [3.0, 1.0, 2.0])
+                    self.assertEqual(payload["metrics"][metric], 2.0)
+                output.unlink()
 
     def test_main_writes_the_payload(self):
         startup = self.write("s.log", startup_text())
@@ -361,11 +380,15 @@ class ReportCase(TempCase):
         path.write_text(json.dumps({"date": date, "metrics": values}), encoding="utf-8")
         return path
 
-    def run_report(self, path):
-        with mock.patch.object(gate_status, "api", self.api), mock.patch.object(
-            gate_status, "slug", return_value="owner/repo"
+    def run_command(self, *args):
+        with (
+            mock.patch.object(gate_status, "api", self.api),
+            mock.patch.object(gate_status, "slug", return_value="owner/repo"),
         ):
-            return perf_report.main(["report", "--input", str(path)])
+            return perf_report.main(list(args))
+
+    def run_report(self, path):
+        return self.run_command("report", "--input", str(path))
 
     def trend_issues(self):
         return [issue for issue in self.issues if "perf-trend" in issue.get("labels", [])]
@@ -378,6 +401,35 @@ class ReportCase(TempCase):
 
 
 class ReportTests(ReportCase):
+    def test_failed_measurement_opens_trend_without_a_sample(self):
+        self.assertEqual(self.run_command("failure", "--run-id", "123"), 0)
+        (issue,) = self.trend_issues()
+        self.assertIn("https://github.com/owner/repo/actions/runs/123", issue["body"])
+        self.assertEqual(perf_report.parse_history(issue["body"]), [])
+        self.assertEqual(self.regression_issues(), [])
+
+    def test_failed_measurement_preserves_samples_and_regression_until_recovery(self):
+        history = daily([10, 10, 10, 15, 15])
+        trend = self.add_issue(1, ["perf-trend"], perf_report.render_trend_body(history))
+        regression = self.add_issue(2, ["perf-regression"], "original")
+        for run_id in (456, 457):
+            self.assertEqual(self.run_command("failure", "--run-id", str(run_id)), 0)
+        self.assertEqual(self.trend_issues(), [trend])
+        self.assertNotIn("/runs/456", trend["body"])
+        self.assertIn("/runs/457", trend["body"])
+        self.assertEqual(perf_report.parse_history(trend["body"]), history)
+        self.assertEqual(regression["state"], "open")
+        self.assertEqual(regression["body"], "original")
+        self.assertEqual(self.run_report(self.write_input()), 0)
+        self.assertNotIn("/runs/457", trend["body"])
+
+    def test_failed_measurement_rejects_missing_run_and_surfaces_api_errors(self):
+        self.assertEqual(self.run_command("failure", "--run-id", "0"), 1)
+        self.assertEqual(self.calls, [])
+        self.api_error = RuntimeError("offline")
+        self.assertEqual(self.run_command("failure", "--run-id", "457"), 1)
+        self.assertEqual(self.issues, [])
+
     def test_creates_trend_issue_when_none_exists(self):
         code = self.run_report(self.write_input())
         self.assertEqual(code, 0)
@@ -512,6 +564,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("--streaming-log perf-logs/streaming-*.log", measure)
         self.assertIn("--output perf.json", measure)
         self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", measure)
+        upload = measure.split("actions/upload-artifact@", 1)[1]
+        self.assertIn("if: ${{ !cancelled() }}", upload)
+        self.assertIn("perf-logs/", upload)
+        self.assertIn("if-no-files-found: error", upload)
 
         report = self.job(text, "report")
         self.assertIn("needs: measure", report)
@@ -521,6 +577,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", report)
         self.assertIn("scripts/perf_report.py report --input perf.json", report)
         self.assertIn("GH_TOKEN: ${{ github.token }}", report)
+        self.assertIn("if: ${{ !cancelled() }}", report)
+        self.assertIn("if: needs.measure.result == 'failure'", report)
+        self.assertIn('scripts/perf_report.py failure --run-id "$GITHUB_RUN_ID"', report)
+        self.assertEqual(report.count("if: needs.measure.result == 'success'"), 2)
 
     def test_gate_check_has_perf_smoke_job(self):
         text = (WORKFLOWS / "gate-check.yml").read_text(encoding="utf-8")

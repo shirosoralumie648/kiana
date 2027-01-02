@@ -220,13 +220,13 @@ pub(super) async fn execute_work_read(
         ["run-log" | "run-original" | "rework-brief", ..] => run_log::read(session, parts).await,
         [] | ["status"] => format_work_status(session).await,
         ["team"] => {
-            let base = crate::personal_home::team::command(session, "team").await?;
+            let base = Box::pin(crate::personal_home::team::command(session, "team")).await?;
             let history = session.performance_command(&[]).await.unwrap_or_else(|e| e);
             Ok(format!("{base}\n\n{history}"))
         }
         ["portfolio"] => session.desk_summary(),
         ["portfolio", target] => session.desk_summary_for(Some(target)),
-        ["incoming"] => session.desk_transfer(parts).await,
+        ["incoming"] => Box::pin(session.desk_transfer(parts)).await,
         ["outbox"] => session.desk_outbox().await,
         ["personal"] => session.personal_facts(&[]),
         ["agenda"] => session.personal_agenda(&[]),

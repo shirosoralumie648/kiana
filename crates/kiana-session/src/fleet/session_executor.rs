@@ -261,7 +261,9 @@ impl SessionFleetExecutor {
         let mut parent = self.session.subagent_parent_context();
         let source_root =
             crate::subagent::repository_root(&parent.cwd).unwrap_or_else(|_| parent.cwd.clone());
-        parent.cwd = std::fs::canonicalize(context.cwd())?;
+        let original_cwd =
+            std::mem::replace(&mut parent.cwd, std::fs::canonicalize(context.cwd())?);
+        let sources = tools::source_roots(&source_root, &original_cwd);
         let root = context.worktree().unwrap_or_else(|| source_root.clone());
         let root = std::fs::canonicalize(root)?;
         if context.workflow_read_only() {
@@ -271,11 +273,11 @@ impl SessionFleetExecutor {
         }
         parent.thinking_level = Some(requested);
         if let Some(policy) = &mut parent.permission_policy {
-            crate::subagent::runtime::bind_permission_root(policy, &source_root, &root);
+            crate::subagent::runtime::bind_permission_roots(policy, &sources, &root);
         }
         parent.tools = tools::scoped_pool(
             &parent,
-            &source_root,
+            &sources,
             &root,
             &self.session.execution_policy(),
             configuration,
