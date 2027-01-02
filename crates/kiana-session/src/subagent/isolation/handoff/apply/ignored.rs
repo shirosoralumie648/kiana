@@ -181,14 +181,6 @@ fn ignored_path_differs(copy_path: &Path, original_path: &Path) -> Result<bool, 
     }
 }
 
-fn display_relative(prefix: &Path, rel: &Path) -> String {
-    if prefix.as_os_str().is_empty() {
-        rel.display().to_string()
-    } else {
-        format!("{}/{}", prefix.display(), rel.display())
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn scan_ignored_side(
     target: &WorkspaceOwnership,
@@ -223,7 +215,7 @@ fn scan_ignored_side(
             found.insert(format!(
                 "`{}` 的 `{}`",
                 target.id,
-                display_relative(prefix, &rel)
+                crate::subagent::isolation::path_to_slash(&prefix.join(&rel))
             ));
         }
     }
