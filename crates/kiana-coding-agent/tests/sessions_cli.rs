@@ -778,7 +778,7 @@ fn legacy_resume_terminal_selects_and_migrates_the_listed_session() {
                 &mut master_fd,
                 &mut slave_fd,
                 std::ptr::null_mut(),
-                std::ptr::null(),
+                std::ptr::null_mut(),
                 &raw mut size,
             )
         },
