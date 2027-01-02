@@ -5,7 +5,7 @@
   "crates/kiana-ai/tests/openai_codex_stream.rs": 2300,
   "crates/kiana-ai/tests/providers.rs": 2121,
   "crates/kiana-codemode/tests/execution.rs": 2381,
-  "crates/kiana-codemode/tests/sandbox.rs": 2899,
+  "crates/kiana-codemode/tests/sandbox.rs": 2887,
   "crates/kiana-coding-agent/src/web/tools/fetch_tool/tests.rs": 4940,
   "crates/kiana-coding-agent/tests/args.rs": 2189,
   "crates/kiana-coding-agent/tests/product_e2e.rs": 3442,
