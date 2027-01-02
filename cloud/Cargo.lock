@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-json"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-pm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono-tz",
  "kiana-json",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kiana-json",
  "schemars",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "kiana-telemetry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http-body-util",
  "indexmap",

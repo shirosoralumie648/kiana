@@ -296,7 +296,7 @@ cargo build --locked --release -p kiana-coding-agent -p kiana-host
 
 ### 1.4 包管理器安装（Homebrew、Scoop、winget）
 
-包管理器清单来自本仓库专用的 orphan `packages` 分支（根目录只有 `Formula/kiana.rb` 和 `bucket/kiana.json`）。仓库主分支根目录也有这两份种子文件供审阅。**就绪状态：Homebrew 与 Scoop 均为「`packages` 分支首次播种后可用」**（winget 为「上架后可用」）。GitHub 远端目前还没有 `packages` 分支（`refs/heads/packages` 返回 404）：合并到 `dev`、非 `publish=true` 的候选构建以及 `auto_release.py` 中 `PUBLISH=False` 的自动流程都不会创建它。只有 `publish=true` 的正式非预发布 Release 发布成功（由 `release.yml` 的 `packages` 任务自动写入），或维护者按[发布与兼容性](../13-release-and-compatibility.md#包管理器清单元数据)手动播种一次后，分支才会出现。播种前执行下面的 Homebrew 块会在 `git clone` / `git fetch` 处以非零退出码中止（不会执行 `brew install`/`brew upgrade`），Scoop 的 JSON URL 则返回 HTTP 404；此时请先用上面的安装脚本。
+Homebrew 与 Scoop 在 `packages` 分支首次播种后可用，winget 在上架后可用。正式版发布成功后，工作流会把 `Formula/kiana.rb` 和 `bucket/kiana.json` 写入独立的 `packages` 分支。维护者也能按[发布与兼容性](../13-release-and-compatibility.md#包管理器清单元数据)手动播种。若分支还不存在，Homebrew 会在 `git clone` 或 `git fetch` 时停止，Scoop 会收到 HTTP 404。此时请先用上面的安装脚本。
 
 **Homebrew（`packages` 分支首次播种后可用）** 支持 macOS arm64、macOS x86_64 和 Linux x86_64。其他架构会由 formula 明确报错拒绝。因为上游 Homebrew 已不支持从 URL 直接加载 formula（会报 `FormulaUnavailableError` 或提示只支持按名称加载），下面把 `packages` 分支克隆到 tap 目录再安装（在子 shell 中运行，失败不会退出你当前的交互终端）。`packages` 不是仓库默认分支（默认分支是 `master`），所以块会把已有 tap 的抓取 refspec、当前分支和 `origin/HEAD` 都固定指向 `packages`（已有 `master` tap 或旧版本 tap 重跑本块也会切过来并升级）：
 
