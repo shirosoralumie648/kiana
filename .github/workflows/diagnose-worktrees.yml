@@ -1,0 +1,102 @@
+name: Verify Windows worktrees and Fleet handoff from issue 1297
+on:
+  push:
+    branches: [diag/verify-1297-5d0e6b0d]
+permissions:
+  contents: read
+env:
+  PYTHONUTF8: "1"
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: debuginfo
+jobs:
+  windows:
+    if: ${{ github.event.created && !github.event.deleted && github.run_attempt == 1 }}
+    runs-on: windows-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 5d0e6b0d764bf1ac04aa55344fa4aa298790b652
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.99.1"
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: nextest
+      - name: Install search tools
+        run: choco install fd ripgrep --yes --no-progress
+      - name: Build the programs that tests start
+        run: |
+          cargo build --locked -p kiana-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked -p kiana-codemode --example worker_process_exit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $daemon = Join-Path $env:GITHUB_WORKSPACE "target/debug/kiana-env.exe"
+          "KIANA_ENV_DAEMON=$daemon" >> $env:GITHUB_ENV
+      - name: Run the original 37 Windows failures and two new coverage cases
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess, re
+          prior = """
+          pm_v2_governance::maw_04_ultra_work_fans_out_isolated_builders_then_cross_checks_at_eighty_percent
+          pm_v2_governance::maw_09_sub_pm_escalates_and_charter_cannot_escape_frozen_boundaries
+          pm_v2_governance::maw_11_standard_work_runs_one_proposal_and_agent_mode_cannot_enable_ultra_work
+          subagent::isolation::handoff::tests::cancellation_during_merge_checks_stops_before_writing
+          subagent::isolation::handoff::tests::cancelled_apply_without_checks_does_not_write_or_run_executor
+          subagent::isolation::handoff::tests::create_modify_delete_rename_are_applied_and_copy_cleaned
+          subagent::isolation::handoff::tests::ignored_deliverables_block_apply_and_keep_copy
+          subagent::isolation::handoff::tests::individually_passing_changes_failing_together_leave_project_untouched
+          subagent::isolation::handoff::tests::merge_checks_keep_each_copys_origin_directory_and_dedup_by_dir_and_command
+          subagent::isolation::handoff::tests::merge_checks_use_injected_executor_and_never_fall_back_to_host_shell
+          subagent::isolation::handoff::tests::restart_keeps_copies_and_supports_diff_discard_and_tasks_commands
+          subagent::isolation::handoff::tests::resumed_run_keeps_earliest_baseline_and_earlier_changes
+          subagent::isolation::handoff::tests::tasks_apply_all_applies_every_retained_copy
+          subagent::isolation::handoff::tests::tasks_apply_all_can_combine_with_check
+          subagent::isolation::handoff::tests::uncommitted_user_changes_survive_and_conflicting_edits_are_rejected
+          subagent::isolation::tests::committed_and_gitignored_deliverables_count_as_workspace_changes
+          subagent::isolation::tests::workspace_changes_are_detected_and_retained_records_survive_sweep
+          subagent::isolation::tests::worktree_from_subdirectory_keeps_relative_cwd
+          subagent::isolation::tests::worktree_is_created_and_cleaned_up
+          subagent::runtime::sandbox::tests::worktree_rebinds_file_tools_shell_and_space_confinement
+          subagent::runtime::tests::dropping_an_isolated_runtime_cleans_the_worktree
+          subagent::runtime::tests::resume_maps_permission_roots_to_the_recorded_isolated_workspace
+          radiance_runtime_contract::fleet_and_workflow_events_push_live_and_work_engine_ops_execute_in_process
+          af_s2_fleet::maw_05_role_changes_apply_to_new_and_idle_fleet_agents
+          af_s2_fleet::maw_06_conflicting_batch_and_bounded_mailbox
+          af_s2_fleet::maw_06_durable_pause_restores_mail_tasks_and_worktree
+          af_s2_fleet::maw_06_fan_out_steer_patch_handoff_cancel_and_shared_tasks
+          af_s2_session_executor::native_fleet_enforces_scope_and_inherits_parent_tool_rules
+          af_s3_work::maw_04_work_handoff_reserves_and_tracks_a_second_budget
+          af_s3_work::worker_change_request_blocks_new_dispatch_and_is_idempotent
+          file_provenance::isolated_worktree_capture_delta_persists_hunks_and_attribution
+          subagent_runner::isolated_run_preserves_the_checkout_when_delta_capture_fails
+          subagent_runner::isolated_work_records_committed_and_untracked_file_changes
+          subagent_runner::retention_failure_is_reported_in_the_isolation_outcome
+          subagent_runner::spawn_subagent_cleans_an_unchanged_isolated_workspace
+          subagent_runner::task_reports_and_recreates_clean_isolation_on_continuation
+          work_engine::ultra_work_choice_pins_review_isolated_candidates_and_the_original_budget
+          """.split()
+          fresh = ["subagent::isolation::tests::ownership_lifecycle::worktree_round_trips_windows_paths", "subagent::isolation::tests::ownership_lifecycle::git_worktree_long_path_error_keeps_the_cause_and_suggests_a_shorter_path"]
+          tests = prior + fresh
+          assert len(set(tests))==39
+          expr = " | ".join("test(=" + name + ")" for name in tests)
+          r = subprocess.run(["cargo", "nextest", "run", "--locked", "-p", "kiana-session", "-p", "kiana-evals", "--profile", "ci", "--test-threads", "4", "-E", expr], stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+          log = re.sub(r"\x1b\[[0-9;]*m", "",r.stdout.decode(errors="replace"))
+          print(log[-30000:].encode('ascii','backslashreplace').decode('ascii'))
+          print("Checking all 37 previously failing cases and the two new ones")
+          bad=[]
+          for name in tests:
+           lines=[line.strip() for line in log.splitlines() if line.strip().endswith(" "+name)]
+           ok=any(re.search(r"\b(PASS|FLAKY|SLOW)\b",line) and "FAIL" not in line and ("PASS" in line or "FLAKY" in line) for line in lines)
+           if not ok: bad.append(name)
+           print("verified" if ok else "not passed",name)
+          print("Original 37 passed",len(set(prior)-set(bad)),"new cases passed",len(set(fresh)-set(bad)))
+          assert not bad, bad
+          assert r.returncode==0,r.returncode
